@@ -244,7 +244,7 @@ yes/no/counter, not a research task.
   (2026-07-24 alias state) — re-verify aliases against `litellm/config.yaml` before building on
   them; the config is applied via `task litellm:apply`, never edited on CT 129.
 - pi provider/extension mechanics sourced from `packages/coding-agent/docs/custom-provider.md`
-  and `docs/settings.md` in this repo at fork point — re-check after each upstream sync.
+  and `packages/coding-agent/docs/settings.md` at fork point — re-check after each upstream sync.
 - forca's phi integration: forca commits `84f2ca05a` (setup layer) and `1a40a34ef` (native chat);
   fork-identity rules in forca's `docs/forca/FORK.md` (adopted here — Decided §2).
 - Related beads: session epics `forca-2sh` / `forca-kwn` (closed — the build trail), hardening
