@@ -1,0 +1,21 @@
+# phi
+
+phi is Exowatt's fork of [earendil-works/pi](https://github.com/earendil-works/pi), a multi-model
+agent harness and self-extensible coding agent. It is one leg of the SW team's dev-tooling stack
+(alongside [forca](https://github.com/Exowatt-Labs/forca), the orchestrator interface, and
+[feads](https://github.com/Exowatt-Labs/feads), the cross-agent coordination plane), intended to
+become the shared, model-agnostic harness with shared-but-personalizable configuration, routed
+through the self-hosted LiteLLM gateway.
+
+## Start here
+
+| If you're… | Go to |
+|---|---|
+| Wondering what we changed vs upstream pi | [Exowatt delta](fork/exowatt-delta.md) |
+| Pulling in upstream changes | [Upstream sync](fork/upstream-sync.md) |
+| After forward-looking design and decision history | [Proposals](proposals/index.md) |
+
+## Upstream
+
+Upstream documentation lives at [pi.dev/docs](https://pi.dev/docs/latest) and remains the
+reference for harness usage; these pages only cover what Exowatt adds, removes, or decides.
