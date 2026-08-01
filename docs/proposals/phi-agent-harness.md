@@ -200,9 +200,10 @@ our stack; forca already integrates pi first-class; switching costs with no comp
 2. **How hard to harden.** Default-off telemetry with `--offline` available, or compile-time
    removal of the endpoints? Default-off is merge-friendlier; removal is safer for
    company-wide distribution.
-3. **Per-dev budget sizing.** $100/mo hard cap is the app default; developers driving daily agent
-   work will blow through that. Propose $500/mo soft-ish start for the pilot three, revisit with
-   the spend dashboard.
+3. **Per-dev budget sizing — decided.** $100/mo hard cap is the app default; developers driving
+   daily agent work blow through that immediately. Tim set **$5,000/mo per developer** for the
+   pilot (2026-08-01 — "we are pretty heavy spenders"); revisit with the spend dashboard after a
+   full cycle. Tracked in bead `it-19c`.
 4. **Upstream-sync ownership.** Weekly rotation between Tim and Felipe, or automate a sync-PR
    bot (workflow opens the merge PR, human resolves conflicts)?
 5. **Frontier-GPT path.** Wait for LiteLLM #29463, contribute it, or ship the pass-through
