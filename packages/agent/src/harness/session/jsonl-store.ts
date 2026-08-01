@@ -3,14 +3,23 @@ import type {
 	JsonlSessionCreateOptions,
 	JsonlSessionListOptions,
 	JsonlSessionMetadata,
-	SessionSnapshot,
+	SessionForkSelection,
+	SessionReader,
 	SessionStore,
 	SessionTreeEntry,
 } from "../types.ts";
 import { SessionError, toError } from "../types.ts";
+import { createArraySessionReader } from "./array-session-reader.ts";
+import { readSessionEntriesForFork } from "./fork.ts";
+import { KeyedOperationQueue } from "./keyed-operation-queue.ts";
 import { createSessionId, createTimestamp, getFileSystemResultOrThrow } from "./repository.ts";
 
-export type JsonlSessionStoreOptions = { fs: JsonlSessionStoreFileSystem; sessionsRoot: string };
+export interface JsonlSessionStoreOptions {
+	fs: JsonlSessionStoreFileSystem;
+	sessionsRoot: string;
+	/** Maximum active operations across session keys. Defaults to 4. */
+	maxConcurrentOperations?: number;
+}
 export type JsonlSessionStoreFileSystem = Pick<
 	FileSystem,
 	| "absolutePath"
@@ -27,6 +36,8 @@ export type JsonlSessionStoreFileSystem = Pick<
 
 type JsonlSessionFileSystem = Pick<FileSystem, "readTextFile" | "readTextLines" | "writeFile" | "appendFile">;
 
+const DEFAULT_MAX_CONCURRENT_OPERATIONS = 4;
+
 interface SessionHeader {
 	type: "session";
 	version: 3;
@@ -35,6 +46,18 @@ interface SessionHeader {
 	cwd: string;
 	parentSession?: string;
 	metadata?: Record<string, unknown>;
+}
+
+interface SessionDocumentDescriptor {
+	id: string;
+	timestamp: string;
+	fileName: string;
+	operationKey: string;
+}
+
+interface JsonlSessionDocument {
+	metadata: JsonlSessionMetadata;
+	entries: SessionTreeEntry[];
 }
 
 function invalidSession(path: string, message: string, cause?: Error): SessionError {
@@ -130,10 +153,7 @@ export async function loadJsonlSessionMetadata(
 	return metadataFromHeader(parseHeader(lines[0], path), path);
 }
 
-async function loadJsonlSession(
-	fs: JsonlSessionFileSystem,
-	path: string,
-): Promise<SessionSnapshot<JsonlSessionMetadata>> {
+async function loadJsonlSession(fs: JsonlSessionFileSystem, path: string): Promise<JsonlSessionDocument> {
 	const content = getFileSystemResultOrThrow(await fs.readTextFile(path), `Failed to read session ${path}`);
 	const lines = content.split("\n").filter((line) => line.trim());
 	if (lines.length === 0) throw invalidSession(path, "missing session header");
@@ -154,21 +174,23 @@ function encodeCwd(cwd: string): string {
 	return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
 }
 
-class SerialOperationQueue {
-	private tail: Promise<void> = Promise.resolve();
-
-	enqueue<T>(operation: () => Promise<T> | T): Promise<T> {
-		const result = this.tail.then(operation);
-		this.tail = result.then(
-			() => undefined,
-			() => undefined,
-		);
-		return result;
+function createDocumentDescriptor(options: JsonlSessionCreateOptions): SessionDocumentDescriptor {
+	const id = options.id ?? createSessionId();
+	if (!id) throw new SessionError("invalid_session", "Session id cannot be empty");
+	let encodedId: string;
+	try {
+		encodedId = encodeURIComponent(id);
+	} catch (error) {
+		throw new SessionError("invalid_session", `Invalid session id ${JSON.stringify(id)}`, toError(error));
 	}
-
-	async drain(): Promise<void> {
-		await this.tail;
-	}
+	const timestamp = createTimestamp();
+	const fileName = `${timestamp.replace(/[:.]/g, "-")}_${encodedId}.jsonl`;
+	return {
+		id,
+		timestamp,
+		fileName,
+		operationKey: `document:${JSON.stringify([encodeCwd(options.cwd), fileName])}`,
+	};
 }
 
 class JsonlSessionStore
@@ -178,41 +200,48 @@ class JsonlSessionStore
 	private readonly sessionsRootInput: string;
 	private sessionsRoot: string | undefined;
 	private readonly entryIdsByPath = new Map<string, Set<string>>();
-	private readonly operations = new SerialOperationQueue();
+	private readonly entriesByPath = new Map<string, SessionTreeEntry[]>();
+	private readonly operationKeysByPath = new Map<string, string>();
+	private readonly operations: KeyedOperationQueue<string>;
 	private disposed = false;
 	private disposePromise: Promise<void> | undefined;
 
 	constructor(options: JsonlSessionStoreOptions) {
 		this.fs = options.fs;
 		this.sessionsRootInput = options.sessionsRoot;
+		this.operations = new KeyedOperationQueue({
+			maxConcurrentOperations: options.maxConcurrentOperations ?? DEFAULT_MAX_CONCURRENT_OPERATIONS,
+		});
 	}
 
-	create(options: JsonlSessionCreateOptions): Promise<SessionSnapshot<JsonlSessionMetadata>> {
+	create(options: JsonlSessionCreateOptions): Promise<SessionReader<JsonlSessionMetadata>> {
 		this.assertOpen();
-		return this.operations.enqueue(() =>
-			this.createDocument(options, options.parentSessionPath, options.metadata, []),
+		const descriptor = createDocumentDescriptor(options);
+		return this.operations.enqueue(descriptor.operationKey, () =>
+			this.createDocument(descriptor, options, options.parentSessionPath, options.metadata, []),
 		);
 	}
 
-	load(metadata: JsonlSessionMetadata): Promise<SessionSnapshot<JsonlSessionMetadata>> {
+	load(metadata: JsonlSessionMetadata): Promise<SessionReader<JsonlSessionMetadata>> {
 		this.assertOpen();
-		return this.operations.enqueue(() => this.loadDocument(metadata));
+		return this.operations.enqueue(this.operationKey(metadata), () => this.loadDocument(metadata));
 	}
 
-	private async loadDocument(metadata: JsonlSessionMetadata): Promise<SessionSnapshot<JsonlSessionMetadata>> {
+	private async loadDocument(metadata: JsonlSessionMetadata): Promise<SessionReader<JsonlSessionMetadata>> {
 		if (
 			!getFileSystemResultOrThrow(await this.fs.exists(metadata.path), `Failed to check session ${metadata.path}`)
 		) {
 			throw new SessionError("not_found", `Session not found: ${metadata.path}`);
 		}
-		const snapshot = await loadJsonlSession(this.fs, metadata.path);
-		this.entryIdsByPath.set(metadata.path, new Set(snapshot.entries.map((entry) => entry.id)));
-		return snapshot;
+		const document = await loadJsonlSession(this.fs, metadata.path);
+		this.entriesByPath.set(metadata.path, document.entries);
+		this.entryIdsByPath.set(metadata.path, new Set(document.entries.map((entry) => entry.id)));
+		return this.reader(document.metadata);
 	}
 
 	list(options: JsonlSessionListOptions = {}): Promise<JsonlSessionMetadata[]> {
 		this.assertOpen();
-		return this.operations.enqueue(() => this.listSessions(options));
+		return this.operations.enqueueBarrier(() => this.listSessions(options));
 	}
 
 	private async listSessions(options: JsonlSessionListOptions): Promise<JsonlSessionMetadata[]> {
@@ -232,7 +261,7 @@ class JsonlSessionStore
 
 	appendEntry(metadata: JsonlSessionMetadata, entry: SessionTreeEntry): Promise<void> {
 		this.assertOpen();
-		return this.operations.enqueue(async () => {
+		return this.operations.enqueue(this.operationKey(metadata), async () => {
 			if (
 				!getFileSystemResultOrThrow(await this.fs.exists(metadata.path), `Failed to check session ${metadata.path}`)
 			) {
@@ -240,8 +269,8 @@ class JsonlSessionStore
 			}
 			let entryIds = this.entryIdsByPath.get(metadata.path);
 			if (!entryIds) {
-				const snapshot = await this.loadDocument(metadata);
-				entryIds = new Set(snapshot.entries.map((existing) => existing.id));
+				await this.loadDocument(metadata);
+				entryIds = this.entryIdsByPath.get(metadata.path)!;
 			}
 			if (entryIds.has(entry.id)) throw new SessionError("invalid_entry", `Entry ${entry.id} already exists`);
 			getFileSystemResultOrThrow(
@@ -250,32 +279,49 @@ class JsonlSessionStore
 			);
 			entryIds.add(entry.id);
 			this.entryIdsByPath.set(metadata.path, entryIds);
+			this.entriesByPath.get(metadata.path)!.push(entry);
 		});
 	}
 
 	delete(metadata: JsonlSessionMetadata): Promise<void> {
 		this.assertOpen();
-		return this.operations.enqueue(async () => {
+		return this.operations.enqueue(this.operationKey(metadata), async () => {
 			getFileSystemResultOrThrow(
 				await this.fs.remove(metadata.path, { force: true }),
 				`Failed to delete session ${metadata.path}`,
 			);
 			this.entryIdsByPath.delete(metadata.path);
+			this.entriesByPath.delete(metadata.path);
+			this.operationKeysByPath.delete(metadata.path);
 		});
 	}
 
 	fork(
 		source: JsonlSessionMetadata,
 		options: JsonlSessionCreateOptions,
-		entries: readonly SessionTreeEntry[],
-	): Promise<SessionSnapshot<JsonlSessionMetadata>> {
+		selection: SessionForkSelection,
+	): Promise<SessionReader<JsonlSessionMetadata>> {
 		this.assertOpen();
-		return this.operations.enqueue(() =>
+		const descriptor = createDocumentDescriptor(options);
+		const sourceEntries = this.operations.enqueue(this.operationKey(source), async () => {
+			if (!getFileSystemResultOrThrow(await this.fs.exists(source.path), `Failed to check session ${source.path}`)) {
+				throw new SessionError("not_found", `Session not found: ${source.path}`);
+			}
+			const document = await loadJsonlSession(this.fs, source.path);
+			this.entriesByPath.set(source.path, document.entries);
+			this.entryIdsByPath.set(source.path, new Set(document.entries.map((entry) => entry.id)));
+			return readSessionEntriesForFork(
+				createArraySessionReader(document.metadata, () => document.entries),
+				selection,
+			);
+		});
+		return this.operations.enqueue(descriptor.operationKey, async () =>
 			this.createDocument(
+				descriptor,
 				options,
 				options.parentSessionPath ?? source.path,
 				options.metadata ?? source.metadata,
-				entries,
+				await sourceEntries,
 			),
 		);
 	}
@@ -292,36 +338,77 @@ class JsonlSessionStore
 		if (this.disposed) throw new SessionError("storage", "JSONL session store is disposed");
 	}
 
+	private operationKey(metadata: JsonlSessionMetadata): string {
+		return this.operationKeysByPath.get(metadata.path) ?? metadata.path;
+	}
+
 	private async createDocument(
+		descriptor: SessionDocumentDescriptor,
 		options: JsonlSessionCreateOptions,
 		parentSessionPath: string | undefined,
 		metadata: Record<string, unknown> | undefined,
 		entries: readonly SessionTreeEntry[],
-	): Promise<SessionSnapshot<JsonlSessionMetadata>> {
-		const id = options.id ?? createSessionId();
-		const timestamp = createTimestamp();
+	): Promise<SessionReader<JsonlSessionMetadata>> {
 		const dir = await this.getSessionDir(options.cwd);
 		getFileSystemResultOrThrow(
 			await this.fs.createDir(dir, { recursive: true }),
 			`Failed to create session directory ${dir}`,
 		);
 		const path = getFileSystemResultOrThrow(
-			await this.fs.joinPath([dir, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`]),
-			`Failed to resolve session file path for ${id}`,
+			await this.fs.joinPath([dir, descriptor.fileName]),
+			`Failed to resolve session file path for ${descriptor.id}`,
 		);
+		if (getFileSystemResultOrThrow(await this.fs.exists(path), `Failed to check session ${path}`)) {
+			throw new SessionError("invalid_session", `Session already exists: ${path}`);
+		}
 		const header: SessionHeader = {
 			type: "session",
 			version: 3,
-			id,
-			timestamp,
+			id: descriptor.id,
+			timestamp: descriptor.timestamp,
 			cwd: options.cwd,
 			parentSession: parentSessionPath,
 			metadata,
 		};
 		const content = [JSON.stringify(header), ...entries.map((entry) => JSON.stringify(entry)), ""].join("\n");
 		getFileSystemResultOrThrow(await this.fs.writeFile(path, content), `Failed to create session ${path}`);
-		this.entryIdsByPath.set(path, new Set(entries.map((entry) => entry.id)));
-		return { metadata: metadataFromHeader(header, path), entries: [...entries] };
+		const storedEntries = [...entries];
+		this.entriesByPath.set(path, storedEntries);
+		this.entryIdsByPath.set(path, new Set(storedEntries.map((entry) => entry.id)));
+		this.operationKeysByPath.set(path, descriptor.operationKey);
+		return this.reader(metadataFromHeader(header, path));
+	}
+
+	private reader(metadata: JsonlSessionMetadata): SessionReader<JsonlSessionMetadata> {
+		const reader = createArraySessionReader(metadata, () => {
+			const entries = this.entriesByPath.get(metadata.path);
+			if (!entries) throw new SessionError("not_found", `Session not found: ${metadata.path}`);
+			return entries;
+		});
+		const operationKey = this.operationKey(metadata);
+		return {
+			metadata: reader.metadata,
+			readHead: () => {
+				this.assertOpen();
+				return this.operations.enqueue(operationKey, () => reader.readHead());
+			},
+			readEntry: (id) => {
+				this.assertOpen();
+				return this.operations.enqueue(operationKey, () => reader.readEntry(id));
+			},
+			readEntries: (options) => {
+				this.assertOpen();
+				return this.operations.enqueue(operationKey, () => reader.readEntries(options));
+			},
+			findEntriesOnBranch: (query) => {
+				this.assertOpen();
+				return this.operations.enqueue(operationKey, () => reader.findEntriesOnBranch(query));
+			},
+			readPathToRootOrCompaction: (leafId) => {
+				this.assertOpen();
+				return this.operations.enqueue(operationKey, () => reader.readPathToRootOrCompaction(leafId));
+			},
+		};
 	}
 
 	private async getSessionsRoot(): Promise<string> {
