@@ -1,0 +1,51 @@
+version: "3"
+
+tasks:
+  default:
+    desc: List available tasks
+    cmds:
+      - task --list
+
+  # --- Documentation ---
+
+  docs:serve:
+    desc: Serve docs locally with hot-reload; when `extra.canonical_base` is set in mkdocs.yml, the canonical URL is pinned to production via the package-provided canonical hook (shipped by exowatt-mkdocs) so Hypothesis annotations resolve (agent-readable feedback channel)
+    env:
+      UV_INDEX_URL: https://pypi.dev.exowatt.com/exowatt/stable/+simple/
+    cmds:
+      - uvx --from exowatt-mkdocs --with-requirements docs-requirements.txt exowatt-mkdocs serve
+
+  docs:build:
+    desc: Build docs site
+    env:
+      UV_INDEX_URL: https://pypi.dev.exowatt.com/exowatt/stable/+simple/
+    cmds:
+      - uvx --from exowatt-mkdocs --with-requirements docs-requirements.txt exowatt-mkdocs build
+
+  docs:deploy:
+    desc: Deploy current branch's docs to phi.docs.exowatt.com (pushes origin + triggers GHA)
+    platforms: [linux, darwin]
+    cmds:
+      - >-
+        branch="$(git symbolic-ref --quiet --short HEAD)" || {
+          echo "docs:deploy requires a local branch (detached HEAD is not supported)." >&2;
+          exit 1;
+        };
+        command -v gh >/dev/null 2>&1 || {
+          echo "docs:deploy requires the GitHub CLI ('gh'). Install it from https://cli.github.com/" >&2;
+          exit 1;
+        };
+        gh auth status >/dev/null 2>&1 || {
+          echo "docs:deploy requires an authenticated gh session. Run: gh auth login" >&2;
+          exit 1;
+        };
+        git push origin "$branch" || {
+          echo "docs:deploy: failed to push branch $branch to origin." >&2;
+          exit 1;
+        };
+        gh workflow view deploy-docs.yml --ref="$branch" --yaml >/dev/null || {
+          echo "docs:deploy: workflow-view failed for branch $branch (see error above). May be missing on this branch, or a permissions/API issue." >&2;
+          exit 1;
+        };
+        gh workflow run deploy-docs.yml --ref="$branch" &&
+        echo "Triggered. Watch with: gh run watch"

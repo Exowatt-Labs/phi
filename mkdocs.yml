@@ -1,0 +1,25 @@
+# Docs config for phi.
+#
+# This is a thin stub — theme, plugins (search + llms-source), markdown
+# extensions, Exowatt branding, and the self-hosted Hypothesis client all come
+# from the centralized `exowatt-mkdocs` package via the INHERIT line below.
+# Build/serve with `task docs:build` / `task docs:serve` (which pull the
+# package from the internal devpi index). See https://github.com/Exowatt-Labs/exowatt-mkdocs.
+INHERIT: !ENV EXOWATT_MKDOCS_BASE
+
+site_name: "phi"
+site_url: https://phi.docs.exowatt.com/
+repo_url: https://github.com/Exowatt-Labs/phi
+edit_uri: edit/main/docs/
+
+extra:
+  canonical_base: https://phi.docs.exowatt.com
+
+nav:
+  - Home: index.md
+  - Fork guide:
+      - Exowatt delta: fork/exowatt-delta.md
+      - Upstream sync: fork/upstream-sync.md
+  - Proposals:
+      - Overview: proposals/index.md
+      - phi as the Exowatt agent harness: proposals/phi-agent-harness.md

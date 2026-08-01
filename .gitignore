@@ -42,3 +42,9 @@ plans/
 .pi/hf-sessions/
 .pi/hf-sessions-backup/
 collect.sh
+
+# Exowatt docs site build output
+site/
+
+# Serena MCP local project config
+.serena/
