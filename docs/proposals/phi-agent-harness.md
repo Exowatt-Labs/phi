@@ -126,8 +126,9 @@ the custom-provider and extension APIs make that mostly unnecessary anyway.
 
 ### 7. Gateway extensions (Bedrock Mantle + SageMaker)
 
-The gateway currently routes plain Bedrock only. Two additions, tracked as beads on the it board
-(gateway config lives in `proxmox-management`):
+The gateway currently routes plain Bedrock only. Two additions, tracked as beads on the `it`
+feads board — `it-k2x`, `it-c92`, `it-19c` — since the gateway config lives in
+`proxmox-management`:
 
 1. **Bedrock Mantle — available models now.** LiteLLM supports `bedrock_mantle/<model-id>`
    (AWS's OpenAI-compatible Bedrock surface, launched 2026-06). Add Mantle-served models that
