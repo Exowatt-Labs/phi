@@ -3,6 +3,7 @@ title: phi as the Exowatt agent harness — beyond the fork
 status: draft
 author: Tim Child
 created: 2026-08-01
+updated: 2026-08-01
 ---
 
 # phi as the Exowatt agent harness — beyond the fork
@@ -37,11 +38,31 @@ work (Bedrock Mantle, SageMaker) that unlocks cross-family model flows.
 
 | Piece | State |
 |---|---|
-| `Exowatt-Labs/phi` | Private full-history fork of `earendil-works/pi`. Delta: 1 commit (upstream CI workflow removal). 19 commits behind upstream after ~1 day — upstream moves fast. |
+| `Exowatt-Labs/phi` | Private full-history fork of `earendil-works/pi` (created by Felipe 2026-07-31; Tim independently started the same fork hours later — direction confirmed aligned). Delta: upstream CI strip + this docs site. First upstream sync merged 2026-08-01 (32 commits, clean, build/typecheck/smoke green). |
 | `Exowatt-Labs/forca` | 27 commits ahead of `stablyai/orca` (rebrand + phi setup layer + e2e). Writes phi's `~/.pi/agent/{models,auth,settings}.json` for gateway use; native pi chat mode. |
 | `Exowatt-Labs/feads` | Live at feads.apps.exowatt.com; boards + MCP server + `bd` CLI + workflow docs. forca board covers phi/forca work. |
-| LiteLLM gateway | CT 129, `https://llm.dev.exowatt.com`. Per-key virtual keys, model allowlists, $100/mo default hard budgets, spend ledger + Grafana. Serves Bedrock: Claude aliases (`haiku`/`sonnet`/`opus`/…), `deepseek`, `glm`, `minimax`, `gpt-oss`, `llama`, `titan-embed`. No Mantle, no SageMaker yet. |
-| This docs site | `phi.docs.exowatt.com`, house-standard exowatt-mkdocs + proposals lifecycle. |
+| LiteLLM gateway | CT 129, `https://llm.dev.exowatt.com`. Per-key virtual keys, model allowlists, spend ledger + Grafana. Serves Bedrock: Claude aliases (`haiku`/`sonnet`/`opus`/…), `deepseek`, `glm`, `minimax`, `gpt-oss`, `llama`, `titan-embed`. Per-dev pilot keys minted 2026-08-01 (`phi-dev-{tim,felipe,collin}`, $5K/mo). No Mantle, no SageMaker yet. |
+| This docs site | Live at `phi.docs.exowatt.com`, house-standard exowatt-mkdocs + proposals lifecycle. |
+| `dev-tools` workspace | `~/github/workspaces/dev-tools` (→ `Exowatt-Labs/dev-tools`): phi + forca + feads + agents-infrastructure + exowatt-software-marketplace; `task upstream:fetch` reports fork divergence across the trio. |
+
+## Decided (settled — not up for review unless someone objects)
+
+1. **We build on Felipe's fork.** `Exowatt-Labs/phi` as pushed 2026-07-31 is the base; full
+   upstream history, independent repo (not a GitHub network fork).
+2. **Fork identity: display-only rename.** phi keeps upstream's `pi` binary name, `~/.pi`
+   paths, and every storage/protocol literal; "phi" appears on display surfaces only. This
+   adopts forca's `FORK.md` discipline (forca already relabels Pi→phi labels-only) — it keeps
+   user state portable and upstream merges cheap.
+3. **Upstream sync: weekly merge, never rebase, never squash-merge a sync PR** (squashing
+   flattens ancestry and breaks the next merge). Procedure in
+   [Upstream sync](../fork/upstream-sync.md); sync #1 done 2026-08-01.
+4. **Per-dev gateway budget: $5,000/mo** (Tim, 2026-08-01). Keys minted as
+   `phi-dev-{tim,felipe,collin}`, 30-day rolling budget, all model aliases, spend attributed
+   per person on the existing Grafana dashboard (bead `it-19c`).
+5. **feads coordination goes through the `bd` CLI** — no MCP-client work in phi (matches pi's
+   design philosophy; see §3).
+6. **Distribution is internal-only, always** — no public releases of phi anywhere (same rule as
+   forca's FORK.md and org policy). *Which* internal channel is open question 1.
 
 ## Proposed design
 
@@ -120,9 +141,10 @@ Everything else about the fork stays **small, additive, enumerable** (see
 ### 6. Upstream sync
 
 Weekly merge from `earendil-works/pi` (procedure: [Upstream sync](../fork/upstream-sync.md)).
-Upstream landed 19 commits in the fork's first day; letting the gap grow is the main fork risk.
-Anything generally useful we build goes upstream as a PR instead of accreting privately —
-the custom-provider and extension APIs make that mostly unnecessary anyway.
+Upstream landed 32 commits between the fork and sync #1 (merged 2026-08-01, zero conflicts);
+letting the gap grow is the main fork risk. Anything generally useful we build goes upstream as
+a PR instead of accreting privately — the custom-provider and extension APIs make that mostly
+unnecessary anyway.
 
 ### 7. Gateway extensions (Bedrock Mantle + SageMaker)
 
@@ -179,35 +201,42 @@ our stack; forca already integrates pi first-class; switching costs with no comp
 
 ## Rollout
 
-1. **Phase 0 — done.** Fork pushed, dev-tools workspace, this docs site + proposal.
-2. **Phase 1 — plumbing (next).** Per-dev gateway keys; `exowatt-pi-tools` package (gateway
-   extension + feads skills + prompts); hardening PRs per the table; first upstream sync PR.
+1. **Phase 0 — done (2026-07-31/08-01).** Fork (Felipe), dev-tools workspace, docs site,
+   this proposal, sync #1, per-dev gateway keys minted.
+2. **Phase 1 — plumbing (in progress).** `exowatt-pi-tools` package (gateway extension +
+   feads-skills port + prompts) — queued, needs open Q1 only for its update story, not to start;
+   hardening PR per §5 table (`forca-hte`) — queued behind open Q2; Dependabot bump PRs for the
+   6 inherited example-lockfile alerts (`forca-5fg`) — delegated to Dependabot, merge on arrival.
 3. **Phase 2 — SW-team pilot.** Tim + Felipe run phi for a share of real sessions (via forca and
    bare terminal); Collin exercises the forca+phi path alongside Codex. Friction → beads on the
    forca board; weekly notes on the epic.
-4. **Phase 3 — model breadth.** Mantle aliases; frontier-GPT route per §7; first SageMaker
-   endpoint; cross-family flows (e.g. GPT plan / Claude implement) as pi prompts in the shared
-   package.
+4. **Phase 3 — model breadth.** Mantle aliases (`it-k2x`); frontier-GPT route per §7 (`it-c92`,
+   open Q4); first SageMaker endpoint; cross-family flows (e.g. GPT plan / Claude implement) as
+   pi prompts in the shared package.
 5. **Phase 4 — company distribution.** forca's install flow + internal release channel (open Q1);
    docs + onboarding; revisit after the pilot proves the stack.
 
-## Open questions
+## Open questions — the decisions needed to move forward
 
-1. **Distribution channel for phi itself.** `pi update --self` hits pi.dev; our options are the
-   internal npm (devpi) with a repointed update check, forca-managed installs (it already has an
-   install flow), or plain git installs. Leaning devpi + repointed check, but forca-managed may be
-   enough for a three-person pilot.
-2. **How hard to harden.** Default-off telemetry with `--offline` available, or compile-time
-   removal of the endpoints? Default-off is merge-friendlier; removal is safer for
-   company-wide distribution.
-3. **Per-dev budget sizing — decided.** $100/mo hard cap is the app default; developers driving
-   daily agent work blow through that immediately. Tim set **$5,000/mo per developer** for the
-   pilot (2026-08-01 — "we are pretty heavy spenders"); revisit with the spend dashboard after a
-   full cycle. Tracked in bead `it-19c`.
-4. **Upstream-sync ownership.** Weekly rotation between Tim and Felipe, or automate a sync-PR
-   bot (workflow opens the merge PR, human resolves conflicts)?
-5. **Frontier-GPT path.** Wait for LiteLLM #29463, contribute it, or ship the pass-through
-   interim? Depends on how soon cross-family flows need luna/terra/sol specifically.
+Everything below is genuinely undecided; each comes with a recommendation so review is a
+yes/no/counter, not a research task.
+
+1. **Distribution channel for phi builds.** `pi update --self` hits pi.dev, so the fork needs its
+   own channel. **Recommendation:** forca-managed installs for the three-person pilot (forca
+   already ships an install flow); move to internal npm (devpi) + a repointed update check before
+   any wider rollout. Decides part of the hardening shape too (update-check target).
+2. **Hardening depth.** Default-off telemetry with `PI_OFFLINE` available, or code-level removal
+   of the pi.dev endpoints and `/share`? **Recommendation:** default-off + `/share` disabled for
+   the pilot (merge-friendly), code-level removal as a gate on Phase 4 — company-wide users won't
+   audit their settings.
+3. **Upstream-sync ownership.** **Recommendation:** weekly rotation Tim ↔ Felipe to start
+   (sync #1 took ~20 min end-to-end including PR); automate a sync-PR bot only if it becomes a
+   chore. Needs a name against week 1.
+4. **Frontier-GPT path (luna/terra/sol).** Wait for/contribute the upstream LiteLLM
+   `/openai/v1/responses` route ([#29463](https://github.com/BerriAI/litellm/issues/29463)), or
+   ship a LiteLLM pass-through interim now? **Recommendation:** decide *when* cross-family flows
+   need frontier GPT — if this cycle, ship the pass-through (key-level spend attribution still
+   works); if next cycle, track upstream and keep the delta zero.
 
 ## Notes for the reviewing agent
 
@@ -215,6 +244,11 @@ our stack; forca already integrates pi first-class; switching costs with no comp
   (2026-07-24 alias state) — re-verify aliases against `litellm/config.yaml` before building on
   them; the config is applied via `task litellm:apply`, never edited on CT 129.
 - pi provider/extension mechanics sourced from `packages/coding-agent/docs/custom-provider.md`
-  and `docs/settings.md` in this repo at fork point — re-check after each upstream sync.
-- forca's phi integration: forca commits `84f2ca05a` (setup layer) and `1a40a34ef` (native chat).
-- Related beads: epic `forca-2sh`, hardening `forca-hte`, and the gateway beads referenced in §7.
+  and `packages/coding-agent/docs/settings.md` at fork point — re-check after each upstream sync.
+- forca's phi integration: forca commits `84f2ca05a` (setup layer) and `1a40a34ef` (native chat);
+  fork-identity rules in forca's `docs/forca/FORK.md` (adopted here — Decided §2).
+- Related beads: session epics `forca-2sh` / `forca-kwn` (closed — the build trail), hardening
+  `forca-hte`, Dependabot follow-up `forca-5fg`, gateway beads `it-k2x` / `it-c92` / `it-19c`.
+- Pilot gateway keys live in 1Password (Exowatt General vault, `phi LLM gateway key — <name>`);
+  revoke/reissue via the gateway `/key` endpoints on CT 129 — never paste key material into
+  docs, beads, or chat.
