@@ -20,7 +20,7 @@ work (Bedrock Mantle, SageMaker) that unlocks cross-family model flows.
 - **Model-family flexibility without vendor dependence.** Tim and Felipe live in Claude Code;
   Collin in Cursor/Codex. Claude Code locks flows to one model family; Cursor fixes the
   family problem but makes us dependent on Cursor-the-company for the core of our development
-  loop. pi is an actively-developed, extensible, TypeScript, Apache-licensed harness that speaks
+  loop. pi is an actively-developed, extensible, TypeScript, MIT-licensed harness that speaks
   every major provider protocol (`anthropic-messages`, `openai-completions`, `openai-responses`,
   `bedrock-converse-stream`, Google, Mistral, …) — we can point it at anything, including our own
   gateway and self-hosted models.
