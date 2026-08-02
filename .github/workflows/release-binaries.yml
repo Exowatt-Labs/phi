@@ -48,6 +48,13 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Pin npm
+        # Why: node 22 bundles npm 10.x, which fails the cross-platform
+        # clipboard install inside build-binaries.sh with "Cannot read
+        # properties of null (reading 'edgesOut')". npm 11.16.0 handles that
+        # --force --no-save install (same pin upstream used for publishing).
+        run: npm install -g npm@11.16.0 --ignore-scripts
+
       - name: Hydrate release model data
         # Why here, before any npm install: packages/ai/src/providers/data is
         # gitignored, so the offline build's check:model-data fails without this
