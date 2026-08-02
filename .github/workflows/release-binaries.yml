@@ -48,18 +48,22 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-
       - name: Hydrate release model data
-        # Why: packages/ai/src/providers/data is gitignored, so the offline
-        # build's check:model-data fails until this fetches the snapshot.
+        # Why here, before any npm install: packages/ai/src/providers/data is
+        # gitignored, so the offline build's check:model-data fails without this
+        # snapshot — and the generator imports only node builtins and type-only
+        # modules, so it runs with no node_modules. This is also the order
+        # upstream's release workflow used.
         run: npm run hydrate:model-data
 
       - name: Build binaries
         # Why one invocation per platform: build-binaries.sh takes a single
         # --platform and wipes --out on entry, so each target gets its own dir
-        # and only the first run pays for deps + the package build.
+        # and only the first run pays for deps + the package build. The first
+        # run must do its own `npm ci` (no --skip-install): npm errors with
+        # "Cannot read properties of null (reading 'edgesOut')" if the
+        # cross-platform clipboard install runs against a separately installed
+        # tree.
         #
         # windows-* and linux-arm64 are deliberately skipped for v1: nobody on
         # the team runs phi on them, and each adds cross-compile + archive time.
@@ -67,7 +71,7 @@ jobs:
         # when someone actually needs them.
         run: |
           set -euo pipefail
-          ./scripts/build-binaries.sh --skip-install --offline-model-data \
+          ./scripts/build-binaries.sh --offline-model-data \
             --platform darwin-arm64 --out "${GITHUB_WORKSPACE}/binaries/darwin-arm64"
           ./scripts/build-binaries.sh --skip-install --skip-deps --skip-build \
             --platform darwin-x64 --out "${GITHUB_WORKSPACE}/binaries/darwin-x64"
