@@ -40,6 +40,27 @@ export function readGlobalSettings(storage: SettingsStorage): SettingsDocument {
 	return document;
 }
 
+/**
+ * What the startup check is allowed to upgrade on its own:
+ * - `org`: only bundles owned by an org profile, whose publishers gate releases
+ * - `all`: every bundle tracking latest, personal ones included
+ * - `off`: nothing; the check only reports
+ */
+export type HubAutoUpdateMode = "org" | "all" | "off";
+
+export const DEFAULT_HUB_AUTO_UPDATE: HubAutoUpdateMode = "org";
+
+/**
+ * `hubAutoUpdate` in the user's global `settings.json`. Read straight off the
+ * file rather than through `Settings` so the hub owns its own key, and anything
+ * unrecognized falls back to the default instead of failing a session start.
+ */
+export function readHubAutoUpdateMode(storage: SettingsStorage): HubAutoUpdateMode {
+	const value = readGlobalSettings(storage).hubAutoUpdate;
+	if (value === "org" || value === "all" || value === "off") return value;
+	return DEFAULT_HUB_AUTO_UPDATE;
+}
+
 /** Every package source currently listed in global settings. */
 export function readLinkedPackagePaths(storage: SettingsStorage): string[] {
 	const packages = readGlobalSettings(storage).packages ?? [];

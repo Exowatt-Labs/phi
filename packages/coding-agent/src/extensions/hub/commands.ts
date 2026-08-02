@@ -9,7 +9,9 @@ import {
 	formatStatus,
 	formatSyncRows,
 	hubStatus,
+	type ImportResult,
 	importBundle,
+	installBundle,
 	loginWithDeviceFlow,
 	loginWithToken,
 	planSettingsApply,
@@ -21,14 +23,18 @@ import {
 	syncBundles,
 	whoami,
 } from "./operations.ts";
+import { bundleKey, parseBundleRef } from "./refs.ts";
 import { formatDiffEntry } from "./settings-fragment.ts";
 import { readHubState } from "./state.ts";
+import { formatUpdateResult, updateBundles } from "./updates.ts";
 
 const SUBCOMMANDS: Array<{ name: string; description: string }> = [
 	{ name: "login", description: "Sign in through the browser, or paste a phk_ token" },
 	{ name: "whoami", description: "Show the signed-in hub profile" },
 	{ name: "search", description: "Search hub bundles" },
-	{ name: "import", description: "Import owner/slug[@v] into the isolated bundle store" },
+	{ name: "install", description: "Install owner/slug and follow new versions" },
+	{ name: "import", description: "Import owner/slug[@v]; pinned when a version is given" },
+	{ name: "update", description: "Update every bundle tracking the latest version" },
 	{ name: "push", description: "Publish local resources as a bundle" },
 	{ name: "enable", description: "Link an imported bundle" },
 	{ name: "disable", description: "Unlink a bundle, keeping its files" },
@@ -50,6 +56,20 @@ function splitArgs(args: string): { subcommand: string; rest: string } {
 
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+function formatImportResult(result: ImportResult): string {
+	return [
+		`Imported ${result.key} v${result.version} (${result.fileCount} files) into ${result.path}.`,
+		result.kinds.length > 0 ? `Kinds: ${result.kinds.join(", ")}.` : "",
+		result.track === "latest"
+			? "Tracking the latest version; /hub update moves it forward."
+			: `Pinned to v${result.version}; /hub update leaves it alone.`,
+		result.enabled ? RELOAD_HINT : "The bundle stays disabled; enable it with /hub enable.",
+		result.hasSettingsFragment ? `Settings fragment available: /hub apply-settings ${result.key}` : "",
+	]
+		.filter(Boolean)
+		.join("\n");
 }
 
 async function requireRef(
@@ -196,9 +216,16 @@ async function runPush(ctx: ExtensionCommandContext, env: HubEnvironment): Promi
 	const description = (await ctx.ui.input("Description", "What this bundle gives you")) ?? "";
 	const tagsInput = (await ctx.ui.input("Tags (comma separated, optional)", "")) ?? "";
 	const changelog = (await ctx.ui.input("Changelog for this version (optional)", "")) ?? "";
+	const owner = (await ctx.ui.input("Publish under (blank = you, or an org handle)", "")) ?? "";
 
 	const kind = inferBundleKind(picked);
-	const summary = [`slug: ${slug}`, `kind: ${kind}`, `items: ${picked.length}`, ...picked.map((c) => `  ${c.target}`)];
+	const summary = [
+		`slug: ${slug}`,
+		`kind: ${kind}`,
+		`owner: ${owner.trim() || "you"}`,
+		`items: ${picked.length}`,
+		...picked.map((c) => `  ${c.target}`),
+	];
 	if (!(await ctx.ui.confirm("Publish to the phi hub?", summary.join("\n")))) return;
 
 	const result = await publishBundle(env, {
@@ -212,8 +239,12 @@ async function runPush(ctx: ExtensionCommandContext, env: HubEnvironment): Promi
 			.filter(Boolean),
 		changelog: changelog || undefined,
 		candidates: picked,
+		owner: owner.trim() || undefined,
 	});
-	ctx.ui.notify(`Published ${result.key} v${result.version} (${result.fileCount} files).`, "info");
+	ctx.ui.notify(
+		`Published ${result.key} v${result.version} (${result.fileCount} files).${result.publishedToOrg ? " Org bundles auto-update for anyone tracking latest." : ""}`,
+		"info",
+	);
 }
 
 async function runSubcommand(ctx: ExtensionCommandContext, env: HubEnvironment, args: string): Promise<void> {
@@ -236,19 +267,27 @@ async function runSubcommand(ctx: ExtensionCommandContext, env: HubEnvironment, 
 			ctx.ui.notify(formatSearchResults(results), "info");
 			return;
 		}
+		case "install":
 		case "import": {
 			if (!rest) {
-				ctx.ui.notify("Usage: /hub import <owner>/<slug>[@v]", "warning");
+				ctx.ui.notify(
+					subcommand === "install"
+						? "Usage: /hub install <owner>/<slug>"
+						: "Usage: /hub import <owner>/<slug>[@v]",
+					"warning",
+				);
 				return;
 			}
-			const result = await importBundle(env, rest);
-			const parts = [
-				`Imported ${result.key} v${result.version} (${result.fileCount} files) into ${result.path}.`,
-				result.kinds.length > 0 ? `Kinds: ${result.kinds.join(", ")}.` : "",
-				result.enabled ? RELOAD_HINT : "The bundle stays disabled; enable it with /hub enable.",
-				result.hasSettingsFragment ? `Settings fragment available: /hub apply-settings ${result.key}` : "",
-			];
-			ctx.ui.notify(parts.filter(Boolean).join("\n"), "info");
+			const result = subcommand === "install" ? await installBundle(env, rest) : await importBundle(env, rest);
+			ctx.ui.notify(formatImportResult(result), "info");
+			return;
+		}
+		case "update": {
+			const onlyKeys = rest ? [bundleKey(parseBundleRef(rest))] : undefined;
+			const result = await updateBundles(env, { onlyKeys });
+			ctx.ui.setStatus("hub", undefined);
+			const problems = result.missing.length > 0 || result.applied.some((entry) => !entry.ok);
+			ctx.ui.notify(formatUpdateResult(result), problems ? "warning" : "info");
 			return;
 		}
 		case "push":
@@ -304,7 +343,8 @@ export function registerHubCommands(pi: ExtensionAPI, getEnvironment: (cwd: stri
 		getArgumentCompletions: async (prefix: string): Promise<AutocompleteItem[] | null> => {
 			const { subcommand, rest } = splitArgs(prefix);
 			const wantsRef =
-				prefix.includes(" ") && ["enable", "disable", "remove", "apply-settings", "import"].includes(subcommand);
+				prefix.includes(" ") &&
+				["enable", "disable", "remove", "apply-settings", "import", "update"].includes(subcommand);
 			if (wantsRef) {
 				const env = getEnvironment(process.cwd());
 				const state = await readHubState(env.paths.statePath);

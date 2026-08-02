@@ -14,14 +14,22 @@ import {
 	createHubEnvironment,
 	type HubEnvironment,
 	importBundle,
+	installBundle,
 	publishBundle,
 	removeBundle,
 	setBundleEnabled,
 	syncBundles,
 } from "../src/extensions/hub/operations.ts";
 import { readLinkedPackagePaths } from "../src/extensions/hub/settings-file.ts";
-import { readHubState } from "../src/extensions/hub/state.ts";
+import { readHubState, readHubStateFile, recordUpdateCheck, writeHubState } from "../src/extensions/hub/state.ts";
 import { readProvenance } from "../src/extensions/hub/store.ts";
+import {
+	formatStartupNotice,
+	formatUpdateResult,
+	runStartupUpdateCheck,
+	type StartupCheckOutcome,
+	updateBundles,
+} from "../src/extensions/hub/updates.ts";
 
 const TOKEN = `phk_${"a".repeat(40)}`;
 
@@ -31,6 +39,16 @@ interface StubHub {
 	filesByVersion: Map<number, Array<{ path: string; content: string }>>;
 	events: Array<{ path: string; action: string; version?: number }>;
 	published: Array<{ path: string; body: Record<string, unknown> }>;
+	/** Every `POST /api/bundles` body, so the org owner is assertable. */
+	created: Array<Record<string, unknown>>;
+	/** Every `POST /api/updates/check` payload, so "one round trip" is assertable. */
+	updateChecks: Array<Array<{ ref: string; version: number }>>;
+	/** Refs the hub reports as gone. */
+	missingRefs: Set<string>;
+	/** Whether felipe is an org profile. Undefined means this hub never says. */
+	ownerIsOrg?: boolean;
+	/** Whether org ownership rides on the check response or only on bundle metadata. */
+	orgInCheckResponse: boolean;
 }
 
 const servers: Server[] = [];
@@ -59,6 +77,10 @@ async function startStubHub(): Promise<StubHub> {
 		filesByVersion: new Map([[1, [{ path: "skills/routing/SKILL.md", content: "# Routing\nv1 skill\n" }]]]),
 		events: [],
 		published: [],
+		created: [],
+		updateChecks: [],
+		missingRefs: new Set(),
+		orgInCheckResponse: true,
 	};
 
 	const server = createServer((request, response) => {
@@ -68,7 +90,7 @@ async function startStubHub(): Promise<StubHub> {
 
 			if (path === "/api/me") return sendJson(response, { handle: "felipe", email: "felipe@exowatt.com" });
 			if (path === "/api/bundles" && request.method === "POST") {
-				await readBody(request);
+				state.created.push(await readBody(request));
 				return sendJson(response, { slug: "mine" }, 201);
 			}
 			if (path === "/api/bundles/felipe/routing" && request.method === "GET") {
@@ -79,7 +101,37 @@ async function startStubHub(): Promise<StubHub> {
 					kind: "skill",
 					latest_version: state.latestVersion,
 					versions: [...state.filesByVersion.keys()].map((version) => ({ version })),
+					owner_profile:
+						state.ownerIsOrg === undefined
+							? { handle: "felipe" }
+							: { handle: "felipe", is_org: state.ownerIsOrg },
 				});
+			}
+			if (path === "/api/updates/check" && request.method === "POST") {
+				const body = await readBody(request);
+				const installed = Array.isArray(body.installed)
+					? (body.installed as Array<{ ref: string; version: number }>)
+					: [];
+				state.updateChecks.push(installed);
+				const updates: Array<Record<string, unknown>> = [];
+				const missing: string[] = [];
+				for (const entry of installed) {
+					if (state.missingRefs.has(entry.ref)) {
+						missing.push(entry.ref);
+						continue;
+					}
+					if (entry.ref !== "felipe/routing" || state.latestVersion <= entry.version) continue;
+					const row: Record<string, unknown> = {
+						ref: entry.ref,
+						latest_version: state.latestVersion,
+						kind: "skill",
+						title: "Routing skill",
+						changelog: `v${state.latestVersion}`,
+					};
+					if (state.orgInCheckResponse && state.ownerIsOrg !== undefined) row.owner_is_org = state.ownerIsOrg;
+					updates.push(row);
+				}
+				return sendJson(response, { updates, missing });
 			}
 			const filesMatch = /^\/api\/bundles\/felipe\/routing\/versions\/([^/]+)\/files$/.exec(path);
 			if (filesMatch) {
@@ -306,5 +358,236 @@ describe("hub publish", () => {
 			}),
 		).rejects.toThrow(/Refusing to publish/);
 		expect(hub.published).toHaveLength(0);
+	});
+});
+
+describe("install versus import", () => {
+	it("install follows the latest version", async () => {
+		const result = await installBundle(env, "felipe/routing");
+
+		expect(result).toMatchObject({ version: 1, track: "latest" });
+		expect((await readHubState(env.paths.statePath))["felipe/routing"].track).toBe("latest");
+	});
+
+	it("install refuses a pinned ref and points at import", async () => {
+		await expect(installBundle(env, "felipe/routing@1")).rejects.toThrow(
+			/always tracks the latest version.*\/hub import felipe\/routing@1/s,
+		);
+		expect(await readHubState(env.paths.statePath)).toEqual({});
+	});
+
+	it("import pins only when the ref carries a version", async () => {
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [{ path: "skills/routing/SKILL.md", content: "v2" }]);
+
+		expect((await importBundle(env, "felipe/routing")).track).toBe("latest");
+		expect((await importBundle(env, "felipe/routing@1")).track).toBe("pinned");
+		expect((await readHubState(env.paths.statePath))["felipe/routing"].track).toBe("pinned");
+		expect((await importBundle(env, "felipe/routing@latest")).track).toBe("latest");
+	});
+});
+
+describe("hub update", () => {
+	it("checks once, re-imports, and repoints the single packages entry", async () => {
+		const first = await importBundle(env, "felipe/routing");
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [{ path: "skills/routing/SKILL.md", content: "# Routing\nv2 skill\n" }]);
+
+		const result = await updateBundles(env);
+
+		expect(hub.updateChecks).toEqual([[{ ref: "felipe/routing", version: 1 }]]);
+		expect(result.applied).toEqual([{ key: "felipe/routing", fromVersion: 1, toVersion: 2, ok: true }]);
+
+		const state = await readHubState(env.paths.statePath);
+		expect(state["felipe/routing"]).toMatchObject({ version: 2, track: "latest", enabled: true });
+		expect(readLinkedPackagePaths(env.storage)).toEqual([state["felipe/routing"].path]);
+		expect(existsSync(first.path)).toBe(false);
+		expect(readFileSync(join(state["felipe/routing"].path, "skills/routing/SKILL.md"), "utf-8")).toContain(
+			"v2 skill",
+		);
+		expect(formatUpdateResult(result)).toContain("felipe/routing v1 → v2");
+		// A successful check arms the startup throttle.
+		expect((await readHubStateFile(env.paths.statePath)).lastUpdateCheck).toBeDefined();
+	});
+
+	it("reports an up-to-date tracked bundle without touching it", async () => {
+		const imported = await importBundle(env, "felipe/routing");
+
+		const result = await updateBundles(env);
+
+		expect(result.available).toEqual([]);
+		expect(result.applied).toEqual([]);
+		expect(existsSync(imported.path)).toBe(true);
+		expect(formatUpdateResult(result)).toContain("felipe/routing@v1 — up to date");
+	});
+
+	it("never asks about pinned bundles and leaves them where they are", async () => {
+		await importBundle(env, "felipe/routing@1");
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [{ path: "skills/routing/SKILL.md", content: "v2" }]);
+
+		const result = await updateBundles(env);
+
+		expect(hub.updateChecks).toEqual([]);
+		expect(result.tracked).toEqual([]);
+		expect(result.pinned).toEqual(["felipe/routing"]);
+		expect((await readHubState(env.paths.statePath))["felipe/routing"].version).toBe(1);
+		expect(formatUpdateResult(result)).toContain("Pinned: felipe/routing");
+	});
+
+	it("warns about a ref the hub dropped and never removes it", async () => {
+		await importBundle(env, "felipe/routing");
+		const state = await readHubState(env.paths.statePath);
+		await writeHubState(env.paths.statePath, {
+			...state,
+			"felipe/gone": {
+				version: 2,
+				enabled: true,
+				path: join(env.paths.bundlesDir, "felipe", "gone", "v2"),
+				kinds: ["skills"],
+				track: "latest",
+			},
+		});
+		hub.missingRefs.add("felipe/gone");
+
+		const result = await updateBundles(env);
+
+		expect(result.missing).toEqual(["felipe/gone"]);
+		expect((await readHubState(env.paths.statePath))["felipe/gone"]).toBeDefined();
+		expect(readLinkedPackagePaths(env.storage)).not.toContain(join(env.paths.bundlesDir, "felipe", "gone", "v2"));
+		expect(formatUpdateResult(result)).toContain("felipe/gone — no longer on the hub");
+	});
+});
+
+describe("startup update check", () => {
+	const hoursAgo = (hours: number): string => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+
+	async function startupAfterNewVersion(options: {
+		mode?: string;
+		ownerIsOrg?: boolean;
+		orgInCheckResponse?: boolean;
+	}): Promise<StartupCheckOutcome> {
+		if (options.mode) {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ hubAutoUpdate: options.mode }));
+		}
+		hub.ownerIsOrg = options.ownerIsOrg;
+		hub.orgInCheckResponse = options.orgInCheckResponse ?? true;
+		await importBundle(env, "felipe/routing");
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [{ path: "skills/routing/SKILL.md", content: "# Routing\nv2 skill\n" }]);
+		return runStartupUpdateCheck(env);
+	}
+
+	it("checks at most once every six hours", async () => {
+		await importBundle(env, "felipe/routing");
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [{ path: "skills/routing/SKILL.md", content: "v2" }]);
+
+		await recordUpdateCheck(env.paths.statePath, hoursAgo(1));
+		expect(await runStartupUpdateCheck(env)).toMatchObject({ ran: false, skipped: "throttled" });
+		expect(hub.updateChecks).toEqual([]);
+
+		await recordUpdateCheck(env.paths.statePath, hoursAgo(7));
+		expect(await runStartupUpdateCheck(env)).toMatchObject({ ran: true });
+		expect(hub.updateChecks).toHaveLength(1);
+	});
+
+	it("skips silently with nothing tracked, signed out, or off the network", async () => {
+		await importBundle(env, "felipe/routing@1");
+		expect(await runStartupUpdateCheck(env)).toMatchObject({ ran: false, skipped: "no-tracked-bundles" });
+
+		await importBundle(env, "felipe/routing");
+		await writeHubConfig(join(agentDir, "hub.json"), { url: hub.url });
+		expect(await runStartupUpdateCheck(env)).toMatchObject({ ran: false, skipped: "signed-out" });
+
+		await writeHubConfig(join(agentDir, "hub.json"), { url: "http://127.0.0.1:1", token: TOKEN });
+		expect(await runStartupUpdateCheck(env)).toMatchObject({ ran: false, skipped: "unreachable" });
+		expect(hub.updateChecks).toEqual([]);
+	});
+
+	it("auto-updates an org bundle under the default org mode", async () => {
+		const outcome = await startupAfterNewVersion({ ownerIsOrg: true });
+
+		expect(outcome).toMatchObject({ ran: true, mode: "org", deferred: [] });
+		expect(outcome.applied).toEqual([{ key: "felipe/routing", fromVersion: 1, toVersion: 2, ok: true }]);
+		expect((await readHubState(env.paths.statePath))["felipe/routing"]).toMatchObject({
+			version: 2,
+			track: "latest",
+		});
+		expect(formatStartupNotice(outcome)).toContain("take effect in your next session");
+	});
+
+	it("falls back to bundle metadata when the check response omits ownership", async () => {
+		const outcome = await startupAfterNewVersion({ ownerIsOrg: true, orgInCheckResponse: false });
+
+		expect(outcome.applied).toEqual([{ key: "felipe/routing", fromVersion: 1, toVersion: 2, ok: true }]);
+	});
+
+	it("only notifies for a personal bundle, or when ownership is unknown", async () => {
+		const personal = await startupAfterNewVersion({ ownerIsOrg: false });
+		expect(personal.applied).toEqual([]);
+		expect(personal.deferred.map((row) => row.key)).toEqual(["felipe/routing"]);
+		expect((await readHubState(env.paths.statePath))["felipe/routing"].version).toBe(1);
+		expect(formatStartupNotice(personal)).toContain("/hub update");
+
+		// A hub that reports no ownership at all is treated as personal.
+		hub.ownerIsOrg = undefined;
+		await recordUpdateCheck(env.paths.statePath, hoursAgo(7));
+		expect((await runStartupUpdateCheck(env)).applied).toEqual([]);
+	});
+
+	it("auto-updates a personal bundle under all, and nothing under off", async () => {
+		const all = await startupAfterNewVersion({ mode: "all", ownerIsOrg: false });
+		expect(all).toMatchObject({ mode: "all", deferred: [] });
+		expect(all.applied).toEqual([{ key: "felipe/routing", fromVersion: 1, toVersion: 2, ok: true }]);
+	});
+
+	it("never auto-updates when the setting is off", async () => {
+		const off = await startupAfterNewVersion({ mode: "off", ownerIsOrg: true });
+
+		expect(off).toMatchObject({ mode: "off", applied: [] });
+		expect(off.deferred.map((row) => row.key)).toEqual(["felipe/routing"]);
+		expect((await readHubState(env.paths.statePath))["felipe/routing"].version).toBe(1);
+	});
+});
+
+describe("publishing on behalf of an org", () => {
+	function candidate(): { id: string; label: string; kind: "skills"; target: string; sourcePath: string } {
+		mkdirSync(join(agentDir, "skills", "review"), { recursive: true });
+		writeFileSync(join(agentDir, "skills", "review", "SKILL.md"), "# Review\nBe strict.\n");
+		return {
+			id: "skills/review",
+			label: "skills/review",
+			kind: "skills",
+			target: "skills/review",
+			sourcePath: join(agentDir, "skills", "review"),
+		};
+	}
+
+	it("passes the org handle to bundle create and publishes under it", async () => {
+		const result = await publishBundle(env, {
+			slug: "mine",
+			title: "Shared review",
+			description: "Org review checklist",
+			candidates: [candidate()],
+			owner: "exowatt",
+		});
+
+		expect(hub.created.at(-1)).toMatchObject({ slug: "mine", owner: "exowatt" });
+		expect(hub.published.at(-1)?.path).toBe("exowatt/mine");
+		expect(result).toMatchObject({ key: "exowatt/mine", publishedToOrg: true });
+	});
+
+	it("omits the owner when publishing to your own profile", async () => {
+		const result = await publishBundle(env, {
+			slug: "mine",
+			title: "My review skill",
+			description: "Review checklist",
+			candidates: [candidate()],
+		});
+
+		expect(hub.created.at(-1)).not.toHaveProperty("owner");
+		expect(hub.published.at(-1)?.path).toBe("felipe/mine");
+		expect(result).toMatchObject({ key: "felipe/mine", publishedToOrg: false });
 	});
 });

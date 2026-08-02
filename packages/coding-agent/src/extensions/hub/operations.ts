@@ -9,7 +9,7 @@ import { buildBundleFiles, type ExportCandidate, inferBundleKind } from "./expor
 import { type HubConfig, isHubToken, readHubConfig, resolveHubUrl, writeHubConfig } from "./hub-config.ts";
 import { InstructionsProvider } from "./instructions.ts";
 import { bundleSlugDir, bundleVersionDir, createHubPaths, type HubPaths } from "./paths.ts";
-import { type BundleRef, bundleKey, parseBundleRef } from "./refs.ts";
+import { type BundleRef, bundleKey, isSafeRefSegment, parseBundleRef } from "./refs.ts";
 import { linkPackage, readLinkedPackagePaths, relinkPackage, unlinkPackage } from "./settings-file.ts";
 import {
 	applyFragment,
@@ -22,6 +22,7 @@ import {
 } from "./settings-fragment.ts";
 import {
 	type HubState,
+	type HubTrack,
 	readHubState,
 	withEnabled,
 	withImported,
@@ -81,6 +82,7 @@ export interface HubStatusRow {
 	linked: boolean;
 	/** Whether the materialized store directory still exists on disk. */
 	present: boolean;
+	track: HubTrack;
 	title?: string;
 	settingsApplied: boolean;
 }
@@ -109,6 +111,7 @@ export async function hubStatus(env: HubEnvironment): Promise<HubStatus> {
 			path: row.path,
 			linked: linked.has(row.path),
 			present: await pathExists(row.path),
+			track: row.track,
 			title: row.title,
 			settingsApplied: row.settingsApplied ?? false,
 		});
@@ -126,7 +129,7 @@ export function formatStatus(status: HubStatus): string {
 	}
 	lines.push("");
 	for (const row of status.rows) {
-		const flags = [row.enabled ? "enabled" : "disabled"];
+		const flags = [row.enabled ? "enabled" : "disabled", row.track === "latest" ? "tracking latest" : "pinned"];
 		if (row.enabled !== row.linked) flags.push(row.linked ? "link drift: still linked" : "link drift: not linked");
 		if (!row.present) flags.push("files missing");
 		if (row.settingsApplied) flags.push("settings applied");
@@ -254,15 +257,34 @@ export interface ImportResult {
 	fileCount: number;
 	previousVersion?: number;
 	hasSettingsFragment: boolean;
+	track: HubTrack;
+}
+
+export interface ImportOptions {
+	signal?: AbortSignal;
+	/**
+	 * Overrides the track the ref implies. `/hub update` uses it to re-import an
+	 * explicit version while keeping the bundle on the latest track.
+	 */
+	track?: HubTrack;
 }
 
 /**
  * Materialize into the isolated store and link with exactly one absolute-path
  * entry in the global `packages` array. Nothing else in the user's settings or
  * resource directories is touched.
+ *
+ * A ref without `@v` follows the hub (`track: "latest"`); a pinned ref stays put
+ * (`track: "pinned"`).
  */
-export async function importBundle(env: HubEnvironment, input: string, signal?: AbortSignal): Promise<ImportResult> {
+export async function importBundle(
+	env: HubEnvironment,
+	input: string,
+	options: ImportOptions = {},
+): Promise<ImportResult> {
+	const { signal } = options;
 	const requested = parseBundleRef(input);
+	const track: HubTrack = options.track ?? (requested.version === undefined ? "latest" : "pinned");
 	const { client } = await loadClient(env);
 
 	const metadata = await client.getBundle(requested, signal);
@@ -304,6 +326,7 @@ export async function importBundle(env: HubEnvironment, input: string, signal?: 
 			enabled,
 			path: versionDir,
 			kinds,
+			track,
 			title: metadata.title,
 			importedAt: new Date().toISOString(),
 			settingsApplied: previous?.settingsApplied,
@@ -327,7 +350,27 @@ export async function importBundle(env: HubEnvironment, input: string, signal?: 
 		fileCount: files.length,
 		previousVersion: previous?.version,
 		hasSettingsFragment: kinds.includes("settings"),
+		track,
 	};
+}
+
+/**
+ * `/hub install` is import that always follows the hub. Pinning is a different
+ * intent, so a pinned ref is refused here rather than silently tracked.
+ */
+export async function installBundle(
+	env: HubEnvironment,
+	input: string,
+	options: ImportOptions = {},
+): Promise<ImportResult> {
+	const requested = parseBundleRef(input);
+	if (requested.version !== undefined) {
+		const key = bundleKey(requested);
+		throw new HubError(
+			`/hub install always tracks the latest version. To pin ${key} at v${requested.version}, run /hub import ${key}@${requested.version}.`,
+		);
+	}
+	return importBundle(env, bundleKey(requested), { ...options, track: "latest" });
 }
 
 function requireRow(state: HubState, key: string) {
@@ -490,6 +533,12 @@ export interface PublishInput {
 	tags?: string[];
 	changelog?: string;
 	candidates: ExportCandidate[];
+	/**
+	 * Org handle to publish under (marketplace v2). The caller must be a
+	 * publisher of that org; the hub rejects it otherwise. Omitted publishes to
+	 * the signed-in profile.
+	 */
+	owner?: string;
 }
 
 export interface PublishResult {
@@ -497,6 +546,8 @@ export interface PublishResult {
 	version: number;
 	fileCount: number;
 	kind: string;
+	/** True when the bundle was published under an org handle rather than the user's. */
+	publishedToOrg: boolean;
 }
 
 export async function publishBundle(
@@ -516,6 +567,10 @@ export async function publishBundle(
 
 	const files = await buildBundleFiles(input.candidates);
 	const kind = input.kind ?? inferBundleKind(input.candidates);
+	const owner = input.owner?.trim() || config.handle;
+	if (!isSafeRefSegment(owner)) {
+		throw new HubError(`"${owner}" is not a valid owner handle.`);
+	}
 	await client.createBundle(
 		{
 			slug: input.slug,
@@ -523,11 +578,12 @@ export async function publishBundle(
 			description: input.description,
 			kind,
 			tags: input.tags ?? [],
+			owner: owner === config.handle ? undefined : owner,
 		},
 		signal,
 	);
 
-	const ref: BundleRef = { owner: config.handle, slug: input.slug };
+	const ref: BundleRef = { owner, slug: input.slug };
 	const version = await client.publishVersion(ref, { changelog: input.changelog, files }, signal);
-	return { key: bundleKey(ref), version, fileCount: files.length, kind };
+	return { key: bundleKey(ref), version, fileCount: files.length, kind, publishedToOrg: owner !== config.handle };
 }

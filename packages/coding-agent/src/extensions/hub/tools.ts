@@ -7,14 +7,37 @@ import {
 	formatSearchResults,
 	formatStatus,
 	hubStatus,
+	type ImportResult,
 	importBundle,
+	installBundle,
 	publishBundle,
 	removeBundle,
 	searchBundles,
 	setBundleEnabled,
 } from "./operations.ts";
+import { bundleKey, parseBundleRef } from "./refs.ts";
+import { formatUpdateResult, updateBundles } from "./updates.ts";
 
 const RELOAD_HINT = "The change applies after the user restarts phi or runs /reload.";
+
+function describeImport(result: ImportResult): string {
+	return [
+		`Imported ${result.key} v${result.version} (${result.fileCount} files) to ${result.path}.`,
+		result.kinds.length > 0 ? `Contains: ${result.kinds.join(", ")}.` : "",
+		result.previousVersion !== undefined ? `Replaced v${result.previousVersion}.` : "",
+		result.track === "latest"
+			? "It tracks the latest version, so hub_update or /hub update will move it forward."
+			: `It is pinned to v${result.version} and updates will leave it alone.`,
+		result.enabled
+			? `The bundle is enabled and its resources load after a reload. ${RELOAD_HINT}`
+			: "The bundle was previously disabled and stays disabled; use hub_toggle with action=enable.",
+		result.hasSettingsFragment
+			? "It also ships a settings fragment. Settings are never auto-applied; tell the user to run /hub apply-settings to review the diff."
+			: "",
+	]
+		.filter(Boolean)
+		.join("\n");
+}
 
 function textResult(text: string, details: unknown): AgentToolResult<unknown> {
 	return { content: [{ type: "text", text }], details };
@@ -62,27 +85,47 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 	});
 
 	pi.registerTool({
+		name: "hub_install",
+		label: "Hub Install",
+		description:
+			"Install a phi hub bundle and keep it on the latest version. Use this by default; use hub_import only when the user explicitly wants a specific version pinned.",
+		parameters: Type.Object({
+			ref: Type.String({ description: 'Bundle reference: "owner/slug". A pinned "@3" ref is rejected here.' }),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const result = await installBundle(getEnvironment(ctx.cwd), params.ref, { signal });
+			return textResult(describeImport(result), result);
+		},
+	});
+
+	pi.registerTool({
 		name: "hub_import",
 		label: "Hub Import",
 		description:
-			"Import a phi hub bundle into the isolated bundle store and link it with a single packages entry in global settings. Never writes into the user's own skills/extensions directories.",
+			"Import a phi hub bundle into the isolated bundle store and link it with a single packages entry in global settings. Never writes into the user's own skills/extensions directories. A bare ref tracks the latest version; an @N ref pins it.",
 		parameters: Type.Object({
 			ref: Type.String({ description: 'Bundle reference: "owner/slug", optionally pinned as "owner/slug@3"' }),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const result = await importBundle(getEnvironment(ctx.cwd), params.ref, signal);
-			const lines = [
-				`Imported ${result.key} v${result.version} (${result.fileCount} files) to ${result.path}.`,
-				result.kinds.length > 0 ? `Contains: ${result.kinds.join(", ")}.` : "",
-				result.previousVersion !== undefined ? `Replaced v${result.previousVersion}.` : "",
-				result.enabled
-					? `The bundle is enabled and its resources load after a reload. ${RELOAD_HINT}`
-					: "The bundle was previously disabled and stays disabled; use hub_toggle with action=enable.",
-				result.hasSettingsFragment
-					? "It also ships a settings fragment. Settings are never auto-applied; tell the user to run /hub apply-settings to review the diff."
-					: "",
-			];
-			return textResult(lines.filter(Boolean).join("\n"), result);
+			const result = await importBundle(getEnvironment(ctx.cwd), params.ref, { signal });
+			return textResult(describeImport(result), result);
+		},
+	});
+
+	pi.registerTool({
+		name: "hub_update",
+		label: "Hub Update",
+		description:
+			"Check the hub once for every bundle tracking the latest version and re-import the ones with a newer version. Pinned bundles are never touched, and bundles that vanished from the hub are reported, never removed.",
+		parameters: Type.Object({
+			ref: Type.Optional(
+				Type.String({ description: 'Limit the update to one imported bundle, "owner/slug". Omit for all.' }),
+			),
+		}),
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const onlyKeys = params.ref ? [bundleKey(parseBundleRef(params.ref))] : undefined;
+			const result = await updateBundles(getEnvironment(ctx.cwd), { onlyKeys, signal });
+			return textResult(formatUpdateResult(result), result);
 		},
 	});
 
@@ -128,6 +171,12 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 			kind: Type.Optional(Type.String({ description: "Override the inferred bundle kind" })),
 			tags: Type.Optional(Type.Array(Type.String())),
 			changelog: Type.Optional(Type.String({ description: "Changelog for this version" })),
+			owner: Type.Optional(
+				Type.String({
+					description:
+						'Org handle to publish under, e.g. "exowatt". Only works if the user is a publisher of that org. Omit to publish to the user\'s own profile.',
+				}),
+			),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const env = getEnvironment(ctx.cwd);
@@ -150,11 +199,12 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 					tags: params.tags,
 					changelog: params.changelog,
 					candidates: picked,
+					owner: params.owner,
 				},
 				signal,
 			);
 			return textResult(
-				`Published ${result.key} v${result.version} (${result.fileCount} files, kind ${result.kind}). Others import it with: /hub import ${result.key}`,
+				`Published ${result.key} v${result.version} (${result.fileCount} files, kind ${result.kind}). Others install it with: /hub install ${result.key}${result.publishedToOrg ? ". As an org bundle it auto-updates for anyone tracking latest." : ""}`,
 				result,
 			);
 		},

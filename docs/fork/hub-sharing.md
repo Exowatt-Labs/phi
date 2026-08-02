@@ -38,7 +38,7 @@ The consequences are what make this safe:
 | `disable` | That one entry removed. Files, state, and version stay |
 | `enable` | That one entry added back |
 | `remove` | Entry removed, store dir deleted, state row dropped |
-| upgrade (re-`import`) | New version dir written, entry repointed, old version dir deleted |
+| upgrade (`update`, re-`import`) | New version dir written, entry repointed, old version dir deleted |
 
 Your own `~/.pi/agent/skills/`, `extensions/`, `prompts/`, `themes/` and every
 settings key other than `packages` are never written to by import, enable, or
@@ -53,7 +53,9 @@ disable. Uninstalling a bundle leaves no residue.
 | `/hub login phk_…` | Use a token minted in the hub UI instead |
 | `/hub whoami` | Show the signed-in profile |
 | `/hub search <query>` | Search the registry |
-| `/hub import <owner>/<slug>[@v]` | Import and link, pinned or latest |
+| `/hub install <owner>/<slug>` | Install and follow new versions |
+| `/hub import <owner>/<slug>[@v]` | Import and link; `@v` pins, no `@v` follows |
+| `/hub update [ref]` | Move every bundle that follows the hub to its newest version |
 | `/hub push` | Pick local resources, name the bundle, publish a version |
 | `/hub enable\|disable\|remove <ref>` | The lifecycle above |
 | `/hub apply-settings <ref>` | Review and merge a bundle's settings fragment |
@@ -63,12 +65,73 @@ disable. Uninstalling a bundle leaves no residue.
 Resource changes take effect on the next `/reload` or restart, because pi
 discovers packages at startup.
 
+## Install vs import: tracking
+
+Every installed bundle carries a **track**:
+
+| How you got it | Track | What `/hub update` does |
+|---|---|---|
+| `/hub install owner/slug` | `latest` | Moves it to the newest version |
+| `/hub import owner/slug` | `latest` | Moves it to the newest version |
+| `/hub import owner/slug@latest` | `latest` | Moves it to the newest version |
+| `/hub import owner/slug@3` | `pinned` | Nothing — the pin is the point |
+
+`install` is the everyday verb and refuses an `@N` ref outright; pinning is a
+deliberate act, so it lives on `import`. Re-importing switches the track: a
+pinned bundle starts following again the moment you import it without `@v`.
+
+`/hub` and `hub_status` show the track next to each bundle. Bundles imported
+before tracking existed have no track recorded and are read as **pinned**, so an
+upgrade of phi never silently moves a bundle you already had. Run
+`/hub import <ref>` (no `@v`) once to opt those into following the hub.
+
+An update reuses the import path exactly: new version dir, the one `packages`
+entry repointed, old version dir deleted. Nothing else moves.
+
+## Automatic updates
+
+Once every six hours, at session start, phi asks the hub in one round trip
+whether any bundle tracking `latest` has a newer version. The check is
+asynchronous and never delays startup, the timestamp lives in `hub/state.json`,
+and every failure — hub down, off VPN, signed out — is silent.
+
+What happens next is the `hubAutoUpdate` setting in your global `settings.json`:
+
+| Value | Behaviour |
+|---|---|
+| `"org"` (default) | Org-owned bundles update themselves; personal ones only notify |
+| `"all"` | Every bundle tracking latest updates itself |
+| `"off"` | Nothing updates itself; the check only notifies |
+
+```json
+{ "hubAutoUpdate": "org" }
+```
+
+Either way you get one notification and a status line —
+`hub: updated 2 bundle(s)` or `hub: 3 update(s) available — /hub update`.
+An auto-updated bundle is already materialized and linked, but pi discovers
+packages at startup, so its resources are live in your **next** session.
+
+The trust model behind the default: an org bundle (owner profile with
+`is_org`, e.g. `exowatt`) can only be published by that org's publishers, so
+following it is the same bargain as a Claude Code marketplace refresh — you
+trust the publisher list, not each individual release. Personal bundles have no
+such gate, so they are never upgraded behind your back. Ownership comes from the
+hub's update-check response, or from bundle metadata when the response does not
+say; **unknown ownership counts as personal**, so a hub that reports nothing
+never triggers an automatic update.
+
+Bundles that disappeared from the hub (deleted or renamed) are reported as
+missing and left exactly where they are — updates never uninstall anything.
+
 ## Agent tools
 
 The same operations are available to the model as `hub_status`, `hub_search`,
-`hub_import`, `hub_toggle`, and `hub_publish`, so "grab Felipe's routing setup"
-works conversationally. `hub_publish` takes an explicit list of item ids — it
-never guesses what to upload.
+`hub_install`, `hub_import`, `hub_update`, `hub_toggle`, and `hub_publish`, so
+"grab Felipe's routing setup" works conversationally. `hub_install` is the
+default install path (it tracks latest); `hub_import` is for pinning.
+`hub_publish` takes an explicit list of item ids — it never guesses what to
+upload.
 
 ## Instructions bundles
 
@@ -110,13 +173,27 @@ Never exportable:
 
 The guard runs client-side before upload and again server-side on publish.
 
+## Publishing on behalf of an org
+
+`/hub push` asks who to publish under: blank for you, or an org handle such as
+`exowatt`. `hub_publish` takes the same thing as an optional `owner`. The hub
+allows it only if you are a publisher of that org, and it records you as the
+author of the version either way. Publishing under an org is what makes a bundle
+eligible for other people's automatic updates, so the publisher list is the
+gate — treat adding a publisher as the security decision it is.
+
 ## Configuration
 
 - Default hub: `https://phi.apps.exowatt.com`
 - `PHI_HUB_URL` overrides it (useful against a local hub during development)
+- `hubAutoUpdate` in global `settings.json`: `"org"` (default), `"all"`, `"off"`
 - The agent dir honours `PHI_CODING_AGENT_DIR` / `PI_CODING_AGENT_DIR`, so the
   whole hub store follows a relocated config dir
 
-If the hub is unreachable, hub commands report it and suggest checking your
-VPN. Nothing about the hub runs at phi startup, so an unreachable hub can never
-slow down or break a session.
+If the hub is unreachable, hub commands report it and suggest checking your VPN.
+The only thing that runs at phi startup is the throttled update check, which is
+fired without being awaited and swallows every failure, so an unreachable hub
+can never slow down or break a session. `hubAutoUpdate: "off"` still checks and
+still tells you what is available; it just never upgrades anything for you. With
+no bundle tracking `latest` — the state of a fresh install — the check does not
+touch the network at all.

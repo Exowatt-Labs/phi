@@ -3,6 +3,7 @@ import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import { registerHubCommands } from "./commands.ts";
 import { createHubEnvironment, type HubEnvironment } from "./operations.ts";
 import { registerHubTools } from "./tools.ts";
+import { announceStartupUpdateCheck } from "./updates.ts";
 
 /**
  * Built-in `hub` extension: the client side of the phi hub
@@ -29,7 +30,13 @@ export default function hubExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		// Re-read hub state for this session rather than trusting a cache from the previous one.
-		getEnvironment(ctx.cwd).instructions.invalidate();
+		const env = getEnvironment(ctx.cwd);
+		env.instructions.invalidate();
+
+		// Update check: deliberately not returned or awaited, so session start
+		// never waits on the network. It is throttled to once every six hours and
+		// silent on every failure path (see updates.ts).
+		void announceStartupUpdateCheck(env, ctx);
 	});
 
 	// `instructions/*.md` from enabled bundles are appended to the system prompt

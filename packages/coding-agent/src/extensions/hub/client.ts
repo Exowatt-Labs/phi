@@ -1,4 +1,4 @@
-import { asRecord, readList, readNumber, readString, readStringArray } from "./json.ts";
+import { asRecord, readBoolean, readList, readNumber, readString, readStringArray } from "./json.ts";
 import type { BundleRef } from "./refs.ts";
 import { bundleKey } from "./refs.ts";
 import type { BundleFile } from "./store.ts";
@@ -25,10 +25,40 @@ export interface HubBundleSummary {
 	latestVersion?: number;
 	installCount?: number;
 	updatedAt?: string;
+	/** Whether the owner is an org profile; undefined when the hub does not say. */
+	ownerIsOrg?: boolean;
 }
 
 export interface HubBundleDetail extends HubBundleSummary {
 	versions: number[];
+}
+
+/** One installed bundle as sent to `POST /api/updates/check`. */
+export interface InstalledBundleVersion {
+	/** `owner/slug`. */
+	ref: string;
+	version: number;
+}
+
+/** A bundle the hub reports as having a version newer than the installed one. */
+export interface HubUpdateRow {
+	/** `owner/slug`. */
+	key: string;
+	latestVersion: number;
+	kind?: string;
+	title?: string;
+	changelog?: string;
+	/**
+	 * Whether the owner is an org profile. Undefined when this hub does not say;
+	 * callers must treat unknown as personal rather than guessing.
+	 */
+	ownerIsOrg?: boolean;
+}
+
+export interface HubUpdateCheck {
+	updates: HubUpdateRow[];
+	/** Refs the hub no longer knows about (deleted or renamed). Never auto-removed. */
+	missing: string[];
 }
 
 export type HubEventAction = "imported" | "enabled" | "disabled" | "removed" | "applied";
@@ -59,6 +89,8 @@ export interface CreateBundleInput {
 	description: string;
 	kind: string;
 	tags?: string[];
+	/** Org handle to publish under. Omitted means "my own profile". */
+	owner?: string;
 }
 
 /** A hub response the caller can act on: 401 means "log in", 4xx means "fix the request". */
@@ -84,6 +116,18 @@ function parseProfile(payload: unknown): HubProfile | undefined {
 	};
 }
 
+/**
+ * Org ownership, wherever this hub happens to put it: on the row itself, or on
+ * the owner profile it embeds. Undefined when nothing says — a hub that predates
+ * Marketplace v2 reports nothing, and unknown must never read as "org".
+ */
+function parseOwnerIsOrg(record: Record<string, unknown> | undefined): boolean | undefined {
+	const direct = readBoolean(record, "owner_is_org", "ownerIsOrg", "is_org", "isOrg");
+	if (direct !== undefined) return direct;
+	const profile = asRecord(record?.owner_profile) ?? asRecord(record?.ownerProfile);
+	return readBoolean(profile, "is_org", "isOrg");
+}
+
 function parseSummary(payload: unknown, fallback?: BundleRef): HubBundleSummary | undefined {
 	const record = asRecord(payload);
 	const owner = readString(record, "owner", "owner_handle", "ownerHandle") ?? fallback?.owner;
@@ -99,6 +143,7 @@ function parseSummary(payload: unknown, fallback?: BundleRef): HubBundleSummary 
 		latestVersion: readNumber(record, "latest_version", "latestVersion", "version"),
 		installCount: readNumber(record, "install_count", "installCount"),
 		updatedAt: readString(record, "updated_at", "updatedAt"),
+		ownerIsOrg: parseOwnerIsOrg(record),
 	};
 }
 
@@ -201,7 +246,67 @@ export class HubClient {
 		if (!summary) throw new HubError(`The phi hub returned no metadata for ${bundleKey(ref)}.`);
 		const versions = parseVersions(payload);
 		const latestVersion = summary.latestVersion ?? versions[versions.length - 1];
-		return { ...summary, latestVersion, versions };
+		// The detail envelope nests the bundle metadata, so org ownership can sit
+		// either at the top level (owner_profile) or inside `bundle`.
+		const ownerIsOrg = summary.ownerIsOrg ?? parseOwnerIsOrg(asRecord(asRecord(payload)?.bundle));
+		return { ...summary, latestVersion, versions, ownerIsOrg };
+	}
+
+	/**
+	 * One round trip for every installed bundle (hub contract, "Update
+	 * checking"). Returns the bundles with a newer version plus the refs the hub
+	 * no longer knows about.
+	 */
+	async checkUpdates(installed: InstalledBundleVersion[], signal?: AbortSignal): Promise<HubUpdateCheck> {
+		if (installed.length === 0) return { updates: [], missing: [] };
+
+		let payload: unknown;
+		try {
+			payload = await this.request("/api/updates/check", {
+				method: "POST",
+				body: { installed: installed.map((entry) => ({ ref: entry.ref, version: entry.version })) },
+				signal,
+			});
+		} catch (error) {
+			if (error instanceof HubError && error.status === 404) {
+				throw new HubError(
+					`The phi hub at ${this.url} has no /api/updates/check endpoint; it predates the marketplace. Use /hub sync instead.`,
+					404,
+				);
+			}
+			throw error;
+		}
+
+		const record = asRecord(payload);
+		const updates: HubUpdateRow[] = [];
+		for (const entry of readList(record?.updates, "items")) {
+			const row = asRecord(entry);
+			const owner = readString(row, "owner", "owner_handle", "ownerHandle");
+			const slug = readString(row, "slug");
+			const key = readString(row, "ref") ?? (owner && slug ? `${owner}/${slug}` : undefined);
+			const latestVersion = readNumber(row, "latest_version", "latestVersion", "version");
+			if (!key || latestVersion === undefined) continue;
+			updates.push({
+				key,
+				latestVersion,
+				kind: readString(row, "kind"),
+				title: readString(row, "title"),
+				changelog: readString(row, "changelog"),
+				ownerIsOrg: parseOwnerIsOrg(row),
+			});
+		}
+
+		const missing: string[] = [];
+		for (const entry of readList(record?.missing)) {
+			if (typeof entry === "string") {
+				missing.push(entry);
+				continue;
+			}
+			const ref = readString(asRecord(entry), "ref");
+			if (ref) missing.push(ref);
+		}
+
+		return { updates, missing };
 	}
 
 	async getVersionFiles(ref: BundleRef, signal?: AbortSignal): Promise<BundleFile[]> {

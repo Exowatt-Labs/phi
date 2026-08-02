@@ -18,8 +18,11 @@ import { bundleVersionDir, createHubPaths } from "../src/extensions/hub/paths.ts
 import { bundleKey, formatBundleRef, isSafeRefSegment, parseBundleRef } from "../src/extensions/hub/refs.ts";
 import { findSecretViolation, isForbiddenBundleFileName } from "../src/extensions/hub/secrets.ts";
 import {
+	DEFAULT_HUB_AUTO_UPDATE,
 	deepMergeJson,
+	type HubAutoUpdateMode,
 	linkPackage,
+	readHubAutoUpdateMode,
 	readLinkedPackagePaths,
 	relinkPackage,
 	unlinkPackage,
@@ -31,8 +34,28 @@ import {
 	readBundleFragment,
 	revertLatestBackup,
 } from "../src/extensions/hub/settings-fragment.ts";
-import { withEnabled, withImported, withRemoved, writeHubState } from "../src/extensions/hub/state.ts";
+import {
+	type HubBundleState,
+	type HubState,
+	LEGACY_TRACK,
+	readHubState,
+	readHubStateFile,
+	recordUpdateCheck,
+	shouldCheckForUpdates,
+	UPDATE_CHECK_INTERVAL_MS,
+	withEnabled,
+	withImported,
+	withRemoved,
+	writeHubState,
+	writeHubStateFile,
+} from "../src/extensions/hub/state.ts";
 import { detectBundleKinds, validateBundleFilePath } from "../src/extensions/hub/store.ts";
+import {
+	formatStartupStatus,
+	type StartupCheckOutcome,
+	shouldAutoUpdate,
+	trackedBundles,
+} from "../src/extensions/hub/updates.ts";
 
 let root: string;
 let agentDir: string;
@@ -73,10 +96,12 @@ describe("hub extension registration", () => {
 		);
 		expect([...extension.tools.keys()].sort()).toEqual([
 			"hub_import",
+			"hub_install",
 			"hub_publish",
 			"hub_search",
 			"hub_status",
 			"hub_toggle",
+			"hub_update",
 		]);
 		expect(extension.handlers.has("before_agent_start")).toBe(true);
 		expect(extension.handlers.has("session_start")).toBe(true);
@@ -226,11 +251,12 @@ describe("settings linking", () => {
 });
 
 describe("state transitions", () => {
-	const row = {
+	const row: HubBundleState = {
 		version: 2,
 		enabled: true,
 		path: "/store/felipe/routing/v2",
 		kinds: ["skills"],
+		track: "latest",
 	};
 
 	it("imports, toggles, and removes", () => {
@@ -346,8 +372,8 @@ describe("instruction injection", () => {
 
 	it("renders only enabled bundles", async () => {
 		const versionDir = writeInstructions(1, "Always cite the runbook.");
-		const enabled = {
-			"felipe/rules": { version: 1, enabled: true, path: versionDir, kinds: ["instructions"] },
+		const enabled: HubState = {
+			"felipe/rules": { version: 1, enabled: true, path: versionDir, kinds: ["instructions"], track: "latest" },
 		};
 
 		const block = await renderInstructionsBlock(enabled);
@@ -365,12 +391,12 @@ describe("instruction injection", () => {
 		expect(await provider.getBlock()).toBe("");
 
 		await writeHubState(paths.statePath, {
-			"felipe/rules": { version: 1, enabled: true, path: versionDir, kinds: ["instructions"] },
+			"felipe/rules": { version: 1, enabled: true, path: versionDir, kinds: ["instructions"], track: "latest" },
 		});
 		expect(await provider.getBlock()).toContain("Prefer small diffs.");
 
 		await writeHubState(paths.statePath, {
-			"felipe/rules": { version: 1, enabled: false, path: versionDir, kinds: ["instructions"] },
+			"felipe/rules": { version: 1, enabled: false, path: versionDir, kinds: ["instructions"], track: "latest" },
 		});
 		expect(await provider.getBlock()).toBe("");
 	});
@@ -380,7 +406,7 @@ describe("instruction injection", () => {
 		const paths = createHubPaths(agentDir);
 		const versionDir = writeInstructions(1, "Never deploy on Friday.");
 		await writeHubState(paths.statePath, {
-			"felipe/rules": { version: 1, enabled: true, path: versionDir, kinds: ["instructions"] },
+			"felipe/rules": { version: 1, enabled: true, path: versionDir, kinds: ["instructions"], track: "latest" },
 		});
 
 		const extension = await loadExtensionFromFactory(
@@ -400,7 +426,7 @@ describe("instruction injection", () => {
 		expect(enabledResult?.systemPrompt).toContain("Never deploy on Friday.");
 
 		await writeHubState(paths.statePath, {
-			"felipe/rules": { version: 1, enabled: false, path: versionDir, kinds: ["instructions"] },
+			"felipe/rules": { version: 1, enabled: false, path: versionDir, kinds: ["instructions"], track: "latest" },
 		});
 		expect(await handler?.({ systemPrompt: "BASE PROMPT" }, { cwd: projectDir })).toBeUndefined();
 		vi.unstubAllEnvs();
@@ -431,5 +457,238 @@ describe("HubClient.publishVersion response parsing", () => {
 
 	it("falls back to a flat version number", async () => {
 		await expect(publishAgainst({ ref: "farce/demo", version: 2 })).resolves.toBe(2);
+	});
+});
+
+describe("bundle tracking", () => {
+	const statePath = (): string => createHubPaths(agentDir).statePath;
+
+	it("reads a legacy state row as pinned and an explicit track as written", async () => {
+		mkdirSync(join(agentDir, "hub"), { recursive: true });
+		// The bare map is the pre-tracking file format, written before `track` existed.
+		writeFileSync(
+			statePath(),
+			JSON.stringify({
+				"felipe/legacy": { version: 1, enabled: true, path: "/store/felipe/legacy/v1", kinds: ["skills"] },
+				"felipe/followed": {
+					version: 2,
+					enabled: true,
+					path: "/store/felipe/followed/v2",
+					kinds: ["skills"],
+					track: "latest",
+				},
+				"felipe/held": { version: 3, enabled: false, path: "/store/felipe/held/v3", kinds: [], track: "pinned" },
+			}),
+		);
+
+		const state = await readHubState(statePath());
+		expect(LEGACY_TRACK).toBe("pinned");
+		expect(state["felipe/legacy"].track).toBe("pinned");
+		expect(state["felipe/followed"].track).toBe("latest");
+		expect(state["felipe/held"].track).toBe("pinned");
+		// A legacy row is never a silent auto-upgrade candidate.
+		expect(trackedBundles(state).map((entry) => entry.key)).toEqual(["felipe/followed"]);
+	});
+
+	it("only tracks latest rows, and honours a key filter", () => {
+		const state: HubState = {
+			"felipe/a": { version: 1, enabled: true, path: "/a", kinds: [], track: "latest" },
+			"felipe/b": { version: 2, enabled: true, path: "/b", kinds: [], track: "pinned" },
+			"felipe/c": { version: 3, enabled: false, path: "/c", kinds: [], track: "latest" },
+		};
+		expect(trackedBundles(state)).toEqual([
+			{ key: "felipe/a", version: 1 },
+			{ key: "felipe/c", version: 3 },
+		]);
+		expect(trackedBundles(state, ["felipe/c"])).toEqual([{ key: "felipe/c", version: 3 }]);
+		expect(trackedBundles(state, ["felipe/b"])).toEqual([]);
+	});
+
+	it("keeps lastUpdateCheck across bundle writes and reads back the envelope", async () => {
+		const row: HubBundleState = { version: 1, enabled: true, path: "/store/v1", kinds: ["skills"], track: "latest" };
+		await writeHubStateFile(statePath(), {
+			bundles: { "felipe/routing": row },
+			lastUpdateCheck: "2026-08-01T00:00:00.000Z",
+		});
+
+		expect(await readHubStateFile(statePath())).toEqual({
+			bundles: { "felipe/routing": row },
+			lastUpdateCheck: "2026-08-01T00:00:00.000Z",
+		});
+
+		// A bundle mutation must not drop the client-wide field next to it.
+		await writeHubState(statePath(), { "felipe/routing": { ...row, version: 2 } });
+		const afterWrite = await readHubStateFile(statePath());
+		expect(afterWrite.lastUpdateCheck).toBe("2026-08-01T00:00:00.000Z");
+		expect(afterWrite.bundles["felipe/routing"].version).toBe(2);
+
+		await recordUpdateCheck(statePath(), "2026-08-02T06:00:00.000Z");
+		const afterCheck = await readHubStateFile(statePath());
+		expect(afterCheck.lastUpdateCheck).toBe("2026-08-02T06:00:00.000Z");
+		expect(afterCheck.bundles["felipe/routing"].version).toBe(2);
+	});
+});
+
+describe("update-check throttle", () => {
+	const now = Date.parse("2026-08-02T12:00:00.000Z");
+	const ago = (ms: number): string => new Date(now - ms).toISOString();
+
+	it("checks at most once every six hours", () => {
+		expect(UPDATE_CHECK_INTERVAL_MS).toBe(6 * 60 * 60 * 1000);
+		expect(shouldCheckForUpdates(undefined, now)).toBe(true);
+		expect(shouldCheckForUpdates(ago(5 * 60 * 60 * 1000), now)).toBe(false);
+		expect(shouldCheckForUpdates(ago(UPDATE_CHECK_INTERVAL_MS - 1), now)).toBe(false);
+		expect(shouldCheckForUpdates(ago(UPDATE_CHECK_INTERVAL_MS), now)).toBe(true);
+		expect(shouldCheckForUpdates(ago(7 * 60 * 60 * 1000), now)).toBe(true);
+	});
+
+	it("does not wedge on a corrupt or future timestamp", () => {
+		expect(shouldCheckForUpdates("not a date", now)).toBe(true);
+		expect(shouldCheckForUpdates(new Date(now + 60 * 60 * 1000).toISOString(), now)).toBe(true);
+	});
+});
+
+describe("auto-update mode", () => {
+	it("defaults to org and ignores an unrecognized value", () => {
+		expect(DEFAULT_HUB_AUTO_UPDATE).toBe("org");
+		expect(readHubAutoUpdateMode(storage())).toBe("org");
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ theme: "dark", hubAutoUpdate: "all" }));
+		expect(readHubAutoUpdateMode(storage())).toBe("all");
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ hubAutoUpdate: "off" }));
+		expect(readHubAutoUpdateMode(storage())).toBe("off");
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ hubAutoUpdate: "sometimes" }));
+		expect(readHubAutoUpdateMode(storage())).toBe("org");
+	});
+
+	it("auto-updates org bundles under org, everything under all, nothing under off", () => {
+		const matrix: Array<[HubAutoUpdateMode, boolean | undefined, boolean]> = [
+			["org", true, true],
+			["org", false, false],
+			// Unknown ownership is personal: an auto-update is never granted on a guess.
+			["org", undefined, false],
+			["all", true, true],
+			["all", false, true],
+			["all", undefined, true],
+			["off", true, false],
+			["off", false, false],
+			["off", undefined, false],
+		];
+		for (const [mode, ownerIsOrg, expected] of matrix) {
+			expect(shouldAutoUpdate(mode, ownerIsOrg), `${mode}/${String(ownerIsOrg)}`).toBe(expected);
+		}
+	});
+});
+
+describe("startup check reporting", () => {
+	function outcome(partial: Partial<StartupCheckOutcome>): StartupCheckOutcome {
+		return { ran: true, mode: "org", available: [], applied: [], deferred: [], missing: [], ...partial };
+	}
+
+	it("reports what was updated, what is waiting, and nothing when idle", () => {
+		expect(
+			formatStartupStatus(outcome({ applied: [{ key: "exowatt/rules", fromVersion: 1, toVersion: 2, ok: true }] })),
+		).toBe("hub: updated 1 bundle(s)");
+
+		expect(formatStartupStatus(outcome({ deferred: [{ key: "felipe/routing", latestVersion: 4 }] }))).toBe(
+			"hub: 1 update(s) available — /hub update",
+		);
+
+		expect(
+			formatStartupStatus(
+				outcome({
+					applied: [{ key: "exowatt/rules", fromVersion: 1, toVersion: 2, ok: true }],
+					deferred: [{ key: "felipe/routing", latestVersion: 4 }],
+				}),
+			),
+		).toBe("hub: updated 1 bundle(s), 1 more — /hub update");
+
+		// A failed auto-update still leaves work for the user.
+		expect(
+			formatStartupStatus(
+				outcome({ applied: [{ key: "exowatt/rules", fromVersion: 1, toVersion: 2, ok: false, error: "boom" }] }),
+			),
+		).toBe("hub: 1 update(s) available — /hub update");
+
+		expect(formatStartupStatus(outcome({}))).toBeUndefined();
+	});
+});
+
+describe("HubClient.checkUpdates", () => {
+	const originalFetch = globalThis.fetch;
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	function client(): HubClient {
+		return new HubClient("https://hub.example", "phk_0123456789abcdef0123456789abcdef01234567");
+	}
+
+	it("sends one round trip and reads refs, versions, and org ownership", async () => {
+		const calls: Array<{ url: string; body: unknown }> = [];
+		globalThis.fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+			calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+			return new Response(
+				JSON.stringify({
+					updates: [
+						{ ref: "exowatt/rules", latest_version: 5, kind: "instructions", title: "Rules", owner_is_org: true },
+						{ owner: "felipe", slug: "routing", latest_version: 3 },
+					],
+					missing: ["felipe/gone", { ref: "felipe/renamed" }],
+				}),
+				{ status: 200 },
+			);
+		}) as unknown as typeof fetch;
+
+		const result = await client().checkUpdates([
+			{ ref: "exowatt/rules", version: 4 },
+			{ ref: "felipe/routing", version: 1 },
+		]);
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0].url).toBe("https://hub.example/api/updates/check");
+		expect(calls[0].body).toEqual({
+			installed: [
+				{ ref: "exowatt/rules", version: 4 },
+				{ ref: "felipe/routing", version: 1 },
+			],
+		});
+		expect(result.updates).toEqual([
+			{
+				key: "exowatt/rules",
+				latestVersion: 5,
+				kind: "instructions",
+				title: "Rules",
+				changelog: undefined,
+				ownerIsOrg: true,
+			},
+			{
+				key: "felipe/routing",
+				latestVersion: 3,
+				kind: undefined,
+				title: undefined,
+				changelog: undefined,
+				ownerIsOrg: undefined,
+			},
+		]);
+		expect(result.missing).toEqual(["felipe/gone", "felipe/renamed"]);
+	});
+
+	it("skips the round trip when nothing is installed", async () => {
+		globalThis.fetch = vi.fn(async () => new Response("{}", { status: 200 })) as typeof fetch;
+		expect(await client().checkUpdates([])).toEqual({ updates: [], missing: [] });
+		expect(globalThis.fetch).not.toHaveBeenCalled();
+	});
+
+	it("explains a hub that predates the marketplace endpoint", async () => {
+		globalThis.fetch = vi.fn(
+			async () => new Response(JSON.stringify({ detail: "Not Found" }), { status: 404 }),
+		) as typeof fetch;
+		await expect(client().checkUpdates([{ ref: "felipe/routing", version: 1 }])).rejects.toThrow(
+			/no \/api\/updates\/check endpoint/,
+		);
 	});
 });
