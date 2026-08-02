@@ -165,11 +165,16 @@ Exportable:
 
 Never exportable:
 
-- `models.json`, `auth.json`, `hub.json`, `credentials*`, `.env*`
+- `models.json`, `auth.json`, `hub.json`, `credentials*`, `.env*`, `mcp.json`
 - `packages`, resource path arrays, `npmCommand`, provider configuration —
   machine-local plumbing that would break on someone else's laptop
 - Any file whose content matches a credential pattern (`sk-ant-`, `sk-proj-`,
-  `AKIA…`, private-key blocks, `xox[bap]-`, `ghp_`, `phk_`)
+  `AKIA…`, private-key blocks, `xox[bap]-`, `ghp_`, `phk_`, `glsa_`), or a
+  literal bearer token in a JSON `Authorization` value
+
+To share MCP wiring, ship an `mcp.json.example` with the header written as an
+env reference (`Bearer $TOKEN`, `${TOKEN}`, `<token>`, `{{ env.TOKEN }}`) —
+those publish; only a literal token is refused.
 
 The guard runs client-side before upload and again server-side on publish.
 

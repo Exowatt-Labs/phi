@@ -1,4 +1,5 @@
 import { compare, valid } from "semver";
+import { isVersionCheckEnabled } from "../core/exowatt-hardening.ts";
 import { getPiUserAgent } from "./pi-user-agent.ts";
 
 const LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
@@ -68,7 +69,8 @@ export async function getLatestPiVersion(
 }
 
 export async function checkForNewPiVersion(currentVersion: string): Promise<LatestPiRelease | undefined> {
-	if (process.env.PI_SKIP_VERSION_CHECK) return undefined;
+	// Exowatt fork: off by default rather than on — see core/exowatt-hardening.ts.
+	if (!isVersionCheckEnabled()) return undefined;
 
 	try {
 		const latestRelease = await getLatestPiRelease(currentVersion);

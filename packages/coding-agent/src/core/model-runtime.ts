@@ -32,6 +32,7 @@ import {
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { getAgentDir } from "../config.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
+import { getModelCatalogBaseUrl } from "./exowatt-hardening.ts";
 import { ModelConfig } from "./model-config.ts";
 import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
 import {
@@ -144,12 +145,17 @@ export class ModelRuntime implements Models {
 				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
 				: new InMemoryCodingAgentModelsStore());
 		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
+		// Exowatt fork: the remote catalog overlay defaults to pi.dev upstream. Here
+		// it is only attached when a catalog URL is explicitly configured, so a stock
+		// phi never refreshes models against a public endpoint. See
+		// core/exowatt-hardening.ts.
+		const catalogBaseUrl = options.catalogBaseUrl ?? getModelCatalogBaseUrl();
 		const providers = builtinProviderCatalog
 			.builtinProviders()
 			.map((provider) =>
-				provider.id === "radius"
+				provider.id === "radius" || !catalogBaseUrl
 					? provider
-					: withRemoteCatalog(provider, options.catalogBaseUrl, builtinModelDataGeneratedAt),
+					: withRemoteCatalog(provider, catalogBaseUrl, builtinModelDataGeneratedAt),
 			);
 		const runtime = new ModelRuntime(
 			credentials,

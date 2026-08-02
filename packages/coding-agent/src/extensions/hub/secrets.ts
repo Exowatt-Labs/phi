@@ -4,7 +4,10 @@
  * them is the second line of defence, not the first.
  */
 
-const FORBIDDEN_FILE_NAMES = new Set(["models.json", "auth.json", "hub.json"]);
+// `mcp.json` holds live credentials for every bridged MCP server (env blocks,
+// Authorization headers), so it is never publishable. A bundle that documents
+// its MCP wiring ships an `mcp.json.example` using $ENV references instead.
+const FORBIDDEN_FILE_NAMES = new Set(["models.json", "auth.json", "hub.json", "mcp.json"]);
 const FORBIDDEN_FILE_PREFIXES = ["credentials", ".env"];
 
 const CREDENTIAL_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
@@ -15,6 +18,14 @@ const CREDENTIAL_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
 	{ label: "Slack token", pattern: /xox[bap]-/ },
 	{ label: "GitHub token", pattern: /ghp_/ },
 	{ label: "phi hub token", pattern: /phk_/ },
+	{ label: "Grafana service account token", pattern: /glsa_/ },
+	// A literal bearer token wired into a JSON config. Placeholders are allowed
+	// through on purpose — `$TOKEN`, `${TOKEN}`, `<token>` and `{{ env.TOKEN }}`
+	// are env references, not secrets.
+	{
+		label: "bearer token in JSON",
+		pattern: /"[Aa]uthorization"\s*:\s*"\s*[Bb]earer\s+(?![$<{])[^"\s]{8,}/,
+	},
 ];
 
 export function isForbiddenBundleFileName(path: string): boolean {

@@ -175,6 +175,10 @@ describe("secret guard", () => {
 		expect(isForbiddenBundleFileName("hub.json")).toBe(true);
 		expect(isForbiddenBundleFileName("credentials.yaml")).toBe(true);
 		expect(isForbiddenBundleFileName(".env.local")).toBe(true);
+		expect(isForbiddenBundleFileName("mcp.json")).toBe(true);
+		expect(isForbiddenBundleFileName("settings/mcp.json")).toBe(true);
+		// The documented example ships a different basename, so it stays publishable.
+		expect(isForbiddenBundleFileName("mcp.json.example")).toBe(false);
 		expect(isForbiddenBundleFileName("skills/review/SKILL.md")).toBe(false);
 	});
 
@@ -187,11 +191,30 @@ describe("secret guard", () => {
 			["e.md", "xoxb-1234-5678"],
 			["f.md", "ghp_0123456789"],
 			["g.md", "phk_deadbeef"],
+			["h.md", "GRAFANA_TOKEN=glsa_AbCdEf0123456789_1a2b3c4d"],
+			["i.json", '{"headers": {"Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.abc"}}'],
+			["j.json", '{"authorization": "bearer 0123456789abcdef"}'],
 		];
 		for (const [path, content] of cases) {
 			expect(findSecretViolation(path, content), content).toBeDefined();
 		}
 		expect(findSecretViolation("skills/review/SKILL.md", "Review carefully.")).toBeUndefined();
+	});
+
+	it("lets $ENV bearer references through", () => {
+		// A bundle documenting its MCP wiring must still be publishable; only a
+		// literal token is a secret.
+		const allowed = [
+			'{"headers": {"Authorization": "Bearer $FEADS_TOKEN"}}',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: a literal ${VAR} placeholder is exactly what is under test
+			'{"headers": {"Authorization": "Bearer ${FEADS_TOKEN}"}}',
+			'{"headers": {"Authorization": "Bearer <token>"}}',
+			'{"headers": {"Authorization": "Bearer {{ env.TOKEN }}"}}',
+			"Send it as `Authorization: Bearer <token>` over HTTP.",
+		];
+		for (const content of allowed) {
+			expect(findSecretViolation("mcp.json.example", content), content).toBeUndefined();
+		}
 	});
 });
 

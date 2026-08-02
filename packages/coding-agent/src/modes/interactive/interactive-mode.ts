@@ -64,6 +64,7 @@ import {
 	computeCacheWaste,
 	detectCacheMiss,
 } from "../../core/cache-stats.ts";
+import { isSessionShareEnabled, SESSION_SHARE_DISABLED_MESSAGE } from "../../core/exowatt-hardening.ts";
 import type {
 	AutocompleteProviderFactory,
 	EditorFactory,
@@ -5592,6 +5593,14 @@ export class InteractiveMode {
 	}
 
 	private async handleShareCommand(): Promise<void> {
+		// Exowatt fork: /share uploads the whole transcript to a GitHub gist, which
+		// leaves Exowatt infrastructure. Off unless deliberately enabled — see
+		// core/exowatt-hardening.ts.
+		if (!isSessionShareEnabled()) {
+			this.showError(SESSION_SHARE_DISABLED_MESSAGE);
+			return;
+		}
+
 		// Check if gh is available and logged in
 		try {
 			const authResult = spawnSync("gh", ["auth", "status"], { encoding: "utf-8" });

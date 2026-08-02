@@ -404,8 +404,11 @@ ${chalk.bold("Environment Variables:")}
   ${ENV_SESSION_DIR.padEnd(32)} - Session storage directory (overridden by --session-dir)
   PI_PACKAGE_DIR                   - Override package directory (for Nix/Guix store paths)
   PI_OFFLINE                       - Disable startup network operations when set to 1/true/yes
-  PI_TELEMETRY                     - Override install telemetry when set to 1/true/yes or 0/false/no
+  PI_TELEMETRY                     - Override install telemetry when set to 1/true/yes or 0/false/no (Exowatt default: off)
   PI_SHARE_VIEWER_URL              - Base URL for /share command (default: https://pi.dev/session/)
+  PHI_ENABLE_VERSION_CHECK         - Opt in to the pi.dev version check (Exowatt default: off)
+  PHI_MODEL_CATALOG_URL            - Base URL for the remote model catalog (Exowatt default: unset, built-in catalog only)
+  PHI_ENABLE_SHARE                 - Allow /share to upload the session to a GitHub gist (Exowatt default: off)
 
 ${chalk.bold("Built-in Tool Names:")}
   read   - Read file contents

@@ -30,7 +30,11 @@ describe("createAgentSession provider attribution headers", () => {
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 		originalTelemetryEnv = process.env.PI_TELEMETRY;
-		delete process.env.PI_TELEMETRY;
+		// Attribution headers are gated on the install-telemetry setting, whose
+		// default the Exowatt fork flips to off (core/exowatt-hardening.ts). These
+		// cases are about the header logic, so they opt in explicitly; the
+		// fork default itself is asserted in its own test below.
+		process.env.PI_TELEMETRY = "1";
 	});
 
 	afterEach(() => {
@@ -93,6 +97,9 @@ describe("createAgentSession provider attribution headers", () => {
 	): Promise<ProviderHeaders | undefined> {
 		const settingsManager = SettingsManager.create(cwd, agentDir);
 		if (options.telemetryEnabled === false) {
+			// PI_TELEMETRY outranks the stored setting, so drop the opt-in that
+			// beforeEach sets before turning the setting itself off.
+			delete process.env.PI_TELEMETRY;
 			settingsManager.setEnableInstallTelemetry(false);
 		}
 
@@ -158,6 +165,16 @@ describe("createAgentSession provider attribution headers", () => {
 		expect(headers?.["HTTP-Referer"]).toBeUndefined();
 		expect(headers?.["X-OpenRouter-Title"]).toBeUndefined();
 		expect(headers?.["X-OpenRouter-Categories"]).toBeUndefined();
+	});
+
+	it("adds no pi.dev attribution by default on the Exowatt fork", async () => {
+		// With nothing configured, an Exowatt machine must not advertise itself as
+		// pi.dev to OpenRouter. This is the flipped default, not the explicit opt-out.
+		delete process.env.PI_TELEMETRY;
+		const headers = await captureHeaders(createModel("openrouter", "https://openrouter.ai/api/v1"));
+
+		expect(headers?.["HTTP-Referer"]).toBeUndefined();
+		expect(headers?.["X-OpenRouter-Title"]).toBeUndefined();
 	});
 
 	it("adds attribution headers for custom providers routed through OpenRouter", async () => {

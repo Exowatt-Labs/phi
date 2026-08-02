@@ -13,13 +13,39 @@ should be offered upstream instead of growing private divergence.
 | Rebranded the CLI to **phi** (`piConfig.name`, `bin: {phi, pi}`, hardcoded display strings → `APP_NAME`) | this repo | The product name at Exowatt. Storage and protocol identity stay `pi`-shaped — the rule and the full display/functional table live in [Branding](branding.md). |
 | `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` kept working alongside the derived `PHI_*` names (`config.ts` helpers `getEnvAgentDir()` / `getEnvSessionDir()`) | this repo | The rename flips the derived env-var names; Forca and existing docs set the `PI_*` spellings. |
 | Internal binary distribution (`.github/workflows/release-binaries.yml`, `scripts/phi-install.sh`, `scripts/upload-to-forca-feed.mjs`, `BIN_NAME` in `scripts/build-binaries.sh`) | this repo | Ship phi to the team without public npm — see [Install phi](../install.md). |
+| Outbound-network defaults hardened: install telemetry, pi.dev version check and the pi.dev model-catalog overlay are all **off unless opted in**, and `/share` no longer uploads to a GitHub gist by default (`src/core/exowatt-hardening.ts` + four one-line call sites) | this repo | Upstream reaches pi.dev on its own initiative and `/share` pushes a full transcript off Exowatt infrastructure. Defaults are flipped rather than code paths deleted, so the delta stays small and every switch can be turned back on — see [Hardening](#hardening) below. |
 | Built-in `hub` extension (`packages/coding-agent/src/extensions/hub/`, one line in `src/extensions/index.ts`) | this repo | Every phi binary can export/import/share agent configuration from minute 0 against [phi-hub](https://github.com/Exowatt-Labs/phi-hub). Ships built-in rather than as an installable package precisely because a config-sharing tool you must first install solves nothing. Imports stay isolated behind a single `packages` entry — see [Sharing config with the phi hub](hub-sharing.md). |
+
+## Hardening
+
+Every outbound call upstream makes on its own initiative is off by default here.
+Nothing is deleted — each one is a flipped default with an explicit opt-in, so
+upstream merges stay clean and any of it can be turned back on per-machine.
+
+| Surface | Upstream default | Exowatt default | Turn it back on |
+|---|---|---|---|
+| Install telemetry ping to `pi.dev/api/report-install` (also gates the `HTTP-Referer: pi.dev` OpenRouter attribution headers) | on | **off** | `PI_TELEMETRY=1`, or `enableInstallTelemetry: true` in settings |
+| Startup version check against `pi.dev/api/latest-version` | on | **off** | `PHI_ENABLE_VERSION_CHECK=1` |
+| Model-catalog overlay refreshing from `pi.dev/api/models/providers/*` | on, every 4 h | **off** (built-in catalog only) | `PHI_MODEL_CATALOG_URL=<internal catalog>` |
+| `/share` uploading the session transcript to a GitHub gist | on | **off**, with an explaining message | `PHI_ENABLE_SHARE=1` |
+
+The `PI_*` spellings keep working alongside the `PHI_*` ones. Verified against a
+built `dist`: with nothing set, startup makes zero requests to pi.dev; with
+`PHI_ENABLE_VERSION_CHECK=1` the call happens again.
+
+Note on `/share`: it shells out to `gh gist create --public=false`, so the gist
+is *secret*, not public — but a secret gist is still an unauthenticated URL on
+github.com holding a full transcript, including file contents and command
+output. It is disabled rather than redirected because there is no internal
+Exowatt session-share service to redirect it to yet.
 
 ## Planned delta
 
 Tracked as proposals and feads beads (forca board):
 
-- Hardening: stop pi.dev phone-home surfaces and disable/redirect the public `/share` upload (bead `forca-hte`).
+- An Exowatt-internal replacement for `/share` (upload to `*.share.exowatt.com`
+  instead of a gist), if session sharing turns out to be wanted — today it is
+  simply off and `/export` writes the transcript locally.
 - LiteLLM-gateway provider defaults, shared team config, feads integration — see the
   [phi agent harness proposal](../proposals/phi-agent-harness.md).
 
