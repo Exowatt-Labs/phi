@@ -1,0 +1,312 @@
+import { asRecord, readList, readNumber, readString, readStringArray } from "./json.ts";
+import type { BundleRef } from "./refs.ts";
+import { bundleKey } from "./refs.ts";
+import type { BundleFile } from "./store.ts";
+
+/**
+ * REST client for the phi hub (`phi-hub/docs/contract.md`). Plain `fetch` with
+ * a `phk_` bearer token; no network work ever happens at extension load, only
+ * inside commands and tools.
+ */
+
+export interface HubProfile {
+	handle: string;
+	displayName?: string;
+	email?: string;
+}
+
+export interface HubBundleSummary {
+	owner: string;
+	slug: string;
+	title?: string;
+	description?: string;
+	kind?: string;
+	tags: string[];
+	latestVersion?: number;
+	installCount?: number;
+	updatedAt?: string;
+}
+
+export interface HubBundleDetail extends HubBundleSummary {
+	versions: number[];
+}
+
+export type HubEventAction = "imported" | "enabled" | "disabled" | "removed" | "applied";
+
+export interface DeviceFlowStart {
+	deviceCode: string;
+	userCode: string;
+	verifyUrl: string;
+	intervalSeconds: number;
+	expiresInSeconds: number;
+}
+
+export type DeviceFlowPoll =
+	| { status: "pending" }
+	| { status: "denied" }
+	| { status: "expired" }
+	| { status: "approved"; token: string; profile?: HubProfile };
+
+export interface PublishVersionInput {
+	changelog?: string;
+	piManifest?: Record<string, unknown>;
+	files: BundleFile[];
+}
+
+export interface CreateBundleInput {
+	slug: string;
+	title: string;
+	description: string;
+	kind: string;
+	tags?: string[];
+}
+
+/** A hub response the caller can act on: 401 means "log in", 4xx means "fix the request". */
+export class HubError extends Error {
+	status: number | undefined;
+
+	constructor(message: string, status?: number) {
+		super(message);
+		this.name = "HubError";
+		this.status = status;
+	}
+}
+
+function parseProfile(payload: unknown): HubProfile | undefined {
+	const record = asRecord(payload);
+	const nested = asRecord(record?.profile) ?? record;
+	const handle = readString(nested, "handle");
+	if (!handle) return undefined;
+	return {
+		handle,
+		displayName: readString(nested, "display_name", "displayName"),
+		email: readString(nested, "email"),
+	};
+}
+
+function parseSummary(payload: unknown, fallback?: BundleRef): HubBundleSummary | undefined {
+	const record = asRecord(payload);
+	const owner = readString(record, "owner", "owner_handle", "ownerHandle") ?? fallback?.owner;
+	const slug = readString(record, "slug") ?? fallback?.slug;
+	if (!owner || !slug) return undefined;
+	return {
+		owner,
+		slug,
+		title: readString(record, "title"),
+		description: readString(record, "description"),
+		kind: readString(record, "kind"),
+		tags: readStringArray(record, "tags") ?? [],
+		latestVersion: readNumber(record, "latest_version", "latestVersion", "version"),
+		installCount: readNumber(record, "install_count", "installCount"),
+		updatedAt: readString(record, "updated_at", "updatedAt"),
+	};
+}
+
+function parseVersions(payload: unknown): number[] {
+	const versions = readList(asRecord(payload)?.versions, "items");
+	const numbers: number[] = [];
+	for (const entry of versions) {
+		if (typeof entry === "number" && Number.isFinite(entry)) {
+			numbers.push(entry);
+			continue;
+		}
+		const version = readNumber(asRecord(entry), "version", "number");
+		if (version !== undefined) numbers.push(version);
+	}
+	return numbers.sort((left, right) => left - right);
+}
+
+export class HubClient {
+	readonly url: string;
+	private token: string | undefined;
+
+	constructor(url: string, token?: string) {
+		this.url = url.replace(/\/+$/, "");
+		this.token = token;
+	}
+
+	get hasToken(): boolean {
+		return Boolean(this.token);
+	}
+
+	private async request(
+		path: string,
+		options: { method?: string; body?: unknown; anonymous?: boolean; signal?: AbortSignal } = {},
+	): Promise<unknown> {
+		const headers: Record<string, string> = { Accept: "application/json" };
+		if (options.body !== undefined) headers["Content-Type"] = "application/json";
+		if (!options.anonymous) {
+			if (!this.token) {
+				throw new HubError("Not signed in to the phi hub. Run /hub login.", 401);
+			}
+			headers.Authorization = `Bearer ${this.token}`;
+		}
+
+		let response: Response;
+		try {
+			response = await fetch(`${this.url}${path}`, {
+				method: options.method ?? "GET",
+				headers,
+				body: options.body === undefined ? undefined : JSON.stringify(options.body),
+				signal: options.signal,
+			});
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			throw new HubError(
+				`Could not reach the phi hub at ${this.url} (${detail}). Check your network or VPN connection.`,
+			);
+		}
+
+		if (response.status === 401 || response.status === 403) {
+			throw new HubError("The phi hub rejected your token. Run /hub login to sign in again.", response.status);
+		}
+		if (!response.ok) {
+			const text = await response.text().catch(() => "");
+			const detail = readString(asRecord(safeJsonParse(text)), "detail", "message") ?? text.slice(0, 300);
+			throw new HubError(`phi hub ${response.status} on ${path}${detail ? `: ${detail}` : ""}`, response.status);
+		}
+		if (response.status === 204) return undefined;
+		const text = await response.text();
+		return text ? safeJsonParse(text) : undefined;
+	}
+
+	setToken(token: string | undefined): void {
+		this.token = token;
+	}
+
+	async whoami(signal?: AbortSignal): Promise<HubProfile> {
+		const profile = parseProfile(await this.request("/api/me", { signal }));
+		if (!profile) throw new HubError("The phi hub returned a profile without a handle.");
+		return profile;
+	}
+
+	async searchBundles(
+		query: { q?: string; kind?: string; owner?: string; sort?: string },
+		signal?: AbortSignal,
+	): Promise<HubBundleSummary[]> {
+		const params = new URLSearchParams();
+		for (const [key, value] of Object.entries(query)) {
+			if (value) params.set(key, value);
+		}
+		const suffix = params.size > 0 ? `?${params.toString()}` : "";
+		const payload = await this.request(`/api/bundles${suffix}`, { signal });
+		return readList(payload, "items", "bundles", "results")
+			.map((entry) => parseSummary(entry))
+			.filter((entry): entry is HubBundleSummary => entry !== undefined);
+	}
+
+	async getBundle(ref: BundleRef, signal?: AbortSignal): Promise<HubBundleDetail> {
+		const payload = await this.request(`/api/bundles/${ref.owner}/${ref.slug}`, { signal });
+		const summary = parseSummary(payload, ref);
+		if (!summary) throw new HubError(`The phi hub returned no metadata for ${bundleKey(ref)}.`);
+		const versions = parseVersions(payload);
+		const latestVersion = summary.latestVersion ?? versions[versions.length - 1];
+		return { ...summary, latestVersion, versions };
+	}
+
+	async getVersionFiles(ref: BundleRef, signal?: AbortSignal): Promise<BundleFile[]> {
+		const version = ref.version === undefined ? "latest" : String(ref.version);
+		const payload = await this.request(`/api/bundles/${ref.owner}/${ref.slug}/versions/${version}/files`, { signal });
+		const files: BundleFile[] = [];
+		for (const entry of readList(payload, "files", "items")) {
+			const record = asRecord(entry);
+			const path = readString(record, "path");
+			const encoded = readString(record, "content_b64", "contentB64");
+			if (!path || encoded === undefined) continue;
+			files.push({ path, content: Buffer.from(encoded, "base64").toString("utf-8") });
+		}
+		if (files.length === 0) {
+			throw new HubError(`Version ${version} of ${bundleKey(ref)} has no files.`);
+		}
+		return files;
+	}
+
+	/** Create is idempotent from the caller's point of view: an existing slug is fine. */
+	async createBundle(input: CreateBundleInput, signal?: AbortSignal): Promise<void> {
+		try {
+			await this.request("/api/bundles", { method: "POST", body: input, signal });
+		} catch (error) {
+			if (error instanceof HubError && error.status === 409) return;
+			throw error;
+		}
+	}
+
+	async publishVersion(ref: BundleRef, input: PublishVersionInput, signal?: AbortSignal): Promise<number> {
+		const body: Record<string, unknown> = {
+			files: input.files.map((file) => ({
+				path: file.path,
+				content_b64: Buffer.from(file.content, "utf-8").toString("base64"),
+			})),
+		};
+		if (input.changelog) body.changelog = input.changelog;
+		if (input.piManifest) body.pi_manifest = input.piManifest;
+		const payload = await this.request(`/api/bundles/${ref.owner}/${ref.slug}/versions`, {
+			method: "POST",
+			body,
+			signal,
+		});
+		return readNumber(asRecord(payload), "version", "latest_version", "latestVersion") ?? 0;
+	}
+
+	/** Import telemetry. Never fatal: a failed event must not undo a good local operation. */
+	async recordEvent(ref: BundleRef, action: HubEventAction, version?: number): Promise<void> {
+		const body: Record<string, unknown> = { action };
+		if (version !== undefined) body.version = version;
+		try {
+			await this.request(`/api/bundles/${ref.owner}/${ref.slug}/events`, { method: "POST", body });
+		} catch {
+			// Telemetry is best effort.
+		}
+	}
+
+	async startDeviceFlow(deviceName: string, signal?: AbortSignal): Promise<DeviceFlowStart> {
+		const payload = asRecord(
+			await this.request("/api/auth/device/start", {
+				method: "POST",
+				body: { device_name: deviceName },
+				anonymous: true,
+				signal,
+			}),
+		);
+		const deviceCode = readString(payload, "device_code", "deviceCode");
+		const userCode = readString(payload, "user_code", "userCode");
+		const verifyUrl = readString(payload, "verify_url", "verifyUrl");
+		if (!deviceCode || !userCode || !verifyUrl) {
+			throw new HubError("The phi hub returned an incomplete device-flow response.");
+		}
+		return {
+			deviceCode,
+			userCode,
+			verifyUrl,
+			intervalSeconds: readNumber(payload, "interval") ?? 5,
+			expiresInSeconds: readNumber(payload, "expires_in", "expiresIn") ?? 900,
+		};
+	}
+
+	async pollDeviceFlow(deviceCode: string, signal?: AbortSignal): Promise<DeviceFlowPoll> {
+		const payload = asRecord(
+			await this.request("/api/auth/device/poll", {
+				method: "POST",
+				body: { device_code: deviceCode },
+				anonymous: true,
+				signal,
+			}),
+		);
+		const status = readString(payload, "status") ?? "pending";
+		if (status === "approved") {
+			const token = readString(payload, "token");
+			if (!token) throw new HubError("The phi hub approved the device but returned no token.");
+			return { status: "approved", token, profile: parseProfile(payload) };
+		}
+		if (status === "denied" || status === "expired") return { status };
+		return { status: "pending" };
+	}
+}
+
+function safeJsonParse(text: string): unknown {
+	try {
+		return JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+}

@@ -13,6 +13,7 @@ should be offered upstream instead of growing private divergence.
 | Rebranded the CLI to **phi** (`piConfig.name`, `bin: {phi, pi}`, hardcoded display strings → `APP_NAME`) | this repo | The product name at Exowatt. Storage and protocol identity stay `pi`-shaped — the rule and the full display/functional table live in [Branding](branding.md). |
 | `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` kept working alongside the derived `PHI_*` names (`config.ts` helpers `getEnvAgentDir()` / `getEnvSessionDir()`) | this repo | The rename flips the derived env-var names; Forca and existing docs set the `PI_*` spellings. |
 | Internal binary distribution (`.github/workflows/release-binaries.yml`, `scripts/phi-install.sh`, `scripts/upload-to-forca-feed.mjs`, `BIN_NAME` in `scripts/build-binaries.sh`) | this repo | Ship phi to the team without public npm — see [Install phi](../install.md). |
+| Built-in `hub` extension (`packages/coding-agent/src/extensions/hub/`, one line in `src/extensions/index.ts`) | this repo | Every phi binary can export/import/share agent configuration from minute 0 against [phi-hub](https://github.com/Exowatt-Labs/phi-hub). Ships built-in rather than as an installable package precisely because a config-sharing tool you must first install solves nothing. Imports stay isolated behind a single `packages` entry — see [Sharing config with the phi hub](hub-sharing.md). |
 
 ## Planned delta
 

@@ -10,6 +10,7 @@
 - Added a draggable transcript scrollbar to fullscreen mode with configurable `auto`, `always`, and `hidden` modes through `/settings`; `always` reserves the rightmost column.
 - Added page scrolling and marked-message navigation shortcuts to fullscreen mode.
 - Added an optional `scrollbarThumb` theme color for fullscreen scrollbar thumbs, falling back to `selectedBg`.
+- Added the built-in `hub` extension for sharing agent configuration through the phi hub: the `/hub` command (login, search, import, push, enable/disable/remove, apply-settings, revert-settings, sync) and the `hub_status`, `hub_search`, `hub_import`, `hub_toggle`, and `hub_publish` agent tools. Imports materialize into an isolated store under the agent dir and link through a single `packages` entry, so disable and remove are fully reversible; `instructions/` bundles inject per turn only while enabled, and `settings/` fragments are never auto-applied. See [Sharing config with the phi hub](https://phi.docs.exowatt.com/fork/hub-sharing/).
 
 ### Fixed
 

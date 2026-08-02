@@ -1,0 +1,46 @@
+/**
+ * Client-side secret guard. Mirrors the hub's server-side publish validation so
+ * credentials never leave the machine in the first place — the server rejecting
+ * them is the second line of defence, not the first.
+ */
+
+const FORBIDDEN_FILE_NAMES = new Set(["models.json", "auth.json", "hub.json"]);
+const FORBIDDEN_FILE_PREFIXES = ["credentials", ".env"];
+
+const CREDENTIAL_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
+	{ label: "Anthropic API key", pattern: /sk-ant-/ },
+	{ label: "OpenAI project key", pattern: /sk-proj-/ },
+	{ label: "AWS access key id", pattern: /AKIA[0-9A-Z]{16}/ },
+	{ label: "private key block", pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
+	{ label: "Slack token", pattern: /xox[bap]-/ },
+	{ label: "GitHub token", pattern: /ghp_/ },
+	{ label: "phi hub token", pattern: /phk_/ },
+];
+
+export function isForbiddenBundleFileName(path: string): boolean {
+	const name = (path.split("/").pop() ?? "").toLowerCase();
+	if (FORBIDDEN_FILE_NAMES.has(name)) return true;
+	return FORBIDDEN_FILE_PREFIXES.some((prefix) => name.startsWith(prefix));
+}
+
+/** Returns a human-readable reason when the file must not be published. */
+export function findSecretViolation(path: string, content: string): string | undefined {
+	if (isForbiddenBundleFileName(path)) {
+		return `${path} holds credentials by convention and is never publishable`;
+	}
+	for (const { label, pattern } of CREDENTIAL_PATTERNS) {
+		if (pattern.test(content)) {
+			return `${path} looks like it contains a ${label}`;
+		}
+	}
+	return undefined;
+}
+
+export function assertNoSecrets(files: Array<{ path: string; content: string }>): void {
+	for (const file of files) {
+		const violation = findSecretViolation(file.path, file.content);
+		if (violation) {
+			throw new Error(`Refusing to publish: ${violation}. Remove it and try again.`);
+		}
+	}
+}

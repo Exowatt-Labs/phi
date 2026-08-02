@@ -21,6 +21,7 @@ nav:
   - Fork guide:
       - Exowatt delta: fork/exowatt-delta.md
       - Branding: fork/branding.md
+      - Sharing config with the phi hub: fork/hub-sharing.md
       - Upstream sync: fork/upstream-sync.md
   - Proposals:
       - Overview: proposals/index.md
