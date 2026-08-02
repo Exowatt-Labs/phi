@@ -17,8 +17,10 @@ extra:
 
 nav:
   - Home: index.md
+  - Install phi: install.md
   - Fork guide:
       - Exowatt delta: fork/exowatt-delta.md
+      - Branding: fork/branding.md
       - Upstream sync: fork/upstream-sync.md
   - Proposals:
       - Overview: proposals/index.md

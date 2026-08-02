@@ -333,7 +333,9 @@ export function getSelfUpdateUnavailableInstruction(
 	const method = detectInstallMethod();
 	const target = normalizeSelfUpdatePackageTarget(updatePackageTarget);
 	if (method === "bun-binary") {
-		return `Download from: https://github.com/earendil-works/pi-mono/releases/latest`;
+		// Exowatt fork: compiled binaries come from the internal Forca feed, never
+		// from upstream GitHub releases (which would replace phi with upstream pi).
+		return `Re-run the installer to update: curl -fsSL https://forca.apps.exowatt.com/downloads/${APP_NAME}-install.sh | sh`;
 	}
 	const command = getSelfUpdateCommandForMethod(method, packageName, target, npmCommand);
 	if (command) {
@@ -495,6 +497,31 @@ export const VERSION: string = pkg.version || "0.0.0";
 export const ENV_AGENT_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`;
 export const ENV_SESSION_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_SESSION_DIR`;
 
+// Exowatt fork: the display name is "phi", so the derived names above are PHI_*.
+// Forca (managed extensions, per-pane overlays, session scanning) and existing
+// docs/wrappers set the upstream PI_* names, so those keep working as a fallback.
+const COMPAT_ENV_AGENT_DIR = "PI_CODING_AGENT_DIR";
+const COMPAT_ENV_SESSION_DIR = "PI_CODING_AGENT_SESSION_DIR";
+
+/** Read an env var, falling back to its upstream PI_* spelling. Primary wins. */
+function readBrandedEnv(primary: string, compat: string): string | undefined {
+	const value = process.env[primary];
+	if (value) {
+		return value;
+	}
+	return primary === compat ? undefined : process.env[compat];
+}
+
+/** Agent-dir override from the environment (PHI_CODING_AGENT_DIR, then PI_*). */
+export function getEnvAgentDir(): string | undefined {
+	return readBrandedEnv(ENV_AGENT_DIR, COMPAT_ENV_AGENT_DIR);
+}
+
+/** Session-dir override from the environment (PHI_CODING_AGENT_SESSION_DIR, then PI_*). */
+export function getEnvSessionDir(): string | undefined {
+	return readBrandedEnv(ENV_SESSION_DIR, COMPAT_ENV_SESSION_DIR);
+}
+
 export function expandTildePath(path: string): string {
 	return normalizePath(path);
 }
@@ -513,7 +540,7 @@ export function getShareViewerUrl(gistId: string): string {
 
 /** Get the agent config directory (e.g., ~/.pi/agent/) */
 export function getAgentDir(): string {
-	const envDir = process.env[ENV_AGENT_DIR];
+	const envDir = getEnvAgentDir();
 	if (envDir) {
 		return expandTildePath(envDir);
 	}

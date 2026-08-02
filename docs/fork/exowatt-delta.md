@@ -10,6 +10,9 @@ should be offered upstream instead of growing private divergence.
 |---|---|---|
 | Removed all upstream GitHub Actions workflows | `2976043` | Upstream CI (release, publish, skill round-trip matrix) isn't applicable to the private fork; it ran red and consumed runners. Exowatt adds back only what we need (docs deploy). |
 | Added Exowatt docs site (`mkdocs.yml`, `docs/`, `Taskfile.yml`, `docs-requirements.txt`, deploy workflow) | this repo | House-standard docs + proposals home at [phi.docs.exowatt.com](https://phi.docs.exowatt.com). |
+| Rebranded the CLI to **phi** (`piConfig.name`, `bin: {phi, pi}`, hardcoded display strings → `APP_NAME`) | this repo | The product name at Exowatt. Storage and protocol identity stay `pi`-shaped — the rule and the full display/functional table live in [Branding](branding.md). |
+| `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` kept working alongside the derived `PHI_*` names (`config.ts` helpers `getEnvAgentDir()` / `getEnvSessionDir()`) | this repo | The rename flips the derived env-var names; Forca and existing docs set the `PI_*` spellings. |
+| Internal binary distribution (`.github/workflows/release-binaries.yml`, `scripts/phi-install.sh`, `scripts/upload-to-forca-feed.mjs`, `BIN_NAME` in `scripts/build-binaries.sh`) | this repo | Ship phi to the team without public npm — see [Install phi](../install.md). |
 
 ## Planned delta
 

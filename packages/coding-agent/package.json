@@ -4,9 +4,11 @@
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"type": "module",
 	"piConfig": {
+		"name": "phi",
 		"configDir": ".pi"
 	},
 	"bin": {
+		"phi": "dist/cli.js",
 		"pi": "dist/cli.js"
 	},
 	"main": "./dist/index.js",

@@ -11,7 +11,9 @@ through the self-hosted LiteLLM gateway.
 
 | If you're… | Go to |
 |---|---|
+| Installing phi on your machine | [Install phi](install.md) |
 | Wondering what we changed vs upstream pi | [Exowatt delta](fork/exowatt-delta.md) |
+| Unsure whether a string says `pi` or `phi` | [Branding](fork/branding.md) |
 | Pulling in upstream changes | [Upstream sync](fork/upstream-sync.md) |
 | After forward-looking design and decision history | [Proposals](proposals/index.md) |
 
