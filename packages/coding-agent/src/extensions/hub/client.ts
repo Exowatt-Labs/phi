@@ -245,7 +245,13 @@ export class HubClient {
 			body,
 			signal,
 		});
-		return readNumber(asRecord(payload), "version", "latest_version", "latestVersion") ?? 0;
+		// The publish response nests version metadata: {version: {version: N, ...}}.
+		const record = asRecord(payload);
+		return (
+			readNumber(asRecord(record?.version), "version") ??
+			readNumber(record, "version", "latest_version", "latestVersion") ??
+			0
+		);
 	}
 
 	/** Import telemetry. Never fatal: a failed event must not undo a good local operation. */

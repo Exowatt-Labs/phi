@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import { FileSettingsStorage } from "../src/core/settings-manager.ts";
+import { HubClient } from "../src/extensions/hub/client.ts";
 import { DEFAULT_HUB_URL, isHubToken, normalizeHubUrl, resolveHubUrl } from "../src/extensions/hub/hub-config.ts";
 import hubExtension from "../src/extensions/hub/index.ts";
 import { InstructionsProvider, renderInstructionsBlock } from "../src/extensions/hub/instructions.ts";
@@ -403,5 +404,32 @@ describe("instruction injection", () => {
 		});
 		expect(await handler?.({ systemPrompt: "BASE PROMPT" }, { cwd: projectDir })).toBeUndefined();
 		vi.unstubAllEnvs();
+	});
+});
+
+describe("HubClient.publishVersion response parsing", () => {
+	const originalFetch = globalThis.fetch;
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	async function publishAgainst(payload: unknown): Promise<number> {
+		globalThis.fetch = vi.fn(async () => new Response(JSON.stringify(payload), { status: 200 })) as typeof fetch;
+		const client = new HubClient("https://hub.example", "phk_0123456789abcdef0123456789abcdef01234567");
+		return client.publishVersion(
+			{ owner: "farce", slug: "demo" },
+			{ files: [{ path: "skills/demo.md", content: "hi" }] },
+		);
+	}
+
+	it("reads the nested version object the hub returns", async () => {
+		await expect(
+			publishAgainst({ ref: "farce/demo", version: { version: 3, changelog: "x" }, files: [] }),
+		).resolves.toBe(3);
+	});
+
+	it("falls back to a flat version number", async () => {
+		await expect(publishAgainst({ ref: "farce/demo", version: 2 })).resolves.toBe(2);
 	});
 });
