@@ -11,9 +11,11 @@ Give phi the same telemetry we had in Claude Code — traces, metrics, and logs
 exported over OTLP to our Grafana stack — and then go past parity by capturing
 signal that is specific to *our* stack: which models we route to, how much each
 turn costs, and how the phi/feads/forca loop actually gets used. The design keeps
-telemetry an **opt-in adapter that subscribes to phi's event stream**, so core
+telemetry an **adapter that subscribes to phi's event stream**, so core
 packages never depend on OpenTelemetry and the exporter ships as a bundle rather
-than a fork delta.
+than a fork delta. Unlike the vendor phone-home the fork hardened *off*, this is
+*our* telemetry to *our* Grafana, so it is **on by default** — the team gets the
+data without everyone remembering to opt in — with a clean opt-out.
 
 ## Motivation
 
@@ -96,17 +98,21 @@ once Phase 1 is in.
 
 ## Configuration and gating
 
-Off by default, enabled by environment, secrets by reference — consistent with
-the fork's hardening posture (`exowatt-hardening.ts` already gates pi.dev
-telemetry behind `PHI_*` opt-ins) and with the reference-only secrets policy.
+**On by default; opt-out, not opt-in.** This is deliberately the opposite of the
+vendor phone-home the fork disabled (`exowatt-hardening.ts` gates *pi.dev*
+telemetry off): internal telemetry to our own collector is something we want
+collected across the team by default, so installing the bundle turns it on.
 
-- **Enable:** `PHI_OTEL=1` (adapter is inert unless set).
+- **Enabled by default; opt out** with `PHI_OTEL=0`. The adapter is also inert
+  (no error, no blocking) when no endpoint is configured, so a machine without
+  the collector wired up simply exports nothing.
 - **Endpoint (parity):** `OTEL_EXPORTER_OTLP_ENDPOINT=https://otel.share.exowatt.com`,
-  `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`.
-- **Auth:** the Cloudflare-Access service token goes in `OTEL_EXPORTER_OTLP_HEADERS`,
-  resolved from an `op://` reference through `phi.env.op` / `phi-op.sh` — **never
-  hardcoded.** (The Claude Code config carried this secret in cleartext in
-  `settings.json`; we do not repeat that, and that token should be rotated.)
+  `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`. Shipped as a sensible default so
+  the team lands on the shared collector without per-machine setup.
+- **Auth:** the Cloudflare-Access service token goes in
+  `OTEL_EXPORTER_OTLP_HEADERS`. Supply it via env; an `op://` reference through
+  `phi.env.op` / `phi-op.sh` is the tidiest way to keep it out of committed
+  config, consistent with how we handle the other launch secrets.
 - **Standard OTel env vars** (`OTEL_SERVICE_NAME`, resource attributes, sampling)
   are honoured directly, so the adapter is just a normal OTLP client to operators.
 
@@ -124,9 +130,9 @@ but the safe posture is the default.
 ## Distribution
 
 Ship `phi-otel` as a phi hub bundle (extension kind) published under `tchild/`
-first, promoted to `exowatt/` once it has run on more than one machine. Enabling
-telemetry for a developer becomes `hub install exowatt/phi-otel` plus the env
-opt-in — no fork edit, no per-machine build. The collector/Grafana side lives in
+first, promoted to `exowatt/` once it has run on more than one machine. Turning
+telemetry on for a developer becomes just `hub install exowatt/phi-otel` — it is
+active on install (opt-out via `PHI_OTEL=0`), no fork edit, no per-machine build. The collector/Grafana side lives in
 `agents-infrastructure` and is out of scope here beyond confirming the endpoint
 and dashboards still stand.
 
