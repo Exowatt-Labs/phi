@@ -19,6 +19,7 @@ nav:
   - Home: index.md
   - Onboarding: onboarding.md
   - Install phi: install.md
+  - Distribution & updates: distribution.md
   - Fork guide:
       - Exowatt delta: fork/exowatt-delta.md
       - Branding: fork/branding.md
