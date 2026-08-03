@@ -2322,7 +2322,13 @@ Custom editors and `ctx.ui.custom()` components receive `keybindings: Keybinding
 
 If a slot renderer is not defined or throws:
 - `renderCall`: Shows the tool name
-- `renderResult`: Shows raw text from `content`
+- `renderResult`: Shows text from `content`, collapsed to `toolOutputLines` visual lines with a
+  `ctrl+o` hint. A JSON payload is headed by a structural summary
+  (`{registry_path, query, candidates, count} · candidates[8]`) instead of its first line, since
+  a whole document on one line says nothing useful in 80 characters. Expanding shows everything.
+
+Writing `renderResult` yourself is still better than the fallback when the result has a natural
+summary; read `options.collapsedLines` so a compact renderer honors the user's setting.
 
 ### Dynamic Tool Loading
 

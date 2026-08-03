@@ -1,10 +1,21 @@
-import { Box, type Component, Container, getCapabilities, Image, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
+import {
+	Box,
+	type Component,
+	Container,
+	getCapabilities,
+	Image,
+	Spacer,
+	Text,
+	type TUI,
+	truncateToWidth,
+} from "@earendil-works/pi-tui";
 import type { ToolDefinition, ToolRenderContext } from "../../../core/extensions/types.ts";
 import { createAllToolDefinitions, type ToolName } from "../../../core/tools/index.ts";
-import { getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
+import { describeJsonShape, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
+import { truncateToVisualLines } from "./visual-truncate.ts";
 
 export interface ToolExecutionOptions {
 	showImages?: boolean;
@@ -155,20 +166,48 @@ export class ToolExecutionComponent extends Container {
 		if (!output) {
 			return undefined;
 		}
-
-		const lines = output.split("\n");
-		const budget = this.expanded ? lines.length : this.collapsedLines;
-		if (lines.length <= budget) {
+		if (this.expanded) {
 			return new Text(theme.fg("toolOutput", output), 0, 0);
 		}
 
-		const shown = lines.slice(0, budget).join("\n");
-		const remaining = lines.length - budget;
-		const hint =
-			theme.fg("muted", `... (${remaining} more lines,`) +
-			` ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
-		// budget 0 is "receipt only": the hint alone, with no leading blank line.
-		return new Text(budget > 0 ? `${theme.fg("toolOutput", shown)}\n${hint}` : hint, 0, 0);
+		const budget = this.collapsedLines;
+		const styled = output
+			.split("\n")
+			.map((line) => theme.fg("toolOutput", line))
+			.join("\n");
+		// A JSON document is frequently one enormous line, so budget by *visual*
+		// lines the way bash does. Slicing by \n would let a single 4 KB line wrap
+		// into fifty rows and defeat the whole budget.
+		const state: { width?: number; lines?: string[]; skipped?: number } = {};
+		const shape = describeJsonShape(output);
+
+		return {
+			render: (width: number): string[] => {
+				if (state.lines === undefined || state.width !== width) {
+					const preview = truncateToVisualLines(styled, budget, width);
+					state.lines = preview.visualLines;
+					state.skipped = preview.skippedCount;
+					state.width = width;
+				}
+				const hidden = state.skipped ?? 0;
+				if (hidden <= 0 && !shape) return state.lines ?? [];
+
+				// `shape` replaces a useless first-80-characters peek with what the
+				// payload actually is; the hint says how to see the rest.
+				const facts = shape ? `${shape} · ` : "";
+				const rest =
+					hidden > 0
+						? `${hidden} more line${hidden === 1 ? "" : "s"}, ${keyHint("app.tools.expand", "to expand")}`
+						: keyHint("app.tools.expand", "to expand");
+				const header = truncateToWidth(theme.fg("muted", `${facts}${rest}`), width, "...");
+				return [header, ...(state.lines ?? [])];
+			},
+			invalidate: () => {
+				state.width = undefined;
+				state.lines = undefined;
+				state.skipped = undefined;
+			},
+		};
 	}
 
 	updateArgs(args: any): void {
