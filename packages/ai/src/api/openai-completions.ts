@@ -23,6 +23,7 @@ import type {
 	OpenAICompletionsCompat,
 	ProviderEnv,
 	ProviderHeaders,
+	ServiceTier,
 	SimpleStreamOptions,
 	StopReason,
 	StreamFunction,
@@ -141,6 +142,7 @@ function isEncryptedReasoningDetail(detail: unknown): detail is OpenAIEncryptedR
 export interface OpenAICompletionsOptions extends StreamOptions {
 	toolChoice?: OpenAI.Chat.Completions.ChatCompletionToolChoiceOption;
 	reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	serviceTier?: ServiceTier;
 }
 
 export interface ConvertCompletionsMessagesOptions {
@@ -270,6 +272,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			let textBlock: TextContent | null = null;
 			let thinkingBlock: ThinkingContent | null = null;
 			let hasFinishReason = false;
+			let actualServiceTier: ChatCompletionChunk["service_tier"];
 			const toolCallBlocksByIndex = new Map<number, StreamingToolCallBlock>();
 			const toolCallBlocksById = new Map<string, StreamingToolCallBlock>();
 			const pendingReasoningDetailsByToolCallId = new Map<string, string>();
@@ -442,6 +445,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				if (typeof chunk.model === "string" && chunk.model.length > 0 && chunk.model !== model.id) {
 					output.responseModel ||= chunk.model;
 				}
+				if (chunk.service_tier !== undefined && chunk.service_tier !== null) {
+					actualServiceTier = chunk.service_tier;
+				}
 				if (chunk.usage) {
 					output.usage = parseChunkUsage(chunk.usage, model);
 				}
@@ -577,6 +583,7 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			if (output.stopReason === "error") {
 				throw new Error(output.errorMessage || "Provider returned an error stop reason");
 			}
+			applyServiceTierPricing(output.usage, actualServiceTier ?? options?.serviceTier);
 			if ((compat.supportsFinishReason && !hasFinishReason) || output.stopReason === "pending") {
 				throw new Error("Stream ended without finish_reason");
 			}
@@ -624,6 +631,7 @@ export const streamSimple: StreamFunction<"openai-completions", SimpleStreamOpti
 	return stream(model, context, {
 		...base,
 		reasoningEffort,
+		serviceTier: options?.serviceTier,
 		toolChoice,
 	} satisfies OpenAICompletionsOptions);
 };
@@ -705,6 +713,10 @@ function buildParams(
 
 	if (compat.supportsStore) {
 		params.store = false;
+	}
+
+	if (options?.serviceTier !== undefined) {
+		(params as unknown as { service_tier?: ServiceTier }).service_tier = options.serviceTier;
 	}
 
 	if (options?.maxTokens) {
@@ -1359,6 +1371,19 @@ function parseChunkUsage(
 	};
 	calculateCost(model, usage);
 	return usage;
+}
+
+function applyServiceTierPricing(
+	usage: AssistantMessage["usage"],
+	serviceTier: ChatCompletionChunk["service_tier"] | ServiceTier | undefined,
+): void {
+	const multiplier = serviceTier === "flex" ? 0.5 : serviceTier === "fast" || serviceTier === "priority" ? 2 : 1;
+	if (multiplier === 1) return;
+	usage.cost.input *= multiplier;
+	usage.cost.output *= multiplier;
+	usage.cost.cacheRead *= multiplier;
+	usage.cost.cacheWrite *= multiplier;
+	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 }
 
 function mapStopReason(reason: ChatCompletionChunk.Choice["finish_reason"] | string): {

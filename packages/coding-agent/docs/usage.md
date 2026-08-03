@@ -187,6 +187,7 @@ cat README.md | pi -p "Summarize this text"
 | `--model <pattern>` | Model pattern or ID; supports `provider/id` and optional `:<thinking>` |
 | `--api-key <key>` | API key, overriding environment variables |
 | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| `--service-tier <tier>` | OpenAI processing tier: `fast`, `default`, or `flex` |
 | `--models <patterns>` | Comma-separated patterns for Ctrl+P cycling |
 | `--list-models [search]` | List available models |
 
@@ -283,6 +284,9 @@ pi --model openai/gpt-4o "Help me refactor"
 
 # Model with thinking level shorthand
 pi --model sonnet:high "Solve this complex problem"
+
+# OpenAI Fast mode for one run
+pi --service-tier fast --model openai/gpt-5.6-sol "Solve this quickly"
 
 # Limit model cycling
 pi --models "claude-*,gpt-4o"

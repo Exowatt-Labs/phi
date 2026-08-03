@@ -14,6 +14,26 @@ describe("SettingsSelectorComponent", () => {
 		setKeybindings(new KeybindingsManager());
 	});
 
+	it("changes the OpenAI service tier", () => {
+		const onChange = vi.fn();
+		const selector = new SettingsSelectorComponent(
+			{
+				serviceTier: "default",
+				fullscreenScrollbar: "auto",
+				warnings: {},
+				availableThinkingLevels: [],
+				availableThemes: [],
+			} as unknown as SettingsConfig,
+			{ onServiceTierChange: onChange } as unknown as SettingsCallbacks,
+		);
+		const settingsList = selector.getSettingsList();
+
+		for (const character of "Service tier") settingsList.handleInput(character);
+		settingsList.handleInput("\r");
+
+		expect(onChange).toHaveBeenCalledWith("fast");
+	});
+
 	it("cycles through fullscreen scrollbar modes", () => {
 		const onChange = vi.fn();
 		const selector = new SettingsSelectorComponent(

@@ -180,11 +180,11 @@ export class FooterComponent implements Component {
 		const minPadding = 2;
 
 		// Add thinking level indicator if model supports reasoning
-		let rightSideWithoutProvider = modelName;
+		const serviceTier = this.session.settingsManager.getGlobalServiceTier();
+		let rightSideWithoutProvider = `${modelName} • ${serviceTier}`;
 		if (state.model?.reasoning) {
 			const thinkingLevel = state.thinkingLevel || "off";
-			rightSideWithoutProvider =
-				thinkingLevel === "off" ? `${modelName} • thinking off` : `${modelName} • ${thinkingLevel}`;
+			rightSideWithoutProvider = `${rightSideWithoutProvider} • ${thinkingLevel === "off" ? "thinking off" : thinkingLevel}`;
 		}
 
 		// Prepend the provider in parentheses if there are multiple providers and there's enough room

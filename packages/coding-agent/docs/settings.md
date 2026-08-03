@@ -30,9 +30,12 @@ Use `/trust` in interactive mode to save a project trust decision for future ses
 | `defaultProvider` | string | - | Default provider (e.g., `"anthropic"`, `"openai"`) |
 | `defaultModel` | string | - | Default model ID |
 | `defaultThinkingLevel` | string | - | `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` |
+| `serviceTier` | string | `"default"` | OpenAI processing tier: `"fast"`, `"default"`, or `"flex"`. Unsupported providers ignore it. |
 | `hideThinkingBlock` | boolean | `false` | Hide thinking blocks in output |
 | `showCacheMissNotices` | boolean | `false` | Show transcript notices for significant prompt-cache misses |
 | `thinkingBudgets` | object | - | Custom token budgets per thinking level |
+
+Select **Service tier** in `/settings` to persist the default, or use `--service-tier` for one process. Fast mode has premium pricing; Flex is discounted but can have longer or variable latency. Providers report the tier actually used, and phi uses that response tier for local cost accounting when available.
 
 #### thinkingBudgets
 
@@ -313,6 +316,7 @@ See [packages.md](packages.md) for package management details.
   "defaultProvider": "anthropic",
   "defaultModel": "claude-sonnet-4-20250514",
   "defaultThinkingLevel": "medium",
+  "serviceTier": "default",
   "theme": "dark",
   "compaction": {
     "enabled": true,

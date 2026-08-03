@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Transport } from "@earendil-works/pi-ai";
+import type { ServiceTier, Transport } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
@@ -113,6 +113,7 @@ export interface Settings {
 	defaultProvider?: string;
 	defaultModel?: string;
 	defaultThinkingLevel?: ThinkingLevel;
+	serviceTier?: ServiceTier; // default: "default"
 	transport?: TransportSetting; // default: "auto"
 	steeringMode?: "all" | "one-at-a-time";
 	followUpMode?: "all" | "one-at-a-time";
@@ -776,6 +777,22 @@ export class SettingsManager {
 	setDefaultThinkingLevel(level: ThinkingLevel): void {
 		this.globalSettings.defaultThinkingLevel = level;
 		this.markModified("defaultThinkingLevel");
+		this.save();
+	}
+
+	getServiceTier(): ServiceTier {
+		const tier = this.settings.serviceTier;
+		return tier === "fast" || tier === "flex" ? tier : "default";
+	}
+
+	getGlobalServiceTier(): ServiceTier {
+		const tier = this.globalSettings.serviceTier;
+		return tier === "fast" || tier === "flex" ? tier : "default";
+	}
+
+	setServiceTier(tier: ServiceTier): void {
+		this.globalSettings.serviceTier = tier;
+		this.markModified("serviceTier");
 		this.save();
 	}
 

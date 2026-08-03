@@ -397,6 +397,24 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("serviceTier", () => {
+		it("defaults to standard processing and persists valid tiers", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getServiceTier()).toBe("default");
+
+			manager.setServiceTier("fast");
+			await manager.flush();
+
+			expect(manager.getServiceTier()).toBe("fast");
+			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8")).serviceTier).toBe("fast");
+		});
+
+		it("falls back to default for unsupported values", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ serviceTier: "priority" }));
+			expect(SettingsManager.create(projectDir, agentDir).getServiceTier()).toBe("default");
+		});
+	});
+
 	describe("UI mode", () => {
 		it("defaults to regular and persists fullscreen mode", async () => {
 			const manager = SettingsManager.create(projectDir, agentDir);

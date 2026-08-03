@@ -3,6 +3,7 @@
  */
 
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ServiceTier } from "@earendil-works/pi-ai";
 import chalk from "chalk";
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, ENV_SESSION_DIR } from "../config.ts";
 import type { ExtensionFlag } from "../core/extensions/types.ts";
@@ -17,6 +18,7 @@ export interface Args {
 	systemPrompt?: string;
 	appendSystemPrompt?: string[];
 	thinking?: ThinkingLevel;
+	serviceTier?: ServiceTier;
 	continue?: boolean;
 	resume?: boolean;
 	help?: boolean;
@@ -57,6 +59,7 @@ export interface Args {
 }
 
 const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const VALID_SERVICE_TIERS = ["fast", "default", "flex"] as const;
 
 export function isValidThinkingLevel(level: string): level is ThinkingLevel {
 	return VALID_THINKING_LEVELS.includes(level as ThinkingLevel);
@@ -129,6 +132,18 @@ export function parseArgs(args: string[]): Args {
 				.split(",")
 				.map((s) => s.trim())
 				.filter((name) => name.length > 0);
+		} else if (arg === "--service-tier" && i + 1 < args.length) {
+			const tier = args[++i];
+			if (VALID_SERVICE_TIERS.includes(tier as ServiceTier)) {
+				result.serviceTier = tier as ServiceTier;
+			} else {
+				result.diagnostics.push({
+					type: "error",
+					message: `Invalid service tier "${tier}". Valid values: ${VALID_SERVICE_TIERS.join(", ")}`,
+				});
+			}
+		} else if (arg === "--service-tier") {
+			result.diagnostics.push({ type: "error", message: "--service-tier requires a value" });
 		} else if (arg === "--thinking" && i + 1 < args.length) {
 			const level = args[++i];
 			if (isValidThinkingLevel(level)) {
@@ -278,6 +293,7 @@ ${chalk.bold("Options:")}
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names to disable
                                  Applies to built-in, extension, and custom tools
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
+  --service-tier <tier>          OpenAI processing tier: fast, default, or flex
   --extension, -e <path>         Load an extension file (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery (explicit -e paths still work)
   --skill <path>                 Load a skill file or directory (can be used multiple times)
@@ -347,6 +363,9 @@ ${chalk.bold("Examples:")}
 
   # Start with a specific thinking level
   ${APP_NAME} --thinking high "Solve this complex problem"
+
+  # Use OpenAI Fast mode for this run
+  ${APP_NAME} --service-tier fast --model openai/gpt-5.6-sol "Solve this quickly"
 
   # Read-only mode (no file modifications possible)
   ${APP_NAME} --tools read,grep,find,ls -p "Review the code in src/"

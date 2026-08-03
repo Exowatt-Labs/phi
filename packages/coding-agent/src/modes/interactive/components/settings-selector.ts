@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Transport } from "@earendil-works/pi-ai";
+import type { ServiceTier, Transport } from "@earendil-works/pi-ai";
 import {
 	type Component,
 	Container,
@@ -62,6 +62,7 @@ export interface SettingsConfig {
 	transport: Transport;
 	httpIdleTimeoutMs: number;
 	thinkingLevel: ThinkingLevel;
+	serviceTier: ServiceTier;
 	availableThinkingLevels: ThinkingLevel[];
 	currentTheme: string;
 	terminalTheme: TerminalTheme;
@@ -97,6 +98,7 @@ export interface SettingsCallbacks {
 	onTransportChange: (transport: Transport) => void;
 	onHttpIdleTimeoutMsChange: (timeoutMs: number) => void;
 	onThinkingLevelChange: (level: ThinkingLevel) => void;
+	onServiceTierChange: (tier: ServiceTier) => void;
 	onThemeChange: (theme: string) => void;
 	onThemePreview?: (theme: string) => void;
 	onHideThinkingBlockChange: (hidden: boolean) => void;
@@ -594,6 +596,13 @@ export class SettingsSelectorComponent extends Container {
 					),
 			},
 			{
+				id: "service-tier",
+				label: "Service tier",
+				description: "OpenAI processing mode; Fast costs more and Flex may wait longer",
+				currentValue: config.serviceTier,
+				values: ["default", "fast", "flex"],
+			},
+			{
 				id: "thinking",
 				label: "Thinking level",
 				description: "Reasoning depth for thinking-capable models",
@@ -790,6 +799,9 @@ export class SettingsSelectorComponent extends Container {
 						}
 						break;
 					}
+					case "service-tier":
+						callbacks.onServiceTierChange(newValue as ServiceTier);
+						break;
 					case "hide-thinking":
 						callbacks.onHideThinkingBlockChange(newValue === "true");
 						break;

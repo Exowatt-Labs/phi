@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added OpenAI processing-tier controls through `--service-tier fast|default|flex` and `/settings`, with the selected tier shown in the footer and forwarded to provider requests.
 - Added chainable `pi.registerMarkdownTransformer()` hooks for display-only transformation of user and assistant Markdown.
 - Added an experimental fullscreen UI mode, selectable through `--ui-mode fullscreen` or `/settings` ([#7304](https://github.com/earendil-works/pi/issues/7304)).
 - Added a sticky editor, status, widget, and footer dock to fullscreen mode while keeping the transcript independently scrollable.

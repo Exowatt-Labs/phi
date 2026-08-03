@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `SimpleStreamOptions.serviceTier` with `fast`, `default`, and `flex` support for OpenAI Chat Completions and Responses, including actual-response-tier cost accounting.
+
 ### Fixed
 
 - Updated GPT-5.6 Terra and Luna pricing across OpenAI and passthrough model catalogs.

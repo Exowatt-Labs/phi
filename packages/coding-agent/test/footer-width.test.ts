@@ -81,6 +81,9 @@ function createSession(options: {
 		modelRuntime: {
 			isUsingOAuth: () => false,
 		},
+		settingsManager: {
+			getGlobalServiceTier: () => "default",
+		},
 	};
 
 	return session as unknown as AgentSession;
@@ -204,6 +207,19 @@ describe("FooterComponent width handling", () => {
 
 		const statsLine = stripAnsi(footer.render(120)[1]);
 		expect(statsLine).toContain("CH25.0%");
+	});
+
+	it("shows service tier between model and thinking level", () => {
+		const session = createSession({
+			sessionName: "",
+			modelId: "luna",
+			reasoning: true,
+			thinkingLevel: "max",
+		});
+		(session.settingsManager as unknown as { getGlobalServiceTier(): string }).getGlobalServiceTier = () => "fast";
+		const footer = new FooterComponent(session, createFooterData(1));
+
+		expect(stripAnsi(footer.render(120)[1])).toContain("luna • fast • max");
 	});
 
 	it("marks Kimi Coding costs as subscription estimates", () => {
