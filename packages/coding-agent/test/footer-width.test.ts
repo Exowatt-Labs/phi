@@ -82,7 +82,7 @@ function createSession(options: {
 			isUsingOAuth: () => false,
 		},
 		settingsManager: {
-			getGlobalServiceTier: () => "default",
+			getServiceTierForModel: () => "default",
 		},
 	};
 
@@ -216,7 +216,8 @@ describe("FooterComponent width handling", () => {
 			reasoning: true,
 			thinkingLevel: "max",
 		});
-		(session.settingsManager as unknown as { getGlobalServiceTier(): string }).getGlobalServiceTier = () => "fast";
+		(session.settingsManager as unknown as { getServiceTierForModel(): string }).getServiceTierForModel = () =>
+			"fast";
 		const footer = new FooterComponent(session, createFooterData(1));
 
 		expect(stripAnsi(footer.render(120)[1])).toContain("luna • fast • max");

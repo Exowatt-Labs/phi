@@ -413,6 +413,12 @@ describe("SettingsManager", () => {
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ serviceTier: "priority" }));
 			expect(SettingsManager.create(projectDir, agentDir).getServiceTier()).toBe("default");
 		});
+
+		it("keeps explicit fast aliases fast when the default tier is standard", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getServiceTierForModel("luna-fast")).toBe("fast");
+			expect(manager.getServiceTierForModel("luna")).toBe("default");
+		});
 	});
 
 	describe("UI mode", () => {
