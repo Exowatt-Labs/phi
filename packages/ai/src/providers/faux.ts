@@ -75,6 +75,7 @@ export function fauxAssistantMessage(
 	options: {
 		stopReason?: AssistantMessage["stopReason"];
 		errorMessage?: string;
+		refusal?: AssistantMessage["refusal"];
 		responseId?: string;
 		timestamp?: number;
 	} = {},
@@ -88,6 +89,7 @@ export function fauxAssistantMessage(
 		usage: DEFAULT_USAGE,
 		stopReason: options.stopReason ?? "stop",
 		errorMessage: options.errorMessage,
+		refusal: options.refusal,
 		responseId: options.responseId,
 		timestamp: options.timestamp ?? Date.now(),
 	};

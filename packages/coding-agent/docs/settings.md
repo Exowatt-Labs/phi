@@ -163,6 +163,39 @@ Keep `retry.provider.maxRetries` at `0` unless provider-level retries are explic
 }
 ```
 
+### Refusal Fallback
+
+A safety classifier can decline a request outright (Anthropic reports `stop_reason: "refusal"`). That failure is deterministic in the request, so the `retry` budget above cannot clear it — only a different model can. `refusalFallback` is the ladder phi walks when that happens: it drops the declined turn from the context it sends, switches to the next usable model in `chain`, and replays the turn.
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `refusalFallback.enabled` | boolean | `true` | Escalate to the next model in `chain` when a safety classifier declines a turn |
+| `refusalFallback.chain` | string[] | `[]` | Ordered `"provider/modelId"` rungs, best model first. Rungs that name an unknown model or a provider with no auth are skipped |
+| `refusalFallback.sticky` | boolean | `true` | Stay on the model that answered for the rest of the session. `false` restores the head of the chain after each escalated turn |
+
+Unlike Anthropic's server-side `fallbacks` beta (`PI_ANTHROPIC_FALLBACKS`), this is client-side: it crosses providers, and it works on OAuth (subscription) auth, which the beta does not cover. Both can be on — the server-side beta gets first refusal inside the stream, and this ladder catches whatever still comes back declined.
+
+A model that is not in `chain` escalates into it at the head, so the ladder still works from a model you selected ad hoc.
+
+`sticky` defaults to `true` because the content that was declined is still in the conversation, so returning to the head of the chain on the next turn spends a guaranteed refusal per turn. Set it to `false` when the decline was about one specific prompt and you want the preferred model back afterwards.
+
+```json
+{
+  "refusalFallback": {
+    "enabled": true,
+    "chain": [
+      "anthropic/claude-fable-5",
+      "anthropic/claude-opus-5",
+      "anthropic/claude-opus-4-5",
+      "exowatt/kimi"
+    ],
+    "sticky": true
+  }
+}
+```
+
+Escalations are visible in the transcript (`Safety classifier declined (cyber) on anthropic/claude-opus-5 — escalating to …`) and recorded in the session as a model change. When every rung has declined, the error surfaces with the list of models that were tried. To exercise the ladder without a violative prompt, run with `PI_DEBUG_FORCE_REFUSAL=2`.
+
 ### Message Delivery
 
 | Setting | Type | Default | Description |

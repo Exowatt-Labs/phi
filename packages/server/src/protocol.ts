@@ -33,6 +33,9 @@ type _ProtocolModelInputsFitAi = Assert<ProtocolModelInput extends AiModelInput 
  * Enumerate mapped and intentionally omitted pi-ai fields so additions fail compilation here.
  * Provider replay metadata, diagnostics, cache-write retention splits, model transport settings,
  * pricing tiers, and deferred-tool availability remain intentionally server-side.
+ *
+ * `refusal` is server-side too: it exists so the harness can escalate a declined turn to another
+ * model, and clients already receive the decline as `errorMessage` (which names the category).
  */
 type _AiTextContentFieldsAccountedFor = Assert<ExactKeys<AiTextContent, "type" | "text" | "textSignature">>;
 type _AiThinkingContentFieldsAccountedFor = Assert<
@@ -90,6 +93,7 @@ type _AiAssistantMessageFieldsAccountedFor = Assert<
 		| "usage"
 		| "stopReason"
 		| "errorMessage"
+		| "refusal"
 		| "rawStopReason"
 		| "timestamp"
 	>

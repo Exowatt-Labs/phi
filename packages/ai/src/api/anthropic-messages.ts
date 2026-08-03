@@ -19,6 +19,7 @@ import type {
 	Model,
 	ProviderEnv,
 	ProviderHeaders,
+	RefusalDetails,
 	SimpleStreamOptions,
 	StopReason,
 	StreamFunction,
@@ -794,6 +795,9 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						if (stopReasonResult.errorMessage) {
 							output.errorMessage = stopReasonResult.errorMessage;
 						}
+						if (stopReasonResult.refusal) {
+							output.refusal = stopReasonResult.refusal;
+						}
 					}
 					// Only update usage fields if present (not null).
 					// Preserves input_tokens from message_start when proxies omit it in message_delta.
@@ -1422,7 +1426,7 @@ function convertTools(
 function mapStopReason(
 	reason: Anthropic.Messages.StopReason | string,
 	stopDetails?: RefusalStopDetails | null,
-): { stopReason: StopReason; errorMessage?: string } {
+): { stopReason: StopReason; errorMessage?: string; refusal?: RefusalDetails } {
 	switch (reason) {
 		case "end_turn":
 			return { stopReason: "stop" };
@@ -1431,13 +1435,15 @@ function mapStopReason(
 		case "tool_use":
 			return { stopReason: "toolUse" };
 		case "refusal": {
-			// A terminal refusal: either fallbacks were off, or every model in the
-			// chain declined / the category had no recommended fallback. Name the
-			// category so the user can tell a policy decline from a model error and
-			// knows a manual retry on another model is the way through.
+			// A terminal refusal *for this request*: either fallbacks were off, or every
+			// model in the chain declined / the category had no recommended fallback.
+			// Name the category so the user can tell a policy decline from a model
+			// error, and hand the same facts to consumers structurally in `refusal` so
+			// the harness can escalate to another model without parsing this sentence.
 			const category = stopDetails?.category;
 			const explanation = stopDetails?.explanation;
 			return {
+				refusal: { category: category ?? null, ...(explanation ? { explanation } : {}) },
 				stopReason: "error",
 				errorMessage: `The model's safety classifier declined this request${
 					category ? ` (category: ${category})` : ""

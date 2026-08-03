@@ -37,8 +37,10 @@ import type {
 import {
 	clampThinkingLevel,
 	cleanupSessionResources,
+	getRefusalDetails,
 	getSupportedThinkingLevels,
 	isContextOverflow,
+	isRefusalAssistantError,
 	isRetryableAssistantError,
 	modelsAreEqual,
 	type RetryCallbacks,
@@ -163,6 +165,30 @@ export type AgentSessionEvent =
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
+	| {
+			/** A safety classifier declined the turn; it is being replayed on the next model in the chain. */
+			type: "refusal_fallback";
+			category: string | null;
+			explanation: string | undefined;
+			from: string;
+			to: string;
+			/** 1-indexed position of the model being escalated to, within the configured chain. */
+			rung: number;
+			chainLength: number;
+	  }
+	| {
+			/** Declined with no usable model left in the chain: the error is terminal. */
+			type: "refusal_fallback_exhausted";
+			category: string | null;
+			explanation: string | undefined;
+			from: string;
+			tried: string[];
+	  }
+	| {
+			/** Non-sticky mode only: the chain head was restored after an escalated run. */
+			type: "refusal_fallback_restored";
+			to: string;
+	  }
 	| {
 			type: "summarization_retry_scheduled";
 			attempt: number;
@@ -332,6 +358,14 @@ export class AgentSession {
 	// Retry state
 	private _retryAbortController: AbortController | undefined = undefined;
 	private _retryAttempt = 0;
+
+	// Refusal-escalation state (see _prepareRefusalFallback)
+	/** Chain refs already declined/skipped during the current escalation, so the ladder never revisits a rung. */
+	private _refusalTriedRefs = new Set<string>();
+	/** Model to restore when `refusalFallback.sticky` is false and the escalated run finishes. */
+	private _refusalRestoreModel: Model<any> | undefined = undefined;
+	/** Remaining synthetic refusals for PI_DEBUG_FORCE_REFUSAL; see _takeForcedRefusal. */
+	private _forcedRefusalsRemaining = Number.parseInt(process.env.PI_DEBUG_FORCE_REFUSAL ?? "0", 10) || 0;
 
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
@@ -1068,15 +1102,23 @@ export class AgentSession {
 		} finally {
 			this._systemPromptOverride = undefined;
 			this._flushPendingBashMessages();
+			await this._finishRefusalFallback();
 			await this._emitAgentSettled();
 		}
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
-		const msg = this._lastAssistantMessage;
+		const msg = this._takeForcedRefusal(this._lastAssistantMessage);
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
 			return false;
+		}
+
+		// Refusals are checked before retries on purpose: a policy decline is
+		// deterministic in the request, so the same-model retry budget can only spend
+		// attempts on a guaranteed second decline. Escalation is the only way through.
+		if (isRefusalAssistantError(msg) && (await this._prepareRefusalFallback(msg))) {
+			return true;
 		}
 
 		if (this._isRetryableError(msg) && (await this._prepareRetry(msg))) {
@@ -2730,6 +2772,155 @@ export class AgentSession {
 	 */
 	abortRetry(): void {
 		this._retryAbortController?.abort();
+	}
+
+	// =========================================================================
+	// Refusal fallback (model escalation)
+	// =========================================================================
+
+	/** `provider/modelId`, the form used by `refusalFallback.chain` entries. */
+	private static _modelRef(model: { provider: string; id: string }): string {
+		return `${model.provider}/${model.id}`;
+	}
+
+	/**
+	 * PI_DEBUG_FORCE_REFUSAL=<n>: treat the next n completed turns as if a safety
+	 * classifier had declined them.
+	 *
+	 * The ladder is only interesting when it triggers, and real classifier declines
+	 * are non-deterministic and require writing exactly the kind of prompt nobody
+	 * should be writing to test infrastructure. This makes an escalation
+	 * reproducible on demand: the forced message is a copy, so the genuine answer
+	 * stays in session history while the ladder runs on the copy.
+	 */
+	private _takeForcedRefusal(message: AssistantMessage | undefined): AssistantMessage | undefined {
+		if (!message || this._forcedRefusalsRemaining <= 0 || isRefusalAssistantError(message)) return message;
+		this._forcedRefusalsRemaining--;
+		return {
+			...message,
+			stopReason: "error",
+			errorMessage:
+				"The model's safety classifier declined this request (category: cyber): forced by PI_DEBUG_FORCE_REFUSAL.",
+			refusal: { category: "cyber", explanation: "forced by PI_DEBUG_FORCE_REFUSAL" },
+		};
+	}
+
+	/**
+	 * Resolve `refusalFallback.chain` into the models that are actually usable now:
+	 * refs that name a known model and whose provider has auth configured. An
+	 * unusable rung is dropped rather than failing the ladder — a chain that names a
+	 * gateway model on a machine without the gateway key should still escalate
+	 * through the rungs it can reach.
+	 */
+	private async _resolveRefusalChain(chain: string[]): Promise<Array<{ ref: string; model: Model<any> }>> {
+		const resolved: Array<{ ref: string; model: Model<any> }> = [];
+		const seen = new Set<string>();
+		for (const entry of chain) {
+			const ref = entry.trim();
+			if (ref.length === 0 || seen.has(ref)) continue;
+			seen.add(ref);
+			const separator = ref.indexOf("/");
+			if (separator <= 0 || separator === ref.length - 1) continue;
+			const model = this._modelRuntime.getModel(ref.slice(0, separator), ref.slice(separator + 1));
+			if (!model) continue;
+			if (!(await this._modelRuntime.checkAuth(model.provider))) continue;
+			resolved.push({ ref: AgentSession._modelRef(model), model });
+		}
+		return resolved;
+	}
+
+	/**
+	 * Escalate a declined turn to the next model in the chain and replay it.
+	 *
+	 * Mirrors {@link _prepareRetry}: the declined assistant message is dropped from
+	 * agent state (session history keeps it, so the transcript still shows what
+	 * happened) and the caller continues the agent, which re-sends the same context
+	 * to the new model. Unlike Anthropic's server-side `fallbacks` beta this works
+	 * across providers and on OAuth auth, because the switch happens here.
+	 *
+	 * @returns true if the caller should continue the agent on a new model
+	 */
+	private async _prepareRefusalFallback(message: AssistantMessage): Promise<boolean> {
+		const settings = this.settingsManager.getRefusalFallbackSettings();
+		const currentModel = this.model;
+		const details = getRefusalDetails(message);
+		const from = currentModel ? AgentSession._modelRef(currentModel) : `${message.provider}/${message.model}`;
+		if (!settings.enabled || settings.chain.length === 0) return false;
+
+		const chain = await this._resolveRefusalChain(settings.chain);
+		// The model that just declined never gets another turn in this escalation, and
+		// neither does anything already tried since the last answered turn.
+		this._refusalTriedRefs.add(from);
+		const currentIndex = chain.findIndex((rung) => rung.ref === from);
+		const next = chain.find((rung, index) => index > currentIndex && !this._refusalTriedRefs.has(rung.ref));
+
+		if (!next) {
+			this._emit({
+				type: "refusal_fallback_exhausted",
+				category: details?.category ?? null,
+				explanation: details?.explanation,
+				from,
+				tried: [...this._refusalTriedRefs],
+			});
+			this._refusalTriedRefs.clear();
+			return false;
+		}
+
+		// Remember where to come back to before the first switch of this run.
+		if (!settings.sticky && !this._refusalRestoreModel && currentModel) {
+			this._refusalRestoreModel = currentModel;
+		}
+		this._refusalTriedRefs.add(next.ref);
+
+		// Drop the declined message from agent state (kept in session for history).
+		const messages = this.agent.state.messages;
+		if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
+			this.agent.state.messages = messages.slice(0, -1);
+		}
+
+		await this._applyEscalatedModel(next.model);
+
+		this._emit({
+			type: "refusal_fallback",
+			category: details?.category ?? null,
+			explanation: details?.explanation,
+			from,
+			to: next.ref,
+			rung: chain.indexOf(next) + 1,
+			chainLength: chain.length,
+		});
+		return true;
+	}
+
+	/**
+	 * Switch models for an escalation.
+	 *
+	 * Deliberately not {@link setModel}: that persists the choice as the user's
+	 * default provider/model, and a classifier decline is not a preference. The
+	 * session-level model change is recorded (so the transcript and any resumed
+	 * session know which model answered), settings are left alone.
+	 */
+	private async _applyEscalatedModel(model: Model<any>): Promise<void> {
+		const previousModel = this.model;
+		const thinkingLevel = this._getThinkingLevelForModelSwitch();
+		this.agent.state.model = model;
+		this.sessionManager.appendModelChange(model.provider, model.id);
+		this.setThinkingLevel(thinkingLevel);
+		await this._emitModelSelect(model, previousModel, "set");
+	}
+
+	/**
+	 * End-of-run bookkeeping for the ladder: clear the per-escalation memory and,
+	 * when `refusalFallback.sticky` is false, put the chain head back so the next
+	 * turn starts from the preferred model again.
+	 */
+	private async _finishRefusalFallback(): Promise<void> {
+		this._refusalTriedRefs.clear();
+		const restore = this._refusalRestoreModel;
+		this._refusalRestoreModel = undefined;
+		if (!restore || modelsAreEqual(restore, this.model)) return;
+		await this._applyEscalatedModel(restore);
+		this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(restore) });
 	}
 
 	/** Whether auto-retry is currently in progress */

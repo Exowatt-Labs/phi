@@ -33,6 +33,31 @@ export interface RetrySettings {
 	provider?: ProviderRetrySettings;
 }
 
+/**
+ * Model escalation for safety-classifier refusals.
+ *
+ * A refusal is deterministic in the request, so the same-model retry budget
+ * (`retry`) cannot clear it — only a different model can. `chain` is an ordered
+ * ladder of `"provider/modelId"` refs; on a decline the session advances past the
+ * model that declined and replays the turn on the next usable rung.
+ *
+ * Unlike Anthropic's server-side `fallbacks` beta, this is client-side, so it
+ * crosses providers (an Anthropic rung can fall through to a gateway model) and
+ * works on OAuth (subscription) auth, which the beta does not cover.
+ */
+export interface RefusalFallbackSettings {
+	enabled?: boolean; // default: true (inert until `chain` has at least two usable rungs)
+	/** Ordered "provider/modelId" refs, best model first. */
+	chain?: string[];
+	/**
+	 * default: true — stay on the model that answered for the rest of the session.
+	 * The declined content is still in the context, so returning to the head of the
+	 * chain on the next turn spends a guaranteed refusal per turn. `false` restores
+	 * the head after each escalated turn.
+	 */
+	sticky?: boolean;
+}
+
 export type UiMode = "regular" | "fullscreen";
 
 export interface TerminalSettings {
@@ -95,6 +120,7 @@ export interface Settings {
 	compaction?: CompactionSettings;
 	branchSummary?: BranchSummarySettings;
 	retry?: RetrySettings;
+	refusalFallback?: RefusalFallbackSettings;
 	hideThinkingBlock?: boolean;
 	showCacheMissNotices?: boolean; // default: false - show transcript notices for significant prompt-cache misses
 	externalEditor?: string; // Command for Ctrl+G external editor; takes precedence over VISUAL/EDITOR
@@ -820,6 +846,31 @@ export class SettingsManager {
 			enabled: this.getRetryEnabled(),
 			maxRetries: this.settings.retry?.maxRetries ?? 3,
 			baseDelayMs: this.settings.retry?.baseDelayMs ?? 2000,
+		};
+	}
+
+	/**
+	 * Resolved refusal-escalation config. `PI_REFUSAL_FALLBACK_CHAIN` overrides the
+	 * settings chain for one run (`"off"`/`"none"` disables escalation entirely),
+	 * which is how a session opts out without editing settings.json.
+	 */
+	getRefusalFallbackSettings(): { enabled: boolean; chain: string[]; sticky: boolean } {
+		const configured = this.settings.refusalFallback;
+		const envChain = process.env.PI_REFUSAL_FALLBACK_CHAIN?.trim();
+		if (envChain === "off" || envChain === "none") {
+			return { enabled: false, chain: [], sticky: configured?.sticky ?? true };
+		}
+		const chain =
+			envChain && envChain.length > 0
+				? envChain
+						.split(",")
+						.map((ref) => ref.trim())
+						.filter((ref) => ref.length > 0)
+				: (configured?.chain ?? []);
+		return {
+			enabled: configured?.enabled ?? true,
+			chain,
+			sticky: configured?.sticky ?? true,
 		};
 	}
 

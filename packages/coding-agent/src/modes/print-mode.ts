@@ -104,6 +104,18 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		unsubscribe = session.subscribe((event) => {
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(event)}\n`);
+				return;
+			}
+			// Text mode: a model escalation changes who answered, which a scripted
+			// caller should be able to see. stderr, so stdout stays just the answer.
+			if (event.type === "refusal_fallback") {
+				console.error(
+					`Safety classifier declined${event.category ? ` (${event.category})` : ""} on ${event.from} — escalating to ${event.to}`,
+				);
+			} else if (event.type === "refusal_fallback_exhausted") {
+				console.error(
+					`Safety classifier declined on ${event.from}; fallback chain exhausted (${event.tried.join(", ")})`,
+				);
 			}
 		});
 	};

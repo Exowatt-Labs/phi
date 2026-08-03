@@ -3220,6 +3220,32 @@ export class InteractiveMode {
 				break;
 			}
 
+			case "refusal_fallback": {
+				// The turn is being replayed on another model, so this is a notice, not an
+				// error: the transcript records which model declined and who took over.
+				const category = event.category ? ` (${event.category})` : "";
+				this.showWarning(
+					`Safety classifier declined${category} on ${event.from} — escalating to ${event.to} (rung ${event.rung}/${event.chainLength})`,
+				);
+				this.ui.requestRender();
+				break;
+			}
+
+			case "refusal_fallback_exhausted": {
+				const category = event.category ? ` (${event.category})` : "";
+				this.showError(
+					`Safety classifier declined${category} on ${event.from} and the fallback chain is exhausted (tried: ${event.tried.join(", ")}). Edit the request, or extend refusalFallback.chain in settings.`,
+				);
+				this.ui.requestRender();
+				break;
+			}
+
+			case "refusal_fallback_restored": {
+				this.showWarning(`Back on ${event.to} after the escalated turn (refusalFallback.sticky is false)`);
+				this.ui.requestRender();
+				break;
+			}
+
 			case "summarization_retry_scheduled": {
 				this.showError(event.errorMessage);
 				this.showStatusIndicator(

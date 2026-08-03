@@ -396,6 +396,23 @@ export interface UserMessage {
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
+/**
+ * Structured description of a safety-classifier decline, so callers can tell a
+ * policy refusal from a transport error without matching on message text.
+ *
+ * Anthropic reports this as `stop_details` alongside `stop_reason: "refusal"`.
+ * Proxied deployments of the same models (a gateway speaking the OpenAI
+ * completions API, say) usually lose the structure and only carry text, so
+ * `category` and `explanation` are both optional: the field's presence is the
+ * signal, its contents are a bonus.
+ */
+export interface RefusalDetails {
+	/** Policy category that declined, when the provider names one. */
+	category?: "cyber" | "bio" | (string & {}) | null;
+	/** Provider-supplied explanation of the decline, verbatim. */
+	explanation?: string;
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (TextContent | ThinkingContent | ToolCall)[];
@@ -408,6 +425,13 @@ export interface AssistantMessage {
 	usage: Usage;
 	stopReason: StopReason;
 	errorMessage?: string;
+	/**
+	 * Present when this turn failed because a safety classifier declined it, which
+	 * `stopReason: "error"` alone cannot express. A refusal is not retryable on the
+	 * same model (the decline is deterministic in the request), so consumers use
+	 * this to escalate to a different model instead of retrying.
+	 */
+	refusal?: RefusalDetails;
 	rawStopReason?: string;
 	timestamp: number; // Unix timestamp in milliseconds
 }

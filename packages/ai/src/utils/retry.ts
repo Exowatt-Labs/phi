@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "../types.ts";
+import type { AssistantMessage, RefusalDetails } from "../types.ts";
 
 function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
 	return new RegExp(patterns.join("|"), "i");
@@ -86,6 +86,36 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 
 	// gRPC based providers (e.g. NVIDIA NIM)
 	"ResourceExhausted",
+]);
+
+/**
+ * Text signatures of a safety-classifier decline, for providers that do not carry
+ * {@link AssistantMessage.refusal} structurally.
+ *
+ * Deliberately narrow. This list is the *fallback* path: first-party Anthropic
+ * requests set `refusal` from `stop_details`, but the same models reached through
+ * a gateway (LiteLLM/OpenRouter speaking the OpenAI completions API, Bedrock
+ * guardrails) flatten the decline into an error string, and a proxied model is
+ * exactly the case where escalating to another model matters. Every entry here
+ * must be specific to content policy: anything vaguer would turn ordinary errors
+ * into model switches.
+ */
+const REFUSAL_ERROR_PATTERN = buildProviderErrorPattern([
+	// phi's own Anthropic refusal wording (mapStopReason), and the API's.
+	"safety classifier declined",
+	"stop_reason.{0,3}: ?.?refusal",
+
+	// Anthropic non-stream / gateway-wrapped classifier blocks.
+	"blocked under Anthropic's Usage Policy",
+	"violative",
+
+	// OpenAI-compatible content filtering (finish_reason content_filter, Azure text).
+	"content.?filter",
+	"content management policy",
+
+	// Bedrock guardrail interventions.
+	"blocked by .{0,40}guardrail",
+	"guardrail intervened",
 ]);
 
 /**
@@ -221,7 +251,40 @@ export async function retryAssistantCall(
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	// A policy decline is deterministic in the request: the same call on the same
+	// model declines again. Escalating to another model is the only way through, so
+	// refusals never enter the same-model retry budget, whatever else their text
+	// happens to match.
+	if (isRefusalAssistantError(message)) return false;
 	const errorMessage = message.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
+}
+
+/**
+ * Classifies whether a failed assistant message was declined by a safety
+ * classifier, rather than failing for transport or capacity reasons.
+ *
+ * Structure first: {@link AssistantMessage.refusal} is set by providers that report
+ * a decline as such (Anthropic's `stop_reason: "refusal"`). Text second, for the
+ * proxied paths that lose it — see {@link REFUSAL_ERROR_PATTERN}.
+ *
+ * This does not implement escalation policy. Callers own the model chain, its
+ * cursor, and how a decline is surfaced.
+ */
+export function isRefusalAssistantError(message: AssistantMessage): boolean {
+	if (message.refusal) return true;
+	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	return REFUSAL_ERROR_PATTERN.test(message.errorMessage);
+}
+
+/**
+ * The refusal facts for a declined message, structural when the provider gave
+ * them and synthesized from the error text when it did not, so callers can render
+ * one shape. Returns undefined when the message is not a refusal at all.
+ */
+export function getRefusalDetails(message: AssistantMessage): RefusalDetails | undefined {
+	if (message.refusal) return message.refusal;
+	if (!isRefusalAssistantError(message)) return undefined;
+	return { category: null, ...(message.errorMessage ? { explanation: message.errorMessage } : {}) };
 }

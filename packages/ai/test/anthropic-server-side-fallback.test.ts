@@ -81,6 +81,7 @@ async function drain(model: Model<"anthropic-messages">, options: Record<string,
 		model: string;
 		stopReason: string;
 		errorMessage?: string;
+		refusal?: { category?: string | null; explanation?: string };
 		content: Array<TextContent | ThinkingContent>;
 	};
 }
@@ -252,5 +253,33 @@ describe("Anthropic server-side refusal fallback", () => {
 		expect(message.errorMessage).toContain("category: cyber");
 		expect(message.errorMessage).toContain("Declined.");
 		expect(message.errorMessage).toContain("different model");
+		// Structured too, so the harness can escalate without reading the sentence.
+		expect(message.refusal).toEqual({ category: "cyber", explanation: "Declined." });
+	});
+
+	it("a refusal with no named category still reports structurally", async () => {
+		mockState.sseBody = sse([
+			[
+				"message_start",
+				{
+					type: "message_start",
+					message: { id: "msg_ref2", model: "claude-test", usage: { input_tokens: 1, output_tokens: 0 } },
+				},
+			],
+			[
+				"message_delta",
+				{
+					type: "message_delta",
+					delta: { stop_reason: "refusal", stop_details: null },
+					usage: { output_tokens: 0 },
+				},
+			],
+			["message_stop", { type: "message_stop" }],
+		]);
+
+		const message = await drain(anthropicModel, { apiKey: "sk-ant-test" });
+
+		expect(message.stopReason).toBe("error");
+		expect(message.refusal).toEqual({ category: null });
 	});
 });

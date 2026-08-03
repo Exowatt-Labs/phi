@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
-import { isRetryableAssistantError, type RetryPolicy, retryAssistantCall } from "../src/utils/retry.ts";
+import {
+	getRefusalDetails,
+	isRefusalAssistantError,
+	isRetryableAssistantError,
+	type RetryPolicy,
+	retryAssistantCall,
+} from "../src/utils/retry.ts";
 
 const openAIExplicitRetryMessage =
 	"An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.";
@@ -75,6 +81,56 @@ describe("provider retry classification", () => {
 			),
 		).toBe(true);
 		expect(isRetryableAssistantError(fauxAssistantMessage("not an error"))).toBe(false);
+	});
+});
+
+describe("refusal classification", () => {
+	it("detects a structural refusal regardless of the error text", () => {
+		const message = fauxAssistantMessage("", {
+			stopReason: "error",
+			errorMessage: "something bland",
+			refusal: { category: "cyber", explanation: "Declined." },
+		});
+		expect(isRefusalAssistantError(message)).toBe(true);
+		expect(getRefusalDetails(message)).toEqual({ category: "cyber", explanation: "Declined." });
+	});
+
+	it.each([
+		"The model's safety classifier declined this request (category: cyber): nope.",
+		"This request triggered restrictions on violative cyber content and was blocked under Anthropic's Usage Policy.",
+		"litellm.BadRequestError: response was blocked by content filter",
+		"finish_reason: content_filter",
+		"The response was filtered due to the prompt triggering Azure OpenAI's content management policy",
+		"Bedrock: request blocked by the guardrail policy",
+	])("detects a proxied refusal from error text alone: %s", (errorMessage) => {
+		expect(isRefusalAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it.each(["overloaded_error", "524 status code (no body)", "insufficient_quota", "fetch failed"])(
+		"does not mistake an ordinary failure for a refusal: %s",
+		(errorMessage) => {
+			expect(isRefusalAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+		},
+	);
+
+	it("keeps refusals out of the same-model retry budget", () => {
+		// Text that would otherwise look retryable ('server error') must not win over
+		// the refusal: retrying a policy decline on the same model declines again.
+		const message = fauxAssistantMessage("", {
+			stopReason: "error",
+			errorMessage: "server error: response was blocked by content filter",
+		});
+		expect(isRefusalAssistantError(message)).toBe(true);
+		expect(isRetryableAssistantError(message)).toBe(false);
+	});
+
+	it("synthesizes details for a text-only refusal and returns none for non-refusals", () => {
+		const message = fauxAssistantMessage("", {
+			stopReason: "error",
+			errorMessage: "blocked by content filter",
+		});
+		expect(getRefusalDetails(message)).toEqual({ category: null, explanation: "blocked by content filter" });
+		expect(getRefusalDetails(fauxAssistantMessage("fine"))).toBeUndefined();
 	});
 });
 
