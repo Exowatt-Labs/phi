@@ -36,16 +36,30 @@ phi --help    # header says phi
 
 ## Updating
 
-Re-run the one-liner. It is idempotent: it downloads the current build, swaps the whole tree
-atomically, and refreshes the symlinks.
+When a newer internal build is available, interactive phi shows a yellow footer hint:
+
+```text
+newer phi available (0.83.0+abc123def456) · upgrade with /upgrade
+```
+
+Run `/upgrade` inside phi. It executes the same internal installer as the curl command, waits for
+the atomic install to complete, and tells you to restart phi. The currently running process keeps
+using its already-loaded binary until restart.
+
+You can also re-run the one-liner directly. It is idempotent: it downloads the current build,
+swaps the whole tree atomically, and refreshes the symlinks.
 
 ```sh
 curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
 ```
 
-`phi update --self` does **not** work for these builds, and that is deliberate: compiled binaries
-cannot self-update, and letting them try would fetch upstream pi and overwrite the fork. phi tells
-you to re-run the installer instead.
+The release workflow publishes `versions.json` beside the installer and embeds a
+`phi-version.json` release identity into every archive. The identity includes the package version
+and git SHA, so phi notices a newer `main` build even when the npm-style package version remains
+unchanged.
+
+`phi update --self` remains disabled for these builds: that upstream package-manager path would
+fetch public pi rather than the internal compiled fork. Use `/upgrade` or the installer above.
 
 Every push to `main` publishes a fresh build under the same filenames
 (`.github/workflows/release-binaries.yml`), so "latest" is whatever main last built.

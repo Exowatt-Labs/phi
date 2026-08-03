@@ -96,6 +96,30 @@ jobs:
             cp "binaries/${platform}/phi-${platform}.tar.gz" upload/
           done
           cp scripts/phi-install.sh upload/
+          version="$(node -p "require('./packages/coding-agent/package.json').version")"
+          release_id="${version}+${GITHUB_SHA::12}"
+          published_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          node -e '
+            const fs = require("fs");
+            const [version, releaseId, commit, publishedAt] = process.argv.slice(1);
+            const latest = {
+              version,
+              releaseId,
+              commit,
+              publishedAt,
+              installer: "phi-install.sh",
+            };
+            fs.writeFileSync("upload/phi-version.json", JSON.stringify(latest, null, 2) + "\n");
+            fs.writeFileSync(
+              "upload/versions.json",
+              JSON.stringify({ schemaVersion: 1, channel: "main", latest }, null, 2) + "\n",
+            );
+          ' "$version" "$release_id" "$GITHUB_SHA" "$published_at"
+          for platform in darwin-arm64 darwin-x64 linux-x64; do
+            tar -xzf "upload/phi-${platform}.tar.gz" -C "binaries/${platform}"
+            cp upload/phi-version.json "binaries/${platform}/phi/"
+            tar -czf "upload/phi-${platform}.tar.gz" -C "binaries/${platform}" phi
+          done
           sha256sum upload/*
 
       - name: Hand off artifacts to the internal publish job
@@ -139,7 +163,8 @@ jobs:
             upload/phi-darwin-arm64.tar.gz \
             upload/phi-darwin-x64.tar.gz \
             upload/phi-linux-x64.tar.gz \
-            upload/phi-install.sh
+            upload/phi-install.sh \
+            upload/versions.json
 
       - name: Run summary
         run: |
@@ -156,4 +181,5 @@ jobs:
             echo "- https://forca.apps.exowatt.com/downloads/phi-darwin-x64.tar.gz"
             echo "- https://forca.apps.exowatt.com/downloads/phi-linux-x64.tar.gz"
             echo "- https://forca.apps.exowatt.com/downloads/phi-install.sh"
+            echo "- https://forca.apps.exowatt.com/downloads/versions.json"
           } >> "$GITHUB_STEP_SUMMARY"

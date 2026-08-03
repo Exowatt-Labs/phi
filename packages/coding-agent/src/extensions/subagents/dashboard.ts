@@ -9,9 +9,10 @@
  * gets out of the way. State survives for /subagents to re-inspect.
  */
 
+import { matchesKey } from "@earendil-works/pi-tui";
 import type { ExtensionUIContext } from "../../core/extensions/types.ts";
 import { aggregateUsage, formatCost, formatDuration } from "./format.ts";
-import { buildBoardLines } from "./render.ts";
+import { buildBoardLines, fitSubagentLines } from "./render.ts";
 import { isRunActive, isRunFailed, type SubagentMode, type SubagentRunSnapshot } from "./types.ts";
 
 const WIDGET_KEY = "subagents";
@@ -35,10 +36,19 @@ export class SubagentDashboard {
 	private ui: ExtensionUIContext | undefined;
 	private ticker: ReturnType<typeof setInterval> | undefined;
 	private lingerTimer: ReturnType<typeof setTimeout> | undefined;
+	private terminalInputUnsubscribe: (() => void) | undefined;
+	private selectedRunId: string | undefined;
+	private inspect: ((run: SubagentRunSnapshot) => Promise<void> | void) | undefined;
+	private viewerOpen = false;
 
 	/** Bind the UI context (idempotent; safe in every mode — non-TUI UIs no-op). */
-	attach(ui: ExtensionUIContext): void {
+	attach(ui: ExtensionUIContext, inspect?: (run: SubagentRunSnapshot) => Promise<void> | void): void {
+		if (this.ui !== ui) {
+			this.terminalInputUnsubscribe?.();
+			this.terminalInputUnsubscribe = ui.onTerminalInput((data) => this.handleTerminalInput(data));
+		}
 		this.ui = ui;
+		this.inspect = inspect;
 	}
 
 	/** Register a new tool call's runs and start live updates. */
@@ -82,6 +92,39 @@ export class SubagentDashboard {
 		return runs;
 	}
 
+	private handleTerminalInput(data: string): { consume?: boolean } | undefined {
+		const runs = this.activeRuns();
+		if (this.viewerOpen || runs.length === 0 || !this.ui || this.ui.getEditorText().length > 0) return undefined;
+
+		if (matchesKey(data, "up") || matchesKey(data, "down")) {
+			const current = runs.findIndex((run) => run.id === this.selectedRunId);
+			if (current < 0) {
+				this.selectedRunId = runs[0]?.id;
+			} else {
+				const delta = matchesKey(data, "up") ? -1 : 1;
+				this.selectedRunId = runs[(current + delta + runs.length) % runs.length]?.id;
+			}
+			this.render();
+			return { consume: true };
+		}
+		if (matchesKey(data, "return") && this.selectedRunId) {
+			const selected = runs.find((run) => run.id === this.selectedRunId);
+			if (selected && this.inspect) {
+				this.viewerOpen = true;
+				Promise.resolve(this.inspect(selected)).finally(() => {
+					this.viewerOpen = false;
+				});
+			}
+			return { consume: true };
+		}
+		if (matchesKey(data, "escape") && this.selectedRunId) {
+			this.selectedRunId = undefined;
+			this.render();
+			return { consume: true };
+		}
+		return undefined;
+	}
+
 	/** The most recently settled group's runs (for /subagents when idle). */
 	lastRuns(): SubagentRunSnapshot[] {
 		return this.lastSettledGroup?.runs ?? [];
@@ -91,6 +134,11 @@ export class SubagentDashboard {
 	dispose(): void {
 		this.stopTicker();
 		this.clearLinger();
+		this.terminalInputUnsubscribe?.();
+		this.terminalInputUnsubscribe = undefined;
+		this.selectedRunId = undefined;
+		this.inspect = undefined;
+		this.viewerOpen = false;
 		this.groups.clear();
 		this.clear();
 	}
@@ -132,10 +180,22 @@ export class SubagentDashboard {
 
 		const theme = this.ui.theme;
 		const now = Date.now();
-		this.ui.setWidget(
-			WIDGET_KEY,
-			buildBoardLines(runs, theme, now, { maxRows: MAX_WIDGET_ROWS, headerHint: "/subagents to inspect" }),
-		);
+		const selectedRunId = activeRuns.some((run) => run.id === this.selectedRunId) ? this.selectedRunId : undefined;
+		if (!selectedRunId) this.selectedRunId = undefined;
+		this.ui.setWidget(WIDGET_KEY, () => ({
+			render: (width) =>
+				fitSubagentLines(
+					buildBoardLines(runs, theme, now, {
+						maxRows: MAX_WIDGET_ROWS,
+						headerHint: selectedRunId
+							? "↑↓ select · enter inspect · esc cancel"
+							: "↓ select · /subagents inspect",
+						selectedRunId,
+					}),
+					width,
+				),
+			invalidate() {},
+		}));
 
 		const running = runs.filter(isRunActive).length;
 		const failed = runs.filter(isRunFailed).length;

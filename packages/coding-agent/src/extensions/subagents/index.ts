@@ -275,8 +275,40 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	// /subagents viewer can abort an individual agent and shutdown kills all.
 	const killRegistry = new Map<SubagentRunSnapshot, AbortController>();
 
+	const currentRuns = () => {
+		const active = dashboard.activeRuns();
+		return active.length > 0 ? active : dashboard.lastRuns();
+	};
+	const pin = () => {
+		const runs = currentRuns();
+		if (runs.length === 0) return;
+		pi.appendEntry("subagents-board", { runs: structuredClone(runs), capturedAt: Date.now() });
+	};
+	const openViewer = async (ctx: ExtensionContext, initialRun?: SubagentRunSnapshot) => {
+		if (ctx.mode !== "tui") return;
+		await ctx.ui.custom<undefined>(
+			(tui, theme, _keybindings, done) =>
+				new SubagentViewer(
+					tui,
+					theme,
+					{
+						runs: currentRuns,
+						kill: (run) => {
+							const controller = killRegistry.get(run);
+							if (!controller || !isRunActive(run)) return false;
+							controller.abort();
+							return true;
+						},
+						pin,
+					},
+					() => done(undefined),
+					initialRun?.id,
+				),
+		);
+	};
+
 	pi.on("session_start", (_event, ctx) => {
-		dashboard.attach(ctx.ui);
+		dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
 	});
 
 	pi.on("session_shutdown", () => {
@@ -303,7 +335,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		parameters: SubagentParams,
 
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			dashboard.attach(ctx.ui);
+			dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
 
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const discovery = discoverAgents(ctx.cwd, agentScope);
@@ -559,17 +591,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	pi.registerCommand("subagents", {
 		description: "Inspect subagents: live board, per-agent threads, kill runs, pin snapshots",
 		handler: async (_args, ctx) => {
-			dashboard.attach(ctx.ui);
-			const currentRuns = () => {
-				const active = dashboard.activeRuns();
-				return active.length > 0 ? active : dashboard.lastRuns();
-			};
-			// structuredClone: pin the state as of now, even for still-running agents.
-			const pin = () => {
-				const runs = currentRuns();
-				if (runs.length === 0) return;
-				pi.appendEntry("subagents-board", { runs: structuredClone(runs), capturedAt: Date.now() });
-			};
+			dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
 
 			if (currentRuns().length === 0) {
 				ctx.ui.notify("No subagents have run in this session. The subagent tool starts them.", "info");
@@ -581,23 +603,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			}
 
 			// Interactive viewer: select an agent thread, watch it live, kill it.
-			await ctx.ui.custom<undefined>((tui, theme, _keybindings, done) => {
-				return new SubagentViewer(
-					tui,
-					theme,
-					{
-						runs: currentRuns,
-						kill: (run) => {
-							const controller = killRegistry.get(run);
-							if (!controller || !isRunActive(run)) return false;
-							controller.abort();
-							return true;
-						},
-						pin,
-					},
-					() => done(undefined),
-				);
-			});
+			await openViewer(ctx);
 		},
 	});
 }

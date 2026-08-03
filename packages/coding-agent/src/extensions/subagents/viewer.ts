@@ -9,7 +9,7 @@
 import { type Component, matchesKey, type TUI } from "@earendil-works/pi-tui";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import { contextPercent, formatDuration, formatUsageSummary, runElapsedMs, statusGlyph } from "./format.ts";
-import { buildRunRow, buildTotalsRow, renderTimelineLines } from "./render.ts";
+import { buildRunRow, buildTotalsRow, fitSubagentLines, renderTimelineLines } from "./render.ts";
 import { isRunActive, type SubagentRunSnapshot } from "./types.ts";
 
 const TICK_MS = 250;
@@ -53,10 +53,19 @@ export class SubagentViewer implements Component {
 	private callbacks: SubagentViewerCallbacks;
 	private done: () => void;
 
-	constructor(tui: TUI, theme: Theme, callbacks: SubagentViewerCallbacks, done: () => void) {
+	constructor(tui: TUI, theme: Theme, callbacks: SubagentViewerCallbacks, done: () => void, initialRunId?: string) {
 		this.theme = theme;
 		this.callbacks = callbacks;
 		this.done = done;
+		if (initialRunId) {
+			const runs = callbacks.runs();
+			const index = runs.findIndex((run) => run.id === initialRunId);
+			if (index >= 0) {
+				this.selected = index;
+				this.detailRun = runs[index];
+				this.view = "detail";
+			}
+		}
 		this.ticker = setInterval(() => tui.requestRender(), TICK_MS);
 	}
 
@@ -72,9 +81,9 @@ export class SubagentViewer implements Component {
 			return [this.theme.fg("muted", "No subagents have run in this session."), this.hintLine("esc close")];
 		}
 		this.selected = Math.min(this.selected, runs.length - 1);
-		return this.view === "detail" && this.detailRun
-			? this.renderDetail(this.detailRun, width)
-			: this.renderList(runs);
+		const lines =
+			this.view === "detail" && this.detailRun ? this.renderDetail(this.detailRun, width) : this.renderList(runs);
+		return fitSubagentLines(lines, width);
 	}
 
 	private hintLine(hints: string): string {

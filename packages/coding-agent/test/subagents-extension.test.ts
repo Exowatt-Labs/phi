@@ -11,6 +11,7 @@ import {
 	statusGlyph,
 	truncateText,
 } from "../src/extensions/subagents/format.ts";
+import { buildBoardLines, fitSubagentLines } from "../src/extensions/subagents/render.ts";
 import {
 	accumulateUsage,
 	mapWithConcurrencyLimit,
@@ -205,6 +206,31 @@ describe("subagents concurrency limiter", () => {
 	});
 });
 
+describe("subagents width-safe board rendering", () => {
+	it("marks a selected run and clamps every widget line to its render width", async () => {
+		initTheme("dark");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		const runs = [
+			makeRun({
+				name: "phi-client-with-a-ridiculously-long-name",
+				status: "running",
+				modelLabel: "luna:max",
+				startedAt: Date.now() - 5_000,
+				activity: `$ ${"very-long-command ".repeat(20)}`,
+			}),
+		];
+		const lines = fitSubagentLines(
+			buildBoardLines(runs, theme, Date.now(), {
+				headerHint: "↑↓ select · enter inspect · esc cancel",
+				selectedRunId: runs[0].id,
+			}),
+			40,
+		);
+		expect(lines.map(stripAnsi).join("\n")).toContain("›");
+		for (const line of lines) expect(stripAnsi(line).length).toBeLessThanOrEqual(40);
+	});
+});
+
 describe("subagents transcript rendering (deduplicated live board)", () => {
 	function renderToPlain(component: { render(width: number): string[] }): string[] {
 		return component.render(120).map(stripAnsi);
@@ -282,6 +308,57 @@ describe("subagents transcript rendering (deduplicated live board)", () => {
 	});
 });
 
+describe("subagents live-board keyboard navigation", () => {
+	it("selects with arrows and opens the selected run with enter", async () => {
+		initTheme("dark");
+		const { SubagentDashboard } = await import("../src/extensions/subagents/dashboard.ts");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		let inputHandler: ((data: string) => { consume?: boolean } | undefined) | undefined;
+		let widgetFactory: ((tui: never, theme: never) => { render(width: number): string[] }) | undefined;
+		const inspected: SubagentRunSnapshot[] = [];
+		const dashboard = new SubagentDashboard();
+		const runs = [
+			makeRun({ name: "ws-a", status: "running" }),
+			makeRun({ id: "task-2", name: "ws-b", status: "running" }),
+		];
+		const ui = {
+			theme,
+			onTerminalInput(handler: typeof inputHandler) {
+				inputHandler = handler;
+				return () => {
+					inputHandler = undefined;
+				};
+			},
+			getEditorText: () => "",
+			setWidget(_key: string, content: typeof widgetFactory | undefined) {
+				widgetFactory = content;
+			},
+			setStatus() {},
+		} as never;
+
+		dashboard.attach(ui, (run) => {
+			inspected.push(run);
+		});
+		dashboard.register("tool-1", "parallel", runs);
+
+		expect(inputHandler?.("\x1b[B")).toEqual({ consume: true });
+		const board =
+			widgetFactory?.({} as never, theme as never)
+				.render(32)
+				.map(stripAnsi) ?? [];
+		expect(board.join("\n")).toContain("›");
+		for (const line of board) expect(line.length).toBeLessThanOrEqual(32);
+
+		inputHandler?.("\x1b[B");
+		expect(inputHandler?.("\r")).toEqual({ consume: true });
+		expect(inspected).toHaveLength(1);
+		expect(inspected[0].name).toBe("ws-b");
+
+		dashboard.dispose();
+		expect(inputHandler).toBeUndefined();
+	});
+});
+
 describe("subagents interactive viewer", () => {
 	async function makeViewer(runs: SubagentRunSnapshot[], killed: SubagentRunSnapshot[], pins: number[]) {
 		initTheme("dark");
@@ -347,6 +424,33 @@ describe("subagents interactive viewer", () => {
 		expect(isClosed()).toBe(false);
 		viewer.handleInput("\x1b"); // escape -> close
 		expect(isClosed()).toBe(true);
+		viewer.dispose();
+	});
+
+	it("can open directly into a selected agent and stays width-safe", async () => {
+		initTheme("dark");
+		const { SubagentViewer } = await import("../src/extensions/subagents/viewer.ts");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		const runs = [
+			makeRun({ name: "ws-a", status: "running" }),
+			makeRun({
+				id: "task-2",
+				name: "ws-b",
+				status: "running",
+				task: "inspect me",
+				activity: `${"long activity ".repeat(30)}`,
+			}),
+		];
+		const viewer = new SubagentViewer(
+			{ requestRender() {} } as never,
+			theme,
+			{ runs: () => runs, kill: () => true, pin() {} },
+			() => {},
+			"task-2",
+		);
+		const lines = viewer.render(32);
+		expect(lines.map(stripAnsi).join("\n")).toContain("task: inspect me");
+		for (const line of lines) expect(stripAnsi(line).length).toBeLessThanOrEqual(32);
 		viewer.dispose();
 	});
 });

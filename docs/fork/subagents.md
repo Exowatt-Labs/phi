@@ -49,14 +49,20 @@ board lingers for a few seconds and then clears — no subagents, no board, no d
 
 The live board appears **once** — in the widget/footer area. While agents run, the
 transcript row is a single compact status line (background mode: a launch receipt); the
-board is not duplicated into the transcript. Once settled, the transcript row (or the
+board is not duplicated into the transcript. With an empty editor, press `↓` to select the
+first live agent, use `↑`/`↓` to move between rows, and press `enter` to inspect that
+agent's thread directly; `esc` cancels the selection. This mirrors Claude Code's fast
+keyboard drill-in without requiring `/subagents` first. The board clamps every rendered
+line to the current terminal width, including after a resize. Once settled, the transcript row (or the
 `subagent-results` message in background mode) shows the final board collapsed and, expanded
 (`ctrl+o`), each agent's full step timeline, final output rendered as markdown, and per-agent
 usage. Everything is persisted, so a resumed session renders the same board.
 
 ## `/subagents`: inspect a running agent's thread
 
-`/subagents` opens an interactive viewer over the live board (or the last settled swarm):
+`/subagents` opens an interactive viewer over the live board (or the last settled swarm).
+It remains the explicit entry point and works after a swarm settles; direct `↓`/`enter`
+navigation is available while the live board is running:
 
 - `↑`/`↓` selects an agent row, `enter` drills into that agent's thread: task, full step
   timeline, output so far, current activity — following live while the agent runs

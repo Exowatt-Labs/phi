@@ -5,7 +5,7 @@
  */
 
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
-import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+import { Container, Markdown, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { keyHint } from "../../modes/interactive/components/keybinding-hints.ts";
 import { getMarkdownTheme, type Theme } from "../../modes/interactive/theme/theme.ts";
 import {
@@ -91,7 +91,7 @@ export function buildBoardLines(
 	runs: SubagentRunSnapshot[],
 	theme: Theme,
 	now: number,
-	options?: { maxRows?: number; title?: string; headerHint?: string },
+	options?: { maxRows?: number; title?: string; headerHint?: string; selectedRunId?: string },
 ): string[] {
 	const running = runs.filter(isRunActive).length;
 	const failed = runs.filter(isRunFailed).length;
@@ -119,7 +119,8 @@ export function buildBoardLines(
 	const maxRows = options?.maxRows ?? runs.length;
 	const shown = runs.slice(0, maxRows);
 	for (const run of shown) {
-		lines.push(`  ${buildRunRow(run, theme, now, { nameWidth: width, activityWidth: 48 })}`);
+		const cursor = options?.selectedRunId === run.id ? theme.fg("accent", "› ") : "  ";
+		lines.push(`${cursor}${buildRunRow(run, theme, now, { nameWidth: width, activityWidth: 48 })}`);
 	}
 	if (runs.length > shown.length) {
 		const hidden = runs.slice(shown.length);
@@ -129,6 +130,16 @@ export function buildBoardLines(
 		);
 	}
 	return lines;
+}
+
+/**
+ * Fit independently-rendered TUI lines to the available width. Unlike Text,
+ * widgets and custom components do not get wrapping for free; every line they
+ * return must already satisfy the TUI width contract.
+ */
+export function fitSubagentLines(lines: string[], width: number): string[] {
+	const safeWidth = Math.max(1, width);
+	return lines.map((line) => truncateToWidth(line, safeWidth, "…"));
 }
 
 interface SubagentCallArgs {
