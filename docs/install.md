@@ -64,6 +64,10 @@ Both are plain JSON read straight from the agent directory. `phi --help` lists t
 overrides, including `PHI_CODING_AGENT_DIR` (and the still-supported `PI_CODING_AGENT_DIR`) if you
 want a non-default agent directory.
 
+On the GPT-5.6 aliases (`sol` / `terra` / `luna`) you can also trade money for latency — Fast mode
+is up to 2.5× faster at 2× the price, Flex is cheaper and slower. See
+[Service tiers (Fast mode)](fork/service-tiers.md).
+
 ## Uninstalling
 
 ```sh
