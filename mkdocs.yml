@@ -17,6 +17,7 @@ extra:
 
 nav:
   - Home: index.md
+  - Onboarding: onboarding.md
   - Install phi: install.md
   - Fork guide:
       - Exowatt delta: fork/exowatt-delta.md

@@ -11,6 +11,7 @@ through the self-hosted LiteLLM gateway.
 
 | If you're… | Go to |
 |---|---|
+| New to phi (or onboarding someone/something that is) | [Onboarding](onboarding.md) |
 | Installing phi on your machine | [Install phi](install.md) |
 | Wondering what we changed vs upstream pi | [Exowatt delta](fork/exowatt-delta.md) |
 | Unsure whether a string says `pi` or `phi` | [Branding](fork/branding.md) |
