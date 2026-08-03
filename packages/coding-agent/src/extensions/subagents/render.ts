@@ -23,7 +23,6 @@ import { isRunActive, isRunFailed, type SubagentRunSnapshot, type SubagentToolDe
 
 const MAX_NAME_WIDTH = 18;
 const MAX_ACTIVITY_WIDTH = 64;
-const COLLAPSED_TIMELINE_ITEMS = 6;
 
 function glyphColor(run: SubagentRunSnapshot): "accent" | "dim" | "success" | "error" {
 	switch (run.status) {
@@ -92,7 +91,7 @@ export function buildBoardLines(
 	runs: SubagentRunSnapshot[],
 	theme: Theme,
 	now: number,
-	options?: { maxRows?: number; title?: string },
+	options?: { maxRows?: number; title?: string; headerHint?: string },
 ): string[] {
 	const running = runs.filter(isRunActive).length;
 	const failed = runs.filter(isRunFailed).length;
@@ -113,6 +112,7 @@ export function buildBoardLines(
 	let header = `${marker} ${theme.fg("accent", theme.bold(options?.title ?? "subagents"))}`;
 	header += ` ${theme.fg("muted", headerParts.join(" · "))}`;
 	if (usageParts.length > 0) header += theme.fg("dim", ` · ${usageParts.join(" ")}`);
+	if (options?.headerHint) header += theme.fg("dim", ` · ${options.headerHint}`);
 
 	const lines = [header];
 	const width = nameWidth(runs);
@@ -176,7 +176,8 @@ export function renderSubagentCall(args: SubagentCallArgs, theme: Theme): Text {
 	return new Text(`${title}${label}${scope}\n  ${theme.fg("dim", preview)}`, 0, 0);
 }
 
-function renderTimeline(run: SubagentRunSnapshot, theme: Theme, limit?: number): string {
+/** Timeline lines for one run (also used by the interactive viewer). */
+export function renderTimelineLines(run: SubagentRunSnapshot, theme: Theme, limit?: number): string[] {
 	const items = limit !== undefined ? run.timeline.slice(-limit) : run.timeline;
 	const skipped = run.timeline.length - items.length + run.timelineDropped;
 	const lines: string[] = [];
@@ -190,7 +191,11 @@ function renderTimeline(run: SubagentRunSnapshot, theme: Theme, limit?: number):
 			lines.push(theme.fg("dim", truncateText(item.text.replace(/\s+/g, " "), 100)));
 		}
 	}
-	return lines.join("\n");
+	return lines;
+}
+
+function renderTimeline(run: SubagentRunSnapshot, theme: Theme, limit?: number): string {
+	return renderTimelineLines(run, theme, limit).join("\n");
 }
 
 function renderRunSection(run: SubagentRunSnapshot, theme: Theme, now: number, container: Container): void {
@@ -220,7 +225,43 @@ function renderRunSection(run: SubagentRunSnapshot, theme: Theme, now: number, c
 	}
 }
 
-/** renderResult: live board while running, board + totals collapsed, full sections expanded. */
+/**
+ * Settled board rendering shared by the tool result and the background
+ * results message: board + failure tails + totals collapsed, full per-run
+ * sections expanded.
+ */
+export function renderSettledRuns(
+	runs: SubagentRunSnapshot[],
+	theme: Theme,
+	options: { expanded: boolean; expandHint?: boolean; title?: string },
+): Container | Text {
+	const now = Date.now();
+	if (options.expanded) {
+		const container = new Container();
+		container.addChild(new Text(buildBoardLines(runs, theme, now, { title: options.title }).join("\n"), 0, 0));
+		for (const run of runs) renderRunSection(run, theme, now, container);
+		container.addChild(new Spacer(1));
+		container.addChild(new Text(buildTotalsRow(runs, theme), 0, 0));
+		return container;
+	}
+
+	const lines = buildBoardLines(runs, theme, now, { title: options.title });
+	for (const run of runs) {
+		if (isRunFailed(run) && (run.errorMessage || run.stderrTail)) {
+			const reason = truncateText((run.errorMessage ?? run.stderrTail ?? "").replace(/\s+/g, " "), 120);
+			lines.push(theme.fg("error", `  ${run.name}: ${reason}`));
+		}
+	}
+	lines.push(buildTotalsRow(runs, theme));
+	if (options.expandHint !== false) lines.push(theme.fg("muted", `(${keyHint("app.tools.expand", "to expand")})`));
+	return new Text(lines.join("\n"), 0, 0);
+}
+
+/**
+ * renderResult: while runs are live the transcript stays out of the way (the
+ * footer widget owns the live board — showing it twice was redundant); once
+ * settled it renders board + totals collapsed, full sections expanded.
+ */
 export function renderSubagentResult(
 	result: AgentToolResult<SubagentToolDetails>,
 	options: { expanded: boolean; isPartial: boolean },
@@ -232,34 +273,41 @@ export function renderSubagentResult(
 		return new Text(text?.type === "text" ? text.text : "(no subagents)", 0, 0);
 	}
 
-	const now = Date.now();
 	const runs = details.runs;
 	const anyActive = runs.some(isRunActive);
 
-	if (options.expanded && !anyActive) {
-		const container = new Container();
-		container.addChild(new Text(buildBoardLines(runs, theme, now).join("\n"), 0, 0));
-		for (const run of runs) renderRunSection(run, theme, now, container);
-		container.addChild(new Spacer(1));
-		container.addChild(new Text(buildTotalsRow(runs, theme), 0, 0));
-		return container;
+	// Background launch receipt: the real results arrive as a message later.
+	if (details.background) {
+		const names = runs
+			.map((run) => (run.modelLabel && run.modelLabel !== run.name ? `${run.name} (${run.modelLabel})` : run.name))
+			.join(", ");
+		const lines = [
+			`${theme.fg("accent", "◉")} ${theme.fg("accent", theme.bold("subagents"))} ${theme.fg(
+				"muted",
+				`launched ${runs.length} in background (${details.mode})`,
+			)}`,
+			theme.fg("dim", `  ${truncateText(names, 110)}`),
+			theme.fg("muted", "  results arrive as a message when they finish · /subagents to watch"),
+		];
+		return new Text(lines.join("\n"), 0, 0);
 	}
 
-	const lines = buildBoardLines(runs, theme, now);
-	if (!anyActive) {
-		// Collapsed, settled: board + a short tail of each failed run + totals.
-		for (const run of runs) {
-			if (isRunFailed(run) && (run.errorMessage || run.stderrTail)) {
-				const reason = truncateText((run.errorMessage ?? run.stderrTail ?? "").replace(/\s+/g, " "), 120);
-				lines.push(theme.fg("error", `  ${run.name}: ${reason}`));
-			}
-		}
-		lines.push(buildTotalsRow(runs, theme));
-		lines.push(theme.fg("muted", `(${keyHint("app.tools.expand", "to expand")})`));
-	} else if (runs.length === 1) {
-		// Single live run: show its recent steps under the board row.
-		const tail = renderTimeline(runs[0], theme, COLLAPSED_TIMELINE_ITEMS);
-		if (tail) lines.push(tail);
+	if (anyActive) {
+		// Blocking mode, still running: one status line only — the live board is
+		// in the footer widget, not duplicated here.
+		const running = runs.filter(isRunActive).length;
+		const done = runs.length - running;
+		const totals = aggregateUsage(runs);
+		const parts = [`${running} running`];
+		if (done > 0) parts.push(`${done} done`);
+		let line = `${theme.fg("accent", "◉")} ${theme.fg("accent", theme.bold("subagents"))} ${theme.fg(
+			"muted",
+			parts.join(" · "),
+		)}`;
+		if (totals.cost > 0) line += theme.fg("dim", ` · ${formatCost(totals.cost)}`);
+		line += theme.fg("dim", " — live board below · /subagents to inspect");
+		return new Text(line, 0, 0);
 	}
-	return new Text(lines.join("\n"), 0, 0);
+
+	return renderSettledRuns(runs, theme, { expanded: options.expanded });
 }

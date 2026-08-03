@@ -23,6 +23,8 @@ import {
 	newUsageTotals,
 	type SubagentRunSnapshot,
 } from "../src/extensions/subagents/types.ts";
+import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { stripAnsi } from "../src/utils/ansi.ts";
 
 function makeRun(overrides: Partial<SubagentRunSnapshot> = {}): SubagentRunSnapshot {
 	return {
@@ -200,5 +202,151 @@ describe("subagents concurrency limiter", () => {
 
 	it("handles empty input", async () => {
 		expect(await mapWithConcurrencyLimit([], 4, async () => 1)).toEqual([]);
+	});
+});
+
+describe("subagents transcript rendering (deduplicated live board)", () => {
+	function renderToPlain(component: { render(width: number): string[] }): string[] {
+		return component.render(120).map(stripAnsi);
+	}
+
+	it("renders a single status line while runs are live (board lives in the widget)", async () => {
+		initTheme("dark");
+		const { renderSubagentResult } = await import("../src/extensions/subagents/render.ts");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		const runs = [
+			makeRun({ id: "task-1", name: "ws-a", status: "running", startedAt: Date.now() - 5_000 }),
+			makeRun({ id: "task-2", name: "ws-b", status: "done", finalText: "done" }),
+		];
+		const result = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "Subagents: 1/2 done, 1 running" }],
+				details: { mode: "parallel" as const, agentScope: "user" as const, projectAgentsDir: null, runs },
+			},
+			{ expanded: false, isPartial: true },
+			theme,
+		);
+		const lines = renderToPlain(result as { render(width: number): string[] });
+		expect(lines).toHaveLength(1);
+		expect(lines[0]).toContain("1 running");
+		expect(lines[0]).toContain("/subagents to inspect");
+		// The per-run board rows must NOT be duplicated into the transcript.
+		expect(lines[0]).not.toContain("ws-a");
+	});
+
+	it("renders a launch receipt for background tool results", async () => {
+		initTheme("dark");
+		const { renderSubagentResult } = await import("../src/extensions/subagents/render.ts");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		const runs = [makeRun({ name: "ws-a", modelLabel: "luna:max" })];
+		const result = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "Launched 1 subagent in the background" }],
+				details: {
+					mode: "single" as const,
+					agentScope: "user" as const,
+					projectAgentsDir: null,
+					runs,
+					background: true,
+				},
+			},
+			{ expanded: false, isPartial: false },
+			theme,
+		);
+		const text = renderToPlain(result as { render(width: number): string[] }).join("\n");
+		expect(text).toContain("launched 1 in background");
+		expect(text).toContain("ws-a (luna:max)");
+		expect(text).toContain("/subagents to watch");
+	});
+
+	it("renders the full settled board once runs finish", async () => {
+		initTheme("dark");
+		const { renderSubagentResult } = await import("../src/extensions/subagents/render.ts");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		const runs = [
+			makeRun({ name: "ws-a", status: "done", finalText: "output a" }),
+			makeRun({ id: "task-2", name: "ws-b", status: "failed", errorMessage: "boom" }),
+		];
+		const result = renderSubagentResult(
+			{
+				content: [{ type: "text", text: "Parallel: 1/2 succeeded" }],
+				details: { mode: "parallel" as const, agentScope: "user" as const, projectAgentsDir: null, runs },
+			},
+			{ expanded: false, isPartial: false },
+			theme,
+		);
+		const text = renderToPlain(result as { render(width: number): string[] }).join("\n");
+		expect(text).toContain("ws-a");
+		expect(text).toContain("ws-b: boom");
+		expect(text).toContain("Σ 2 agents");
+	});
+});
+
+describe("subagents interactive viewer", () => {
+	async function makeViewer(runs: SubagentRunSnapshot[], killed: SubagentRunSnapshot[], pins: number[]) {
+		initTheme("dark");
+		const { SubagentViewer } = await import("../src/extensions/subagents/viewer.ts");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		let closed = false;
+		const viewer = new SubagentViewer(
+			{ requestRender() {} } as never,
+			theme,
+			{
+				runs: () => runs,
+				kill: (run) => {
+					killed.push(run);
+					return true;
+				},
+				pin: () => {
+					pins.push(Date.now());
+				},
+			},
+			() => {
+				closed = true;
+			},
+		);
+		return { viewer, isClosed: () => closed };
+	}
+
+	it("lists runs, drills into a thread, kills, pins, and closes", async () => {
+		const runs = [
+			makeRun({
+				name: "ws-a",
+				status: "running",
+				startedAt: Date.now() - 1_000,
+				activity: "$ npm test",
+				timeline: [{ kind: "tool" as const, name: "bash", detail: "$ npm test" }],
+			}),
+			makeRun({ id: "task-2", name: "ws-b", status: "done", finalText: "all done" }),
+		];
+		const killed: SubagentRunSnapshot[] = [];
+		const pins: number[] = [];
+		const { viewer, isClosed } = await makeViewer(runs, killed, pins);
+
+		const list = viewer.render(100).map(stripAnsi).join("\n");
+		expect(list).toContain("ws-a");
+		expect(list).toContain("ws-b");
+		expect(list).toContain("enter inspect");
+
+		// Drill into the second run.
+		viewer.handleInput("\x1b[B"); // down
+		viewer.handleInput("\r"); // enter
+		const detail = viewer.render(100).map(stripAnsi).join("\n");
+		expect(detail).toContain("task: do the thing");
+		expect(detail).toContain("all done");
+
+		// Kill from the detail view.
+		viewer.handleInput("x");
+		expect(killed).toHaveLength(1);
+		expect(killed[0].name).toBe("ws-b");
+
+		// Back to the list, pin, close.
+		viewer.handleInput("\x1b"); // escape -> list
+		viewer.handleInput("p");
+		expect(pins).toHaveLength(1);
+		expect(isClosed()).toBe(false);
+		viewer.handleInput("\x1b"); // escape -> close
+		expect(isClosed()).toBe(true);
+		viewer.dispose();
 	});
 });

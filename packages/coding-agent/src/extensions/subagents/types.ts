@@ -10,6 +10,9 @@
 
 export type SubagentMode = "single" | "parallel" | "chain";
 
+/** customType of the message that delivers background subagent results. */
+export const SUBAGENT_RESULTS_MESSAGE_TYPE = "subagent-results";
+
 export type AgentScope = "user" | "project" | "both";
 
 export type SubagentStatus = "pending" | "running" | "done" | "failed" | "aborted";
@@ -75,6 +78,17 @@ export interface SubagentToolDetails {
 	mode: SubagentMode;
 	agentScope: AgentScope;
 	projectAgentsDir: string | null;
+	runs: SubagentRunSnapshot[];
+	/**
+	 * True when the tool call returned immediately (a launch receipt) and the
+	 * results arrive later as a `subagent-results` custom message.
+	 */
+	background?: boolean;
+}
+
+/** Details persisted on the background results message. */
+export interface SubagentResultsMessageDetails {
+	mode: SubagentMode;
 	runs: SubagentRunSnapshot[];
 }
 

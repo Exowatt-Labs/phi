@@ -132,7 +132,10 @@ export class SubagentDashboard {
 
 		const theme = this.ui.theme;
 		const now = Date.now();
-		this.ui.setWidget(WIDGET_KEY, buildBoardLines(runs, theme, now, { maxRows: MAX_WIDGET_ROWS }));
+		this.ui.setWidget(
+			WIDGET_KEY,
+			buildBoardLines(runs, theme, now, { maxRows: MAX_WIDGET_ROWS, headerHint: "/subagents to inspect" }),
+		);
 
 		const running = runs.filter(isRunActive).length;
 		const failed = runs.filter(isRunFailed).length;

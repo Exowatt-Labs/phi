@@ -11,6 +11,25 @@ to headless `pi -p ... &` background processes — invisible from the parent ses
 extension replaces both: the skills' "use the session's subagent tool if present" branch now
 always has one.
 
+## Background by default: the main thread stays yours
+
+In interactive sessions (TUI and RPC) the `subagent` tool **does not block the parent
+agent**. It validates and spawns the children, returns a launch receipt immediately, and the
+main thread is free: you can keep talking to the parent model, run other tools, even launch
+more subagent groups while the first is running. When a group settles, its results are
+delivered as a `subagent-results` message (a follow-up turn is triggered automatically), and
+the parent model picks the work back up from there.
+
+- Pass `background: false` on the tool call to get the old blocking behavior.
+- Non-interactive modes (`--mode json`, `-p`/print) always block — the process would exit
+  before the children finished otherwise. Nested subagents therefore block, which is what a
+  fan-out step wants anyway.
+- Aborting the parent's turn (escape) does **not** kill background subagents; kill them from
+  the `/subagents` viewer (`x`). Session shutdown kills everything.
+- Because the tool result is written before the children finish, background child usage is
+  reported in the results-message header (`↑ ↓ tokens · cost`) rather than on the tool
+  result's `usage` field. Blocking mode still reports `usage` as before.
+
 ## What you see
 
 While any subagent is running, a **live board** is pinned above the editor:
@@ -28,12 +47,25 @@ current tool call (`$ npm test`, `edit src/foo.ts`, …). The footer shows a
 `⚒ 2 subagents 1m42s · $0.42` chip at the same time. When the last agent settles, the final
 board lingers for a few seconds and then clears — no subagents, no board, no doubt.
 
-The transcript tool row shows the same board live (collapsed) and, expanded (`ctrl+o`), each
-agent's full step timeline, final output rendered as markdown, and per-agent usage. Everything
-is persisted in the tool result, so a resumed session renders the same board.
+The live board appears **once** — in the widget/footer area. While agents run, the
+transcript row is a single compact status line (background mode: a launch receipt); the
+board is not duplicated into the transcript. Once settled, the transcript row (or the
+`subagent-results` message in background mode) shows the final board collapsed and, expanded
+(`ctrl+o`), each agent's full step timeline, final output rendered as markdown, and per-agent
+usage. Everything is persisted, so a resumed session renders the same board.
 
-`/subagents` pins a durable snapshot of the current (or last settled) board into the
-transcript.
+## `/subagents`: inspect a running agent's thread
+
+`/subagents` opens an interactive viewer over the live board (or the last settled swarm):
+
+- `↑`/`↓` selects an agent row, `enter` drills into that agent's thread: task, full step
+  timeline, output so far, current activity — following live while the agent runs
+  (`↑`/`↓`/`pageUp`/`pageDown` scroll, scrolling up stops follow-end).
+- `x` kills the selected agent (its process gets SIGTERM, the run is marked aborted; the
+  rest of the group keeps going).
+- `p` pins a durable board snapshot into the transcript (the old `/subagents` behavior;
+  still what the command does in non-TUI modes).
+- `esc` goes back / closes, `q` closes from anywhere.
 
 ## The `subagent` tool
 
@@ -58,9 +90,11 @@ files), and the parent consumes their event streams live.
 
 ## Usage accounting
 
-Child usage (tokens, cache, cost) is reported back on the tool result's `usage` field, so
-subagent spend is included in the parent session's totals (footer, `/session`, RPC) instead of
-disappearing into a background process.
+In blocking mode, child usage (tokens, cache, cost) is reported back on the tool result's
+`usage` field, so subagent spend is included in the parent session's totals (footer,
+`/session`, RPC). In background mode the tool result exists before the children spend
+anything, so the aggregate usage is put in the `subagent-results` message header and on the
+board instead.
 
 ## For skills and swarms
 
@@ -81,10 +115,11 @@ Short `name`s keep the board readable; duplicate names are uniquified (`luna:max
 
 | File | Role |
 |---|---|
-| `extensions/subagents/index.ts` | Tool + `/subagents` command + entry renderer wiring |
+| `extensions/subagents/index.ts` | Tool (background + blocking) + `/subagents` command + renderer wiring |
 | `extensions/subagents/runner.ts` | Child process spawn + JSON event stream → live run state |
 | `extensions/subagents/dashboard.ts` | Widget above editor + footer status, tickers, linger |
-| `extensions/subagents/render.ts` | Board rows, renderCall/renderResult, expanded sections |
+| `extensions/subagents/render.ts` | Board rows, renderCall/renderResult, settled sections |
+| `extensions/subagents/viewer.ts` | Interactive `/subagents` viewer: select / inspect / kill / pin |
 | `extensions/subagents/agents.ts` | Named-agent discovery (user + project scopes) |
 | `extensions/subagents/format.ts` | Theme-free formatting (tokens, cost, durations, tool one-liners) |
 | `extensions/subagents/types.ts` | Run snapshot / details types shared by all of the above |

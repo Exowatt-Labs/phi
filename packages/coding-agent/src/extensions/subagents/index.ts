@@ -5,33 +5,47 @@
  * phi processes with isolated context), a live dashboard widget + footer
  * status while any subagent is running, rich transcript rendering with
  * per-agent model / tokens / cost / context tracking, and a `/subagents`
- * command that snapshots the board into the transcript.
+ * command that opens an interactive viewer (select an agent thread, watch it
+ * live, kill it, pin a board snapshot into the transcript).
+ *
+ * In interactive sessions the tool runs in the background by default: it
+ * returns a launch receipt immediately so the main thread stays usable, and
+ * the results arrive later as a `subagent-results` message that triggers a
+ * follow-up turn. Non-interactive modes (json/print) block as before.
  *
  * Tasks can name a discovered agent (`~/.pi/agent/agents/*.md` or
  * `.pi/agents/*.md`), name a model directly (`exowatt/luna:max`), or inherit
- * the parent session's model. Child usage is reported back on the tool result
- * so subagent spend is part of the parent session totals.
+ * the parent session's model.
  */
 
-import { StringEnum } from "@earendil-works/pi-ai";
+import { StringEnum, type Usage } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { parseModelPattern } from "../../core/model-resolver.ts";
 import { type AgentConfig, discoverAgents } from "./agents.ts";
 import { SubagentDashboard } from "./dashboard.ts";
-import { shortModelLabel, truncateText } from "./format.ts";
-import { buildBoardLines, buildTotalsRow, renderSubagentCall, renderSubagentResult } from "./render.ts";
+import { aggregateUsage, formatUsageSummary, shortModelLabel, truncateText } from "./format.ts";
+import {
+	buildBoardLines,
+	buildTotalsRow,
+	renderSettledRuns,
+	renderSubagentCall,
+	renderSubagentResult,
+} from "./render.ts";
 import { executeRun, mapWithConcurrencyLimit, newUsage, runOutputForModel } from "./runner.ts";
 import {
 	type AgentScope,
 	isRunActive,
 	isRunFailed,
 	newUsageTotals,
+	SUBAGENT_RESULTS_MESSAGE_TYPE,
 	type SubagentMode,
+	type SubagentResultsMessageDetails,
 	type SubagentRunSnapshot,
 	type SubagentToolDetails,
 } from "./types.ts";
+import { SubagentViewer } from "./viewer.ts";
 
 const MAX_PARALLEL_TASKS = 24;
 const DEFAULT_CONCURRENCY = 6;
@@ -80,6 +94,12 @@ const SubagentParams = Type.Object({
 	agentScope: Type.Optional(AgentScopeSchema),
 	confirmProjectAgents: Type.Optional(
 		Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
+	),
+	background: Type.Optional(
+		Type.Boolean({
+			description:
+				"Run in the background (default in interactive sessions): the tool returns immediately and results are delivered as a message when the subagents finish. Set false to block until they are done.",
+		}),
 	),
 });
 
@@ -173,6 +193,72 @@ function prepareRun(
 	return { run, tools: agent?.tools, systemPrompt: agent?.systemPrompt };
 }
 
+interface GroupExecutionOptions {
+	mode: SubagentMode;
+	prepared: PreparedRun[];
+	runs: SubagentRunSnapshot[];
+	concurrency: number;
+	defaultCwd: string;
+	signalFor: (run: SubagentRunSnapshot) => AbortSignal | undefined;
+	onChange: () => void;
+	groupUsage: Usage;
+}
+
+/** Run a whole group (chain/parallel/single) to completion, mutating the runs. Returns the text for the model. */
+async function executeGroup(options: GroupExecutionOptions): Promise<string> {
+	const { mode, prepared, runs, onChange, groupUsage } = options;
+	const runStep = async (step: PreparedRun) => {
+		await executeRun({
+			defaultCwd: options.defaultCwd,
+			run: step.run,
+			modelArg: step.modelArg,
+			tools: step.tools,
+			systemPrompt: step.systemPrompt,
+			signal: options.signalFor(step.run),
+			onChange,
+			groupUsage,
+		});
+	};
+
+	if (mode === "chain") {
+		let previousOutput = "";
+		for (let i = 0; i < prepared.length; i++) {
+			const step = prepared[i];
+			step.run.task = step.run.task.replace(/\{previous\}/g, previousOutput);
+			await runStep(step);
+			if (isRunFailed(step.run)) {
+				for (let j = i + 1; j < prepared.length; j++) {
+					prepared[j].run.status = "aborted";
+					prepared[j].run.activity = "skipped: previous step failed";
+				}
+				onChange();
+				return `Chain stopped at step ${i + 1} (${step.run.name}): ${runOutputForModel(step.run)}`;
+			}
+			previousOutput = step.run.finalText;
+		}
+		return runOutputForModel(prepared[prepared.length - 1].run);
+	}
+
+	if (mode === "parallel") {
+		await mapWithConcurrencyLimit(prepared, options.concurrency, runStep);
+		const succeeded = runs.filter((run) => !isRunFailed(run)).length;
+		const sections = runs.map((run) => {
+			const status = isRunFailed(run)
+				? `failed${run.stopReason && run.stopReason !== "stop" ? ` (${run.stopReason})` : ""}`
+				: "completed";
+			return `### [${run.name}] ${status}\n\n${capTaskOutput(runOutputForModel(run))}`;
+		});
+		return `Parallel: ${succeeded}/${runs.length} succeeded\n\n${sections.join("\n\n---\n\n")}`;
+	}
+
+	const single = prepared[0];
+	await runStep(single);
+	if (isRunFailed(single.run)) {
+		return `Subagent ${single.run.status}: ${runOutputForModel(single.run)}`;
+	}
+	return runOutputForModel(single.run);
+}
+
 function capTaskOutput(output: string): string {
 	const byteLength = Buffer.byteLength(output, "utf8");
 	if (byteLength <= PER_TASK_OUTPUT_CAP) return output;
@@ -185,12 +271,17 @@ function capTaskOutput(output: string): string {
 
 export default function subagentsExtension(pi: ExtensionAPI): void {
 	const dashboard = new SubagentDashboard();
+	// Kill handles for every launched run (background or blocking), so the
+	// /subagents viewer can abort an individual agent and shutdown kills all.
+	const killRegistry = new Map<SubagentRunSnapshot, AbortController>();
 
 	pi.on("session_start", (_event, ctx) => {
 		dashboard.attach(ctx.ui);
 	});
 
 	pi.on("session_shutdown", () => {
+		for (const controller of killRegistry.values()) controller.abort();
+		killRegistry.clear();
 		dashboard.dispose();
 	});
 
@@ -290,9 +381,94 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			}
 
 			const groupUsage = newUsage();
+			const concurrency = params.concurrency ?? DEFAULT_CONCURRENCY;
+
+			// Backgrounding needs a session loop that outlives this tool call (TUI
+			// and RPC). In json/print mode the process would exit before the
+			// children finish, so those always block.
+			const canBackground = ctx.hasUI;
+			const background = canBackground && (params.background ?? true);
+
+			// Per-run kill handles: the /subagents viewer can abort one agent
+			// without touching the rest; blocking mode also honors the turn signal.
+			const controllers = new Map<SubagentRunSnapshot, AbortController>();
+			for (const step of prepared) {
+				const controller = new AbortController();
+				controllers.set(step.run, controller);
+				killRegistry.set(step.run, controller);
+			}
+			const signalFor = (run: SubagentRunSnapshot): AbortSignal => {
+				const own = (controllers.get(run) as AbortController).signal;
+				return background || !signal ? own : AbortSignal.any([signal, own]);
+			};
+			const releaseKillHandles = () => {
+				for (const step of prepared) killRegistry.delete(step.run);
+			};
+
 			dashboard.register(toolCallId, mode, runs);
 
-			// Throttled live updates: dashboard immediately, transcript at most every 100ms.
+			if (background) {
+				// Fire-and-forget: the group keeps running after this tool returns.
+				// Results come back as a subagent-results message (follow-up turn).
+				void (async () => {
+					let text: string;
+					try {
+						text = await executeGroup({
+							mode,
+							prepared,
+							runs,
+							concurrency,
+							defaultCwd: ctx.cwd,
+							signalFor,
+							onChange: () => dashboard.update(),
+							groupUsage,
+						});
+					} catch (error) {
+						text = `Subagent group failed: ${error instanceof Error ? error.message : String(error)}`;
+					} finally {
+						releaseKillHandles();
+						dashboard.complete(toolCallId);
+					}
+					const summary = formatUsageSummary(aggregateUsage(runs));
+					const header = `[subagent results — ${mode}, ${runs.length} agent${runs.length === 1 ? "" : "s"}${summary ? ` · ${summary}` : ""}]`;
+					try {
+						pi.sendMessage<SubagentResultsMessageDetails>(
+							{
+								customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
+								content: `${header}\n\n${text}`,
+								display: true,
+								details: { mode, runs },
+							},
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+					} catch {
+						// Session already torn down (shutdown killed the group); nothing to deliver to.
+					}
+				})();
+
+				const names = runs
+					.map((run) =>
+						run.modelLabel && run.modelLabel !== run.name ? `${run.name} (${run.modelLabel})` : run.name,
+					)
+					.join(", ");
+				return {
+					content: [
+						{
+							type: "text",
+							text: [
+								`Launched ${runs.length} subagent${runs.length === 1 ? "" : "s"} in the background (${mode} mode): ${names}.`,
+								"Their results will be delivered automatically as a follow-up message when they finish — do not poll or wait for them.",
+								"Continue with other work or end your turn; the user can keep interacting and watch progress with /subagents.",
+							].join(" "),
+						},
+					],
+					// Snapshot, not the live objects: this entry durably shows the launch.
+					details: { ...makeDetails(structuredClone(runs)), background: true },
+				};
+			}
+
+			// Blocking mode: throttled live updates — dashboard immediately,
+			// transcript at most every 100ms.
 			let updateTimer: ReturnType<typeof setTimeout> | undefined;
 			let lastUpdateAt = 0;
 			const emitTranscriptUpdate = () => {
@@ -320,111 +496,24 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			};
 
 			try {
-				if (mode === "chain") {
-					let previousOutput = "";
-					for (let i = 0; i < prepared.length; i++) {
-						const step = prepared[i];
-						step.run.task = step.run.task.replace(/\{previous\}/g, previousOutput);
-						await executeRun({
-							defaultCwd: ctx.cwd,
-							run: step.run,
-							modelArg: step.modelArg,
-							tools: step.tools,
-							systemPrompt: step.systemPrompt,
-							signal,
-							onChange,
-							groupUsage,
-						});
-						if (isRunFailed(step.run)) {
-							for (let j = i + 1; j < prepared.length; j++) {
-								prepared[j].run.status = "aborted";
-								prepared[j].run.activity = "skipped: previous step failed";
-							}
-							onChange();
-							return {
-								content: [
-									{
-										type: "text",
-										text: `Chain stopped at step ${i + 1} (${step.run.name}): ${runOutputForModel(step.run)}`,
-									},
-								],
-								details: makeDetails(runs),
-								usage: groupUsage,
-							};
-						}
-						previousOutput = step.run.finalText;
-					}
-					return {
-						content: [{ type: "text", text: runOutputForModel(prepared[prepared.length - 1].run) }],
-						details: makeDetails(runs),
-						usage: groupUsage,
-					};
-				}
-
-				if (mode === "parallel") {
-					const concurrency = params.concurrency ?? DEFAULT_CONCURRENCY;
-					await mapWithConcurrencyLimit(prepared, concurrency, async (step) => {
-						await executeRun({
-							defaultCwd: ctx.cwd,
-							run: step.run,
-							modelArg: step.modelArg,
-							tools: step.tools,
-							systemPrompt: step.systemPrompt,
-							signal,
-							onChange,
-							groupUsage,
-						});
-					});
-
-					const succeeded = runs.filter((run) => !isRunFailed(run)).length;
-					const sections = runs.map((run) => {
-						const status = isRunFailed(run)
-							? `failed${run.stopReason && run.stopReason !== "stop" ? ` (${run.stopReason})` : ""}`
-							: "completed";
-						return `### [${run.name}] ${status}\n\n${capTaskOutput(runOutputForModel(run))}`;
-					});
-					return {
-						content: [
-							{
-								type: "text",
-								text: `Parallel: ${succeeded}/${runs.length} succeeded\n\n${sections.join("\n\n---\n\n")}`,
-							},
-						],
-						details: makeDetails(runs),
-						usage: groupUsage,
-					};
-				}
-
-				const single = prepared[0];
-				await executeRun({
+				const text = await executeGroup({
+					mode,
+					prepared,
+					runs,
+					concurrency,
 					defaultCwd: ctx.cwd,
-					run: single.run,
-					modelArg: single.modelArg,
-					tools: single.tools,
-					systemPrompt: single.systemPrompt,
-					signal,
+					signalFor,
 					onChange,
 					groupUsage,
 				});
-				if (isRunFailed(single.run)) {
-					return {
-						content: [
-							{
-								type: "text",
-								text: `Subagent ${single.run.status}: ${runOutputForModel(single.run)}`,
-							},
-						],
-						details: makeDetails(runs),
-						usage: groupUsage,
-					};
-				}
 				return {
-					content: [{ type: "text", text: runOutputForModel(single.run) }],
+					content: [{ type: "text", text }],
 					details: makeDetails(runs),
 					usage: groupUsage,
 				};
 			} finally {
 				if (updateTimer) clearTimeout(updateTimer);
+				releaseKillHandles();
 				dashboard.complete(toolCallId);
 			}
 		},
@@ -437,6 +526,20 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			return renderSubagentResult(result, options, theme);
 		},
 	});
+
+	// Background results arrive as a custom message; render them like a settled
+	// tool result (board + totals collapsed, full per-run sections expanded).
+	pi.registerMessageRenderer<SubagentResultsMessageDetails>(
+		SUBAGENT_RESULTS_MESSAGE_TYPE,
+		(message, options, theme) => {
+			const details = message.details;
+			if (!details || details.runs.length === 0) {
+				const content = typeof message.content === "string" ? message.content : "(subagent results)";
+				return new Text(theme.fg("muted", truncateText(content, 200)), 0, 0);
+			}
+			return renderSettledRuns(details.runs, theme, { expanded: options.expanded, title: "subagent results" });
+		},
+	);
 
 	// Durable board snapshots: /subagents pins the current (or last) board into
 	// the transcript so a swarm's state is inspectable after the widget clears.
@@ -454,17 +557,47 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("subagents", {
-		description: "Show the subagent board (live runs, or the last settled swarm)",
+		description: "Inspect subagents: live board, per-agent threads, kill runs, pin snapshots",
 		handler: async (_args, ctx) => {
 			dashboard.attach(ctx.ui);
-			const active = dashboard.activeRuns();
-			const runs = active.length > 0 ? active : dashboard.lastRuns();
-			if (runs.length === 0) {
+			const currentRuns = () => {
+				const active = dashboard.activeRuns();
+				return active.length > 0 ? active : dashboard.lastRuns();
+			};
+			// structuredClone: pin the state as of now, even for still-running agents.
+			const pin = () => {
+				const runs = currentRuns();
+				if (runs.length === 0) return;
+				pi.appendEntry("subagents-board", { runs: structuredClone(runs), capturedAt: Date.now() });
+			};
+
+			if (currentRuns().length === 0) {
 				ctx.ui.notify("No subagents have run in this session. The subagent tool starts them.", "info");
 				return;
 			}
-			// structuredClone: pin the state as of now, even for still-running agents.
-			pi.appendEntry("subagents-board", { runs: structuredClone(runs), capturedAt: Date.now() });
+			if (ctx.mode !== "tui") {
+				pin();
+				return;
+			}
+
+			// Interactive viewer: select an agent thread, watch it live, kill it.
+			await ctx.ui.custom<undefined>((tui, theme, _keybindings, done) => {
+				return new SubagentViewer(
+					tui,
+					theme,
+					{
+						runs: currentRuns,
+						kill: (run) => {
+							const controller = killRegistry.get(run);
+							if (!controller || !isRunActive(run)) return false;
+							controller.abort();
+							return true;
+						},
+						pin,
+					},
+					() => done(undefined),
+				);
+			});
 		},
 	});
 }
