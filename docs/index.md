@@ -16,6 +16,7 @@ through the self-hosted LiteLLM gateway.
 | Wondering how merges become updates (phi & forca) | [Distribution & updates](distribution.md) |
 | Wondering what we changed vs upstream pi | [Exowatt delta](fork/exowatt-delta.md) |
 | Unsure whether a string says `pi` or `phi` | [Branding](fork/branding.md) |
+| Running subagents / swarms from phi | [Subagents](fork/subagents.md) |
 | Pulling in upstream changes | [Upstream sync](fork/upstream-sync.md) |
 | After forward-looking design and decision history | [Proposals](proposals/index.md) |
 

@@ -1,0 +1,91 @@
+/**
+ * Shared types for the built-in subagents extension.
+ *
+ * A "run" is one child phi process working one task. Everything the UI shows
+ * (dashboard widget, footer status, transcript rendering, /subagents command)
+ * is derived from `SubagentRunSnapshot`, which is also what gets persisted on
+ * the tool result as `SubagentToolDetails` — so a resumed session renders the
+ * same board a live one does.
+ */
+
+export type SubagentMode = "single" | "parallel" | "chain";
+
+export type AgentScope = "user" | "project" | "both";
+
+export type SubagentStatus = "pending" | "running" | "done" | "failed" | "aborted";
+
+/** Aggregated per-run usage, accumulated from the child's assistant messages. */
+export interface SubagentUsageTotals {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	/** Total cost in dollars. */
+	cost: number;
+	/** Context tokens of the child's last assistant message (its live context size). */
+	contextTokens: number;
+	turns: number;
+	toolCalls: number;
+}
+
+/** A distilled transcript item: enough to see what the agent did, small enough to persist. */
+export type SubagentTimelineItem =
+	| { kind: "text"; text: string }
+	| { kind: "tool"; name: string; detail: string; isError?: boolean };
+
+export interface SubagentRunSnapshot {
+	/** Stable id within the tool call, e.g. "task-1". */
+	id: string;
+	/** Display name: explicit task name, agent name, or model label. */
+	name: string;
+	/** Named agent used, if any. */
+	agentName?: string;
+	agentSource: "user" | "project" | "none";
+	task: string;
+	/** Resolved provider/modelId the child runs (undefined = child default). */
+	model?: string;
+	/** Short display label, e.g. "luna:max" or "opus-4-5". */
+	modelLabel?: string;
+	thinkingLevel?: string;
+	/** Context window of the resolved model, for ctx% display. */
+	contextWindow?: number;
+	cwd?: string;
+	/** 1-based step number in chain mode. */
+	step?: number;
+
+	status: SubagentStatus;
+	startedAt?: number;
+	endedAt?: number;
+	exitCode?: number;
+	stopReason?: string;
+	errorMessage?: string;
+	stderrTail?: string;
+
+	usage: SubagentUsageTotals;
+	/** One-line description of what the agent is doing right now (last tool call / phase). */
+	activity?: string;
+	timeline: SubagentTimelineItem[];
+	/** Number of timeline items dropped to stay within the cap. */
+	timelineDropped: number;
+	/** The child's final assistant text (the run's deliverable). */
+	finalText: string;
+}
+
+export interface SubagentToolDetails {
+	mode: SubagentMode;
+	agentScope: AgentScope;
+	projectAgentsDir: string | null;
+	runs: SubagentRunSnapshot[];
+}
+
+export function newUsageTotals(): SubagentUsageTotals {
+	return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0, toolCalls: 0 };
+}
+
+export function isRunActive(run: SubagentRunSnapshot): boolean {
+	return run.status === "pending" || run.status === "running";
+}
+
+export function isRunFailed(run: SubagentRunSnapshot): boolean {
+	return run.status === "failed" || run.status === "aborted";
+}
