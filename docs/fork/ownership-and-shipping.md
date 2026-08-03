@@ -1,0 +1,58 @@
+# We own phi — change it, then ship it
+
+This page exists because agents (and people) keep treating this repo as
+somebody else's code. It is not.
+
+## We own this
+
+`Exowatt-EMS/phi` **is Exowatt's.** It is our fork of
+[earendil-works/pi](https://github.com/earendil-works/pi), it is the source of
+the binary the whole team installs, and we change it when it needs changing.
+
+The practical consequences, in order of how often they get forgotten:
+
+1. **A problem in phi's own behavior is a phi change.** If the transcript is too
+   noisy, the fix goes in `packages/coding-agent/src/`. Not into a userland
+   extension in `~/.pi/agent/extensions/`, not into a hub bundle, not into a
+   per-machine `settings.json` that only one laptop has. Those are workarounds
+   for code you cannot edit. We can edit this.
+2. **No PR ceremony for our own work.** Validate locally — `npx tsgo --noEmit`,
+   the relevant `vitest` suite, `biome check` — then commit and push to `main`.
+   A review round that only produces wording nits is a waste of a CI cycle.
+   Open a PR when you genuinely want a second pair of eyes, not as ritual.
+3. **Do not ask permission to fix our own product.** Ask when the *decision* is
+   real: a default that changes everyone's screen, a new dependency, growing the
+   delta by a subsystem. Not to type the patch.
+4. **Keep the delta small, additive, and enumerable** — that rule from
+   [Exowatt delta](exowatt-delta.md) still holds, and it is about merge pain on
+   upstream sync, not about hesitancy. Prefer a new file plus one registration
+   line over rewriting an upstream file. Then *record it in the delta table*.
+
+## A change nobody can install is not shipped
+
+The team does not run this repo. They run the binary from the Forca feed:
+
+```sh
+curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
+```
+
+That installer replaces `~/.local/share/phi` and symlinks `~/.local/bin/{phi,pi}`.
+**It never touches `~/.pi/agent/`** — no extensions, no settings, no `mcp.json`.
+So:
+
+- Landing a commit on `main` ships nothing.
+- A hub bundle reaches only people who run `/hub install` — that is opt-in
+  config sharing, not distribution.
+- **Merging to `main` and cutting a build are one task, not two.** After a
+  user-visible change lands, build and publish to the feed so that the curl
+  one-liner above installs it. See [Install phi](../install.md) and
+  `.github/workflows/release-binaries.yml`.
+
+The test of "did I ship it?" is whether a coworker who runs the curl command
+gets your change. Nothing else counts.
+
+## The rule of thumb
+
+> Can it be fixed in this repo? Then fix it here, push to `main`, and cut a
+> build. Reach for an extension, a hub bundle, or a local setting only when the
+> thing genuinely belongs to one machine or one person's taste.

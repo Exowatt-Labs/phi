@@ -21,6 +21,7 @@ nav:
   - Install phi: install.md
   - Distribution & updates: distribution.md
   - Fork guide:
+      - We own phi — change it, then ship it: fork/ownership-and-shipping.md
       - Exowatt delta: fork/exowatt-delta.md
       - Branding: fork/branding.md
       - Sharing config with the phi hub: fork/hub-sharing.md
