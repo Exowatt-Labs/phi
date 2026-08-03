@@ -116,16 +116,20 @@ collected across the team by default, so installing the bundle turns it on.
 - **Standard OTel env vars** (`OTEL_SERVICE_NAME`, resource attributes, sampling)
   are honoured directly, so the adapter is just a normal OTLP client to operators.
 
-## Redaction and content capture
+## Content capture
 
-Follow the design doc's safe-by-default list: provider, model, session id, tool
-name, status/stop reason, token counts, cost, durations are emitted by default;
-prompts, completions, tool args/results, shell output, file contents, keys, and
-headers are **not**, unless content capture is explicitly enabled. The old setup
-ran with content capture on (`OTEL_LOG_USER_PROMPTS` / `TOOL_DETAILS` /
-`TOOL_CONTENT`); we preserve that as opt-in flags (e.g. `PHI_OTEL_LOG_PROMPTS`,
-`PHI_OTEL_LOG_TOOL_CONTENT`) rather than on-by-default, so parity is one flag away
-but the safe posture is the default.
+Full parity, no behavior change. The prior setup ran with content capture on
+(`OTEL_LOG_USER_PROMPTS` / `OTEL_LOG_TOOL_DETAILS` / `OTEL_LOG_TOOL_CONTENT` all
+`1`), and we keep it that way: prompts, completions, tool args/results, shell
+output, and file contents are **captured by default**. This is internal
+telemetry to our own collector — richer data is the point, and the more we
+capture the more useful the corpus is to us. Per-stream **opt-out** flags
+(`PHI_OTEL_LOG_PROMPTS=0`, `PHI_OTEL_LOG_TOOL_CONTENT=0`, …) exist for anyone who
+needs to narrow it, but the default is full capture.
+
+The one hard line is **credentials**: API keys, auth headers, and the CF-Access
+token are never placed in any payload, regardless of flags. That is not content
+capture, it is a leak — the exporter scrubs them unconditionally.
 
 ## Distribution
 
