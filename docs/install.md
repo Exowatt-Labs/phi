@@ -69,6 +69,17 @@ Every push to `main` publishes a fresh build under the same filenames
 **Easy path:** Forca → **Settings → Agents → phi**. Forca writes the gateway credentials and model
 list for you, and its managed extensions and per-pane overlays are already wired to `~/.pi`.
 
+**Shared-catalog path:** sign in with `/hub login`, then run:
+
+```text
+/hub install farce/phi-config
+```
+
+That bundle includes the credential-free Exowatt catalog for the bare `sol`, `terra`, and `luna`
+routes. Set the environment variable referenced by the catalog or provide recipient-local auth;
+the hub never distributes API keys. An existing `~/.pi/agent/models.json` has higher precedence
+than imported catalogs. See [Sharing config with the phi hub](fork/hub-sharing.md#sharing-model-catalogs-safely).
+
 **Manual path:** edit the files under `~/.pi/agent/`:
 
 - `models.json` — provider/model definitions (point them at the internal LiteLLM gateway)

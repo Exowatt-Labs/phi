@@ -84,8 +84,12 @@ not work — it would fetch upstream pi and overwrite the fork.)
 
 Then point it at the gateway:
 
-- **Easy path:** Forca → **Settings → Agents → phi** writes the LiteLLM
-  gateway credentials and model list into `~/.pi/agent/` for you.
+- **Easy path:** Forca → **Settings → Agents → phi** writes the gateway
+  credentials and model list into `~/.pi/agent/` for you.
+- **Shared-catalog path:** after `/hub login`, run
+  `/hub install farce/phi-config`. Its credential-free model catalog adds the
+  bare `sol`, `terra`, and `luna` routes; set the referenced environment key or
+  provide recipient-local auth. Your own `~/.pi/agent/models.json` always wins.
 - **Manual path:** edit `~/.pi/agent/models.json` and `auth.json` yourself.
 
 Details, uninstall, and the npm warning: [Install phi](install.md).
