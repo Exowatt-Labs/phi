@@ -80,6 +80,7 @@ These variables are read by Pi itself:
 | `PI_SKIP_VERSION_CHECK` | Disable the `pi.dev` latest-version request |
 | `PI_TELEMETRY` | Override install/update telemetry and provider attribution headers: `1`/`true`/`yes` or `0`/`false`/`no` |
 | `PI_CACHE_RETENTION` | Set to `long` for extended provider prompt caching where supported |
+| `PI_ANTHROPIC_FALLBACKS` | Server-side refusal fallback for first-party Anthropic API-key requests: `default` (recommended routing, the default), `off`, or a comma-separated chain of up to three model ids. On a safety-classifier decline the API retries the same request on the fallback model within the same stream and applies fallback credit automatically |
 | `PI_SHARE_VIEWER_URL` | Override the base URL used by `/share` |
 | `PI_HARDWARE_CURSOR` | Set to `1` to show the hardware cursor; see [Terminal setup](terminal-setup.md) |
 | `VISUAL`, `EDITOR` | External editor fallback when `externalEditor` is unset |

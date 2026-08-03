@@ -169,6 +169,45 @@ export type AnthropicThinkingDisplay = "summarized" | "omitted";
 
 const FINE_GRAINED_TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14";
+const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
+
+type AnthropicFallbacks = "default" | Array<{ model: string }>;
+
+/**
+ * Resolve the server-side refusal-fallback configuration for this request.
+ *
+ * Claude Fable 5 / Opus 5 safety classifiers can decline a request with
+ * `stop_reason: "refusal"`. With the `server-side-fallback-2026-07-01` beta and a
+ * `fallbacks` request parameter, the API retries the declined request on another
+ * model inside the same call (and applies fallback credit automatically), so a
+ * spurious classifier decline does not kill the agent turn.
+ *
+ * Resolution order: `options.fallbacks` > `PI_ANTHROPIC_FALLBACKS` env > "default".
+ * The env value is "off", "default", or a comma-separated list of model ids
+ * (tried in order, max 3 per the API contract).
+ *
+ * Only first-party `anthropic` API-key requests are eligible: the beta is Claude
+ * API only (not Bedrock/Vertex/proxies), OAuth (Claude Code) requests carry their
+ * own locked beta set, and injected clients (`options.client`) target other
+ * platforms.
+ */
+function resolveFallbacks(
+	model: Model<"anthropic-messages">,
+	isOAuth: boolean,
+	options?: AnthropicOptions,
+): AnthropicFallbacks | undefined {
+	if (model.provider !== "anthropic" || isOAuth || options?.client) return undefined;
+	const configured = options?.fallbacks ?? getProviderEnvValue("PI_ANTHROPIC_FALLBACKS", options?.env);
+	if (configured === "off" || configured === "none") return undefined;
+	if (configured === undefined || configured === "" || configured === "default") return "default";
+	if (Array.isArray(configured)) return configured.length > 0 ? configured : undefined;
+	const entries = configured
+		.split(",")
+		.map((id) => id.trim())
+		.filter((id) => id.length > 0)
+		.map((id) => ({ model: id }));
+	return entries.length > 0 ? entries : "default";
+}
 
 function getAnthropicCompat(
 	model: Model<"anthropic-messages">,
@@ -259,6 +298,18 @@ export interface AnthropicOptions extends StreamOptions {
 	 * `AnthropicVertex` that shares the same messaging API.
 	 */
 	client?: Anthropic;
+	/**
+	 * Server-side refusal fallback (Claude API beta). When the model's safety
+	 * classifier declines a request, the API retries it on another model within
+	 * the same call and splices the answer onto the open stream.
+	 * - "default": Anthropic's recommended per-category fallback routing.
+	 * - "off": disable (a refusal surfaces as a stream error, as before).
+	 * - Array: explicit chain of up to three `{ model }` entries, tried in order.
+	 * Default: "default" for first-party anthropic API-key requests; always off
+	 * for OAuth, injected clients, and non-anthropic providers. Env override:
+	 * PI_ANTHROPIC_FALLBACKS ("off" | "default" | comma-separated model ids).
+	 */
+	fallbacks?: "default" | "off" | Array<{ model: string }>;
 }
 
 function mergeHeaders(...headerSources: (ProviderHeaders | undefined)[]): ProviderHeaders {
@@ -513,6 +564,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 		try {
 			let client: Anthropic;
 			let isOAuth: boolean;
+			let fallbacks: AnthropicFallbacks | undefined;
 
 			if (options?.client) {
 				client = options.client;
@@ -520,6 +572,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			} else {
 				const apiKey = options?.apiKey;
 				assertRequestAuth(model.provider, apiKey, options?.headers);
+				fallbacks = resolveFallbacks(model, apiKey ? isOAuthToken(apiKey) : false, options);
 
 				let copilotDynamicHeaders: Record<string, string> | undefined;
 				if (model.provider === "github-copilot") {
@@ -538,6 +591,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					apiKey,
 					options?.interleavedThinking ?? true,
 					shouldUseFineGrainedToolStreamingBeta(model, context),
+					fallbacks !== undefined,
 					options?.headers,
 					options?.fetch,
 					copilotDynamicHeaders,
@@ -547,6 +601,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				isOAuth = created.isOAuthToken;
 			}
 			let params = buildParams(model, context, isOAuth, options);
+			if (fallbacks !== undefined) {
+				// The pinned SDK predates the server-side-fallback beta, so the parameter
+				// rides through a narrow cast (same pattern as output_tokens_details).
+				(params as MessageCreateParamsStreaming & { fallbacks?: AnthropicFallbacks }).fallbacks = fallbacks;
+			}
 			const nextParams = await options?.onPayload?.(params, model);
 			if (nextParams !== undefined) {
 				params = nextParams as MessageCreateParamsStreaming;
@@ -569,10 +628,22 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 
 			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
 			const blocks = output.content as Block[];
+			// Content length at the most recent server-side fallback boundary. -1 = no
+			// fallback happened. Blocks before the final boundary belong to the model
+			// that declined; per the fallback contract, its thinking/tool_use blocks
+			// must not be echoed on the next turn (their signatures belong to the
+			// declining model), while its text carries over.
+			let fallbackBoundary = -1;
 
 			for await (const event of iterateAnthropicEvents(response, options?.signal)) {
 				if (event.type === "message_start") {
 					output.responseId = event.message.id;
+					// Server-side fallback (or sticky routing) can serve the turn from a
+					// different model than requested; record who actually answered.
+					const servingModel = (event.message as { model?: string }).model;
+					if (servingModel) {
+						output.model = servingModel;
+					}
 					// Capture initial token usage from message_start event
 					// This ensures we have input token counts even if the stream is aborted early
 					output.usage.input = event.message.usage.input_tokens || 0;
@@ -612,6 +683,17 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						};
 						output.content.push(block);
 						stream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
+					} else if ((event.content_block as { type: string }).type === "fallback") {
+						// A mid-stream refusal handoff: the declining model's output ends here
+						// and the named fallback model continues. No block is stored (phi's
+						// content model carries text/thinking/toolCall only); instead the
+						// boundary is remembered so pre-boundary thinking is pruned at the end,
+						// which keeps the next turn's echo valid without the boundary marker.
+						const handoff = event.content_block as unknown as { to?: { model?: string } };
+						if (handoff.to?.model) {
+							output.model = handoff.to.model;
+						}
+						fallbackBoundary = output.content.length;
 					} else if (event.content_block.type === "tool_use") {
 						const block: Block = {
 							type: "toolCall",
@@ -755,6 +837,15 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				throw new Error(output.errorMessage || "An unknown error occurred");
 			}
 
+			if (fallbackBoundary > 0) {
+				// Drop the declining model's thinking and tool_use blocks (text stays:
+				// the serving model continued from it). Streamed deltas already showed
+				// them; this prunes only the persisted message that later turns echo.
+				const kept = output.content.filter((block, index) => index >= fallbackBoundary || block.type === "text");
+				output.content.length = 0;
+				output.content.push(...kept);
+			}
+
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
@@ -849,6 +940,7 @@ function createClient(
 	apiKey: string | undefined,
 	interleavedThinking: boolean,
 	useFineGrainedToolStreamingBeta: boolean,
+	useServerSideFallbackBeta: boolean,
 	optionsHeaders?: ProviderHeaders,
 	fetch?: typeof globalThis.fetch,
 	dynamicHeaders?: Record<string, string>,
@@ -862,6 +954,11 @@ function createClient(
 	}
 	if (needsInterleavedBeta) {
 		betaFeatures.push(INTERLEAVED_THINKING_BETA);
+	}
+	if (useServerSideFallbackBeta) {
+		// Grants the `fallbacks` request parameter and applies fallback credit
+		// automatically on server-side retries (no separate credit header needed).
+		betaFeatures.push(SERVER_SIDE_FALLBACK_BETA);
 	}
 
 	// Copilot: Bearer auth, selective betas.
@@ -1333,11 +1430,20 @@ function mapStopReason(
 			return { stopReason: "length" };
 		case "tool_use":
 			return { stopReason: "toolUse" };
-		case "refusal":
+		case "refusal": {
+			// A terminal refusal: either fallbacks were off, or every model in the
+			// chain declined / the category had no recommended fallback. Name the
+			// category so the user can tell a policy decline from a model error and
+			// knows a manual retry on another model is the way through.
+			const category = stopDetails?.category;
+			const explanation = stopDetails?.explanation;
 			return {
 				stopReason: "error",
-				errorMessage: stopDetails?.explanation || `The model refused to complete the request`,
+				errorMessage: `The model's safety classifier declined this request${
+					category ? ` (category: ${category})` : ""
+				}${explanation ? `: ${explanation}` : ""}. Retrying the same request on a different model (e.g. an Opus 4.x) usually succeeds.`,
 			};
+		}
 		case "pause_turn": // Stop is good enough -> resubmit
 			return { stopReason: "stop" };
 		case "stop_sequence":

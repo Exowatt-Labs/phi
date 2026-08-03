@@ -320,7 +320,11 @@ describe("Anthropic raw SSE parsing", () => {
 
 		expect(result.stopReason).toBe("error");
 		expect(result.rawStopReason).toBe("refusal");
-		expect(result.errorMessage).toBe(explanation);
+		// The refusal error names the category, carries the classifier's own
+		// explanation verbatim, and points at the way through (another model).
+		expect(result.errorMessage).toContain("category: cyber");
+		expect(result.errorMessage).toContain(explanation);
+		expect(result.errorMessage).toContain("different model");
 	});
 
 	it("preserves sensitive stop reasons with a descriptive error message", async () => {
