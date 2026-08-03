@@ -361,6 +361,75 @@ describe("hub publish", () => {
 	});
 });
 
+describe("hub publish: models bundle", () => {
+	function modelsCandidate() {
+		return {
+			id: "models/models.json",
+			label: "models/models.json",
+			kind: "models" as const,
+			target: "models/models.json",
+			sourcePath: join(agentDir, "models.json"),
+		};
+	}
+
+	it("publishes a models.json whose credentials are $ENV/!command references", async () => {
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					gateway: {
+						baseUrl: "https://gateway.exowatt.com/v1",
+						apiKey: "$EXOWATT_GATEWAY_KEY",
+						headers: { Authorization: "Bearer $EXOWATT_GATEWAY_KEY" },
+					},
+				},
+			}),
+		);
+
+		const result = await publishBundle(env, {
+			slug: "gateway-models",
+			title: "Gateway models",
+			description: "Shared model catalog; bring your own key",
+			candidates: [modelsCandidate()],
+		});
+
+		expect(result).toMatchObject({ key: "felipe/gateway-models", version: 1, fileCount: 1, kind: "models" });
+		const files = hub.published.at(-1)?.body.files as Array<{ path: string; content_b64: string }>;
+		expect(files[0].path).toBe("models/models.json");
+		expect(Buffer.from(files[0].content_b64, "base64").toString("utf-8")).toContain("$EXOWATT_GATEWAY_KEY");
+	});
+
+	it("refuses a models.json with a literal apiKey, naming the JSON field", async () => {
+		writeFileSync(
+			join(agentDir, "models.json"),
+			JSON.stringify({ providers: { gateway: { apiKey: "literal-gateway-secret" } } }),
+		);
+
+		await expect(
+			publishBundle(env, {
+				slug: "leaky-models",
+				title: "Leaky models",
+				description: "nope",
+				candidates: [modelsCandidate()],
+			}),
+		).rejects.toThrow(/providers\.gateway\.apiKey/);
+		expect(hub.published).toHaveLength(0);
+	});
+
+	it("imports a models bundle and marks its kind", async () => {
+		hub.filesByVersion.set(1, [
+			{
+				path: "models/models.json",
+				content: JSON.stringify({ providers: { gateway: { baseUrl: "https://g", apiKey: "$K" } } }),
+			},
+		]);
+
+		const result = await importBundle(env, "felipe/routing");
+		expect(result.kinds).toEqual(["models"]);
+		expect(readFileSync(join(result.path, "models/models.json"), "utf-8")).toContain("$K");
+	});
+});
+
 describe("install versus import", () => {
 	it("install follows the latest version", async () => {
 		const result = await installBundle(env, "felipe/routing");

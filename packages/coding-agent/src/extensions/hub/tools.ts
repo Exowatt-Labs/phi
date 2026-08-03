@@ -34,6 +34,9 @@ function describeImport(result: ImportResult): string {
 		result.hasSettingsFragment
 			? "It also ships a settings fragment. Settings are never auto-applied; tell the user to run /hub apply-settings to review the diff."
 			: "",
+		result.kinds.includes("models")
+			? "It ships a models.json (models/models.json), layered beneath the user's own ~/.pi/agent/models.json after a reload. The recipient supplies their own credentials via auth.json/env/local config; the bundle carries none."
+			: "",
 	]
 		.filter(Boolean)
 		.join("\n");
@@ -64,7 +67,7 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 		name: "hub_search",
 		label: "Hub Search",
 		description:
-			"Search the phi hub for shareable bundles of agent configuration (skills, extensions, prompts, themes, instructions, settings).",
+			"Search the phi hub for shareable bundles of agent configuration (skills, extensions, prompts, themes, instructions, settings, models).",
 		parameters: Type.Object({
 			query: Type.Optional(Type.String({ description: "Free-text search over titles, descriptions, and tags" })),
 			kind: Type.Optional(Type.String({ description: "Filter by bundle kind, e.g. skill, extension, theme" })),
@@ -166,7 +169,8 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 			title: Type.String({ description: "Human-readable bundle title" }),
 			description: Type.String({ description: "One or two sentences on what the bundle gives you" }),
 			items: Type.Array(Type.String(), {
-				description: 'Exportable item ids to include, e.g. "skills/my-skill" or "settings/settings.json"',
+				description:
+					'Exportable item ids to include, e.g. "skills/my-skill", "settings/settings.json", or "models/models.json"',
 			}),
 			kind: Type.Optional(Type.String({ description: "Override the inferred bundle kind" })),
 			tags: Type.Optional(Type.Array(Type.String())),

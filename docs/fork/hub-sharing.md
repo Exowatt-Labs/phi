@@ -131,7 +131,8 @@ The same operations are available to the model as `hub_status`, `hub_search`,
 "grab Felipe's routing setup" works conversationally. `hub_install` is the
 default install path (it tracks latest); `hub_import` is for pinning.
 `hub_publish` takes an explicit list of item ids — it never guesses what to
-upload.
+upload. A model bundle is published by passing `models/models.json` in that
+list, and `hub_search kind=models` finds them.
 
 ## Instructions bundles
 
@@ -159,13 +160,17 @@ Exportable:
 
 - Anything in your global `extensions/`, `skills/`, `prompts/`, `themes/`
 - Your global `AGENTS.md` (published as `instructions/AGENTS.md`)
+- Your global `models.json` (published as `models/models.json`), but only once
+  every credential field is proven to be indirection rather than a literal — see
+  [Model bundles](#model-bundles) below
 - A whitelisted slice of `settings.json`: `theme`, `defaultThinkingLevel`,
   `compaction`, `retry`, `enabledModels`, `steeringMode`, `followUpMode`
 - Your `keybindings.json`
 
 Never exportable:
 
-- `models.json`, `auth.json`, `hub.json`, `credentials*`, `.env*`, `mcp.json`
+- `auth.json`, `hub.json`, `credentials*`, `.env*`, `mcp.json`, and any bare or
+  misplaced `models.json` (only the canonical `models/models.json` is a bundle)
 - `packages`, resource path arrays, `npmCommand`, provider configuration —
   machine-local plumbing that would break on someone else's laptop
 - Any file whose content matches a credential pattern (`sk-ant-`, `sk-proj-`,
@@ -177,6 +182,51 @@ env reference (`Bearer $TOKEN`, `${TOKEN}`, `<token>`, `{{ env.TOKEN }}`) —
 those publish; only a literal token is refused.
 
 The guard runs client-side before upload and again server-side on publish.
+
+## Model bundles
+
+The one credential-adjacent file that *is* shareable is your `models.json`,
+published as the `models` bundle kind at `models/models.json`. This is how a
+team distributes a shared model catalog — gateway base URLs, model definitions,
+cost tables, `compat` flags — without anyone re-typing it, and without shipping
+a single secret.
+
+**What makes it safe.** A shared `models.json` describes *which* models exist and
+*how* to talk to them; it must never carry the key that authorizes the call. So
+on top of the generic credential scan, a schema-aware guard parses the file and
+refuses any credential-bearing field that is a **literal** rather than
+indirection:
+
+- `providers.<id>.apiKey` must be an `$ENV` / `${ENV}` reference or a `!command`,
+  never a baked-in string.
+- Any auth-bearing header (`Authorization`, `x-api-key`, `api-key`, or any
+  header whose name contains `token`/`secret`/`auth`/`key`/`password`) on a
+  provider, a model, or a `modelOverrides` entry must likewise be indirection.
+
+A violation is refused before upload with the exact JSON field path, e.g.
+`providers.gateway.apiKey is a literal apiKey; use an $ENV reference or !command`.
+Non-credential fields — `baseUrl`, `api`, `models`, cost tables, `compat`,
+non-secret headers like `Accept` — publish untouched.
+
+**How the recipient gets credentials.** They never come from the bundle. When an
+imported model bundle is enabled, phi layers its `models/models.json` *beneath*
+your own `~/.pi/agent/models.json`, and the actual key is resolved the usual way
+at request time — from `auth.json` (`/login`), an environment variable named by
+the bundle's `$ENV` reference, or your own local `models.json`. The bundle
+supplies the shape; you supply the secret.
+
+**Merge and precedence.** Enabled model bundles are merged in a deterministic
+order (by `owner/slug`), and your own `~/.pi/agent/models.json` is always the
+last — highest-precedence — layer. A provider present in several layers is
+merged field by field with the higher layer winning; `models` arrays merge by
+`id` and `modelOverrides` merge by key. So a bundle can define ten gateway
+models while your local file overrides just one field on one of them.
+
+**When it takes effect.** Like every other bundle kind, models load at startup
+and on `/reload`, because the model runtime re-reads hub state and the layered
+`models.json` files each time it refreshes. Enabling, disabling, or removing a
+models bundle changes what is available in your **next** session (or after
+`/reload`).
 
 ## Publishing on behalf of an org
 

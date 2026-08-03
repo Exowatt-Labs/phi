@@ -4,9 +4,17 @@
  * them is the second line of defence, not the first.
  */
 
+import { assertSafeModelsConfig, MODELS_BUNDLE_PATH } from "./models-guard.ts";
+
 // `mcp.json` holds live credentials for every bridged MCP server (env blocks,
 // Authorization headers), so it is never publishable. A bundle that documents
 // its MCP wiring ships an `mcp.json.example` using $ENV references instead.
+//
+// `models.json` is a special case: a bare `models.json` is still credential-
+// bearing by convention and refused, but a deliberately placed
+// `models/models.json` (the `models` bundle kind) IS publishable once its
+// credential fields are proven to be $ENV/!command indirection rather than
+// literals — see `models-guard.ts` and `isForbiddenBundleFileName`.
 const FORBIDDEN_FILE_NAMES = new Set(["models.json", "auth.json", "hub.json", "mcp.json"]);
 const FORBIDDEN_FILE_PREFIXES = ["credentials", ".env"];
 
@@ -29,6 +37,9 @@ const CREDENTIAL_PATTERNS: Array<{ label: string; pattern: RegExp }> = [
 ];
 
 export function isForbiddenBundleFileName(path: string): boolean {
+	// The one exception: a `models.json` at the canonical models-bundle path is
+	// allowed through the filename ban and validated schema-aware instead.
+	if (path === MODELS_BUNDLE_PATH) return false;
 	const name = (path.split("/").pop() ?? "").toLowerCase();
 	if (FORBIDDEN_FILE_NAMES.has(name)) return true;
 	return FORBIDDEN_FILE_PREFIXES.some((prefix) => name.startsWith(prefix));
@@ -53,5 +64,9 @@ export function assertNoSecrets(files: Array<{ path: string; content: string }>)
 		if (violation) {
 			throw new Error(`Refusing to publish: ${violation}. Remove it and try again.`);
 		}
+		// The generic scan above still sees the models file; this adds the
+		// schema-aware check that literal apiKeys and auth headers are refused
+		// while $ENV/!command indirection is allowed.
+		assertSafeModelsConfig(file.path, file.content);
 	}
 }

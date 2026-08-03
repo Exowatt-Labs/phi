@@ -25,7 +25,7 @@ export const EXPORTABLE_SETTINGS_KEYS = [
 
 const SKIPPED_DIRECTORIES = new Set(["node_modules", ".git", "dist", ".cache"]);
 
-export type ExportKind = "extensions" | "skills" | "prompts" | "themes" | "instructions" | "settings";
+export type ExportKind = "extensions" | "skills" | "prompts" | "themes" | "instructions" | "settings" | "models";
 
 export interface ExportCandidate {
 	/** Stable identifier used by `/hub push` selection and the `hub_publish` tool. */
@@ -134,6 +134,19 @@ export async function discoverExportCandidates(paths: HubPaths, storage: Setting
 		// No global context file to export.
 	}
 
+	try {
+		await stat(paths.modelsFilePath);
+		candidates.push({
+			id: "models/models.json",
+			label: "models/models.json (global models.json — credentials must be $ENV/!command references)",
+			kind: "models",
+			target: "models/models.json",
+			sourcePath: paths.modelsFilePath,
+		});
+	} catch {
+		// No global models.json to export.
+	}
+
 	const exportableSettings = pickExportableSettings(readGlobalSettings(storage));
 	if (exportableSettings) {
 		candidates.push({
@@ -184,6 +197,7 @@ export function inferBundleKind(candidates: ExportCandidate[]): string {
 	if (only === "skills") return "skill";
 	if (only === "prompts") return "prompt";
 	if (only === "themes") return "theme";
+	if (only === "models") return "models";
 	if (only === "settings") {
 		return candidates.every((candidate) => candidate.target === "settings/keybindings.json")
 			? "keybindings"

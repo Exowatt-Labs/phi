@@ -14,9 +14,11 @@ import { HubClient } from "../src/extensions/hub/client.ts";
 import { DEFAULT_HUB_URL, isHubToken, normalizeHubUrl, resolveHubUrl } from "../src/extensions/hub/hub-config.ts";
 import hubExtension from "../src/extensions/hub/index.ts";
 import { InstructionsProvider, renderInstructionsBlock } from "../src/extensions/hub/instructions.ts";
+import { enabledModelBundlePaths } from "../src/extensions/hub/model-bundles.ts";
+import { findModelsConfigViolations } from "../src/extensions/hub/models-guard.ts";
 import { bundleVersionDir, createHubPaths } from "../src/extensions/hub/paths.ts";
 import { bundleKey, formatBundleRef, isSafeRefSegment, parseBundleRef } from "../src/extensions/hub/refs.ts";
-import { findSecretViolation, isForbiddenBundleFileName } from "../src/extensions/hub/secrets.ts";
+import { assertNoSecrets, findSecretViolation, isForbiddenBundleFileName } from "../src/extensions/hub/secrets.ts";
 import {
 	DEFAULT_HUB_AUTO_UPDATE,
 	deepMergeJson,
@@ -108,6 +110,132 @@ describe("hub extension registration", () => {
 	});
 });
 
+describe("safe models bundle guard", () => {
+	it("lets a models.json through only at the canonical models/ path", () => {
+		// A bare or misplaced models.json still holds credentials by convention.
+		expect(isForbiddenBundleFileName("models.json")).toBe(true);
+		expect(isForbiddenBundleFileName("extensions/models.json")).toBe(true);
+		expect(isForbiddenBundleFileName("settings/models.json")).toBe(true);
+		// The one deliberate exception: the models bundle kind.
+		expect(isForbiddenBundleFileName("models/models.json")).toBe(false);
+		// The other credential files stay forbidden regardless.
+		for (const name of ["auth.json", "hub.json", "mcp.json", "models/auth.json", "credentials", ".env"]) {
+			expect(isForbiddenBundleFileName(name), name).toBe(true);
+		}
+	});
+
+	it("rejects literal apiKey and literal auth headers with a JSON field path", () => {
+		const config = {
+			providers: {
+				gateway: {
+					apiKey: "live-secret-key-value",
+					headers: { Authorization: "Bearer live-token", "X-Api-Key": "literal" },
+					models: [{ id: "m", headers: { "x-observatory-token": "literal-token" } }],
+					modelOverrides: { m: { headers: { "api-key": "literal" } } },
+				},
+			},
+		};
+		const violations = findModelsConfigViolations(config);
+		expect(violations).toContain(
+			"providers.gateway.apiKey is a literal apiKey; use an $ENV reference or !command instead of a baked-in secret",
+		);
+		expect(violations.some((v) => v.startsWith("providers.gateway.headers.Authorization"))).toBe(true);
+		expect(violations.some((v) => v.startsWith("providers.gateway.headers.X-Api-Key"))).toBe(true);
+		expect(violations.some((v) => v.startsWith("providers.gateway.models[0].headers.x-observatory-token"))).toBe(
+			true,
+		);
+		expect(violations.some((v) => v.startsWith("providers.gateway.modelOverrides.m.headers.api-key"))).toBe(true);
+	});
+
+	it("permits env-var and command indirection for credential fields", () => {
+		const config = {
+			providers: {
+				a: { apiKey: "$OPENAI_API_KEY" },
+				// biome-ignore lint/suspicious/noTemplateCurlyInString: a literal ${VAR} reference is exactly what is under test
+				b: { apiKey: "${GATEWAY_KEY}", headers: { Authorization: "Bearer ${GATEWAY_KEY}" } },
+				c: { apiKey: "!op read op://vault/key" },
+				// A non-credential header with a literal value is fine.
+				d: { baseUrl: "https://gw.example.com", headers: { "X-Trace": "on", Accept: "application/json" } },
+			},
+		};
+		expect(findModelsConfigViolations(config)).toEqual([]);
+	});
+
+	it("ignores non-provider shapes without throwing", () => {
+		expect(findModelsConfigViolations(null)).toEqual([]);
+		expect(findModelsConfigViolations({})).toEqual([]);
+		expect(findModelsConfigViolations({ providers: "nope" })).toEqual([]);
+		expect(findModelsConfigViolations({ providers: { a: 5 } })).toEqual([]);
+	});
+
+	it("assertNoSecrets refuses a models bundle with a baked-in key and accepts an env-referenced one", () => {
+		expect(() =>
+			assertNoSecrets([
+				{
+					path: "models/models.json",
+					content: JSON.stringify({ providers: { g: { apiKey: "literal-key-here" } } }),
+				},
+			]),
+		).toThrow(/baked-in credentials[\s\S]*providers\.g\.apiKey/);
+		expect(() =>
+			assertNoSecrets([
+				{ path: "models/models.json", content: JSON.stringify({ providers: { g: { apiKey: "$G_KEY" } } }) },
+			]),
+		).not.toThrow();
+	});
+
+	it("still applies the generic credential scan to the models file", () => {
+		// A known credential pattern is caught by the generic scan even inside the
+		// models file, before the schema-aware check runs.
+		expect(
+			findSecretViolation("models/models.json", JSON.stringify({ providers: { g: { apiKey: "sk-ant-api03-x" } } })),
+		).toBeDefined();
+	});
+});
+
+describe("enabled model bundle resolution", () => {
+	function writeModelsBundle(key: string, version: number, body: unknown): string {
+		const [owner, slug] = key.split("/");
+		const paths = createHubPaths(agentDir);
+		const versionDir = bundleVersionDir(paths, owner, slug, version);
+		mkdirSync(join(versionDir, "models"), { recursive: true });
+		writeFileSync(join(versionDir, "models", "models.json"), JSON.stringify(body));
+		return versionDir;
+	}
+
+	it("lists only enabled models bundles, sorted by key, skipping missing files", async () => {
+		const paths = createHubPaths(agentDir);
+		const bDir = writeModelsBundle("felipe/b-models", 1, { providers: { b: {} } });
+		const aDir = writeModelsBundle("felipe/a-models", 2, { providers: { a: {} } });
+		await writeHubState(paths.statePath, {
+			"felipe/b-models": { version: 1, enabled: true, path: bDir, kinds: ["models"], track: "latest" },
+			"felipe/a-models": { version: 2, enabled: true, path: aDir, kinds: ["models"], track: "latest" },
+			// Disabled: excluded.
+			"felipe/off": { version: 1, enabled: false, path: aDir, kinds: ["models"], track: "latest" },
+			// Enabled but not a models bundle: excluded.
+			"felipe/skill": { version: 1, enabled: true, path: aDir, kinds: ["skills"], track: "latest" },
+			// Enabled models bundle whose file is missing on disk: skipped, not an error.
+			"felipe/gone": {
+				version: 1,
+				enabled: true,
+				path: join(paths.bundlesDir, "felipe", "gone", "v1"),
+				kinds: ["models"],
+				track: "latest",
+			},
+		});
+
+		// Sorted by key: a-models before b-models.
+		expect(await enabledModelBundlePaths(agentDir)).toEqual([
+			join(aDir, "models", "models.json"),
+			join(bDir, "models", "models.json"),
+		]);
+	});
+
+	it("returns nothing when no state file exists", async () => {
+		await expect(enabledModelBundlePaths(agentDir)).resolves.toEqual([]);
+	});
+});
+
 describe("bundle refs", () => {
 	it("parses plain, pinned, and latest references", () => {
 		expect(parseBundleRef("felipe/routing")).toEqual({ owner: "felipe", slug: "routing" });
@@ -164,6 +292,7 @@ describe("bundle path safety", () => {
 			"instructions",
 			"skills",
 		]);
+		expect(detectBundleKinds(["models/models.json"])).toEqual(["models"]);
 		expect(detectBundleKinds(["README.md"])).toEqual([]);
 	});
 });

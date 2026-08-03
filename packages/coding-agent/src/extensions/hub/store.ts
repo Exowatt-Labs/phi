@@ -10,8 +10,16 @@ export const MAX_BUNDLE_TOTAL_BYTES = 5 * 1024 * 1024;
 /** Marker written next to every materialized version so a store dir is self-describing. */
 export const PROVENANCE_FILE = ".phi-hub.json";
 
-/** Top-level directories a bundle may contain (pi resources + the two hub-only kinds). */
-export const BUNDLE_KINDS = ["skills", "extensions", "prompts", "themes", "instructions", "settings"] as const;
+/** Top-level directories a bundle may contain (pi resources + the hub-only kinds). */
+export const BUNDLE_KINDS = [
+	"skills",
+	"extensions",
+	"prompts",
+	"themes",
+	"instructions",
+	"settings",
+	"models",
+] as const;
 
 export interface BundleFile {
 	path: string;

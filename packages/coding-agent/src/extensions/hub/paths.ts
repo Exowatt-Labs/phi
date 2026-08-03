@@ -23,6 +23,8 @@ export interface HubPaths {
 	keybindingsPath: string;
 	/** Global `AGENTS.md`; exported by `/hub push` as `instructions/AGENTS.md`. */
 	contextFilePath: string;
+	/** Global `models.json`; exported by `/hub push` as `models/models.json`. */
+	modelsFilePath: string;
 	extensionsDir: string;
 	skillsDir: string;
 	promptsDir: string;
@@ -41,6 +43,7 @@ export function createHubPaths(agentDir: string): HubPaths {
 		settingsPath: join(agentDir, "settings.json"),
 		keybindingsPath: join(agentDir, "keybindings.json"),
 		contextFilePath: join(agentDir, "AGENTS.md"),
+		modelsFilePath: join(agentDir, "models.json"),
 		extensionsDir: join(agentDir, "extensions"),
 		skillsDir: join(agentDir, "skills"),
 		promptsDir: join(agentDir, "prompts"),
