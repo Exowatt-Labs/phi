@@ -560,11 +560,38 @@ export class AgentSession {
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
 			const previousContext = previousSnapshot?.context ?? turn.context;
+			let nextContext = previousContext;
+			const settings = this.settingsManager.getCompactionSettings();
+			const contextWindow = this.model?.contextWindow ?? 0;
+			const hasToolCall = turn.message.content.some((part) => part.type === "toolCall");
+			const shouldCompactMidRun =
+				settings.enabled &&
+				turn.message.stopReason === "stop" &&
+				hasToolCall &&
+				contextWindow > 0 &&
+				this._autoCompactionAbortController === undefined &&
+				this._compactionAbortController === undefined &&
+				calculateContextTokens(turn.message.usage) > 0 &&
+				shouldCompact(calculateContextTokens(turn.message.usage), contextWindow, settings);
+
+			if (shouldCompactMidRun) {
+				const messagesBeforeCompaction = this.agent.state.messages;
+				const latestCompactionBefore = getLatestCompactionEntry(this.sessionManager.getBranch());
+				const compacted = await this._runAutoCompaction("threshold", false);
+				const latestCompactionAfter = getLatestCompactionEntry(this.sessionManager.getBranch());
+				if (
+					compacted ||
+					this.agent.state.messages !== messagesBeforeCompaction ||
+					latestCompactionAfter !== latestCompactionBefore
+				) {
+					nextContext = { ...previousContext, messages: this.agent.state.messages };
+				}
+			}
 
 			return {
 				...previousSnapshot,
 				context: {
-					...previousContext,
+					...nextContext,
 					systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
 					tools: this.agent.state.tools.slice(),
 				},

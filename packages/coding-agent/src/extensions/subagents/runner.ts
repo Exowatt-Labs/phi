@@ -99,13 +99,18 @@ function pushTimeline(run: SubagentRunSnapshot, item: SubagentTimelineItem): voi
 	}
 }
 
-function capFinalText(text: string): string {
-	if (Buffer.byteLength(text, "utf8") <= MAX_FINAL_TEXT_BYTES) return text;
-	let truncated = text.slice(0, MAX_FINAL_TEXT_BYTES);
-	while (Buffer.byteLength(truncated, "utf8") > MAX_FINAL_TEXT_BYTES) {
+function capTextBytes(text: string, maxBytes: number, suffix: string): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	const suffixBytes = Buffer.byteLength(suffix, "utf8");
+	let truncated = text.slice(0, Math.max(0, maxBytes - suffixBytes));
+	while (Buffer.byteLength(truncated, "utf8") + suffixBytes > maxBytes) {
 		truncated = truncated.slice(0, -1);
 	}
-	return `${truncated}\n\n[Final output truncated at 50KB]`;
+	return `${truncated}${suffix}`;
+}
+
+function capFinalText(text: string): string {
+	return capTextBytes(text, MAX_FINAL_TEXT_BYTES, "\n\n[Final output truncated at 50KB]");
 }
 
 /**
@@ -278,10 +283,24 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 /** The text a failed or finished run contributes back to the parent LLM. */
 export function runOutputForModel(run: SubagentRunSnapshot): string {
-	if (run.status === "failed" || run.status === "aborted") {
-		return run.errorMessage || run.stderrTail || run.finalText || "(no output)";
+	if (run.status !== "failed" && run.status !== "aborted") return run.finalText || "(no output)";
+
+	const error =
+		run.errorMessage ||
+		run.stderrTail ||
+		(run.exitCode !== undefined ? `process exited with code ${run.exitCode}` : "run ended without an error message");
+	const sections = [`## Run failed: ${error}`];
+	if (run.finalText) {
+		sections.push("## Partial output before failure (preserved — the run did real work before dying)", run.finalText);
 	}
-	return run.finalText || "(no output)";
+	if (run.timeline.length > 0) {
+		const trail = run.timeline.slice(-20).map((item) => {
+			if (item.kind === "tool") return `- tool ${item.name}${item.isError ? " [error]" : ""}: ${item.detail}`;
+			return `- text: ${item.text}`;
+		});
+		sections.push("## Recent activity before failure", trail.join("\n"));
+	}
+	return capTextBytes(sections.join("\n\n"), MAX_FINAL_TEXT_BYTES, "\n\n[Failure report truncated at 50KB]");
 }
 
 export async function mapWithConcurrencyLimit<TIn, TOut>(

@@ -147,15 +147,49 @@ describe("subagents run state", () => {
 		expect(isRunFailed(makeRun({ status: "done" }))).toBe(false);
 	});
 
-	it("prefers error details for failed run output", () => {
-		const ok = makeRun({ status: "done", finalText: "all good" });
-		expect(runOutputForModel(ok)).toBe("all good");
-		const failed = makeRun({ status: "failed", errorMessage: "boom", finalText: "partial" });
-		expect(runOutputForModel(failed)).toBe("boom");
-		const failedNoError = makeRun({ status: "failed", stderrTail: "stderr says no" });
-		expect(runOutputForModel(failedNoError)).toBe("stderr says no");
-		const silent = makeRun({ status: "done" });
-		expect(runOutputForModel(silent)).toBe("(no output)");
+	it("preserves failed run details and recent activity", () => {
+		const failed = makeRun({
+			status: "failed",
+			errorMessage: "provider returned 400",
+			finalText: "research found the relevant code path",
+			timeline: [
+				{ kind: "tool", name: "grep", detail: "grep /runOutputForModel/" },
+				{ kind: "text", text: "the snapshot retains completed turns" },
+				{ kind: "tool", name: "bash", detail: "$ npm test", isError: true },
+			],
+		});
+		const output = runOutputForModel(failed);
+		expect(output).toContain("## Run failed: provider returned 400");
+		expect(output).toContain("## Partial output before failure");
+		expect(output).toContain("research found the relevant code path");
+		expect(output).toContain("## Recent activity before failure");
+		expect(output).toContain("tool bash [error]: $ npm test");
+		expect(output).toContain("text: the snapshot retains completed turns");
+	});
+
+	it("does not add empty sections when a failed run has only an error", () => {
+		const output = runOutputForModel(makeRun({ status: "failed", errorMessage: "boom" }));
+		expect(output).toBe("## Run failed: boom");
+	});
+
+	it("formats aborted runs as failure reports", () => {
+		const output = runOutputForModel(makeRun({ status: "aborted", errorMessage: "cancelled", finalText: "partial" }));
+		expect(output).toContain("## Run failed: cancelled");
+		expect(output).toContain("partial");
+	});
+
+	it("keeps successful output unchanged and caps failure reports", () => {
+		expect(runOutputForModel(makeRun({ status: "done", finalText: "all good" }))).toBe("all good");
+		expect(runOutputForModel(makeRun({ status: "done" }))).toBe("(no output)");
+		const oversized = runOutputForModel(
+			makeRun({
+				status: "failed",
+				errorMessage: "boom",
+				finalText: "x".repeat(60 * 1024),
+				timeline: [{ kind: "text", text: "y".repeat(400) }],
+			}),
+		);
+		expect(Buffer.byteLength(oversized, "utf8")).toBeLessThanOrEqual(50 * 1024);
 	});
 });
 
