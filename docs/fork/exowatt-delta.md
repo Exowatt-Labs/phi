@@ -14,6 +14,8 @@ should be offered upstream instead of growing private divergence.
 | `PI_CODING_AGENT_DIR` / `PI_CODING_AGENT_SESSION_DIR` kept working alongside the derived `PHI_*` names (`config.ts` helpers `getEnvAgentDir()` / `getEnvSessionDir()`) | this repo | The rename flips the derived env-var names; Forca and existing docs set the `PI_*` spellings. |
 | Internal binary distribution (`.github/workflows/release-binaries.yml`, `scripts/phi-install.sh`, `scripts/upload-to-forca-feed.mjs`, `BIN_NAME` in `scripts/build-binaries.sh`) | this repo | Ship phi to the team without public npm — see [Install phi](../install.md). |
 | Outbound-network defaults hardened: install telemetry, pi.dev version check and the pi.dev model-catalog overlay are all **off unless opted in**, and `/share` no longer uploads to a GitHub gist by default (`src/core/exowatt-hardening.ts` + four one-line call sites) | this repo | Upstream reaches pi.dev on its own initiative and `/share` pushes a full transcript off Exowatt infrastructure. Defaults are flipped rather than code paths deleted, so the delta stays small and every switch can be turned back on — see [Hardening](#hardening) below. |
+| Server-side refusal fallback for first-party Anthropic API-key requests (`server-side-fallback-2026-07-01` beta + `fallbacks` param, `PI_ANTHROPIC_FALLBACKS`) | `4f7ea10` | A safety-classifier decline used to kill the agent turn with a bare error. The API can retry it on another model inside the same stream. Not available on OAuth (subscription) auth, which is what motivated the client-side ladder below. |
+| Client-side refusal ladder: `AssistantMessage.refusal`, `isRefusalAssistantError()`, `refusalFallback` settings, escalation in `agent-session.ts` | `2db2b09` | Escalates a declined turn to the next model in a configured chain, across providers and on OAuth — see [Refusal fallback](#refusal-fallback) below. |
 | Built-in `hub` extension (`packages/coding-agent/src/extensions/hub/`, one line in `src/extensions/index.ts`) | this repo | Every phi binary can export/import/share agent configuration from minute 0 against [phi-hub](https://github.com/Exowatt-Labs/phi-hub). Ships built-in rather than as an installable package precisely because a config-sharing tool you must first install solves nothing. Imports stay isolated behind a single `packages` entry — see [Sharing config with the phi hub](hub-sharing.md). |
 
 ## Hardening
@@ -38,6 +40,54 @@ is *secret*, not public — but a secret gist is still an unauthenticated URL on
 github.com holding a full transcript, including file contents and command
 output. It is disabled rather than redirected because there is no internal
 Exowatt session-share service to redirect it to yet.
+
+## Refusal fallback
+
+A safety classifier can decline a request outright (Anthropic reports `stop_reason: "refusal"`,
+category `cyber` or `bio`). That is deterministic in the request, so phi's normal retry budget
+cannot clear it — retrying the same call on the same model declines again. Two mechanisms handle
+it, and they compose:
+
+| | Server-side (`PI_ANTHROPIC_FALLBACKS`) | Client-side (`refusalFallback`) |
+|---|---|---|
+| Where the switch happens | inside the Claude API, same stream | in the harness, turn is replayed |
+| Auth it works on | first-party Anthropic **API key** only | any, including **OAuth** (Claude Code subscription) |
+| Models reachable | Anthropic only, max 3 | any provider phi has auth for, including the LiteLLM gateway |
+| Default | `"default"` (Anthropic's routing) | on, but **inert until `chain` is set** |
+
+On a subscription token — how most of the team runs phi — only the client-side ladder fires: the
+beta is billing-adjacent (it applies fallback credit) and is not sent on OAuth requests.
+
+Configure the ladder in `~/.pi/agent/settings.json`:
+
+```json
+{
+  "refusalFallback": {
+    "chain": [
+      "anthropic/claude-fable-5",
+      "anthropic/claude-opus-5",
+      "anthropic/claude-opus-4-5",
+      "exowatt/kimi"
+    ],
+    "sticky": true
+  }
+}
+```
+
+Rungs are `provider/modelId`, best model first; a rung naming an unknown model or a provider with
+no auth on this machine is skipped, so one chain can be shared across machines that are set up
+differently. `sticky` (default) keeps the model that answered for the rest of the session, because
+the declined content is still in the context — returning to the head of the chain would spend a
+guaranteed refusal per turn. An escalation shows up as a transcript notice and a session
+`model_change`, and deliberately does **not** overwrite `defaultModel`.
+
+To see it work without composing a prompt designed to trip a classifier:
+
+```sh
+PI_DEBUG_FORCE_REFUSAL=2 phi -p "Reply with exactly: OK"
+```
+
+Full reference: `settings.md` and `environment-variables.md` in the CLI docs (`phi docs`).
 
 ## Planned delta
 
