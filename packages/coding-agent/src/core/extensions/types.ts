@@ -413,6 +413,12 @@ export interface ToolRenderResultOptions {
 	expanded: boolean;
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
+	/**
+	 * Output lines a renderer should show while collapsed (`toolOutputLines`).
+	 * Undefined when the host does not supply one, in which case a renderer keeps
+	 * its own default. Ignored when `expanded` is true.
+	 */
+	collapsedLines?: number;
 }
 
 /** Context passed to tool renderers. */

@@ -147,6 +147,7 @@ export interface Settings {
 	thinkingBudgets?: ThinkingBudgetsSettings; // Custom token budgets for thinking levels
 	editorPaddingX?: number; // Horizontal padding for input editor (default: 0)
 	outputPad?: 0 | 1; // Horizontal padding for chat message output (default: 1)
+	toolOutputLines?: number; // Output lines shown per tool result while collapsed (default: 5, 0 hides it, ctrl+o always expands)
 	autocompleteMaxVisible?: number; // Max visible items in autocomplete dropdown (default: 5)
 	showHardwareCursor?: boolean; // Show terminal cursor while still positioning it for IME
 	markdown?: MarkdownSettings;
@@ -1279,6 +1280,26 @@ export class SettingsManager {
 
 	getOutputPad(): 0 | 1 {
 		return this.settings.outputPad === 0 ? 0 : 1;
+	}
+
+	/**
+	 * Lines of output a collapsed tool result shows.
+	 *
+	 * Uniform across tools on purpose: before this existed every tool picked its
+	 * own number (read 10, grep 15, ls/find 20, bash 5) and anything without a
+	 * renderer — every MCP and extension tool — printed its entire output, which
+	 * is how one tool call buries a conversation. `ctrl+o` still expands.
+	 */
+	getToolOutputLines(): number {
+		const configured = this.settings.toolOutputLines;
+		if (configured === undefined || !Number.isFinite(configured)) return 5;
+		return Math.max(0, Math.min(200, Math.floor(configured)));
+	}
+
+	setToolOutputLines(lines: number): void {
+		this.globalSettings.toolOutputLines = Math.max(0, Math.min(200, Math.floor(lines)));
+		this.markModified("toolOutputLines");
+		this.save();
 	}
 
 	setOutputPad(padding: 0 | 1): void {

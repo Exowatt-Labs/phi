@@ -4,10 +4,13 @@ import { createAllToolDefinitions, type ToolName } from "../../../core/tools/ind
 import { getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
+import { keyHint } from "./keybinding-hints.ts";
 
 export interface ToolExecutionOptions {
 	showImages?: boolean;
 	imageWidthCells?: number;
+	/** Lines of output shown while collapsed (`toolOutputLines`). Default 5. */
+	collapsedLines?: number;
 }
 
 export class ToolExecutionComponent extends Container {
@@ -25,6 +28,7 @@ export class ToolExecutionComponent extends Container {
 	private expanded = false;
 	private showImages: boolean;
 	private imageWidthCells: number;
+	private collapsedLines: number;
 	private isPartial = true;
 	private toolDefinition?: ToolDefinition<any, any>;
 	private builtInToolDefinition?: ToolDefinition<any, any>;
@@ -57,6 +61,7 @@ export class ToolExecutionComponent extends Container {
 		this.builtInToolDefinition = createAllToolDefinitions(cwd)[toolName as ToolName];
 		this.showImages = options.showImages ?? true;
 		this.imageWidthCells = options.imageWidthCells ?? 60;
+		this.collapsedLines = Math.max(0, options.collapsedLines ?? 5);
 		this.ui = ui;
 		this.cwd = cwd;
 
@@ -136,12 +141,34 @@ export class ToolExecutionComponent extends Container {
 		return new Text(theme.fg("toolTitle", theme.bold(this.toolName)), 0, 0);
 	}
 
+	/**
+	 * Output for a tool that ships no `renderResult` — every MCP tool, and every
+	 * extension tool that did not write one.
+	 *
+	 * This used to print the whole result unconditionally, ignoring `expanded`,
+	 * so a server answering with one 4 KB JSON document owned the screen while
+	 * `bash` next to it politely showed five lines. Now the fallback obeys the
+	 * same collapsed budget as the built-in tools and offers the same hint.
+	 */
 	private createResultFallback(): Component | undefined {
 		const output = this.getTextOutput();
 		if (!output) {
 			return undefined;
 		}
-		return new Text(theme.fg("toolOutput", output), 0, 0);
+
+		const lines = output.split("\n");
+		const budget = this.expanded ? lines.length : this.collapsedLines;
+		if (lines.length <= budget) {
+			return new Text(theme.fg("toolOutput", output), 0, 0);
+		}
+
+		const shown = lines.slice(0, budget).join("\n");
+		const remaining = lines.length - budget;
+		const hint =
+			theme.fg("muted", `... (${remaining} more lines,`) +
+			` ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`;
+		// budget 0 is "receipt only": the hint alone, with no leading blank line.
+		return new Text(budget > 0 ? `${theme.fg("toolOutput", shown)}\n${hint}` : hint, 0, 0);
 	}
 
 	updateArgs(args: any): void {
@@ -295,7 +322,7 @@ export class ToolExecutionComponent extends Container {
 					try {
 						const component = resultRenderer(
 							{ content: this.result.content as any, details: this.result.details },
-							{ expanded: this.expanded, isPartial: this.isPartial },
+							{ expanded: this.expanded, isPartial: this.isPartial, collapsedLines: this.collapsedLines },
 							theme,
 							this.getRenderContext(this.resultRendererComponent),
 						);

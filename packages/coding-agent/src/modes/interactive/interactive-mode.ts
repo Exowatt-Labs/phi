@@ -3013,6 +3013,7 @@ export class InteractiveMode {
 									{
 										showImages: this.settingsManager.getShowImages(),
 										imageWidthCells: this.settingsManager.getImageWidthCells(),
+										collapsedLines: this.settingsManager.getToolOutputLines(),
 									},
 									this.getRegisteredToolDefinition(content.name),
 									this.ui,
@@ -3087,6 +3088,7 @@ export class InteractiveMode {
 						{
 							showImages: this.settingsManager.getShowImages(),
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
+							collapsedLines: this.settingsManager.getToolOutputLines(),
 						},
 						this.getRegisteredToolDefinition(event.toolName),
 						this.ui,
@@ -3476,6 +3478,7 @@ export class InteractiveMode {
 							{
 								showImages: this.settingsManager.getShowImages(),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
+								collapsedLines: this.settingsManager.getToolOutputLines(),
 							},
 							this.getRegisteredToolDefinition(content.name),
 							this.ui,
