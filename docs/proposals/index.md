@@ -23,6 +23,7 @@ Proposals carry a `status` frontmatter field:
 <!-- Active proposals (draft / under-review / accepted) get listed here by the manage-proposal skill -->
 
 - [phi as the Exowatt agent harness — beyond the fork](phi-agent-harness.md) — `draft`
+- [OTel/OTLP observability for phi → Grafana](otel-observability.md) — `draft`
 
 ## Archived
 
