@@ -42,6 +42,10 @@
         {
           "title": "Compaction",
           "path": "compaction.md"
+        },
+        {
+          "title": "/loop",
+          "path": "loop.md"
         }
       ]
     },

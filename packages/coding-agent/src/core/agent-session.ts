@@ -95,6 +95,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
+import type { SideQuestionRequest } from "./extensions/types.ts";
 import type { BashExecutionMessage, CustomMessage } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
@@ -103,6 +104,7 @@ import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.t
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
 import { CURRENT_SESSION_VERSION, getLatestCompactionEntry, type SessionHeader } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
+import { runSideQuestion } from "./side-question.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 import { type BuildSystemPromptOptions, buildSystemPrompt } from "./system-prompt.ts";
@@ -2504,6 +2506,29 @@ export class AgentSession {
 				},
 				getSystemPrompt: () => this.systemPrompt,
 				getContextBreakdown: () => this.getContextBreakdown(),
+				sideQuestion: async (request: SideQuestionRequest) => {
+					let model = request.model;
+					if (typeof model === "string") {
+						const separator = model.indexOf("/");
+						if (separator <= 0 || separator === model.length - 1) {
+							throw new Error(`Invalid side-question model reference: ${model}`);
+						}
+						model = this._modelRuntime.getModel(model.slice(0, separator), model.slice(separator + 1));
+					}
+					if (request.model === undefined) model = this.model;
+					if (!model) throw new Error(`Unknown side-question model: ${String(request.model)}`);
+					if (request.signal?.aborted)
+						throw new DOMException("The side-question request was aborted", "AbortError");
+					const thinkingLevel = request.thinkingLevel === "off" ? undefined : request.thinkingLevel;
+					return runSideQuestion(
+						model,
+						this._modelRuntime,
+						request.messages,
+						request.systemPrompt,
+						request.signal,
+						thinkingLevel,
+					);
+				},
 				getSystemPromptOptions: () => this._baseSystemPromptOptions,
 			},
 			{

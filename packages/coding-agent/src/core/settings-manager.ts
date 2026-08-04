@@ -81,6 +81,16 @@ export interface BtwSettings {
 	maxHistory?: number;
 }
 
+export interface LoopSettings {
+	maxIterations?: number;
+	maxWallTimeMs?: number;
+	maxCostUsd?: number;
+	checkTimeoutMs?: number;
+	evaluatorModel?: string;
+	evaluatorConfidence?: number;
+	maxCheckOutputBytes?: number;
+}
+
 export interface TerminalSettings {
 	showImages?: boolean; // default: true (only relevant if terminal supports images)
 	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
@@ -181,6 +191,7 @@ export interface Settings {
 	uiMode?: UiMode; // default: "regular"
 	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular UI mode
 	btw?: BtwSettings; // Settings for /btw side-question feature
+	loop?: LoopSettings;
 }
 
 /** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
@@ -1368,6 +1379,101 @@ export class SettingsManager {
 	setWarnings(warnings: WarningSettings): void {
 		this.globalSettings.warnings = { ...warnings };
 		this.markModified("warnings");
+		this.save();
+	}
+
+	getLoopMaxIterations(): number {
+		const configured = this.settings.loop?.maxIterations;
+		if (configured === undefined || !Number.isFinite(configured)) return 12;
+		return Math.max(1, Math.min(100, Math.floor(configured)));
+	}
+
+	setLoopMaxIterations(maxIterations: number): void {
+		const value = Number.isFinite(maxIterations) ? Math.max(1, Math.min(100, Math.floor(maxIterations))) : 12;
+		this.globalSettings.loop = { ...this.globalSettings.loop, maxIterations: value };
+		this.markModified("loop");
+		this.save();
+	}
+
+	getLoopMaxWallTimeMs(): number {
+		const configured = this.settings.loop?.maxWallTimeMs;
+		if (configured === undefined || !Number.isFinite(configured)) return 7_200_000;
+		return Math.max(1_000, Math.min(86_400_000, Math.floor(configured)));
+	}
+
+	setLoopMaxWallTimeMs(maxWallTimeMs: number): void {
+		const value = Number.isFinite(maxWallTimeMs)
+			? Math.max(1_000, Math.min(86_400_000, Math.floor(maxWallTimeMs)))
+			: 7_200_000;
+		this.globalSettings.loop = { ...this.globalSettings.loop, maxWallTimeMs: value };
+		this.markModified("loop");
+		this.save();
+	}
+
+	getLoopMaxCostUsd(): number {
+		const configured = this.settings.loop?.maxCostUsd;
+		if (configured === undefined || !Number.isFinite(configured)) return 10;
+		return Math.max(Number.EPSILON, Math.min(100, configured));
+	}
+
+	setLoopMaxCostUsd(maxCostUsd: number): void {
+		const value = Number.isFinite(maxCostUsd) ? Math.max(Number.EPSILON, Math.min(100, maxCostUsd)) : 10;
+		this.globalSettings.loop = { ...this.globalSettings.loop, maxCostUsd: value };
+		this.markModified("loop");
+		this.save();
+	}
+
+	getLoopCheckTimeoutMs(): number {
+		const configured = this.settings.loop?.checkTimeoutMs;
+		if (configured === undefined || !Number.isFinite(configured)) return 600_000;
+		return Math.max(1_000, Math.min(86_400_000, Math.floor(configured)));
+	}
+
+	setLoopCheckTimeoutMs(checkTimeoutMs: number): void {
+		const value = Number.isFinite(checkTimeoutMs)
+			? Math.max(1_000, Math.min(86_400_000, Math.floor(checkTimeoutMs)))
+			: 600_000;
+		this.globalSettings.loop = { ...this.globalSettings.loop, checkTimeoutMs: value };
+		this.markModified("loop");
+		this.save();
+	}
+
+	getLoopEvaluatorModel(): string | undefined {
+		const configured = this.settings.loop?.evaluatorModel;
+		return typeof configured === "string" ? configured : undefined;
+	}
+
+	setLoopEvaluatorModel(evaluatorModel: string | undefined): void {
+		this.globalSettings.loop = { ...this.globalSettings.loop, evaluatorModel };
+		this.markModified("loop");
+		this.save();
+	}
+
+	getLoopEvaluatorConfidence(): number {
+		const configured = this.settings.loop?.evaluatorConfidence;
+		if (configured === undefined || !Number.isFinite(configured)) return 0.85;
+		return Math.max(0.5, Math.min(1, configured));
+	}
+
+	setLoopEvaluatorConfidence(evaluatorConfidence: number): void {
+		const value = Number.isFinite(evaluatorConfidence) ? Math.max(0.5, Math.min(1, evaluatorConfidence)) : 0.85;
+		this.globalSettings.loop = { ...this.globalSettings.loop, evaluatorConfidence: value };
+		this.markModified("loop");
+		this.save();
+	}
+
+	getLoopMaxCheckOutputBytes(): number {
+		const configured = this.settings.loop?.maxCheckOutputBytes;
+		if (configured === undefined || !Number.isFinite(configured)) return 65_536;
+		return Math.max(1_024, Math.min(1_048_576, Math.floor(configured)));
+	}
+
+	setLoopMaxCheckOutputBytes(maxCheckOutputBytes: number): void {
+		const value = Number.isFinite(maxCheckOutputBytes)
+			? Math.max(1_024, Math.min(1_048_576, Math.floor(maxCheckOutputBytes)))
+			: 65_536;
+		this.globalSettings.loop = { ...this.globalSettings.loop, maxCheckOutputBytes: value };
+		this.markModified("loop");
 		this.save();
 	}
 

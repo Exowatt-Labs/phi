@@ -657,4 +657,108 @@ describe("SettingsManager", () => {
 			expect(manager.getBtwModel()).toBe("anthropic/claude-opus");
 		});
 	});
+
+	describe("loop settings", () => {
+		it("returns defaults when unset", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLoopMaxIterations()).toBe(12);
+			expect(manager.getLoopMaxWallTimeMs()).toBe(7_200_000);
+			expect(manager.getLoopMaxCostUsd()).toBe(10);
+			expect(manager.getLoopCheckTimeoutMs()).toBe(600_000);
+			expect(manager.getLoopEvaluatorModel()).toBeUndefined();
+			expect(manager.getLoopEvaluatorConfidence()).toBe(0.85);
+			expect(manager.getLoopMaxCheckOutputBytes()).toBe(65_536);
+		});
+
+		it("respects explicit values", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					loop: {
+						maxIterations: 8,
+						maxWallTimeMs: 30_000,
+						maxCostUsd: 2.5,
+						checkTimeoutMs: 15_000,
+						evaluatorModel: "openai/gpt-5",
+						evaluatorConfidence: 0.9,
+						maxCheckOutputBytes: 32_768,
+					},
+				}),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLoopMaxIterations()).toBe(8);
+			expect(manager.getLoopMaxWallTimeMs()).toBe(30_000);
+			expect(manager.getLoopMaxCostUsd()).toBe(2.5);
+			expect(manager.getLoopCheckTimeoutMs()).toBe(15_000);
+			expect(manager.getLoopEvaluatorModel()).toBe("openai/gpt-5");
+			expect(manager.getLoopEvaluatorConfidence()).toBe(0.9);
+			expect(manager.getLoopMaxCheckOutputBytes()).toBe(32_768);
+		});
+
+		it("clamps values above ceilings", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					loop: {
+						maxIterations: 500,
+						maxWallTimeMs: 100_000_000,
+						maxCostUsd: 1000,
+						checkTimeoutMs: 100_000_000,
+						evaluatorConfidence: 2,
+						maxCheckOutputBytes: 2_000_000,
+					},
+				}),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLoopMaxIterations()).toBe(100);
+			expect(manager.getLoopMaxWallTimeMs()).toBe(86_400_000);
+			expect(manager.getLoopMaxCostUsd()).toBe(100);
+			expect(manager.getLoopCheckTimeoutMs()).toBe(86_400_000);
+			expect(manager.getLoopEvaluatorConfidence()).toBe(1);
+			expect(manager.getLoopMaxCheckOutputBytes()).toBe(1_048_576);
+		});
+
+		it("falls back to defaults for invalid types", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					loop: {
+						maxIterations: "many",
+						maxWallTimeMs: null,
+						maxCostUsd: "ten",
+						checkTimeoutMs: {},
+						evaluatorModel: 42,
+						evaluatorConfidence: false,
+						maxCheckOutputBytes: [],
+					},
+				}),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLoopMaxIterations()).toBe(12);
+			expect(manager.getLoopMaxWallTimeMs()).toBe(7_200_000);
+			expect(manager.getLoopMaxCostUsd()).toBe(10);
+			expect(manager.getLoopCheckTimeoutMs()).toBe(600_000);
+			expect(manager.getLoopEvaluatorModel()).toBeUndefined();
+			expect(manager.getLoopEvaluatorConfidence()).toBe(0.85);
+			expect(manager.getLoopMaxCheckOutputBytes()).toBe(65_536);
+		});
+
+		it("merges project values over global values", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ loop: { maxIterations: 20, maxCostUsd: 5 } }));
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ loop: { maxIterations: 4 } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getLoopMaxIterations()).toBe(4);
+			expect(manager.getLoopMaxCostUsd()).toBe(5);
+		});
+
+		it("persists setter values", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setLoopMaxIterations(7);
+			manager.setLoopEvaluatorModel("openai/gpt-5");
+			await manager.flush();
+			const saved = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(saved.loop.maxIterations).toBe(7);
+			expect(saved.loop.evaluatorModel).toBe("openai/gpt-5");
+		});
+	});
 });

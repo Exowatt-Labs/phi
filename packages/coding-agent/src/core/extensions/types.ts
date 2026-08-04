@@ -22,6 +22,7 @@ import type {
 	ConstrainedSamplingConfig,
 	Context,
 	ImageContent,
+	Message,
 	Model,
 	OAuthCredentials,
 	OAuthLoginCallbacks,
@@ -400,6 +401,8 @@ export interface ExtensionContext {
 	getSystemPrompt(): string;
 	/** Get a category breakdown of current context usage (system prompt, tools, messages by role). */
 	getContextBreakdown(): ContextBreakdown | undefined;
+	/** Execute an isolated, tool-less model call without changing the session transcript. */
+	sideQuestion?(request: SideQuestionRequest): Promise<SideQuestionResult>;
 }
 
 /**
@@ -1693,6 +1696,19 @@ export interface ExtensionActions {
 	setThinkingLevel: SetThinkingLevelHandler;
 }
 
+export interface SideQuestionRequest {
+	messages: Message[];
+	systemPrompt?: string;
+	model?: string | Model<any>;
+	thinkingLevel?: ThinkingLevel;
+	signal?: AbortSignal;
+}
+
+export interface SideQuestionResult {
+	answer: string;
+	usage: Usage | undefined;
+}
+
 /**
  * Actions for ExtensionContext (ctx.* in event handlers).
  * Required by all modes.
@@ -1710,6 +1726,7 @@ export interface ExtensionContextActions {
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;
 	getContextBreakdown?: () => ContextBreakdown | undefined;
+	sideQuestion?: (request: SideQuestionRequest) => Promise<SideQuestionResult>;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
 }
 

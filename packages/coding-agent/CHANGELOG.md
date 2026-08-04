@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `/loop` for bounded autonomous task iterations with hard limits, verification gates, live progress, restart-safe pausing, and durable audit summaries. See [`/loop`](docs/loop.md).
 - Added OpenAI processing-tier controls through `--service-tier fast|default|flex` and `/settings`, with the selected tier shown in the footer and forwarded to provider requests.
 - Added chainable `pi.registerMarkdownTransformer()` hooks for display-only transformation of user and assistant Markdown.
 - Added an experimental fullscreen UI mode, selectable through `--ui-mode fullscreen` or `/settings` ([#7304](https://github.com/earendil-works/pi/issues/7304)).
