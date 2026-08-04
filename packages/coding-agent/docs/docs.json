@@ -53,6 +53,10 @@
           "path": "extensions.md"
         },
         {
+          "title": "Feads agent",
+          "path": "feads-agent.md"
+        },
+        {
           "title": "Skills",
           "path": "skills.md"
         },

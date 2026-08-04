@@ -1,4 +1,5 @@
 import type { InlineExtension } from "../core/extensions/types.ts";
+import feadsAgentExtension from "./feads-agent/index.ts";
 import hubExtension from "./hub/index.ts";
 import llamaExtension from "./llama/index.ts";
 import subagentsExtension from "./subagents/index.ts";
@@ -6,6 +7,7 @@ import superviewFeedExtension from "./superview-feed.ts";
 import updaterExtension from "./updater/index.ts";
 
 export const builtInExtensions: InlineExtension[] = [
+	{ name: "feads-agent", factory: feadsAgentExtension, hidden: true },
 	{ name: "llama.cpp", factory: llamaExtension, hidden: true },
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
