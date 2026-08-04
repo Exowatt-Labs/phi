@@ -18,21 +18,46 @@ phi loads context files at startup by walking **up** the directory tree from
 both are present. So an existing project `CLAUDE.md` is picked up with no
 change, as long as no `AGENTS.md` sits beside it shadowing it.
 
-**`CLAUDE.md` is the Exowatt convention for project instructions** — 45 of our 46
-repos already use it, and phi reads it natively, so there is nothing to rename.
-Don't add an `AGENTS.md` beside an existing `CLAUDE.md`: because `AGENTS.md`
-wins, doing so silently orphans the `CLAUDE.md` under phi while Claude Code
-keeps reading it, and the two drift apart with no warning from either tool.
+Most Exowatt repos still carry only `CLAUDE.md` (45 of 46 at the time of
+writing), so **moving a repo to phi needs no file changes at all.** Nothing below
+is a prerequisite for getting started.
 
-- Global instructions live in `~/.pi/agent/AGENTS.md`, not `~/.claude/CLAUDE.md`
-  — port that file once, per machine. (The global file is phi-owned, so it uses
-  phi's name; the per-project convention is separate.)
-- A project `CLAUDE.md` keeps working as-is. Keep **one** context file per
-  directory whichever name you choose.
-- Note `@other-file.md` imports are a **Claude Code** feature. phi has no import
-  directive: it loads the one file it picks and stops. A `CLAUDE.md` containing
-  only `@AGENTS.md` is therefore harmless under phi (it reads `AGENTS.md`
-  directly), but a `CLAUDE.md` that imports *several* fragments will lose them.
+### The migration pattern
+
+We are gradually moving project instructions to **`AGENTS.md`** — the
+vendor-neutral name, read by phi, Codex, and other harnesses rather than being
+tied to one tool. During the transition many people are still on Claude Code, so
+the move has to keep both working. Two steps:
+
+1. `git mv CLAUDE.md AGENTS.md` — the real content lives here from now on.
+2. Replace `CLAUDE.md` with a one-line stub containing exactly `@AGENTS.md`.
+
+That stub is what makes the transition safe in both directions:
+
+- **phi** prefers `AGENTS.md` and reads it directly, ignoring the stub entirely.
+- **Claude Code** reads `CLAUDE.md`, and `@AGENTS.md` is its *import* directive,
+  so it pulls in the same content.
+
+One file is authoritative, the other is a pointer — never two copies to drift.
+Convert **opportunistically**, when you are already touching a repo's context
+file; a standalone mass-migration sweep is not wanted.
+
+### Rules that keep it safe
+
+- **Never let both files hold real content.** phi reads only the first match per
+  directory and gives no warning, so a substantive `CLAUDE.md` beside an
+  `AGENTS.md` is silently dead under phi while Claude Code still reads it — they
+  drift apart invisibly. This is exactly the failure mode the stub prevents.
+- **Use the `@AGENTS.md` import form, not a markdown link.** A link like
+  `[AGENTS.md](AGENTS.md)` is only a suggestion an agent may follow; `@` is an
+  actual import. Both are readable, only one is reliable.
+- **`@` imports are Claude-Code-only.** phi has no import directive: it loads the
+  one file it picks and stops. So never put real content behind an `@` import in
+  a file phi is meant to read — an `AGENTS.md` that `@`-imports fragments loses
+  them under phi.
+- **Global instructions are separate**, and already correctly named: phi uses
+  `~/.pi/agent/AGENTS.md`, Claude Code uses `~/.claude/CLAUDE.md`. Port that file
+  once per machine; it is unaffected by the per-repo migration.
 
 ## 2. Skills — must be wired explicitly
 
@@ -135,7 +160,7 @@ Two practical corollaries:
 | From Claude Code | phi equivalent | Auto-loaded? |
 |---|---|---|
 | Global `~/.claude/CLAUDE.md` | `~/.pi/agent/AGENTS.md` | Yes |
-| Project `CLAUDE.md` | Same file — the Exowatt default | Yes — **one** per directory (`AGENTS.md` shadows it), walking up from `cwd` |
+| Project `CLAUDE.md` | Works unchanged; migrate to `AGENTS.md` + `@AGENTS.md` stub when convenient | Yes — **one** per directory (`AGENTS.md` shadows `CLAUDE.md`), walking up from `cwd` |
 | Project `.claude/skills/` | Reference from `.pi/settings.json` `skills` | Only after trust |
 | Global `~/.claude/skills/` | `~/.pi/agent/settings.json` `skills` | Yes |
 | `.claude/agent-memory/` tree | Reference skills (`SKILL.md` + `references/`) | Description always; body on match |
