@@ -8,8 +8,20 @@ export const SUPERVIEW_SPOOL_PATH = join(homedir(), ".pi", "agent", "superview-f
 const MAX_SPOOL_BYTES = 5 * 1024 * 1024;
 
 /** Best-effort, fire-and-forget transport for the local superview observer. */
+export interface SuperviewTransportOptions {
+	socketPath?: string;
+	spoolPath?: string;
+}
+
 export class SuperviewTransport {
+	private readonly socketPath: string;
+	private readonly spoolPath: string;
 	private socket: Socket | undefined;
+
+	constructor(options: SuperviewTransportOptions = {}) {
+		this.socketPath = options.socketPath ?? process.env.PI_SUPERVIEW_SOCKET_PATH ?? SUPERVIEW_SOCKET_PATH;
+		this.spoolPath = options.spoolPath ?? process.env.PI_SUPERVIEW_SPOOL_PATH ?? SUPERVIEW_SPOOL_PATH;
+	}
 	private queue: string[] = [];
 	private flushing = false;
 	private reconnectAfter = 0;
@@ -47,7 +59,7 @@ export class SuperviewTransport {
 	private async writeSocket(line: string): Promise<boolean> {
 		if (!this.socket && Date.now() >= this.reconnectAfter) {
 			this.socket = await new Promise<Socket | undefined>((resolve) => {
-				const socket = createConnection(SUPERVIEW_SOCKET_PATH);
+				const socket = createConnection(this.socketPath);
 				const fail = () => {
 					socket.destroy();
 					resolve(undefined);
@@ -85,16 +97,16 @@ export class SuperviewTransport {
 
 	private async writeSpool(line: string): Promise<void> {
 		try {
-			await mkdir(join(homedir(), ".pi", "agent"), { recursive: true });
+			await mkdir(join(this.spoolPath, ".."), { recursive: true });
 			try {
-				const info = await stat(SUPERVIEW_SPOOL_PATH);
+				const info = await stat(this.spoolPath);
 				if (info.size + Buffer.byteLength(line) > MAX_SPOOL_BYTES) {
-					await rename(SUPERVIEW_SPOOL_PATH, `${SUPERVIEW_SPOOL_PATH}.1`).catch(() => undefined);
+					await rename(this.spoolPath, `${this.spoolPath}.1`).catch(() => undefined);
 				}
 			} catch {
 				/* file does not exist */
 			}
-			await appendFile(SUPERVIEW_SPOOL_PATH, line, "utf8");
+			await appendFile(this.spoolPath, line, "utf8");
 		} catch {
 			/* inaccessible telemetry path */
 		}
