@@ -1046,9 +1046,38 @@ if (usage && usage.tokens > 100_000) {
 }
 ```
 
+### ctx.getContextBreakdown()
+
+Returns a category breakdown of what currently fills the context window: the fixed
+per-request overhead (system prompt, tool definitions) plus the conversation bucketed
+by message role. `total`/`percent` come from provider usage and are authoritative (and
+`null` right after compaction, until the next model response); the per-category numbers
+are heuristic estimates and need not sum to `total` — the shortfall is provider
+framing, cache blocks, and serialization overhead the estimate does not model.
+Also reports the automatic-compaction threshold, so a caller can see remaining headroom.
+
+```typescript
+const b = ctx.getContextBreakdown();
+if (b) {
+  console.log(`${b.total} / ${b.contextWindow} tokens`);
+  console.log(`system prompt: ${b.systemPrompt.tokens}`);
+  console.log(`tool defs: ${b.tools.tokens} (${b.tools.count} tools)`);
+  console.log(`tool results: ${b.messages.byRole.toolResult?.tokens ?? 0}`);
+  console.log(`auto-compacts above: ${b.compaction.threshold}`);
+}
+```
+
+Useful for attributing context bloat — a large `messages.byRole.toolResult` bucket
+points at unfiltered tool output, which is the usual cause of a single turn
+overflowing the window.
+
 ### ctx.compact()
 
 Trigger compaction without awaiting completion. Use `onComplete` and `onError` for follow-up actions.
+
+Compaction aborts the active stream, so it cannot be triggered from inside a tool call
+without killing the turn that called it. From a tool, record the intent and call
+`ctx.compact()` from a `turn_end` handler instead.
 
 ```typescript
 ctx.compact({

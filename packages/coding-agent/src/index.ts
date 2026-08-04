@@ -66,6 +66,8 @@ export type {
 	BeforeProviderRequestEventResult,
 	BuildSystemPromptOptions,
 	CompactOptions,
+	ContextBreakdown,
+	ContextBreakdownCategory,
 	ContextEvent,
 	ContextUsage,
 	CustomToolCallEvent,

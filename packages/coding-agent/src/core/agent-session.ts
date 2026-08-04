@@ -68,6 +68,7 @@ import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
 import {
+	type ContextBreakdown,
 	type ContextUsage,
 	type ExtensionCommandContextActions,
 	type ExtensionErrorListener,
@@ -2502,6 +2503,7 @@ export class AgentSession {
 					})();
 				},
 				getSystemPrompt: () => this.systemPrompt,
+				getContextBreakdown: () => this.getContextBreakdown(),
 				getSystemPromptOptions: () => this._baseSystemPromptOptions,
 			},
 			{
@@ -3422,6 +3424,71 @@ export class AgentSession {
 			tokens: estimate.tokens,
 			contextWindow,
 			percent,
+		};
+	}
+
+	/**
+	 * Category breakdown of current context usage: fixed overhead (system prompt,
+	 * tool definitions) plus the conversation bucketed by message role. The
+	 * headline total/percent come from provider usage (authoritative, via
+	 * getContextUsage); the per-category numbers are heuristic estimates and need
+	 * not sum exactly to the total.
+	 */
+	getContextBreakdown(): ContextBreakdown | undefined {
+		const model = this.model;
+		if (!model) return undefined;
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0) return undefined;
+
+		// Same char/4 heuristic used by estimateTokens, for raw strings.
+		const estStr = (s: string | undefined): number => Math.ceil((s?.length ?? 0) / 4);
+		const safeJson = (v: unknown): string => {
+			try {
+				return JSON.stringify(v) ?? "";
+			} catch {
+				return "";
+			}
+		};
+
+		const systemPromptTokens = estStr(this.systemPrompt);
+
+		const toolList = this.agent.state.tools ?? [];
+		let toolsTokens = 0;
+		for (const t of toolList) {
+			toolsTokens += estStr(t.name) + estStr(t.description) + estStr(safeJson(t.parameters));
+		}
+
+		const byRole: Record<string, { tokens: number; count?: number }> = {};
+		let messagesTokens = 0;
+		for (const message of this.messages) {
+			const role = message.role;
+			const tokens = estimateTokens(message);
+			messagesTokens += tokens;
+			let bucket = byRole[role];
+			if (!bucket) {
+				bucket = { tokens: 0, count: 0 };
+				byRole[role] = bucket;
+			}
+			bucket.tokens += tokens;
+			bucket.count = (bucket.count ?? 0) + 1;
+		}
+
+		const usage = this.getContextUsage();
+		const settings = this.settingsManager.getCompactionSettings();
+
+		return {
+			total: usage?.tokens ?? null,
+			contextWindow,
+			percent: usage?.percent ?? null,
+			estimatedTotal: systemPromptTokens + toolsTokens + messagesTokens,
+			systemPrompt: { tokens: systemPromptTokens },
+			tools: { tokens: toolsTokens, count: toolList.length },
+			messages: { total: messagesTokens, byRole },
+			compaction: {
+				enabled: settings.enabled,
+				reserveTokens: settings.reserveTokens,
+				threshold: settings.enabled ? contextWindow - settings.reserveTokens : null,
+			},
 		};
 	}
 

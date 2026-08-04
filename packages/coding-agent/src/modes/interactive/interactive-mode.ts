@@ -1897,6 +1897,7 @@ export class InteractiveMode {
 				})();
 			},
 			getSystemPrompt: () => this.session.systemPrompt,
+			getContextBreakdown: () => this.session.getContextBreakdown(),
 		});
 
 		// Set up the extension shortcut handler on the default editor
