@@ -18,10 +18,21 @@ phi loads context files at startup by walking **up** the directory tree from
 both are present. So an existing project `CLAUDE.md` is picked up with no
 change, as long as no `AGENTS.md` sits beside it shadowing it.
 
+**`CLAUDE.md` is the Exowatt convention for project instructions** — 45 of our 46
+repos already use it, and phi reads it natively, so there is nothing to rename.
+Don't add an `AGENTS.md` beside an existing `CLAUDE.md`: because `AGENTS.md`
+wins, doing so silently orphans the `CLAUDE.md` under phi while Claude Code
+keeps reading it, and the two drift apart with no warning from either tool.
+
 - Global instructions live in `~/.pi/agent/AGENTS.md`, not `~/.claude/CLAUDE.md`
-  — port that file once, per machine.
-- A project `CLAUDE.md` keeps working as-is. If you rename it to `AGENTS.md`,
-  keep only one to avoid drift.
+  — port that file once, per machine. (The global file is phi-owned, so it uses
+  phi's name; the per-project convention is separate.)
+- A project `CLAUDE.md` keeps working as-is. Keep **one** context file per
+  directory whichever name you choose.
+- Note `@other-file.md` imports are a **Claude Code** feature. phi has no import
+  directive: it loads the one file it picks and stops. A `CLAUDE.md` containing
+  only `@AGENTS.md` is therefore harmless under phi (it reads `AGENTS.md`
+  directly), but a `CLAUDE.md` that imports *several* fragments will lose them.
 
 ## 2. Skills — must be wired explicitly
 
@@ -124,7 +135,7 @@ Two practical corollaries:
 | From Claude Code | phi equivalent | Auto-loaded? |
 |---|---|---|
 | Global `~/.claude/CLAUDE.md` | `~/.pi/agent/AGENTS.md` | Yes |
-| Project `CLAUDE.md` | Same file (or `AGENTS.md`) | Yes — one per directory, walking up from `cwd` |
+| Project `CLAUDE.md` | Same file — the Exowatt default | Yes — **one** per directory (`AGENTS.md` shadows it), walking up from `cwd` |
 | Project `.claude/skills/` | Reference from `.pi/settings.json` `skills` | Only after trust |
 | Global `~/.claude/skills/` | `~/.pi/agent/settings.json` `skills` | Yes |
 | `.claude/agent-memory/` tree | Reference skills (`SKILL.md` + `references/`) | Description always; body on match |
