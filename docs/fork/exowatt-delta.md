@@ -18,6 +18,7 @@ should be offered upstream instead of growing private divergence.
 | Client-side refusal ladder: `AssistantMessage.refusal`, `isRefusalAssistantError()`, `refusalFallback` settings, escalation in `agent-session.ts` | `2db2b09` | Escalates a declined turn to the next model in a configured chain, across providers and on OAuth — see [Refusal fallback](#refusal-fallback) below. |
 | Built-in `hub` extension (`packages/coding-agent/src/extensions/hub/`, one line in `src/extensions/index.ts`) | this repo | Every phi binary can export/import/share agent configuration from minute 0 against [phi-hub](https://github.com/Exowatt-Labs/phi-hub). Ships built-in rather than as an installable package precisely because a config-sharing tool you must first install solves nothing. Imports stay isolated behind a single `packages` entry. Includes a first-class `models` bundle kind: a shared `models.json` (published as `models/models.json`) whose credential fields must be `$ENV`/`!command` indirection, layered beneath the recipient's own `models.json` at startup/reload — see [Sharing config with the phi hub](hub-sharing.md). |
 | OpenAI service-tier controls: `--service-tier` (`fast`, `default`, `flex`), a `serviceTier` setting + `/settings` row, `SimpleStreamOptions.serviceTier`, Chat Completions + Responses serialization, response-tier-aware cost multipliers, and the tier in the footer | this repo | The GPT-5.6 line sells Fast mode (up to 2.5× faster, 2× the price) and Flex (0.5×), and upstream only wired `serviceTier` into the low-level Responses API — no flag, no setting, nothing on Chat Completions, which is the API our gateway provider uses. Billing follows the tier the response reports, so a ramp-limit downgrade is charged as standard — see [Service tiers](service-tiers.md). |
+| Built-in `/btw` command (non-blocking side questions) — `core/side-question.ts`, `BtwPanel` TUI component, Phase 0 reference spike at `packages/coding-agent/examples/extensions/btw.ts`, settings `btw.model`/`btw.persist`/`btw.maxHistory` | this repo | Ask a question while the main agent turn streams without interrupting it. Full behaviour documented in [`/btw`](../btw.md). |
 | Built-in `subagents` extension (`packages/coding-agent/src/extensions/subagents/`, one line in `src/extensions/index.ts`) | this repo | First-class, high-visibility subagents: a `subagent` tool (single / parallel / chain, per-task model override or session-model inheritance) that runs **in the background by default in interactive sessions** — the main thread stays interactive and results arrive as a follow-up `subagent-results` message — a live dashboard widget + footer status while agents run (model, elapsed, turns, tokens, cost, context %, current tool), an interactive `/subagents` viewer (select an agent thread, watch it live, kill it, pin snapshots), and deduplicated transcript rendering (the live board lives only in the widget). Upstream only has a copy-paste example extension; our swarm skills previously ran invisible background `pi -p` processes — see [Subagents](subagents.md). |
 
 ## Hardening
@@ -90,6 +91,29 @@ PI_DEBUG_FORCE_REFUSAL=2 phi -p "Reply with exactly: OK"
 ```
 
 Full reference: `settings.md` and `environment-variables.md` in the CLI docs (`phi docs`).
+
+## `/btw` — non-blocking side questions
+
+Reverse-engineered from Claude Code v2.1.220 and re-implemented with deliberate phi-specific
+differences:
+
+| Behaviour | Claude Code | phi |
+|---|---|---|
+| Model | main model (no override) | `btw.model` setting, default main model |
+| Blocking | detached async (never awaited) | same |
+| Tools | inherited but permission-denied | not passed to the call |
+| Context | since last compact boundary, drop partial assistant | `buildContextEntries()` + drop trailing partial |
+| Instruction | `<system-reminder>` user msg, main system prompt reused | same pattern |
+| Thread history | in-memory, 20 pairs, replayed as messages | same; cap configurable via `btw.maxHistory` |
+| Usage | discarded from main accounting | shown in panel, excluded from session totals |
+| Persistence | ephemeral (lost on close) | TUI-only transcript entries (`btw.persist`, default on) |
+| Promote (`f`) | `branchAndResume` → new session | create a copied background session file with LLM-visible Q&A, without interrupting the current turn |
+| Adopt (`a`) | no equivalent | inject Q&A as `deliverAs:"nextTurn"` into current session |
+
+The reference spike (`packages/coding-agent/examples/extensions/btw.ts`) preserves the
+Phase 0 vehicle; it uses `pi.registerCommand` and `ctx.ui.setWidget`. Phases 1 and 2 are
+built into the fork.
+Full reference: [`/btw` — non-blocking side questions](../btw.md).
 
 ## Planned delta
 

@@ -11,6 +11,7 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import { createExtensionRuntime, discoverAndLoadExtensions, loadExtensions } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner, emitProjectTrustEvent } from "../src/core/extensions/runner.ts";
 import type {
+	EntryRenderer,
 	ExtensionActions,
 	ExtensionContextActions,
 	ExtensionUIContext,
@@ -640,6 +641,40 @@ describe("ExtensionRunner", () => {
 
 			expect(runner.getEntryRenderer("my-entry")).toBeDefined();
 			expect(runner.getEntryRenderer("not-exists")).toBeUndefined();
+		});
+
+		it("C1: registerBuiltinEntryRenderer is returned when no extension overrides it", async () => {
+			const noExtResult = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const runner = new ExtensionRunner([], noExtResult.runtime, tempDir, sessionManager, modelRegistry);
+			const builtinRenderer: EntryRenderer = vi.fn(() => undefined);
+			runner.registerBuiltinEntryRenderer("btw", builtinRenderer);
+			expect(runner.getEntryRenderer("btw")).toBe(builtinRenderer);
+			expect(runner.getEntryRenderer("other-type")).toBeUndefined();
+		});
+
+		it("C1: extension entry renderer overrides built-in for the same type", async () => {
+			const extCode = `
+				export default function(pi) {
+					pi.registerEntryRenderer("btw", (entry, options, theme) => undefined);
+				}
+			`;
+			fs.writeFileSync(path.join(extensionsDir, "btw-override.ts"), extCode);
+
+			const extResult = await discoverAndLoadExtensions([], tempDir, tempDir);
+			const extRunner = new ExtensionRunner(
+				extResult.extensions,
+				extResult.runtime,
+				tempDir,
+				sessionManager,
+				modelRegistry,
+			);
+			const builtinRenderer: EntryRenderer = vi.fn(() => undefined);
+			extRunner.registerBuiltinEntryRenderer("btw", builtinRenderer);
+
+			const resolved = extRunner.getEntryRenderer("btw");
+			// Extension renderer is a separate function registered by the extension, not the builtin.
+			expect(resolved).toBeDefined();
+			expect(resolved).not.toBe(builtinRenderer);
 		});
 	});
 

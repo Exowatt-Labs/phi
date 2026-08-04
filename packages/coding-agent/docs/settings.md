@@ -112,6 +112,26 @@ Set `PI_SKIP_VERSION_CHECK=1` to disable the Pi version update check. Use `--off
 }
 ```
 
+### /btw side questions
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `btw.model` | string | current main model | Model for side queries. Any `provider/modelId[:thinking]` ref phi has auth for. Omit to use the current session model (Claude Code parity). |
+| `btw.persist` | boolean | `true` | Append completed answers to the TUI transcript as non-context entries. Set `false` for fully ephemeral behaviour. |
+| `btw.maxHistory` | number | `20` | Maximum Q&A pairs kept in the in-memory side thread. Oldest pairs are dropped when the cap is reached. Clamped to 1–100. |
+
+```json
+{
+  "btw": {
+    "model": "exowatt/luna",
+    "persist": true,
+    "maxHistory": 20
+  }
+}
+```
+
+See `docs/btw.md` for full `/btw` documentation.
+
 ### Compaction
 
 | Setting | Type | Default | Description |

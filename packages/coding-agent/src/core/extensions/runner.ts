@@ -297,6 +297,8 @@ export class ExtensionRunner {
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
+	/** Built-in entry renderers registered before extension loading. Extension renderers override these. */
+	private builtinEntryRenderers: Map<string, EntryRenderer> = new Map();
 
 	constructor(
 		extensions: Extension[],
@@ -593,6 +595,14 @@ export class ExtensionRunner {
 		return this.extensions.flatMap((ext) => (ext.markdownTransformer ? [ext.markdownTransformer] : []));
 	}
 
+	/**
+	 * Register a built-in entry renderer for a custom type.
+	 * Extension renderers override built-ins if they register the same type.
+	 */
+	registerBuiltinEntryRenderer(customType: string, renderer: EntryRenderer): void {
+		this.builtinEntryRenderers.set(customType, renderer);
+	}
+
 	getEntryRenderer(customType: string): EntryRenderer | undefined {
 		for (const ext of this.extensions) {
 			const renderer = ext.entryRenderers?.get(customType);
@@ -600,7 +610,7 @@ export class ExtensionRunner {
 				return renderer;
 			}
 		}
-		return undefined;
+		return this.builtinEntryRenderers.get(customType);
 	}
 
 	private resolveRegisteredCommands(): ResolvedCommand[] {

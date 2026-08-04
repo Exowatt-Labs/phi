@@ -15,6 +15,7 @@ through the self-hosted LiteLLM gateway.
 | Installing phi on your machine | [Install phi](install.md) |
 | Wondering how merges become updates (phi & forca) | [Distribution & updates](distribution.md) |
 | Wondering what we changed vs upstream pi | [Exowatt delta](fork/exowatt-delta.md) |
+| Asking a side question while the agent is running | [`/btw` — non-blocking side questions](btw.md) |
 | Unsure whether a string says `pi` or `phi` | [Branding](fork/branding.md) |
 | Paying for speed (or saving on batch work) on the GPT-5.6 line | [Service tiers (Fast mode)](fork/service-tiers.md) |
 | Running subagents / swarms from phi | [Subagents](fork/subagents.md) |

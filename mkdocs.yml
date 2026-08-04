@@ -20,6 +20,7 @@ nav:
   - Onboarding: onboarding.md
   - Install phi: install.md
   - Distribution & updates: distribution.md
+  - "/btw" — side questions: btw.md
   - Fork guide:
       - We own phi — change it, then ship it: fork/ownership-and-shipping.md
       - Exowatt delta: fork/exowatt-delta.md

@@ -567,4 +567,94 @@ describe("SettingsManager", () => {
 			expect(manager.getShellPath()).toBe(homedir());
 		});
 	});
+
+	describe("btw settings", () => {
+		it("getBtwModel returns undefined when not set", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ theme: "dark" }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwModel()).toBeUndefined();
+		});
+
+		it("getBtwModel returns the configured model ref", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ btw: { model: "exowatt/luna" } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwModel()).toBe("exowatt/luna");
+		});
+
+		it("getBtwPersist defaults to true", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({}));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwPersist()).toBe(true);
+		});
+
+		it("getBtwPersist returns false when explicitly disabled", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ btw: { persist: false } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwPersist()).toBe(false);
+		});
+
+		it("getBtwMaxHistory defaults to 20", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({}));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwMaxHistory()).toBe(20);
+		});
+
+		it("getBtwMaxHistory returns configured value", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ btw: { maxHistory: 5 } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwMaxHistory()).toBe(5);
+		});
+
+		it("getBtwMaxHistory clamps to 1 at minimum", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ btw: { maxHistory: 0 } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwMaxHistory()).toBe(1);
+		});
+
+		it("getBtwMaxHistory clamps to 100 at maximum", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ btw: { maxHistory: 999 } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getBtwMaxHistory()).toBe(100);
+		});
+
+		it("setBtwModel persists to settings file", async () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ theme: "dark" }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setBtwModel("exowatt/luna:medium");
+			await manager.flush();
+			const saved = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(saved.btw.model).toBe("exowatt/luna:medium");
+			expect(saved.theme).toBe("dark"); // preserved
+		});
+
+		it("setBtwPersist persists to settings file", async () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({}));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setBtwPersist(false);
+			await manager.flush();
+			const saved = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(saved.btw.persist).toBe(false);
+		});
+
+		it("setBtwMaxHistory clamps and persists", async () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({}));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setBtwMaxHistory(50);
+			await manager.flush();
+			const saved = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+			expect(saved.btw.maxHistory).toBe(50);
+		});
+
+		it("btw settings merge with project overrides", () => {
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ btw: { model: "anthropic/claude-opus", persist: true } }),
+			);
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ btw: { persist: false } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			// Project overrides persist, global model is preserved
+			expect(manager.getBtwPersist()).toBe(false);
+			expect(manager.getBtwModel()).toBe("anthropic/claude-opus");
+		});
+	});
 });

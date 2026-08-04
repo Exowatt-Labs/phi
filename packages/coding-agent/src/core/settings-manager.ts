@@ -60,6 +60,27 @@ export interface RefusalFallbackSettings {
 
 export type UiMode = "regular" | "fullscreen";
 
+/**
+ * Settings for the /btw side-question feature.
+ */
+export interface BtwSettings {
+	/**
+	 * Model for side queries. Format: "provider/modelId" or "provider/modelId:thinking".
+	 * Default: the current main-session model (CC parity).
+	 */
+	model?: string;
+	/**
+	 * Append completed answers to the TUI transcript as non-context entries.
+	 * Default: true.
+	 */
+	persist?: boolean;
+	/**
+	 * Maximum Q&A pairs kept in the in-memory side thread. Oldest pairs are dropped
+	 * when the cap is reached. Default: 20.
+	 */
+	maxHistory?: number;
+}
+
 export interface TerminalSettings {
 	showImages?: boolean; // default: true (only relevant if terminal supports images)
 	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
@@ -159,6 +180,7 @@ export interface Settings {
 	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
 	uiMode?: UiMode; // default: "regular"
 	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular UI mode
+	btw?: BtwSettings; // Settings for /btw side-question feature
 }
 
 /** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
@@ -1346,6 +1368,42 @@ export class SettingsManager {
 	setWarnings(warnings: WarningSettings): void {
 		this.globalSettings.warnings = { ...warnings };
 		this.markModified("warnings");
+		this.save();
+	}
+
+	/** Model override for /btw side queries. Undefined = use the current main-session model. */
+	getBtwModel(): string | undefined {
+		return this.settings.btw?.model;
+	}
+
+	setBtwModel(model: string | undefined): void {
+		this.globalSettings.btw = { ...this.globalSettings.btw, model };
+		this.markModified("btw");
+		this.save();
+	}
+
+	/** Whether completed /btw answers are persisted to the TUI transcript. Default: true. */
+	getBtwPersist(): boolean {
+		return this.settings.btw?.persist ?? true;
+	}
+
+	setBtwPersist(persist: boolean): void {
+		this.globalSettings.btw = { ...this.globalSettings.btw, persist };
+		this.markModified("btw");
+		this.save();
+	}
+
+	/** Maximum Q&A pairs kept in the /btw in-memory history. Default: 20. Clamped to [1, 100]. */
+	getBtwMaxHistory(): number {
+		const configured = this.settings.btw?.maxHistory;
+		if (configured === undefined || !Number.isFinite(configured)) return 20;
+		return Math.max(1, Math.min(100, Math.floor(configured)));
+	}
+
+	setBtwMaxHistory(maxHistory: number): void {
+		const clamped = Math.max(1, Math.min(100, Math.floor(maxHistory)));
+		this.globalSettings.btw = { ...this.globalSettings.btw, maxHistory: clamped };
+		this.markModified("btw");
 		this.save();
 	}
 }

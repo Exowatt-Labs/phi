@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
+import type { AuthEvent, AuthPrompt, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ImageContent, Message, Model } from "@earendil-works/pi-ai/compat";
 import type {
 	AutocompleteItem,
@@ -85,6 +85,7 @@ import { createCompactionSummaryMessage } from "../../core/messages.ts";
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
+	parseModelPattern,
 	resolveModelScope,
 	resolveModelScopeWithDiagnostics,
 } from "../../core/model-resolver.ts";
@@ -93,6 +94,12 @@ import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
 import { type SessionEntry, SessionManager, sessionEntryToContextMessages } from "../../core/session-manager.ts";
 import type { UiMode } from "../../core/settings-manager.ts";
+import {
+	buildSideQuestionContextMessages,
+	buildSideQuestionMessages,
+	createSideQuestionHistory,
+	runSideQuestion,
+} from "../../core/side-question.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
@@ -114,6 +121,7 @@ import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BorderedLoader } from "./components/bordered-loader.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
+import { type BtwHistoryItem, BtwPanel, type BtwUsage } from "./components/btw-panel.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { CustomEntryComponent } from "./components/custom-entry.ts";
@@ -428,6 +436,11 @@ export class InteractiveMode {
 
 	// Messages queued while compaction is running
 	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
+
+	// /btw side-question state
+	private btwPanel: BtwPanel | undefined = undefined;
+	private btwPanelSession: AgentSession | undefined = undefined;
+	private readonly btwHistory = createSideQuestionHistory();
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -1766,6 +1779,7 @@ export class InteractiveMode {
 		this.setupAutocompleteProvider();
 
 		const extensionRunner = this.session.extensionRunner;
+		this.registerBuiltinBtwRenderer(extensionRunner);
 		this.setupExtensionShortcuts(extensionRunner);
 		this.showLoadedResources({ force: false, showDiagnosticsWhenQuiet: true });
 		this.showStartupNoticesIfNeeded();
@@ -1805,6 +1819,9 @@ export class InteractiveMode {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
 		this.applyRuntimeSettings();
+		// Session replacement renders the transcript before extensions are rebound;
+		// install built-in renderers first so persisted /btw entries appear immediately.
+		this.registerBuiltinBtwRenderer(session.extensionRunner);
 
 		if (options.renderBeforeBind) {
 			this.renderCurrentSessionState();
@@ -1854,6 +1871,42 @@ export class InteractiveMode {
 
 	private getMarkdownTransformers(): MarkdownTransformer[] {
 		return this.session.extensionRunner.getMarkdownTransformers();
+	}
+
+	/**
+	 * Register the built-in renderer for `btw`-typed custom entries.
+	 * Called once after each session start (and after reload) so the renderer
+	 * is always present without requiring a user extension.
+	 * Extension renderers registered under the same type override this one.
+	 */
+	private registerBuiltinBtwRenderer(extensionRunner: ExtensionRunner): void {
+		extensionRunner.registerBuiltinEntryRenderer("btw", (entry, _options, entryTheme) => {
+			const data = entry.data as
+				| {
+						question?: string;
+						answer?: string;
+						promoted?: boolean;
+						usage?: { input?: number; output?: number; cost?: { total?: number } };
+				  }
+				| undefined;
+			if (!data?.question || !data.answer) return undefined;
+			const label = data.promoted ? ` btw (promoted): ${data.question}` : ` btw: ${data.question}`;
+			const box = new Container();
+			box.addChild(new Text(entryTheme.fg("accent", label), 0, 0));
+			box.addChild(new Markdown(data.answer, 1, 0, this.getMarkdownThemeWithSettings()));
+			if (data.usage) {
+				const cost = data.usage.cost?.total;
+				const costText = cost === undefined ? "" : `$${cost.toFixed(4)} · `;
+				box.addChild(
+					new Text(
+						entryTheme.fg("dim", `${costText}${data.usage.input ?? 0} in / ${data.usage.output ?? 0} out`),
+						1,
+						0,
+					),
+				);
+			}
+			return box;
+		});
 	}
 
 	/**
@@ -2038,6 +2091,10 @@ export class InteractiveMode {
 		}
 		this.extensionWidgetsAbove.clear();
 		this.extensionWidgetsBelow.clear();
+		// Abort any detached side request before invalidating its session runtime.
+		this.btwPanel?.abort();
+		this.btwPanel = undefined;
+		this.btwPanelSession = undefined;
 		this.renderWidgets();
 	}
 
@@ -2859,6 +2916,14 @@ export class InteractiveMode {
 				return;
 			}
 
+			// /btw — fires a detached side-question call, never awaited, never blocks main turn
+			if (text === "/btw" || text.startsWith("/btw ")) {
+				const question = text.startsWith("/btw ") ? text.slice(5).trim() : "";
+				this.editor.setText("");
+				this.handleBtwCommand(question);
+				return;
+			}
+
 			// Handle bash command (! for normal, !! for excluded from context)
 			if (text.startsWith("!")) {
 				const isExcluded = text.startsWith("!!");
@@ -3649,6 +3714,301 @@ export class InteractiveMode {
 	private handleCtrlD(): void {
 		// Only called when editor is empty (enforced by CustomEditor)
 		void this.shutdown();
+	}
+
+	/**
+	 * Handle the /btw command.
+	 *
+	 * If question is empty, reopen the last panel without a new query.
+	 * Otherwise, mount the BtwPanel immediately and fire the side call detached
+	 * (never awaited) so the main turn is unaffected.
+	 */
+	private handleBtwCommand(question: string): void {
+		this.btwHistory.setMaxHistory(this.settingsManager.getBtwMaxHistory());
+		// Bare /btw — reopen the last panel without a new query
+		if (question === "") {
+			if (this.btwHistory.getAll().length === 0) return;
+			const allHistory = this.btwHistory.getAll();
+			const last = allHistory[allHistory.length - 1];
+			if (!last) return;
+			this.mountBtwPanel(last.question, allHistory, last.answer, undefined, undefined);
+			return;
+		}
+		// Mount panel immediately in pending state
+		const historySnapshot = [...this.btwHistory.getAll()];
+		this.mountBtwPanel(question, historySnapshot, undefined, undefined, undefined);
+		// Fire the side call detached — never awaited, never blocks main turn
+		void this.runBtwSideCall(question, historySnapshot);
+	}
+
+	/**
+	 * Mount (or replace) the BtwPanel in the widgetContainerAbove.
+	 * The panel is given focus so keys are consumed here, not by the editor.
+	 * M1: abort the old panel's side call before replacing it.
+	 */
+	private mountBtwPanel(
+		question: string,
+		history: readonly import("../../core/side-question.ts").SideQuestionPair[],
+		answer: string | undefined,
+		error: string | undefined,
+		usage: BtwUsage | undefined,
+	): void {
+		// M1: abort in-flight side call on the old panel before replacing.
+		if (this.btwPanel) {
+			this.btwPanel.abort();
+			this.extensionWidgetsAbove.delete("btw");
+			this.btwPanel = undefined;
+		}
+
+		const historyItems: BtwHistoryItem[] = history.map((p) => ({
+			question: p.question,
+			answer: p.answer,
+			state: "answer" as const,
+			usage: { inputTokens: p.usage.input, outputTokens: p.usage.output, cost: p.usage.cost?.total },
+		}));
+
+		const panel = new BtwPanel({
+			question,
+			answer,
+			error,
+			usage,
+			history: historyItems,
+			onClose: () => this.closeBtwPanel(),
+			onAbort: () => {
+				// Panel abort only aborts the side call (handled via panel.signal).
+				// The main turn is unaffected.
+			},
+			// H1: Esc fires the main stream abort when streaming, so the user can
+			// interrupt the main turn without closing the panel. When idle, Esc
+			// closes the panel as normal.
+			onEscape: () => {
+				if (this.session.isStreaming) {
+					this.restoreQueuedMessagesToEditor({ abort: true });
+				} else {
+					this.closeBtwPanel();
+				}
+			},
+			onCopy: (item) => {
+				if (item.answer) {
+					copyToClipboard(item.answer).catch(() => {
+						// best-effort
+					});
+				}
+			},
+			onClear: () => {
+				this.btwHistory.clear();
+			},
+			onPromote: (item) => {
+				void this.handleBtwPromote(item);
+			},
+			onAdopt: (item) => {
+				void this.handleBtwAdopt(item);
+			},
+		});
+
+		this.btwPanel = panel;
+		this.btwPanelSession = this.session;
+		this.extensionWidgetsAbove.set("btw", panel);
+		this.renderWidgets();
+		this.ui.setFocus(panel);
+	}
+
+	private closeBtwPanel(): void {
+		if (!this.btwPanel) return;
+		this.extensionWidgetsAbove.delete("btw");
+		this.btwPanel = undefined;
+		this.btwPanelSession = undefined;
+		this.renderWidgets();
+		// Restore focus to the editor
+		this.ui.setFocus(this.editor);
+		this.ui.requestRender();
+	}
+
+	/**
+	 * Run the side question call. Detached — must not be awaited by the caller.
+	 * The panel is already mounted in pending state.
+	 */
+	private async runBtwSideCall(
+		question: string,
+		historySnapshot: readonly import("../../core/side-question.ts").SideQuestionPair[],
+	): Promise<void> {
+		if (!this.btwPanel) return;
+		const panel = this.btwPanel;
+		const ownerSession = this.btwPanelSession ?? this.session;
+
+		// M2: use parseModelPattern to resolve model + optional thinking suffix.
+		const btwModelRef = this.settingsManager.getBtwModel();
+		const available = ownerSession.modelRuntime.getModels();
+		let model = ownerSession.model;
+		let thinkingLevel: ThinkingLevel | undefined;
+		if (btwModelRef) {
+			const parsed = parseModelPattern(btwModelRef, [...available]);
+			if (!parsed.model) {
+				panel.setError(`Configured btw.model was not found: ${btwModelRef}`);
+				this.ui.requestRender();
+				return;
+			}
+			model = parsed.model;
+			// parsed.thinkingLevel includes "off" (agent-core type); absence of a
+			// reasoning option is the pi-ai representation of off/default.
+			if (parsed.thinkingLevel && parsed.thinkingLevel !== "off") thinkingLevel = parsed.thinkingLevel;
+		}
+
+		if (!model) {
+			panel.setError("No model configured — select a model with /model first");
+			this.ui.requestRender();
+			return;
+		}
+
+		// Snapshot context at dispatch time; drop trailing partial assistant
+		const contextEntries = ownerSession.sessionManager.buildContextEntries();
+		const maxHistory = this.settingsManager.getBtwMaxHistory();
+		const messages = buildSideQuestionMessages(contextEntries, model, question, historySnapshot, maxHistory);
+
+		try {
+			const result = await runSideQuestion(
+				model,
+				ownerSession.modelRuntime,
+				messages,
+				ownerSession.systemPrompt,
+				panel.signal,
+				thinkingLevel,
+			);
+
+			// A replaced/closed panel owns an aborted request; never leak its result into
+			// history or persistence even if a provider races the abort.
+			if (panel.signal.aborted || this.btwPanel !== panel) return;
+
+			const pair = { question, answer: result.answer, usage: result.usage };
+			this.btwHistory.append(pair);
+
+			const usageDisplay: BtwUsage = {
+				inputTokens: result.usage.input,
+				outputTokens: result.usage.output,
+				cost: result.usage.cost?.total,
+			};
+
+			// Update the panel if still mounted
+			if (this.btwPanel === panel) {
+				panel.setAnswer(result.answer, usageDisplay);
+				this.ui.requestRender();
+			}
+
+			// H2: persist only when the session is idle. If streaming, defer until
+			// after the active turn ends to avoid appending mid-turn.
+			if (this.settingsManager.getBtwPersist()) {
+				const persist = () => {
+					const entryId = ownerSession.sessionManager.appendCustomEntry("btw", {
+						question,
+						answer: result.answer,
+						usage: result.usage,
+					});
+					const entry = ownerSession.sessionManager.getEntry(entryId);
+					if (entry?.type === "custom" && ownerSession === this.session) {
+						this.addCustomEntryToChat(entry);
+						this.ui.requestRender();
+					}
+				};
+				if (!ownerSession.isStreaming) persist();
+				else {
+					const unsubscribeDeferred = ownerSession.subscribe((event) => {
+						if (event.type !== "agent_settled") return;
+						unsubscribeDeferred();
+						if (this.settingsManager.getBtwPersist()) persist();
+					});
+				}
+			}
+		} catch (error) {
+			if (panel.signal.aborted) return; // panel was closed — not an error
+			const msg = error instanceof Error ? error.message : String(error);
+			if (this.btwPanel === panel) {
+				panel.setError(msg);
+				this.ui.requestRender();
+			}
+		}
+	}
+
+	/**
+	 * H4: Promote — copy the Q&A into a **new session file** without switching the
+	 * current session or aborting the active main turn.
+	 *
+	 * The new session file is created in the background via SessionManager.create +
+	 * the same setup logic used by runtimeHost.newSession, but we never call
+	 * runtimeHost.newSession (which would teardown the running session).
+	 * The Q&A is stored as real LLM-visible user+assistant messages so the new
+	 * session opens with full conversational context.
+	 * Title is set to "btw: <question>".
+	 */
+	private async handleBtwPromote(item: BtwHistoryItem): Promise<void> {
+		if (!item.answer) return;
+		const question = item.question;
+		const answer = item.answer;
+
+		try {
+			// Build a new persisted SessionManager in the same session dir — without
+			// switching the current runtime session.
+			const cwd = this.sessionManager.getCwd();
+			const sessionDir = this.sessionManager.isPersisted() ? this.sessionManager.getSessionDir() : undefined;
+			const newSm = SessionManager.create(cwd, sessionDir, {
+				parentSession: this.sessionManager.getSessionFile(),
+			});
+
+			// Copy the exact sanitized, compaction-aware LLM context, including the
+			// compaction summary and custom messages rather than only raw message entries.
+			const currentEntries = this.sessionManager.buildContextEntries();
+			for (const message of buildSideQuestionContextMessages(currentEntries)) newSm.appendMessage(message);
+
+			// Append the Q&A as LLM-visible user+assistant messages.
+			newSm.appendMessage({ role: "user", content: question, timestamp: Date.now() });
+			newSm.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: answer }],
+				api: this.session.model?.api ?? "anthropic-messages",
+				provider: this.session.model?.provider ?? "anthropic",
+				model: this.session.model?.id ?? "unknown",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				timestamp: Date.now(),
+			});
+
+			// Append the btw custom entry so the transcript identifies this as a promoted Q&A.
+			newSm.appendCustomEntry("btw", { question, answer, promoted: true });
+			newSm.appendSessionInfo(`btw: ${question}`);
+
+			const newFile = newSm.getSessionFile();
+			if (newFile) {
+				this.showStatus(`btw promoted — session created: ${newFile}`);
+			} else {
+				this.showStatus("btw promoted to new session");
+			}
+		} catch (error) {
+			this.showError(`btw promote failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	/**
+	 * Adopt: inject the Q&A into the current session as a custom message
+	 * with deliverAs:"nextTurn" so the main model sees it on the next turn.
+	 */
+	private async handleBtwAdopt(item: BtwHistoryItem): Promise<void> {
+		if (!item.answer) return;
+		await this.session.sendCustomMessage(
+			{
+				customType: "btw",
+				content: `[/btw Q: ${item.question}]\n\n${item.answer}`,
+				display: false,
+				details: { question: item.question, answer: item.answer },
+			},
+			{ deliverAs: "nextTurn" },
+		);
+		this.showStatus(`/btw answer injected — available on next turn`);
 	}
 
 	/**
@@ -5514,6 +5874,7 @@ export class InteractiveMode {
 			this.applyRuntimeSettings();
 			this.setupAutocompleteProvider();
 			const runner = this.session.extensionRunner;
+			this.registerBuiltinBtwRenderer(runner);
 			this.setupExtensionShortcuts(runner);
 			this.showLoadedResources({
 				force: false,
