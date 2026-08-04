@@ -40,6 +40,20 @@ describe("parseLoopCommand", () => {
 		});
 	});
 
+	test("parses positional intervals", () => {
+		expect(parse("30s echo the time and date")).toMatchObject({
+			kind: "start",
+			config: { everyMs: 30_000, task: "echo the time and date" },
+		});
+		expect(parse("30s --max 3 -- task")).toMatchObject({
+			kind: "start",
+			config: { everyMs: 30_000, maxIterations: 3, task: "task" },
+		});
+		expect(parse("echo 30s later")).toMatchObject({ kind: "start", config: { task: "echo 30s later" } });
+		expect(error("30s --every 1m task")).toContain("duplicate");
+		expect(error("30s")).toContain("task");
+	});
+
 	test("accepts quoted option values that begin with dashes", () => {
 		expect(parse('--check "--watch" task')).toMatchObject({ kind: "start", config: { checkCommand: "--watch" } });
 		expect(error("--check --watch task")).toContain("missing value");
@@ -97,9 +111,9 @@ describe("parseLoopCommand", () => {
 		expect(parse("--model openai/gpt-4:high --evaluator anthropic/claude task").kind).toBe("start");
 		expect(error("--evaluator claude task")).toContain("--evaluator");
 	});
-	test("accepts dollar budgets and decimals, rejects ceiling", () => {
+	test("accepts uncapped dollar budgets and decimals", () => {
 		expect(parse("--budget $8.50 task")).toMatchObject({ kind: "start", config: { budgetUsd: 8.5 } });
-		expect(error("--budget 100.01 task")).toContain("--budget");
+		expect(parse("--budget 500 task")).toMatchObject({ kind: "start", config: { budgetUsd: 500 } });
 	});
 	test("rejects duplicate, unknown, missing, and empty options", () => {
 		expect(error("--max 2 --max 3 task")).toContain("duplicate");

@@ -1410,14 +1410,14 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getLoopMaxCostUsd(): number {
+	getLoopMaxCostUsd(): number | undefined {
 		const configured = this.settings.loop?.maxCostUsd;
-		if (configured === undefined || !Number.isFinite(configured)) return 10;
-		return Math.max(Number.EPSILON, Math.min(100, configured));
+		if (configured === undefined || !Number.isFinite(configured) || configured <= 0) return undefined;
+		return configured;
 	}
 
 	setLoopMaxCostUsd(maxCostUsd: number): void {
-		const value = Number.isFinite(maxCostUsd) ? Math.max(Number.EPSILON, Math.min(100, maxCostUsd)) : 10;
+		const value = Number.isFinite(maxCostUsd) && maxCostUsd > 0 ? maxCostUsd : undefined;
 		this.globalSettings.loop = { ...this.globalSettings.loop, maxCostUsd: value };
 		this.markModified("loop");
 		this.save();

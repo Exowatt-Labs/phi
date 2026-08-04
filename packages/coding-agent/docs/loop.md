@@ -8,6 +8,8 @@ A loop is not a timer. It waits for the agent to settle—including tools, retri
 
 ```text
 /loop Fix all failing tests and ship the change
+/loop 30s Fix all failing tests and ship the change
+/loop Check the deployment every 2 minutes until it is healthy
 
 /loop --max 8 --check "npx tsgo --noEmit" -- Eliminate every TypeScript error
 
@@ -16,7 +18,9 @@ A loop is not a timer. It waits for the agent to settle—including tools, retri
 /loop --check "gh pr checks --required --watch=false" --every 2m -- Make CI green
 ```
 
-The `--` separator is optional when the task does not begin with an option. Options must come before the task. Durations use integer `s`, `m`, or `h` units.
+The `--` separator is optional when the task does not begin with an option. Options must come before the task. Durations use integer `s`, `m`, or `h` units. A positional duration such as `/loop 30s <task>` is shorthand for `--every 30s`.
+
+Freeform requests are interpreted by an LLM pass that can extract the task, interval, iteration/wall-time limits, and check or condition; the resolved configuration and interpretation rationale are echoed before work starts. If interpretation is unavailable or fails, the request runs literally and silently. Any flagged input (including `--`) is always literal and bypasses interpretation.
 
 ## Options
 
@@ -28,11 +32,11 @@ The `--` separator is optional when the task does not begin with an option. Opti
 | `--check-timeout <duration>` | Maximum verifier runtime. | `10m` |
 | `--every <duration>` | Delay after settlement before the next iteration. | `0` |
 | `--timeout <duration>` | Total loop wall-clock limit. | `2h` |
-| `--budget <USD>` | Cumulative model-cost limit, including evaluator usage. | `$10` |
+| `--budget <USD>` | Optional cumulative model-cost limit, including evaluator usage. | unlimited |
 | `--model <provider/model[:thinking]>` | Pin the worker model for this loop. | current scoped model |
 | `--evaluator <provider/model[:thinking]>` | Pin the semantic evaluator model. | captured worker model |
 
-The parser accepts finite, positive numeric values where applicable, rejects duplicate or unknown options, and requires a non-empty task. The hard ceilings are **100 iterations**, **24 hours**, and **$100**, regardless of settings or model requests. A check timeout or pacing interval cannot exceed the loop timeout.
+The parser accepts finite, positive numeric values where applicable, rejects duplicate or unknown options, and requires a non-empty task. Budget is opt-in: without `--budget`, cost is unlimited; setting it applies exactly the configured finite budget (there is no default or maximum budget cap). The hard ceilings are **100 iterations** and **24 hours**, regardless of settings or model requests. A check timeout or pacing interval cannot exceed the loop timeout.
 
 ## Control surface
 

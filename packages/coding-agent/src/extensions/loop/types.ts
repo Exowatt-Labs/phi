@@ -50,7 +50,7 @@ export interface LoopConfig {
 	readonly checkTimeoutMs: number;
 	readonly everyMs: number;
 	readonly timeoutMs: number;
-	readonly budgetUsd: number;
+	readonly budgetUsd?: number;
 	readonly workerModel?: string;
 	readonly evaluatorModel?: string;
 	readonly evaluatorConfidence: number;
@@ -60,10 +60,8 @@ export interface LoopConfig {
 
 export const LOOP_MAX_ITERATIONS_CEILING = 100;
 export const LOOP_MAX_WALL_TIME_MS_CEILING = 24 * 60 * 60 * 1000;
-export const LOOP_MAX_BUDGET_USD_CEILING = 100;
 export const LOOP_DEFAULT_MAX_ITERATIONS = 12;
 export const LOOP_DEFAULT_TIMEOUT_MS = 2 * 60 * 60 * 1000;
-export const LOOP_DEFAULT_BUDGET_USD = 10;
 export const LOOP_DEFAULT_CHECK_TIMEOUT_MS = 10 * 60 * 1000;
 export const LOOP_DEFAULT_EVALUATOR_CONFIDENCE = 0.85;
 

@@ -30,7 +30,7 @@ describe("loop extension", () => {
 		]);
 
 		await harness.session.bindExtensions({ mode: "tui" });
-		await harness.session.prompt("/loop ship the thing");
+		await harness.session.prompt("/loop -- ship the thing");
 		await harness.session.agent.waitForIdle();
 		await harness.session.waitForIdle();
 

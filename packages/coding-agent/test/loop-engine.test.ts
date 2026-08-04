@@ -228,6 +228,12 @@ describe("LoopEngine — bounded controller matrix", () => {
 		now = 11;
 		expect((await engine.decide(token(r))).decision?.terminalReason).toBe("wall_time_limit");
 	});
+	it("leaves an unset budget unlimited", async () => {
+		const { engine } = setup();
+		const s = await begin(engine, cfg({ budgetUsd: undefined }));
+		const r = await settle(engine, s, { ...zero(), costUsd: 1000 });
+		expect((await engine.decide(token(r))).decision?.terminalReason).not.toBe("budget_limit");
+	});
 	it("enforces worker cost budget", async () => {
 		const { engine } = setup();
 		const s = await begin(engine, cfg({ budgetUsd: 1 }));

@@ -57,11 +57,11 @@ function repoStats(record: LoopIterationRecord | undefined): string {
 function remaining(snapshot: LoopStateSnapshot, now: number): string {
 	const left = Math.max(0, snapshot.config.maxIterations - snapshot.iterationIndex);
 	const wall = Math.max(0, snapshot.config.timeoutMs - elapsed(snapshot, now));
-	const budget = Math.max(
-		0,
-		snapshot.config.budgetUsd - snapshot.cumulative.costUsd - snapshot.cumulative.evaluatorCostUsd,
-	);
-	return `${left} left · ${formatDurationMs(wall)} · ${formatUsd(budget)} left`;
+	const budget =
+		snapshot.config.budgetUsd === undefined
+			? "unlimited"
+			: `${formatUsd(Math.max(0, snapshot.config.budgetUsd - snapshot.cumulative.costUsd - snapshot.cumulative.evaluatorCostUsd))} left`;
+	return `${left} left · ${formatDurationMs(wall)} · ${budget}`;
 }
 
 export function buildBoardLines(args: {

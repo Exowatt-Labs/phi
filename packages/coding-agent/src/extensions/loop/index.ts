@@ -4,6 +4,7 @@ import { registerLoopControlTool } from "./control-tool.ts";
 import { LoopDashboard } from "./dashboard.ts";
 import { LoopEngine, type LoopToken } from "./engine.ts";
 import { runEvaluator } from "./evaluator.ts";
+import { interpretLoopRequest } from "./interpret.ts";
 import { DEFAULT_LOOP_CONFIG, formatResolvedConfig, parseLoopCommand } from "./parser.ts";
 import { buildContinuationPrompt, buildInitialLoopPrompt } from "./prompt.ts";
 import { renderAuditEntry, renderIterationEntry } from "./render.ts";
@@ -79,10 +80,15 @@ export default function loopExtension(pi: ExtensionAPI): void {
 					remaining: {
 						iterations: snapshot.config.maxIterations - snapshot.iterationIndex + 1,
 						wallTimeMs: Math.max(0, snapshot.config.timeoutMs - (Date.now() - Date.parse(snapshot.startedAt))),
-						budgetUsd: Math.max(
-							0,
-							snapshot.config.budgetUsd - snapshot.cumulative.costUsd - snapshot.cumulative.evaluatorCostUsd,
-						),
+						budgetUsd:
+							snapshot.config.budgetUsd === undefined
+								? undefined
+								: Math.max(
+										0,
+										snapshot.config.budgetUsd -
+											snapshot.cumulative.costUsd -
+											snapshot.cumulative.evaluatorCostUsd,
+									),
 					},
 				});
 		pi.sendMessage(
@@ -170,9 +176,14 @@ export default function loopExtension(pi: ExtensionAPI): void {
 								iterationsLeft: settled.snapshot.config.maxIterations - settled.snapshot.iterationIndex,
 								wallTimeLeftMs: 0,
 								budgetLeftUsd:
-									settled.snapshot.config.budgetUsd -
-									settled.snapshot.cumulative.costUsd -
-									settled.snapshot.cumulative.evaluatorCostUsd,
+									settled.snapshot.config.budgetUsd === undefined
+										? undefined
+										: Math.max(
+												0,
+												settled.snapshot.config.budgetUsd -
+													settled.snapshot.cumulative.costUsd -
+													settled.snapshot.cumulative.evaluatorCostUsd,
+											),
 							},
 						},
 						sideQuestion: sessionCtx.sideQuestion,
@@ -323,11 +334,31 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			}
 			if (engine?.getState() && engine.getState()!.phase !== "terminal")
 				return commandCtx.ui.notify("A loop is already active or paused.", "error");
-			const config = { ...parsed.config, cwd: process.cwd(), startedAt: new Date().toISOString() };
+			const freeform = !args.split(/\s+/).some((token) => token.startsWith("--"));
+			let config = { ...parsed.config, cwd: process.cwd(), startedAt: new Date().toISOString() };
+			let interpretationRationale: string | undefined;
+			if (freeform && commandCtx.sideQuestion) {
+				const interpreted = await interpretLoopRequest({ raw: args, sideQuestion: commandCtx.sideQuestion });
+				if (!("error" in interpreted)) {
+					config = {
+						...config,
+						task: interpreted.task,
+						everyMs: interpreted.everyMs ?? config.everyMs,
+						maxIterations: interpreted.maxIterations ?? config.maxIterations,
+						timeoutMs: interpreted.timeoutMs ?? config.timeoutMs,
+						untilCondition: interpreted.untilCondition ?? config.untilCondition,
+						checkCommand: interpreted.checkCommand ?? config.checkCommand,
+					};
+					interpretationRationale = interpreted.rationale;
+				}
+			}
 			const started = await engine!.start(config, { sessionId: commandCtx.sessionManager.getSessionId() });
 			if (!started.applied || !started.snapshot)
 				return commandCtx.ui.notify(started.reason ?? "Unable to start loop", "error");
-			commandCtx.ui.notify(formatResolvedConfig(config), "info");
+			commandCtx.ui.notify(
+				`${formatResolvedConfig(config)}${interpretationRationale ? `\n\nLLM interpretation rationale: ${interpretationRationale}` : ""}`,
+				"info",
+			);
 			_beforeRepo = await captureRepoSnapshot(config.cwd);
 			usage = emptyUsageTotals();
 			lastMessages = [];

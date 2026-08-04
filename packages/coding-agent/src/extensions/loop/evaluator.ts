@@ -23,7 +23,7 @@ export interface EvaluatorInput {
 	evidence?: string[];
 	repoDeltaSummary?: string;
 	priorIterationSummaries?: string[];
-	remainingLimits: { iterationsLeft: number; wallTimeLeftMs: number; budgetLeftUsd: number };
+	remainingLimits: { iterationsLeft: number; wallTimeLeftMs: number; budgetLeftUsd?: number };
 }
 
 const MAX_FIELD = 4_000;

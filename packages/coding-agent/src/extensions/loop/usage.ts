@@ -48,8 +48,8 @@ export function usageFromAssistantMessage(
 	};
 }
 
-export function budgetExceeded(totals: LoopUsageTotals, budgetUsd: number): boolean {
-	return totals.costUsd + totals.evaluatorCostUsd >= budgetUsd;
+export function budgetExceeded(totals: LoopUsageTotals, budgetUsd?: number): boolean {
+	return budgetUsd !== undefined && totals.costUsd + totals.evaluatorCostUsd >= budgetUsd;
 }
 
 export function formatUsd(n: number): string {

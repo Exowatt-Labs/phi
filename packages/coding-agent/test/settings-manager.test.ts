@@ -663,7 +663,7 @@ describe("SettingsManager", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 			expect(manager.getLoopMaxIterations()).toBe(12);
 			expect(manager.getLoopMaxWallTimeMs()).toBe(7_200_000);
-			expect(manager.getLoopMaxCostUsd()).toBe(10);
+			expect(manager.getLoopMaxCostUsd()).toBeUndefined();
 			expect(manager.getLoopCheckTimeoutMs()).toBe(600_000);
 			expect(manager.getLoopEvaluatorModel()).toBeUndefined();
 			expect(manager.getLoopEvaluatorConfidence()).toBe(0.85);
@@ -695,7 +695,7 @@ describe("SettingsManager", () => {
 			expect(manager.getLoopMaxCheckOutputBytes()).toBe(32_768);
 		});
 
-		it("clamps values above ceilings", () => {
+		it("clamps iteration and wall-time values while leaving cost uncapped", () => {
 			writeFileSync(
 				join(agentDir, "settings.json"),
 				JSON.stringify({
@@ -712,7 +712,7 @@ describe("SettingsManager", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 			expect(manager.getLoopMaxIterations()).toBe(100);
 			expect(manager.getLoopMaxWallTimeMs()).toBe(86_400_000);
-			expect(manager.getLoopMaxCostUsd()).toBe(100);
+			expect(manager.getLoopMaxCostUsd()).toBe(1000);
 			expect(manager.getLoopCheckTimeoutMs()).toBe(86_400_000);
 			expect(manager.getLoopEvaluatorConfidence()).toBe(1);
 			expect(manager.getLoopMaxCheckOutputBytes()).toBe(1_048_576);
@@ -736,7 +736,7 @@ describe("SettingsManager", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 			expect(manager.getLoopMaxIterations()).toBe(12);
 			expect(manager.getLoopMaxWallTimeMs()).toBe(7_200_000);
-			expect(manager.getLoopMaxCostUsd()).toBe(10);
+			expect(manager.getLoopMaxCostUsd()).toBeUndefined();
 			expect(manager.getLoopCheckTimeoutMs()).toBe(600_000);
 			expect(manager.getLoopEvaluatorModel()).toBeUndefined();
 			expect(manager.getLoopEvaluatorConfidence()).toBe(0.85);

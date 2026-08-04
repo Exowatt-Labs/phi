@@ -1,10 +1,8 @@
 import {
-	LOOP_DEFAULT_BUDGET_USD,
 	LOOP_DEFAULT_CHECK_TIMEOUT_MS,
 	LOOP_DEFAULT_EVALUATOR_CONFIDENCE,
 	LOOP_DEFAULT_MAX_ITERATIONS,
 	LOOP_DEFAULT_TIMEOUT_MS,
-	LOOP_MAX_BUDGET_USD_CEILING,
 	LOOP_MAX_ITERATIONS_CEILING,
 	LOOP_MAX_WALL_TIME_MS_CEILING,
 	type LoopConfig,
@@ -87,7 +85,6 @@ export function parseLoopCommand(
 	defaults: {
 		maxIterations: number;
 		timeoutMs: number;
-		budgetUsd: number;
 		checkTimeoutMs: number;
 		evaluatorConfidence: number;
 	},
@@ -107,6 +104,12 @@ export function parseLoopCommand(
 	const seen = new Set<string>();
 	let taskStart: number | undefined;
 	let i = 0;
+	if (/^\d+(s|m|h)$/.test(tokens[0]?.value ?? "")) {
+		values["--every"] = tokens[0].value;
+		seen.add("--every");
+		i = 1;
+		if (i === tokens.length) return { kind: "error", message: "task is required and cannot be empty" };
+	}
 	while (i < tokens.length) {
 		const token = tokens[i];
 		if (token.value === "--") {
@@ -171,11 +174,11 @@ export function parseLoopCommand(
 	const everyMsValue = values["--every"] === undefined ? 0 : duration(values["--every"], "--every");
 	if (typeof everyMsValue === "string") return { kind: "error", message: everyMsValue };
 	if (everyMsValue > timeoutMsValue) return { kind: "error", message: "--every cannot exceed --timeout" };
-	const budget = values["--budget"] === undefined ? defaults.budgetUsd : Number(values["--budget"].replace(/^\$/, ""));
-	if (!Number.isFinite(budget) || budget <= 0 || budget > LOOP_MAX_BUDGET_USD_CEILING)
+	const budget = values["--budget"] === undefined ? undefined : Number(values["--budget"].replace(/^\$/, ""));
+	if (budget !== undefined && (!Number.isFinite(budget) || budget <= 0))
 		return {
 			kind: "error",
-			message: `--budget must be a finite number greater than 0 and no more than ${LOOP_MAX_BUDGET_USD_CEILING}; got '${values["--budget"]}'`,
+			message: `--budget must be a finite number greater than 0; got '${values["--budget"]}'`,
 		};
 	for (const option of ["--model", "--evaluator"] as const) {
 		const value = values[option];
@@ -183,7 +186,11 @@ export function parseLoopCommand(
 			return { kind: "error", message: `${option} must be in provider/model format; got '${value}'` };
 		}
 	}
-	if (![maxIterations, timeoutMsValue, checkTimeoutMsValue, everyMsValue, budget].every(Number.isFinite))
+	if (
+		![maxIterations, timeoutMsValue, checkTimeoutMsValue, everyMsValue, budget].every(
+			(value) => value === undefined || Number.isFinite(value),
+		)
+	)
 		return { kind: "error", message: "numeric option value must be finite" };
 
 	return {
@@ -211,7 +218,7 @@ export function formatResolvedConfig(config: LoopConfig): string {
 		`task: ${config.task}`,
 		`max iterations: ${config.maxIterations}`,
 		`timeout: ${config.timeoutMs}ms`,
-		`budget: $${config.budgetUsd}`,
+		`budget: ${config.budgetUsd === undefined ? "unlimited" : `$${config.budgetUsd}`}`,
 		`check timeout: ${config.checkTimeoutMs}ms`,
 		`every: ${config.everyMs}ms`,
 		`evaluator confidence: ${config.evaluatorConfidence}`,
@@ -227,7 +234,6 @@ export function formatResolvedConfig(config: LoopConfig): string {
 export const DEFAULT_LOOP_CONFIG = {
 	maxIterations: LOOP_DEFAULT_MAX_ITERATIONS,
 	timeoutMs: LOOP_DEFAULT_TIMEOUT_MS,
-	budgetUsd: LOOP_DEFAULT_BUDGET_USD,
 	checkTimeoutMs: LOOP_DEFAULT_CHECK_TIMEOUT_MS,
 	evaluatorConfidence: LOOP_DEFAULT_EVALUATOR_CONFIDENCE,
 } as const;

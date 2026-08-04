@@ -215,7 +215,16 @@ export class LoopEngine {
 				terminalReason = "wall_time_limit";
 				reason = "wall time limit";
 				precedence = "wall_time_limit";
-			} else if (s.cumulative.costUsd + s.cumulative.evaluatorCostUsd >= c.budgetUsd) {
+			} else if (
+				(() => {
+					const budget = c.budgetUsd;
+					return (
+						typeof budget === "number" &&
+						Number.isFinite(budget) &&
+						s.cumulative.costUsd + s.cumulative.evaluatorCostUsd >= budget
+					);
+				})()
+			) {
 				kind = "complete";
 				terminalReason = "budget_limit";
 				reason = "budget limit";
