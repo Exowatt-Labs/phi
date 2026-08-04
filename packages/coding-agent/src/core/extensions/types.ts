@@ -293,6 +293,46 @@ export interface ContextUsage {
 	percent: number | null;
 }
 
+/** One category of the context breakdown (estimated). */
+export interface ContextBreakdownCategory {
+	/** Estimated tokens attributed to this category. */
+	tokens: number;
+	/** Item count (e.g. number of tools, or messages of a role), when meaningful. */
+	count?: number;
+}
+
+/**
+ * A category breakdown of what currently fills the context window: the fixed
+ * overhead (system prompt, tool definitions) plus the conversation, bucketed by
+ * message role. `total`/`percent` come from provider usage (authoritative);
+ * the per-category numbers are heuristic estimates and need not sum to `total`.
+ */
+export interface ContextBreakdown {
+	/** Authoritative total context tokens from provider usage, or null if unknown (e.g. right after compaction). */
+	total: number | null;
+	contextWindow: number;
+	/** Total as a percentage of the context window, or null when total is unknown. */
+	percent: number | null;
+	/** Sum of the estimated categories below. Heuristic — compare against `total` to gauge estimate drift. */
+	estimatedTotal: number;
+	/** Fixed per-request system prompt. */
+	systemPrompt: ContextBreakdownCategory;
+	/** Tool definitions (names + descriptions + parameter schemas) sent every request. */
+	tools: ContextBreakdownCategory;
+	/** The conversation, bucketed by message role (user, assistant, toolResult, ...). */
+	messages: {
+		total: number;
+		byRole: Record<string, ContextBreakdownCategory>;
+	};
+	/** Automatic-compaction configuration, so callers can see how much headroom remains. */
+	compaction: {
+		enabled: boolean;
+		reserveTokens: number;
+		/** Auto-compaction fires once context exceeds this (contextWindow - reserveTokens); null when disabled. */
+		threshold: number | null;
+	};
+}
+
 export interface CompactOptions {
 	customInstructions?: string;
 	onComplete?: (result: CompactionResult) => void;
@@ -344,6 +384,8 @@ export interface ExtensionContext {
 	compact(options?: CompactOptions): void;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string;
+	/** Get a category breakdown of current context usage (system prompt, tools, messages by role). */
+	getContextBreakdown(): ContextBreakdown | undefined;
 }
 
 /**
@@ -1648,6 +1690,7 @@ export interface ExtensionContextActions {
 	getContextUsage: () => ContextUsage | undefined;
 	compact: (options?: CompactOptions) => void;
 	getSystemPrompt: () => string;
+	getContextBreakdown?: () => ContextBreakdown | undefined;
 	getSystemPromptOptions?: () => BuildSystemPromptOptions;
 }
 

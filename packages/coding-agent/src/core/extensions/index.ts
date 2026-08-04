@@ -42,6 +42,8 @@ export type {
 	BuildSystemPromptOptions,
 	// Context
 	CompactOptions,
+	ContextBreakdown,
+	ContextBreakdownCategory,
 	// Events - Agent
 	ContextEvent,
 	// Event Results
