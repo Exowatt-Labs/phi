@@ -12,10 +12,11 @@ you point phi at them. Walk the four areas below.
 
 ## 1. Instructions — mostly free
 
-phi loads context files at startup from the directory tree, and it reads **both
-`AGENTS.md` and `CLAUDE.md`** (global `~/.pi/agent/AGENTS.md`, then every
-`AGENTS.md` / `CLAUDE.md` from the repo root down to `cwd`). So an existing
-project `CLAUDE.md` is picked up with no change.
+phi loads context files at startup by walking **up** the directory tree from
+`cwd`, plus the global `~/.pi/agent/AGENTS.md`. In each directory it takes
+**either `AGENTS.md` or `CLAUDE.md`** — not both — preferring `AGENTS.md` when
+both are present. So an existing project `CLAUDE.md` is picked up with no
+change, as long as no `AGENTS.md` sits beside it shadowing it.
 
 - Global instructions live in `~/.pi/agent/AGENTS.md`, not `~/.claude/CLAUDE.md`
   — port that file once, per machine.
@@ -97,13 +98,34 @@ launch-secrets pattern in the fork's `phi-op.sh` convention), never inline.
 A bridged server's tools are withheld until searched — that's expected phi
 behavior, not a mis-port.
 
+**Watch the auth model, not just the URL.** Re-wiring a server to a different
+implementation can silently change *who the agent acts as*. Slack is the
+cautionary example: Claude Code used Slack's first-party hosted MCP over OAuth,
+so messages were attributed to the human. A port to the (now upstream-deprecated)
+`@modelcontextprotocol/server-slack` with a **bot** token still "worked" — but
+every message posted as the *app*, not the person, because a bot token cannot
+post as a human by design. Same tool names, same success responses, different
+identity on the message. When porting a server that writes anywhere visible,
+check the identity it authenticates as (`auth.test` or the equivalent) before
+trusting it.
+
+Two practical corollaries:
+
+- **Keep both paths when both are wanted.** Human-driven sessions should post as
+  you (user token / OAuth); autonomous agents should post as a bot. Two entries,
+  one `disabled`, beats flip-flopping one.
+- **New env vars need a full relaunch, not a reload.** Secrets are injected at
+  launch (`op run` / `phi-op.sh`); a `/reload` does not re-exec phi, so a token
+  added mid-session is absent and the server is dropped for bad auth. Quit and
+  relaunch.
+
 ## The one-glance checklist
 
 | From Claude Code | phi equivalent | Auto-loaded? |
 |---|---|---|
 | Global `~/.claude/CLAUDE.md` | `~/.pi/agent/AGENTS.md` | Yes |
-| Project `CLAUDE.md` | Same file (or `AGENTS.md`) | Yes, up the tree |
+| Project `CLAUDE.md` | Same file (or `AGENTS.md`) | Yes — one per directory, walking up from `cwd` |
 | Project `.claude/skills/` | Reference from `.pi/settings.json` `skills` | Only after trust |
 | Global `~/.claude/skills/` | `~/.pi/agent/settings.json` `skills` | Yes |
 | `.claude/agent-memory/` tree | Reference skills (`SKILL.md` + `references/`) | Description always; body on match |
-| Claude Code MCP config | `~/.pi/agent/mcp.json` | Tools load on demand |
+| Claude Code MCP config | `~/.pi/agent/mcp.json` | Tools load on demand — re-check the auth identity |
