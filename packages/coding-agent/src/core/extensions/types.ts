@@ -344,6 +344,20 @@ export interface CompactOptions {
  */
 export type ExtensionMode = "tui" | "rpc" | "json" | "print";
 
+export interface SubagentSpawnEvent {
+	type: "subagent_spawn";
+	runId: string;
+	handle: string;
+	name: string;
+	toolCallId: string;
+	env: Record<string, string>;
+}
+
+export type SubagentSpawnHook = (
+	event: SubagentSpawnEvent,
+	ctx: ExtensionContext,
+) => Promise<Record<string, string> | undefined> | Record<string, string> | undefined;
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -1104,7 +1118,8 @@ export type ExtensionEvent =
 	| UserBashEvent
 	| InputEvent
 	| ToolCallEvent
-	| ToolResultEvent;
+	| ToolResultEvent
+	| SubagentSpawnEvent;
 
 // ============================================================================
 // Event Results
@@ -1285,6 +1300,8 @@ export interface ExtensionAPI {
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "input", handler: ExtensionHandler<InputEvent, InputEventResult>): void;
+	onSubagentSpawn(handler: SubagentSpawnHook): void;
+	emitSubagentSpawn(event: SubagentSpawnEvent): Promise<Record<string, string>>;
 
 	// =========================================================================
 	// Tool Registration
@@ -1633,6 +1650,7 @@ export type SetLabelHandler = (entryId: string, label: string | undefined) => vo
  * Contains flag values (defaults set during registration, CLI values set after).
  */
 export interface ExtensionRuntimeState {
+	subagentSpawnHooks: SubagentSpawnHook[];
 	flagValues: Map<string, boolean | string>;
 	/** Legacy provider-config registrations queued during extension loading, processed when runner binds. */
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; extensionPath: string }>;
@@ -1658,6 +1676,7 @@ export interface ExtensionRuntimeState {
  * Provided to runner.initialize(), copied into the shared runtime.
  */
 export interface ExtensionActions {
+	emitSubagentSpawn?: (event: SubagentSpawnEvent) => Promise<Record<string, string>>;
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;
 	appendEntry: AppendEntryHandler;

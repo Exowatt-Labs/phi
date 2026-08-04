@@ -43,6 +43,7 @@ import type {
 	MessageRenderer,
 	ProviderConfig,
 	RegisteredCommand,
+	SubagentSpawnHook,
 	ToolDefinition,
 } from "./types.ts";
 
@@ -183,6 +184,8 @@ export function createExtensionRuntime(): ExtensionRuntime {
 	};
 
 	const runtime: ExtensionRuntime = {
+		subagentSpawnHooks: [],
+		emitSubagentSpawn: async () => ({}),
 		sendMessage: notInitialized,
 		sendUserMessage: notInitialized,
 		appendEntry: notInitialized,
@@ -238,6 +241,14 @@ function createExtensionAPI(
 	eventBus: EventBus,
 ): ExtensionAPI {
 	const api = {
+		onSubagentSpawn(handler: SubagentSpawnHook): void {
+			runtime.assertActive();
+			runtime.subagentSpawnHooks.push(handler);
+		},
+		emitSubagentSpawn(event: import("./types.ts").SubagentSpawnEvent): Promise<Record<string, string>> {
+			runtime.assertActive();
+			return runtime.emitSubagentSpawn?.(event) ?? Promise.resolve({});
+		},
 		// Registration methods - write to extension
 		on(event: string, handler: HandlerFn): void {
 			runtime.assertActive();

@@ -59,6 +59,7 @@ import type {
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
 	SessionShutdownEvent,
+	SubagentSpawnEvent,
 	ToolCallEvent,
 	ToolCallEventResult,
 	ToolResultEvent,
@@ -339,6 +340,14 @@ export class ExtensionRunner {
 		this.runtime.setModel = actions.setModel;
 		this.runtime.getThinkingLevel = actions.getThinkingLevel;
 		this.runtime.setThinkingLevel = actions.setThinkingLevel;
+		this.runtime.emitSubagentSpawn = async (event: SubagentSpawnEvent) => {
+			const env: Record<string, string> = {};
+			for (const hook of this.runtime.subagentSpawnHooks) {
+				const contributed = await hook(event, this.createContext());
+				if (contributed) Object.assign(env, contributed);
+			}
+			return env;
+		};
 
 		// Context actions (required)
 		this.getModel = contextActions.getModel;

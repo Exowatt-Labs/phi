@@ -36,6 +36,11 @@ export interface RunProcessOptions {
 	onChange: () => void;
 	/** Accumulates the child's raw assistant usage for parent-session accounting. */
 	groupUsage: Usage;
+	env?: Record<string, string>;
+	/** Generic hook invoked before spawn; returned values are merged into env. */
+	onSpawn?: (
+		env: Record<string, string>,
+	) => Promise<Record<string, string> | undefined> | Record<string, string> | undefined;
 }
 
 export function accumulateUsage(target: Usage, source: Usage): void {
@@ -199,13 +204,18 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 		args.push(`Task: ${run.task}`);
 
+		const invocation = getPiInvocation(args);
+		const spawnEnv: Record<string, string> = { ...process.env, ...options.env } as Record<string, string>;
+		const contributedEnv = await options.onSpawn?.(spawnEnv);
+		if (contributedEnv) Object.assign(spawnEnv, contributedEnv);
 		const exitCode = await new Promise<number>((resolve) => {
-			const invocation = getPiInvocation(args);
 			const proc = spawn(invocation.command, invocation.args, {
 				cwd: options.run.cwd ?? options.defaultCwd,
 				shell: false,
 				stdio: ["ignore", "pipe", "pipe"],
+				env: spawnEnv,
 			});
+			run.pid = proc.pid;
 			let buffer = "";
 
 			const processLine = (line: string) => {

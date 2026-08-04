@@ -37,7 +37,13 @@ export type SubagentTimelineItem =
 	| { kind: "tool"; name: string; detail: string; isError?: boolean };
 
 export interface SubagentRunSnapshot {
-	/** Stable id within the tool call, e.g. "task-1". */
+	/** UUID-v7 identity for this run. */
+	runId?: string;
+	/** Stable friendly handle, e.g. "ws-a-x7k2". */
+	handle?: string;
+	/** OS process id of the child, once spawned. */
+	pid?: number;
+	/** Backwards-compatible row key alias for runId. */
 	id: string;
 	/** Display name: explicit task name, agent name, or model label. */
 	name: string;

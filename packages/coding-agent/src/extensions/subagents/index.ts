@@ -18,7 +18,7 @@
  * the parent session's model.
  */
 
-import { StringEnum, type Usage } from "@earendil-works/pi-ai";
+import { StringEnum, type Usage, uuidv7 } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
@@ -113,9 +113,21 @@ interface TaskInput {
 
 interface PreparedRun {
 	run: SubagentRunSnapshot;
+	env?: Record<string, string>;
 	modelArg?: string;
 	tools?: string[];
 	systemPrompt?: string;
+}
+
+const CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz";
+function crockfordSuffix(): string {
+	let value = Math.floor(Math.random() * 32 ** 4);
+	let suffix = "";
+	for (let i = 0; i < 4; i++) {
+		suffix = CROCKFORD[value % 32] + suffix;
+		value = Math.floor(value / 32);
+	}
+	return suffix;
 }
 
 function uniquifyNames(runs: SubagentRunSnapshot[]): void {
@@ -144,8 +156,12 @@ function prepareRun(
 		}
 	}
 
+	const runId = uuidv7();
+	const handle = `${(item.name ?? agent?.name ?? `task-${index + 1}`).toLowerCase().replace(/[^a-z0-9-]+/g, "-")}-${crockfordSuffix()}`;
 	const run: SubagentRunSnapshot = {
-		id: `task-${index + 1}`,
+		runId,
+		handle,
+		id: runId,
 		name: item.name ?? agent?.name ?? `task-${index + 1}`,
 		agentName: agent?.name,
 		agentSource: agent?.source ?? "none",
@@ -199,9 +215,12 @@ interface GroupExecutionOptions {
 	runs: SubagentRunSnapshot[];
 	concurrency: number;
 	defaultCwd: string;
+	parentSessionId?: string;
+	groupId: string;
 	signalFor: (run: SubagentRunSnapshot) => AbortSignal | undefined;
 	onChange: () => void;
 	groupUsage: Usage;
+	onSpawn: (run: SubagentRunSnapshot) => Promise<Record<string, string>>;
 }
 
 /** Run a whole group (chain/parallel/single) to completion, mutating the runs. Returns the text for the model. */
@@ -217,6 +236,15 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 			signal: options.signalFor(step.run),
 			onChange,
 			groupUsage,
+			env: {
+				PI_SUBAGENT_ID: step.run.runId ?? step.run.id,
+				PI_SUBAGENT_NAME: step.run.name,
+				PI_SUBAGENT_HANDLE: step.run.handle ?? step.run.name,
+				PI_SUBAGENT_PARENT_SESSION: options.parentSessionId ?? "",
+				PI_SUBAGENT_GROUP: options.groupId,
+				...step.env,
+			},
+			onSpawn: () => options.onSpawn(step.run),
 		});
 	};
 
@@ -451,6 +479,17 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							runs,
 							concurrency,
 							defaultCwd: ctx.cwd,
+							parentSessionId: ctx.sessionManager.getSessionId(),
+							groupId: toolCallId,
+							onSpawn: (run) =>
+								pi.emitSubagentSpawn({
+									type: "subagent_spawn",
+									runId: run.runId ?? run.id,
+									handle: run.handle ?? run.name,
+									name: run.name,
+									toolCallId,
+									env: {},
+								}) ?? Promise.resolve({}),
 							signalFor,
 							onChange: () => dashboard.update(),
 							groupUsage,
@@ -534,6 +573,17 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					runs,
 					concurrency,
 					defaultCwd: ctx.cwd,
+					parentSessionId: ctx.sessionManager.getSessionId(),
+					groupId: toolCallId,
+					onSpawn: (run) =>
+						pi.emitSubagentSpawn({
+							type: "subagent_spawn",
+							runId: run.runId ?? run.id,
+							handle: run.handle ?? run.name,
+							name: run.name,
+							toolCallId,
+							env: {},
+						}),
 					signalFor,
 					onChange,
 					groupUsage,
