@@ -26,6 +26,7 @@ import { parseModelPattern } from "../../core/model-resolver.ts";
 import { type AgentConfig, discoverAgents } from "./agents.ts";
 import { SubagentDashboard } from "./dashboard.ts";
 import { aggregateUsage, formatUsageSummary, shortModelLabel, truncateText } from "./format.ts";
+import { SubagentStatusPublisher } from "./publisher.ts";
 import {
 	buildBoardLines,
 	buildTotalsRow,
@@ -299,6 +300,7 @@ function capTaskOutput(output: string): string {
 
 export default function subagentsExtension(pi: ExtensionAPI): void {
 	const dashboard = new SubagentDashboard();
+	let publisher: SubagentStatusPublisher | undefined;
 	// Kill handles for every launched run (background or blocking), so the
 	// /subagents viewer can abort an individual agent and shutdown kills all.
 	const killRegistry = new Map<SubagentRunSnapshot, AbortController>();
@@ -337,12 +339,20 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
+		publisher = new SubagentStatusPublisher({
+			parentSessionId: ctx.sessionManager.getSessionId(),
+			cwd: ctx.cwd,
+			model: ctx.model?.id,
+		});
+		dashboard.setOnChange((runs) => publisher?.update(runs));
 	});
 
 	pi.on("session_shutdown", () => {
 		for (const controller of killRegistry.values()) controller.abort();
 		killRegistry.clear();
 		dashboard.dispose();
+		publisher?.dispose();
+		publisher = undefined;
 	});
 
 	pi.registerTool<typeof SubagentParams, SubagentToolDetails>({

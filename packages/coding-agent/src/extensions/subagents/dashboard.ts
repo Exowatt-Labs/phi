@@ -62,6 +62,13 @@ export class SubagentDashboard {
 	/** Called on any run state change. */
 	update(): void {
 		this.render();
+		this.onChange?.(this.activeRuns());
+	}
+
+	private onChange: ((runs: SubagentRunSnapshot[]) => void) | undefined;
+
+	setOnChange(handler: ((runs: SubagentRunSnapshot[]) => void) | undefined): void {
+		this.onChange = handler;
 	}
 
 	/** Mark a tool call finished. The board lingers briefly, then clears. */
@@ -69,6 +76,7 @@ export class SubagentDashboard {
 		const group = this.groups.get(toolCallId);
 		if (group) {
 			group.endedAt = Date.now();
+			this.onChange?.(group.runs);
 			this.groups.delete(toolCallId);
 			this.lastSettledGroup = group;
 		}

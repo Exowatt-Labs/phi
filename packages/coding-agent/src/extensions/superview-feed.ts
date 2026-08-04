@@ -1,0 +1,95 @@
+import type { ExtensionAPI, ExtensionContext } from "../core/extensions/types.ts";
+import { SuperviewTransport } from "./superview-transport.ts";
+
+function preview(value: unknown): string | undefined {
+	try {
+		const text = JSON.stringify(value);
+		return text.length > 240 ? `${text.slice(0, 237)}...` : text;
+	} catch {
+		return undefined;
+	}
+}
+
+export default function superviewFeedExtension(pi: ExtensionAPI): void {
+	let transport: SuperviewTransport | undefined;
+	let sessionId = "unknown";
+	let startedAt = 0;
+	let turns = 0;
+	let input = 0;
+	let output = 0;
+	let costUsd = 0;
+	let activity: { tool?: string; argsPreview?: string } = {};
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	let model: string | undefined;
+
+	const agent = (ctx: ExtensionContext, status: "working" | "idle" | "done" | "failed" | "aborted" | "unknown") => ({
+		agentKey: sessionId,
+		runId: process.env.PI_SUBAGENT_ID,
+		handle: process.env.PI_SUBAGENT_HANDLE,
+		displayName: process.env.PI_SUBAGENT_NAME ?? "main",
+		kind: process.env.PI_SUBAGENT_ID ? "subagent" : "main",
+		pid: process.pid,
+		parentAgentKey: undefined,
+		sessionId,
+		model,
+		status,
+		activity,
+		turns,
+		tokens: { input, output },
+		costUsd,
+		ctxPct: (() => {
+			const usage = ctx.getContextUsage();
+			return usage?.tokens && usage.contextWindow ? (usage.tokens / usage.contextWindow) * 100 : 0;
+		})(),
+		cwd: ctx.cwd,
+		startedAt,
+		lastSeenAt: Date.now(),
+		source: "socket",
+	});
+	const publish = (
+		ctx: ExtensionContext,
+		event: string,
+		status: "working" | "idle" | "done" | "failed" | "aborted" | "unknown",
+	) => transport?.publish({ v: 1, event, ts: Date.now(), agent: agent(ctx, status) });
+
+	pi.on("session_start", (_event, ctx) => {
+		sessionId = ctx.sessionManager.getSessionId();
+		startedAt = Date.now();
+		model = ctx.model?.id;
+		transport = new SuperviewTransport();
+		publish(ctx, "agent_register", "idle");
+		heartbeat = setInterval(
+			() => transport?.publish({ v: 1, event: "heartbeat", ts: Date.now(), agents: [sessionId] }),
+			30_000,
+		);
+	});
+	pi.on("agent_start", (_event, ctx) => publish(ctx, "subagent_update", "working"));
+	pi.on("agent_settled", (_event, ctx) => publish(ctx, "subagent_update", "idle"));
+	pi.on("tool_execution_start", (event, ctx) => {
+		activity = { tool: event.toolName, argsPreview: preview(event.args) };
+		publish(ctx, "subagent_update", "working");
+	});
+	pi.on("tool_execution_end", (_event, ctx) => {
+		activity = {};
+		publish(ctx, "subagent_update", "working");
+	});
+	pi.on("message_end", (event, ctx) => {
+		if (event.message.role === "assistant") {
+			turns++;
+			input += event.message.usage.input;
+			output += event.message.usage.output;
+			costUsd += event.message.usage.cost.total;
+			publish(ctx, "subagent_update", "working");
+		}
+	});
+	pi.on("model_select", (event, ctx) => {
+		model = event.model.id;
+		publish(ctx, "subagent_update", "idle");
+	});
+	pi.on("session_shutdown", (_event, ctx) => {
+		if (heartbeat) clearInterval(heartbeat);
+		publish(ctx, "agent_end", "done");
+		transport?.dispose();
+		transport = undefined;
+	});
+}
