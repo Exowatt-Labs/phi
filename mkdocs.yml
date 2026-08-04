@@ -25,6 +25,7 @@ nav:
       - Exowatt delta: fork/exowatt-delta.md
       - Branding: fork/branding.md
       - Sharing config with the phi hub: fork/hub-sharing.md
+      - Migrating from Claude Code: fork/migrating-from-claude-code.md
       - Service tiers (Fast mode): fork/service-tiers.md
       - Subagents: fork/subagents.md
       - Upstream sync: fork/upstream-sync.md
