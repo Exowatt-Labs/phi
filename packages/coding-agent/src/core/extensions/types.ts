@@ -466,10 +466,15 @@ export interface ReplacedSessionContext extends ExtensionCommandContext {
 // Tool Types
 // ============================================================================
 
+/** Collapsed rendering density a renderer must honor (`"full"` is resolved by the host into `"compact"` + expanded). */
+export type ToolCollapsedDisplay = "minimal" | "compact";
+
 /** Rendering options for tool results */
 export interface ToolRenderResultOptions {
 	/** Whether the result view is expanded */
 	expanded: boolean;
+	/** Collapsed density: "minimal" shows intent+summary only; "compact" shows budgeted previews. */
+	display: ToolCollapsedDisplay;
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
 	/**
@@ -502,6 +507,8 @@ export interface ToolRenderContext<TState = any, TArgs = any> {
 	isPartial: boolean;
 	/** Whether the result view is expanded. */
 	expanded: boolean;
+	/** Collapsed density: "minimal" shows intent+summary only; "compact" shows budgeted previews. */
+	display: ToolCollapsedDisplay;
 	/** Whether inline images are currently shown in the TUI. */
 	showImages: boolean;
 	/** Whether the current result is an error. */

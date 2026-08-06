@@ -11,6 +11,7 @@
 
 ### Added
 
+- Added `Box.setPadding(paddingX, paddingY)` so a box's padding can change after construction; the change takes effect on the next render.
 - Exported the bundled `Marked` parser and token types.
 - Added width-aware source transforms to the `Markdown` component.
 - Added interface-compatible main-screen and alternate-screen TUI renderers with application-owned scrolling ([#7304](https://github.com/earendil-works/pi/issues/7304)).

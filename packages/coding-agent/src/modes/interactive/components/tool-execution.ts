@@ -22,6 +22,8 @@ export interface ToolExecutionOptions {
 	imageWidthCells?: number;
 	/** Lines of output shown while collapsed (`toolOutputLines`). Default 5. */
 	collapsedLines?: number;
+	/** Collapsed density: "minimal" shows intent+summary only; "compact" shows budgeted previews. Default "compact". */
+	display?: "minimal" | "compact";
 }
 
 export class ToolExecutionComponent extends Container {
@@ -40,6 +42,7 @@ export class ToolExecutionComponent extends Container {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private collapsedLines: number;
+	private display: "minimal" | "compact";
 	private isPartial = true;
 	private toolDefinition?: ToolDefinition<any, any>;
 	private builtInToolDefinition?: ToolDefinition<any, any>;
@@ -73,6 +76,7 @@ export class ToolExecutionComponent extends Container {
 		this.showImages = options.showImages ?? true;
 		this.imageWidthCells = options.imageWidthCells ?? 60;
 		this.collapsedLines = Math.max(0, options.collapsedLines ?? 5);
+		this.display = options.display ?? "compact";
 		this.ui = ui;
 		this.cwd = cwd;
 
@@ -81,7 +85,9 @@ export class ToolExecutionComponent extends Container {
 		// Always create all shell variants. contentBox is used for default renderer-based composition.
 		// selfRenderContainer is used when the tool renders its own framing.
 		// contentText is reserved for generic fallback rendering when no tool definition exists.
-		this.contentBox = new Box(1, 1, (text: string) => theme.bg("toolPendingBg", text));
+		this.contentBox = new Box(1, this.display === "minimal" ? 0 : 1, (text: string) =>
+			theme.bg("toolPendingBg", text),
+		);
 		this.contentText = new Text("", 1, 1, (text: string) => theme.bg("toolPendingBg", text));
 		this.selfRenderContainer = new Container();
 
@@ -143,6 +149,7 @@ export class ToolExecutionComponent extends Container {
 			argsComplete: this.argsComplete,
 			isPartial: this.isPartial,
 			expanded: this.expanded,
+			display: this.display,
 			showImages: this.showImages,
 			isError: this.result?.isError ?? false,
 		};
@@ -180,27 +187,33 @@ export class ToolExecutionComponent extends Container {
 		// into fifty rows and defeat the whole budget.
 		const state: { width?: number; lines?: string[]; skipped?: number } = {};
 		const shape = describeJsonShape(output);
+		// Minimal display collapses the payload into the header line alone. Errors keep their content.
+		const minimal = this.display === "minimal" && !(this.result?.isError ?? false);
+		// `shape` replaces a useless first-80-characters peek with what the payload
+		// actually is; the hint says how to see the rest.
+		const headerLine = (countPhrase: string, width: number): string => {
+			const facts = shape ? `${shape} · ` : "";
+			const hint = keyHint("app.tools.expand", "to expand");
+			const rest = countPhrase ? `${countPhrase}, ${hint}` : hint;
+			return truncateToWidth(theme.fg("muted", `${facts}${rest}`), width, "...");
+		};
 
 		return {
 			render: (width: number): string[] => {
 				if (state.lines === undefined || state.width !== width) {
-					const preview = truncateToVisualLines(styled, budget, width);
+					const preview = truncateToVisualLines(styled, minimal ? Number.MAX_SAFE_INTEGER : budget, width);
 					state.lines = preview.visualLines;
-					state.skipped = preview.skippedCount;
+					// In minimal mode nothing is shown, so every visual line counts as hidden.
+					state.skipped = minimal ? preview.visualLines.length : preview.skippedCount;
 					state.width = width;
 				}
 				const hidden = state.skipped ?? 0;
+				if (minimal) return [headerLine(`${hidden} line${hidden === 1 ? "" : "s"}`, width)];
 				if (hidden <= 0 && !shape) return state.lines ?? [];
-
-				// `shape` replaces a useless first-80-characters peek with what the
-				// payload actually is; the hint says how to see the rest.
-				const facts = shape ? `${shape} · ` : "";
-				const rest =
-					hidden > 0
-						? `${hidden} more line${hidden === 1 ? "" : "s"}, ${keyHint("app.tools.expand", "to expand")}`
-						: keyHint("app.tools.expand", "to expand");
-				const header = truncateToWidth(theme.fg("muted", `${facts}${rest}`), width, "...");
-				return [header, ...(state.lines ?? [])];
+				return [
+					headerLine(hidden > 0 ? `${hidden} more line${hidden === 1 ? "" : "s"}` : "", width),
+					...(state.lines ?? []),
+				];
 			},
 			invalidate: () => {
 				state.width = undefined;
@@ -266,6 +279,13 @@ export class ToolExecutionComponent extends Container {
 
 	setExpanded(expanded: boolean): void {
 		this.expanded = expanded;
+		this.updateDisplay();
+	}
+
+	setDisplay(mode: "minimal" | "compact"): void {
+		this.display = mode;
+		// Minimal drops the blank padded rows above and below the block.
+		this.contentBox.setPadding(1, mode === "minimal" ? 0 : 1);
 		this.updateDisplay();
 	}
 
@@ -361,7 +381,12 @@ export class ToolExecutionComponent extends Container {
 					try {
 						const component = resultRenderer(
 							{ content: this.result.content as any, details: this.result.details },
-							{ expanded: this.expanded, isPartial: this.isPartial, collapsedLines: this.collapsedLines },
+							{
+								expanded: this.expanded,
+								isPartial: this.isPartial,
+								collapsedLines: this.collapsedLines,
+								display: this.display,
+							},
 							theme,
 							this.getRenderContext(this.resultRendererComponent),
 						);

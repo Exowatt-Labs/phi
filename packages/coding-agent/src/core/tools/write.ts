@@ -142,6 +142,9 @@ function formatWriteCall(
 
 	if (fileContent === null) {
 		text += `\n\n${theme.fg("error", "[invalid content arg - expected string]")}`;
+	} else if (fileContent && options.display === "minimal" && !options.expanded) {
+		const lineCount = fileContent.split("\n").length;
+		text += theme.fg("muted", ` (${lineCount} ${lineCount === 1 ? "line" : "lines"})`);
 	} else if (fileContent) {
 		const lang = rawPath ? getLanguageFromPath(rawPath) : undefined;
 		const renderedLines = lang
@@ -240,7 +243,7 @@ export function createWriteToolDefinition(
 			component.setText(
 				formatWriteCall(
 					renderArgs,
-					{ expanded: context.expanded, isPartial: context.isPartial },
+					{ expanded: context.expanded, isPartial: context.isPartial, display: context.display },
 					theme,
 					component.cache,
 					context.cwd,

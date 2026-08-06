@@ -15,7 +15,12 @@ import {
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
-import type { ExtensionContext, ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type {
+	ExtensionContext,
+	ToolCollapsedDisplay,
+	ToolDefinition,
+	ToolRenderResultOptions,
+} from "../extensions/types.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { getTextOutput, invalidArgText, str } from "./render-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -223,10 +228,19 @@ function formatDuration(ms: number): string {
 	return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function formatBashCall(args: { command?: string; timeout?: number } | undefined): string {
+function formatBashCall(
+	args: { command?: string; timeout?: number } | undefined,
+	options: { display: ToolCollapsedDisplay; expanded: boolean },
+): string {
 	const command = str(args?.command);
 	const timeout = args?.timeout as number | undefined;
 	const timeoutSuffix = timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
+	if (options.display === "minimal" && !options.expanded && command) {
+		const lines = command.split("\n");
+		const extraLines = lines.length - 1;
+		const extraSuffix = extraLines > 0 ? theme.fg("muted", ` (+${extraLines} lines)`) : "";
+		return theme.fg("toolTitle", theme.bold(`$ ${lines[0]}`)) + extraSuffix + timeoutSuffix;
+	}
 	const commandDisplay = command === null ? invalidArgText(theme) : command ? command : theme.fg("toolOutput", "...");
 	return theme.fg("toolTitle", theme.bold(`$ ${commandDisplay}`)) + timeoutSuffix;
 }
@@ -238,6 +252,7 @@ function rebuildBashResultRenderComponent(
 		details?: BashToolDetails;
 	},
 	options: ToolRenderResultOptions,
+	isError: boolean,
 	showImages: boolean,
 	startedAt: number | undefined,
 	endedAt: number | undefined,
@@ -253,6 +268,18 @@ function rebuildBashResultRenderComponent(
 		if (footerStart !== -1 && output.slice(footerStart).includes(fullOutputPath)) {
 			output = output.slice(0, footerStart).trimEnd();
 		}
+	}
+
+	if (options.display === "minimal" && !options.expanded && !options.isPartial && !isError) {
+		const summary = output ? `${output.split("\n").length} lines` : "no output";
+		const duration = startedAt !== undefined ? ` · ${formatDuration((endedAt ?? Date.now()) - startedAt)}` : "";
+		const truncatedSuffix = truncation?.truncated ? " · truncated" : "";
+		const line = theme.fg("muted", `⎿ ${summary}${duration}${truncatedSuffix}`);
+		const hint = output
+			? theme.fg("muted", " (") + keyHint("app.tools.expand", "to expand") + theme.fg("muted", ")")
+			: "";
+		component.addChild(new Text(line + hint, 0, 0));
+		return;
 	}
 
 	if (output) {
@@ -467,7 +494,7 @@ export function createBashToolDefinition(
 				state.endedAt = undefined;
 			}
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatBashCall(args));
+			text.setText(formatBashCall(args, { display: context.display, expanded: context.expanded }));
 			return text;
 		},
 		renderResult(result, options, _theme, context) {
@@ -488,6 +515,7 @@ export function createBashToolDefinition(
 				component,
 				result as any,
 				options,
+				context.isError,
 				context.showImages,
 				state.startedAt,
 				state.endedAt,

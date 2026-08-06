@@ -5,7 +5,7 @@ import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } 
 import { type Static, Type } from "typebox";
 import { renderDiff } from "../../modes/interactive/components/diff.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
-import type { ToolDefinition } from "../extensions/types.ts";
+import type { ToolCollapsedDisplay, ToolDefinition } from "../extensions/types.ts";
 import {
 	applyEditsToNormalizedContent,
 	computeEditsDiff,
@@ -248,17 +248,37 @@ function buildEditCallComponent(
 	args: RenderableEditArgs | undefined,
 	theme: Theme,
 	cwd: string,
+	display: ToolCollapsedDisplay,
+	expanded: boolean,
 ): EditCallRenderComponent {
-	component.setBgFn(getEditHeaderBg(component.preview, component.settledError, theme));
+	const preview = component.preview;
+	component.setBgFn(getEditHeaderBg(preview, component.settledError, theme));
 	component.clear();
-	component.addChild(new Text(formatEditCall(args, theme, cwd), 0, 0));
 
-	if (!component.preview) {
+	const previewIsError = preview !== undefined && "error" in preview;
+	if (display === "minimal" && !expanded && !component.settledError && !previewIsError) {
+		let title = formatEditCall(args, theme, cwd);
+		if (preview && !("error" in preview)) {
+			let added = 0;
+			let removed = 0;
+			for (const line of preview.diff.split("\n")) {
+				if (line.startsWith("+++") || line.startsWith("---")) continue;
+				if (line.startsWith("+")) added++;
+				else if (line.startsWith("-")) removed++;
+			}
+			title += theme.fg("muted", ` (+${added} -${removed})`);
+		}
+		component.addChild(new Text(title, 0, 0));
 		return component;
 	}
 
-	const body =
-		"error" in component.preview ? theme.fg("error", component.preview.error) : renderDiff(component.preview.diff);
+	component.addChild(new Text(formatEditCall(args, theme, cwd), 0, 0));
+
+	if (!preview) {
+		return component;
+	}
+
+	const body = "error" in preview ? theme.fg("error", preview.error) : renderDiff(preview.diff);
 	component.addChild(new Spacer(1));
 	component.addChild(new Text(body, 0, 0));
 	return component;
@@ -385,7 +405,7 @@ export function createEditToolDefinition(
 				});
 			}
 
-			return buildEditCallComponent(component, args, theme, context.cwd);
+			return buildEditCallComponent(component, args, theme, context.cwd, context.display, context.expanded);
 		},
 		renderResult(result, _options, theme, context) {
 			const callComponent = context.state.callComponent;
@@ -415,6 +435,8 @@ export function createEditToolDefinition(
 						context.args as RenderableEditArgs | undefined,
 						theme,
 						context.cwd,
+						context.display,
+						context.expanded,
 					);
 				}
 			}

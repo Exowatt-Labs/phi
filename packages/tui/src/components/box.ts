@@ -44,6 +44,17 @@ export class Box implements Component {
 		this.invalidateCache();
 	}
 
+	/**
+	 * Change the padding after construction. Takes effect on the next render:
+	 * the cached line array was produced with the old padding, so it is dropped.
+	 */
+	setPadding(paddingX: number, paddingY: number): void {
+		if (paddingX === this.paddingX && paddingY === this.paddingY) return;
+		this.paddingX = Math.max(0, paddingX);
+		this.paddingY = Math.max(0, paddingY);
+		this.invalidateCache();
+	}
+
 	setBgFn(bgFn?: (text: string) => string): void {
 		this.bgFn = bgFn;
 		// Don't invalidate here - we'll detect bgFn changes by sampling output

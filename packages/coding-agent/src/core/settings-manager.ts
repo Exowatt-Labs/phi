@@ -213,6 +213,7 @@ export interface Settings {
 	editorPaddingX?: number; // Horizontal padding for input editor (default: 0)
 	outputPad?: 0 | 1; // Horizontal padding for chat message output (default: 1)
 	toolOutputLines?: number; // Output lines shown per tool result while collapsed (default: 5, 0 hides it, ctrl+o always expands)
+	toolDisplay?: "minimal" | "compact" | "full"; // default: "minimal" — how much of a tool call/result is shown while collapsed
 	autocompleteMaxVisible?: number; // Max visible items in autocomplete dropdown (default: 5)
 	showHardwareCursor?: boolean; // Show terminal cursor while still positioning it for IME
 	markdown?: MarkdownSettings;
@@ -1408,6 +1409,18 @@ export class SettingsManager {
 	setToolOutputLines(lines: number): void {
 		this.globalSettings.toolOutputLines = Math.max(0, Math.min(200, Math.floor(lines)));
 		this.markModified("toolOutputLines");
+		this.save();
+	}
+
+	getToolDisplay(): "minimal" | "compact" | "full" {
+		const configured = this.settings.toolDisplay;
+		if (configured === "compact" || configured === "full") return configured;
+		return "minimal";
+	}
+
+	setToolDisplay(mode: "minimal" | "compact" | "full"): void {
+		this.globalSettings.toolDisplay = mode;
+		this.markModified("toolDisplay");
 		this.save();
 	}
 

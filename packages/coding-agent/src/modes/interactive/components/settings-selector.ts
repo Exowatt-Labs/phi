@@ -76,6 +76,7 @@ export interface SettingsConfig {
 	showHardwareCursor: boolean;
 	editorPaddingX: number;
 	outputPad: 0 | 1;
+	toolDisplay: "minimal" | "compact" | "full";
 	autocompleteMaxVisible: number;
 	quietStartup: boolean;
 	defaultProjectTrust: DefaultProjectTrust;
@@ -110,6 +111,7 @@ export interface SettingsCallbacks {
 	onShowHardwareCursorChange: (enabled: boolean) => void;
 	onEditorPaddingXChange: (padding: number) => void;
 	onOutputPadChange: (padding: 0 | 1) => void;
+	onToolDisplayChange: (mode: "minimal" | "compact" | "full") => void;
 	onAutocompleteMaxVisibleChange: (maxVisible: number) => void;
 	onQuietStartupChange: (enabled: boolean) => void;
 	onDefaultProjectTrustChange: (defaultProjectTrust: DefaultProjectTrust) => void;
@@ -726,9 +728,20 @@ export class SettingsSelectorComponent extends Container {
 			values: ["0", "1"],
 		});
 
-		// Autocomplete max visible toggle (insert after output-padding)
+		// Tool display mode (insert after output-padding)
 		const outputPaddingIndex = items.findIndex((item) => item.id === "output-padding");
 		items.splice(outputPaddingIndex + 1, 0, {
+			id: "tool-display",
+			label: "Tool display",
+			description:
+				"Collapsed tool calls: minimal (intent + one-line summary), compact (short previews), full (start expanded)",
+			currentValue: config.toolDisplay,
+			values: ["minimal", "compact", "full"],
+		});
+
+		// Autocomplete max visible toggle (insert after tool-display)
+		const toolDisplayIndex = items.findIndex((item) => item.id === "tool-display");
+		items.splice(toolDisplayIndex + 1, 0, {
 			id: "autocomplete-max-visible",
 			label: "Autocomplete max items",
 			description: "Max visible items in autocomplete dropdown (3-20)",
@@ -840,6 +853,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "output-padding":
 						callbacks.onOutputPadChange(newValue === "0" ? 0 : 1);
+						break;
+					case "tool-display":
+						callbacks.onToolDisplayChange(newValue as "minimal" | "compact" | "full");
 						break;
 					case "autocomplete-max-visible":
 						callbacks.onAutocompleteMaxVisibleChange(parseInt(newValue, 10));

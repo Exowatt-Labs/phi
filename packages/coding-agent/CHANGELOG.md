@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the `toolDisplay` setting (`/settings` → **Tool display**) controlling how much of a collapsed tool call is shown: `"minimal"` renders an intent line plus a one-line summary, `"compact"` keeps the previous short previews, and `"full"` is `compact` with sessions starting expanded. **The default changed to `"minimal"`** — set `"toolDisplay": "compact"` in `~/.pi/agent/settings.json` to get the old look. Errors and still-running calls always keep their output, `ctrl+o` expansion is unchanged, and nothing about what the model receives changed.
 - Added `/loop` for bounded autonomous task iterations with hard limits, verification gates, live progress, restart-safe pausing, and durable audit summaries. See [`/loop`](docs/loop.md).
 - Added positional `/loop 30s <task>` intervals, freeform LLM interpretation with echoed rationale and literal fallback, and opt-in unlimited budgets.
 - Added OpenAI processing-tier controls through `--service-tier fast|default|flex` and `/settings`, with the selected tier shown in the footer and forwarded to provider requests.

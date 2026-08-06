@@ -535,6 +535,8 @@ export class InteractiveMode {
 
 		// Load hide thinking block setting
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
+		// `toolDisplay: "full"` means the session starts with tool output expanded.
+		this.toolOutputExpanded = this.settingsManager.getToolDisplay() === "full";
 		this.outputPad = this.settingsManager.getOutputPad();
 
 		// Register themes from resource loader and initialize
@@ -1149,6 +1151,15 @@ export class InteractiveMode {
 
 	private getStartupExpansionState(): boolean {
 		return this.options.verbose || this.toolOutputExpanded;
+	}
+
+	/**
+	 * Collapsed density handed to tool components. `"full"` is not a renderer mode:
+	 * it renders like `"compact"` and instead starts the session expanded.
+	 */
+	private getCollapsedDisplay(): "minimal" | "compact" {
+		const mode = this.settingsManager.getToolDisplay();
+		return mode === "full" ? "compact" : mode;
 	}
 
 	/**
@@ -3080,6 +3091,7 @@ export class InteractiveMode {
 										showImages: this.settingsManager.getShowImages(),
 										imageWidthCells: this.settingsManager.getImageWidthCells(),
 										collapsedLines: this.settingsManager.getToolOutputLines(),
+										display: this.getCollapsedDisplay(),
 									},
 									this.getRegisteredToolDefinition(content.name),
 									this.ui,
@@ -3155,6 +3167,7 @@ export class InteractiveMode {
 							showImages: this.settingsManager.getShowImages(),
 							imageWidthCells: this.settingsManager.getImageWidthCells(),
 							collapsedLines: this.settingsManager.getToolOutputLines(),
+							display: this.getCollapsedDisplay(),
 						},
 						this.getRegisteredToolDefinition(event.toolName),
 						this.ui,
@@ -3569,6 +3582,7 @@ export class InteractiveMode {
 								showImages: this.settingsManager.getShowImages(),
 								imageWidthCells: this.settingsManager.getImageWidthCells(),
 								collapsedLines: this.settingsManager.getToolOutputLines(),
+								display: this.getCollapsedDisplay(),
 							},
 							this.getRegisteredToolDefinition(content.name),
 							this.ui,
@@ -4654,6 +4668,7 @@ export class InteractiveMode {
 					defaultProjectTrust: this.settingsManager.getDefaultProjectTrust(),
 					editorPaddingX: this.settingsManager.getEditorPaddingX(),
 					outputPad: this.settingsManager.getOutputPad(),
+					toolDisplay: this.settingsManager.getToolDisplay(),
 					autocompleteMaxVisible: this.settingsManager.getAutocompleteMaxVisible(),
 					quietStartup: this.settingsManager.getQuietStartup(),
 					clearOnShrink: this.settingsManager.getClearOnShrink(),
@@ -4787,6 +4802,17 @@ export class InteractiveMode {
 							return;
 						}
 						this.rebuildChatFromMessages();
+					},
+					onToolDisplayChange: (mode) => {
+						this.settingsManager.setToolDisplay(mode);
+						const collapsed = mode === "full" ? "compact" : mode;
+						for (const child of this.chatContainer.children) {
+							if (child instanceof ToolExecutionComponent) {
+								child.setDisplay(collapsed);
+							}
+						}
+						if (mode === "full") this.setToolsExpanded(true);
+						this.ui.requestRender();
 					},
 					onAutocompleteMaxVisibleChange: (maxVisible) => {
 						this.settingsManager.setAutocompleteMaxVisible(maxVisible);

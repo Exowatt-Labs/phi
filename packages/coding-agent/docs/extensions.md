@@ -2356,8 +2356,13 @@ If a slot renderer is not defined or throws:
   (`{registry_path, query, candidates, count} · candidates[8]`) instead of its first line, since
   a whole document on one line says nothing useful in 80 characters. Expanding shows everything.
 
+With the default `toolDisplay: "minimal"` setting the collapsed fallback shows only that summary
+header line; `toolDisplay: "compact"` also shows the budgeted preview lines. Errors keep their
+content in both modes.
+
 Writing `renderResult` yourself is still better than the fallback when the result has a natural
-summary; read `options.collapsedLines` so a compact renderer honors the user's setting.
+summary; read `options.collapsedLines` so a compact renderer honors the user's setting, and
+`options.display` / `context.display` (`"minimal" | "compact"`) to honor the collapsed density.
 
 ### Dynamic Tool Loading
 
