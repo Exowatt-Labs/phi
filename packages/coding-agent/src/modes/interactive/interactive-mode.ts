@@ -3314,6 +3314,30 @@ export class InteractiveMode {
 				break;
 			}
 
+			case "error_fallback": {
+				// The turn is being replayed on another model, so this is a notice, not an
+				// error: the transcript records which provider was down and who took over.
+				this.showWarning(
+					`${event.from} is unavailable — rerouting to ${event.to} (rung ${event.rung}/${event.chainLength}): ${event.reason}`,
+				);
+				this.ui.requestRender();
+				break;
+			}
+
+			case "error_fallback_exhausted": {
+				this.showError(
+					`${event.from} is unavailable and the error-fallback chain is exhausted (tried: ${event.tried.join(", ")}). Switch models with /model, or extend errorFallback.chain in settings.`,
+				);
+				this.ui.requestRender();
+				break;
+			}
+
+			case "error_fallback_restored": {
+				this.showWarning(`Back on ${event.to} after the rerouted turn (errorFallback.sticky is false)`);
+				this.ui.requestRender();
+				break;
+			}
+
 			case "summarization_retry_scheduled": {
 				this.showError(event.errorMessage);
 				this.showStatusIndicator(

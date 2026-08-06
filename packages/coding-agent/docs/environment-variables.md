@@ -82,6 +82,7 @@ These variables are read by Pi itself:
 | `PI_CACHE_RETENTION` | Set to `long` for extended provider prompt caching where supported |
 | `PI_ANTHROPIC_FALLBACKS` | Server-side refusal fallback for first-party Anthropic API-key requests: `default` (recommended routing, the default), `off`, or a comma-separated chain of up to three model ids. On a safety-classifier decline the API retries the same request on the fallback model within the same stream and applies fallback credit automatically |
 | `PI_REFUSAL_FALLBACK_CHAIN` | Override `refusalFallback.chain` for one run: a comma-separated list of `provider/modelId` rungs, or `off` to disable client-side refusal escalation. See [Settings](settings.md#refusal-fallback) |
+| `PI_ERROR_FALLBACK_CHAIN` | Override `errorFallback.chain` for one run: a comma-separated list of `provider/modelId` rungs, or `off` to disable provider-outage rerouting. See [Settings](settings.md#error-fallback) |
 | `PI_DEBUG_FORCE_REFUSAL` | Treat the next _n_ completed turns as safety-classifier declines, so the refusal ladder can be exercised without writing a violative prompt |
 | `PI_SHARE_VIEWER_URL` | Override the base URL used by `/share` |
 | `PI_HARDWARE_CURSOR` | Set to `1` to show the hardware cursor; see [Terminal setup](terminal-setup.md) |

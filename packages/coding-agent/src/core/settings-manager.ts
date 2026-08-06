@@ -58,6 +58,38 @@ export interface RefusalFallbackSettings {
 	sticky?: boolean;
 }
 
+/**
+ * Model rerouting for provider outages — the availability sibling of
+ * {@link RefusalFallbackSettings}.
+ *
+ * When a turn fails because the provider cannot serve anyone (upstream 502/503,
+ * connection refused, gateway `APIConnectionError`, account quota exhausted),
+ * the same-model retry budget just re-asks a dead endpoint. The session instead
+ * reroutes through `chain` immediately and replays the turn on the next usable
+ * rung; the chain is also tried as a last resort when the retry budget
+ * exhausts on any other transient error.
+ *
+ * The default chain routes to Bedrock Claude Opus through the Exowatt gateway
+ * (`exowatt` provider in models.json). Rungs that do not resolve on this
+ * machine — unknown model, provider without auth — are skipped, so the default
+ * is inert where the gateway is not configured.
+ */
+export interface ErrorFallbackSettings {
+	enabled?: boolean; // default: true
+	/** Ordered "provider/modelId" refs, best model first. Default: Exowatt gateway Bedrock Opus. */
+	chain?: string[];
+	/** default: true — stay on the fallback model for the rest of the session. */
+	sticky?: boolean;
+}
+
+/**
+ * Where a session lands when its provider goes down and no `errorFallback.chain`
+ * is configured: Bedrock Claude Opus 5 via the Exowatt gateway, then the
+ * gateway's plain `opus` group for machines whose models.json predates the
+ * `claude-opus-5` entry.
+ */
+const DEFAULT_ERROR_FALLBACK_CHAIN = ["exowatt/claude-opus-5", "exowatt/opus"];
+
 export type UiMode = "regular" | "fullscreen";
 
 /**
@@ -153,6 +185,7 @@ export interface Settings {
 	branchSummary?: BranchSummarySettings;
 	retry?: RetrySettings;
 	refusalFallback?: RefusalFallbackSettings;
+	errorFallback?: ErrorFallbackSettings;
 	hideThinkingBlock?: boolean;
 	showCacheMissNotices?: boolean; // default: false - show transcript notices for significant prompt-cache misses
 	externalEditor?: string; // Command for Ctrl+G external editor; takes precedence over VISUAL/EDITOR
@@ -918,6 +951,32 @@ export class SettingsManager {
 						.map((ref) => ref.trim())
 						.filter((ref) => ref.length > 0)
 				: (configured?.chain ?? []);
+		return {
+			enabled: configured?.enabled ?? true,
+			chain,
+			sticky: configured?.sticky ?? true,
+		};
+	}
+
+	/**
+	 * Resolved provider-outage rerouting config. `PI_ERROR_FALLBACK_CHAIN`
+	 * overrides the settings chain for one run (`"off"`/`"none"` disables
+	 * rerouting entirely), mirroring `PI_REFUSAL_FALLBACK_CHAIN`. An unset chain
+	 * falls back to {@link DEFAULT_ERROR_FALLBACK_CHAIN}.
+	 */
+	getErrorFallbackSettings(): { enabled: boolean; chain: string[]; sticky: boolean } {
+		const configured = this.settings.errorFallback;
+		const envChain = process.env.PI_ERROR_FALLBACK_CHAIN?.trim();
+		if (envChain === "off" || envChain === "none") {
+			return { enabled: false, chain: [], sticky: configured?.sticky ?? true };
+		}
+		const chain =
+			envChain && envChain.length > 0
+				? envChain
+						.split(",")
+						.map((ref) => ref.trim())
+						.filter((ref) => ref.length > 0)
+				: (configured?.chain ?? DEFAULT_ERROR_FALLBACK_CHAIN);
 		return {
 			enabled: configured?.enabled ?? true,
 			chain,

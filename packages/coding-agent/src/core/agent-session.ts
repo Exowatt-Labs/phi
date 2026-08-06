@@ -40,6 +40,7 @@ import {
 	getRefusalDetails,
 	getSupportedThinkingLevels,
 	isContextOverflow,
+	isProviderUnavailableAssistantError,
 	isRefusalAssistantError,
 	isRetryableAssistantError,
 	modelsAreEqual,
@@ -190,6 +191,28 @@ export type AgentSessionEvent =
 	| {
 			/** Non-sticky mode only: the chain head was restored after an escalated run. */
 			type: "refusal_fallback_restored";
+			to: string;
+	  }
+	| {
+			/** The provider could not serve the turn (down, unreachable, or out of quota); it is being replayed on the next model in `errorFallback.chain`. */
+			type: "error_fallback";
+			reason: string;
+			from: string;
+			to: string;
+			/** 1-indexed position of the model being rerouted to, within the resolved chain. */
+			rung: number;
+			chainLength: number;
+	  }
+	| {
+			/** Provider unavailable with no usable model left in the chain: the error is terminal. */
+			type: "error_fallback_exhausted";
+			reason: string;
+			from: string;
+			tried: string[];
+	  }
+	| {
+			/** Non-sticky mode only: the original model was restored after a rerouted run. */
+			type: "error_fallback_restored";
 			to: string;
 	  }
 	| {
@@ -369,6 +392,14 @@ export class AgentSession {
 	private _refusalRestoreModel: Model<any> | undefined = undefined;
 	/** Remaining synthetic refusals for PI_DEBUG_FORCE_REFUSAL; see _takeForcedRefusal. */
 	private _forcedRefusalsRemaining = Number.parseInt(process.env.PI_DEBUG_FORCE_REFUSAL ?? "0", 10) || 0;
+
+	// Provider-outage rerouting state (see _prepareErrorFallback)
+	/** Chain refs already tried during the current reroute, so the ladder never revisits a rung. */
+	private _errorTriedRefs = new Set<string>();
+	/** Model to restore when `errorFallback.sticky` is false and the rerouted run finishes. */
+	private _errorRestoreModel: Model<any> | undefined = undefined;
+	/** Set once the chain is exhausted, so repeat failures in the same run stay quiet. */
+	private _errorFallbackExhausted = false;
 
 	// Bash execution state
 	private readonly _bashAbortControllers = new Set<AbortController>();
@@ -1133,6 +1164,7 @@ export class AgentSession {
 			this._systemPromptOverride = undefined;
 			this._flushPendingBashMessages();
 			await this._finishRefusalFallback();
+			await this._finishErrorFallback();
 			await this._emitAgentSettled();
 		}
 	}
@@ -1151,8 +1183,22 @@ export class AgentSession {
 			return true;
 		}
 
-		if (this._isRetryableError(msg) && (await this._prepareRetry(msg))) {
+		// A provider that is down (or out of quota) stays down for longer than the
+		// retry budget's backoff: same-model retries would re-ask a dead endpoint
+		// three times before surfacing the error. Reroute to another model now.
+		if (isProviderUnavailableAssistantError(msg) && (await this._prepareErrorFallback(msg))) {
 			return true;
+		}
+
+		if (this._isRetryableError(msg)) {
+			if (await this._prepareRetry(msg)) {
+				return true;
+			}
+			// Retry budget exhausted on a transient-looking error: rerouting to
+			// another model is still better than surfacing the failure.
+			if (await this._prepareErrorFallback(msg)) {
+				return true;
+			}
 		}
 
 		if (msg.stopReason === "error" && this._retryAttempt > 0) {
@@ -2860,13 +2906,13 @@ export class AgentSession {
 	}
 
 	/**
-	 * Resolve `refusalFallback.chain` into the models that are actually usable now:
-	 * refs that name a known model and whose provider has auth configured. An
-	 * unusable rung is dropped rather than failing the ladder — a chain that names a
-	 * gateway model on a machine without the gateway key should still escalate
-	 * through the rungs it can reach.
+	 * Resolve a fallback chain (`refusalFallback.chain`, `errorFallback.chain`)
+	 * into the models that are actually usable now: refs that name a known model
+	 * and whose provider has auth configured. An unusable rung is dropped rather
+	 * than failing the ladder — a chain that names a gateway model on a machine
+	 * without the gateway key should still escalate through the rungs it can reach.
 	 */
-	private async _resolveRefusalChain(chain: string[]): Promise<Array<{ ref: string; model: Model<any> }>> {
+	private async _resolveFallbackChain(chain: string[]): Promise<Array<{ ref: string; model: Model<any> }>> {
 		const resolved: Array<{ ref: string; model: Model<any> }> = [];
 		const seen = new Set<string>();
 		for (const entry of chain) {
@@ -2901,7 +2947,7 @@ export class AgentSession {
 		const from = currentModel ? AgentSession._modelRef(currentModel) : `${message.provider}/${message.model}`;
 		if (!settings.enabled || settings.chain.length === 0) return false;
 
-		const chain = await this._resolveRefusalChain(settings.chain);
+		const chain = await this._resolveFallbackChain(settings.chain);
 		// The model that just declined never gets another turn in this escalation, and
 		// neither does anything already tried since the last answered turn.
 		this._refusalTriedRefs.add(from);
@@ -2975,6 +3021,106 @@ export class AgentSession {
 		if (!restore || modelsAreEqual(restore, this.model)) return;
 		await this._applyEscalatedModel(restore);
 		this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(restore) });
+	}
+
+	// =========================================================================
+	// Error fallback (provider-outage rerouting)
+	// =========================================================================
+
+	/** First line of a provider error, capped, for event payloads the UI prints. */
+	private static _shortErrorReason(message: AssistantMessage): string {
+		const firstLine = (message.errorMessage ?? "provider unavailable").split("\n", 1)[0].trim();
+		return firstLine.length > 200 ? `${firstLine.slice(0, 200)}…` : firstLine;
+	}
+
+	/**
+	 * Reroute a turn whose provider cannot serve it — endpoint down or
+	 * unreachable, or account quota exhausted — to the next model in
+	 * `errorFallback.chain` and replay it.
+	 *
+	 * Mirrors {@link _prepareRefusalFallback}: the failed assistant message is
+	 * dropped from agent state (session history keeps it, so the transcript still
+	 * shows what happened) and the caller continues the agent on the new model.
+	 *
+	 * A chain that resolves to zero usable rungs is a silent no-op rather than an
+	 * "exhausted" error: the default chain names Exowatt gateway models on
+	 * purpose, and a machine without that provider should behave as if the
+	 * feature were absent.
+	 *
+	 * @returns true if the caller should continue the agent on a new model
+	 */
+	private async _prepareErrorFallback(message: AssistantMessage): Promise<boolean> {
+		if (this._errorFallbackExhausted) return false;
+		const settings = this.settingsManager.getErrorFallbackSettings();
+		if (!settings.enabled || settings.chain.length === 0) return false;
+		const chain = await this._resolveFallbackChain(settings.chain);
+		if (chain.length === 0) return false;
+
+		const currentModel = this.model;
+		const from = currentModel ? AgentSession._modelRef(currentModel) : `${message.provider}/${message.model}`;
+		const reason = AgentSession._shortErrorReason(message);
+		// The model that just failed never gets another turn in this reroute, and
+		// neither does anything already tried since the run started.
+		this._errorTriedRefs.add(from);
+		const currentIndex = chain.findIndex((rung) => rung.ref === from);
+		const next = chain.find((rung, index) => index > currentIndex && !this._errorTriedRefs.has(rung.ref));
+
+		if (!next) {
+			this._errorFallbackExhausted = true;
+			this._emit({
+				type: "error_fallback_exhausted",
+				reason,
+				from,
+				tried: [...this._errorTriedRefs],
+			});
+			return false;
+		}
+
+		// The switch ends any same-model retry sequence: close it out for the UI
+		// and give the fallback model a fresh budget.
+		if (this._retryAttempt > 0) {
+			this._emit({ type: "auto_retry_end", success: false, attempt: this._retryAttempt, finalError: reason });
+			this._retryAttempt = 0;
+		}
+
+		// Remember where to come back to before the first switch of this run.
+		if (!settings.sticky && !this._errorRestoreModel && currentModel) {
+			this._errorRestoreModel = currentModel;
+		}
+		this._errorTriedRefs.add(next.ref);
+
+		// Drop the failed message from agent state (kept in session for history).
+		const messages = this.agent.state.messages;
+		if (messages.length > 0 && messages[messages.length - 1].role === "assistant") {
+			this.agent.state.messages = messages.slice(0, -1);
+		}
+
+		await this._applyEscalatedModel(next.model);
+
+		this._emit({
+			type: "error_fallback",
+			reason,
+			from,
+			to: next.ref,
+			rung: chain.indexOf(next) + 1,
+			chainLength: chain.length,
+		});
+		return true;
+	}
+
+	/**
+	 * End-of-run bookkeeping for the reroute ladder: clear the per-run memory and,
+	 * when `errorFallback.sticky` is false, put the original model back so the
+	 * next turn starts from the preferred model again.
+	 */
+	private async _finishErrorFallback(): Promise<void> {
+		this._errorTriedRefs.clear();
+		this._errorFallbackExhausted = false;
+		const restore = this._errorRestoreModel;
+		this._errorRestoreModel = undefined;
+		if (!restore || modelsAreEqual(restore, this.model)) return;
+		await this._applyEscalatedModel(restore);
+		this._emit({ type: "error_fallback_restored", to: AgentSession._modelRef(restore) });
 	}
 
 	/** Whether auto-retry is currently in progress */

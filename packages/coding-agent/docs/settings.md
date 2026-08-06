@@ -220,6 +220,20 @@ A model that is not in `chain` escalates into it at the head, so the ladder stil
 
 Escalations are visible in the transcript (`Safety classifier declined (cyber) on anthropic/claude-opus-5 — escalating to …`) and recorded in the session as a model change. When every rung has declined, the error surfaces with the list of models that were tried. To exercise the ladder without a violative prompt, run with `PI_DEBUG_FORCE_REFUSAL=2`.
 
+### Error Fallback
+
+The availability sibling of `refusalFallback`: when the provider cannot serve *anyone* — upstream 502/503, connection refused, a gateway `APIConnectionError`, account quota exhausted — the `retry` budget would just re-ask a dead endpoint with backoff. `errorFallback` reroutes the turn to the next usable model in `chain` immediately and replays it. The chain is also tried as a last resort when the retry budget exhausts on any other transient error. Capacity throttling (`overloaded`, rate limits, 429) stays with the retry budget and never triggers a reroute.
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `errorFallback.enabled` | boolean | `true` | Reroute to the next model in `chain` when the provider is down, unreachable, or out of quota |
+| `errorFallback.chain` | string[] | `["exowatt/claude-opus-5", "exowatt/opus"]` | Ordered `"provider/modelId"` rungs, best model first. Rungs that name an unknown model or a provider with no auth are skipped |
+| `errorFallback.sticky` | boolean | `true` | Stay on the fallback model for the rest of the session. `false` restores the original model after each rerouted turn |
+
+The default chain routes to Bedrock Claude Opus through the Exowatt gateway (the `exowatt` provider in `models.json`). On a machine without that provider the default resolves to nothing and the feature is silently inert — no configuration needed either way. `PI_ERROR_FALLBACK_CHAIN` overrides the chain for one run (`off` disables it), mirroring `PI_REFUSAL_FALLBACK_CHAIN`.
+
+Reroutes are visible in the transcript (`exowatt/sol is unavailable — rerouting to exowatt/claude-opus-5 …`) and recorded in the session as a model change; `defaultModel` is deliberately left alone. When every rung is down too, the original error surfaces with the list of models that were tried.
+
 ### Message Delivery
 
 | Setting | Type | Default | Description |

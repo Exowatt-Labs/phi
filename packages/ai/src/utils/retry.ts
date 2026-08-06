@@ -89,6 +89,50 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 ]);
 
 /**
+ * Text signatures of a provider that cannot serve *any* request right now, as
+ * opposed to a transient failure of this one: the upstream front door is down
+ * or unreachable (LiteLLM `APIConnectionError` wrapping an nginx-style 503
+ * page, connection refused, DNS failure). Retrying the same model re-asks a
+ * dead endpoint with backoff before giving up; only another model can answer
+ * the turn while the outage lasts.
+ *
+ * Deliberately excludes capacity throttling ("overloaded", rate limits, 429)
+ * and bare 500s — those clear on their own and belong to the same-model retry
+ * budget. A subset of {@link RETRYABLE_PROVIDER_ERROR_PATTERN} on purpose: an
+ * unavailable error is still retryable when no fallback model is configured.
+ */
+const PROVIDER_UNAVAILABLE_ERROR_PATTERN = buildProviderErrorPattern([
+	// LiteLLM/OpenAI-SDK wrapper for "could not reach the upstream at all".
+	"APIConnectionError",
+
+	// HTTP unavailability, bare status codes and gateway/nginx wording.
+	"502",
+	"503",
+	"504",
+	"service.?(temporarily.?)?unavailable",
+	"bad gateway",
+
+	// Transport-level unreachability: nothing is listening / nothing resolves.
+	"connection.?refused",
+	"ECONNREFUSED",
+	"ENOTFOUND",
+	"getaddrinfo",
+]);
+
+/**
+ * Capacity throttling that clears on its own. Checked before
+ * {@link PROVIDER_UNAVAILABLE_ERROR_PATTERN} because throttle responses can
+ * carry a 5xx status (OpenAI's "engine is currently overloaded" 503) while
+ * still being the retry budget's job rather than a reason to switch models.
+ */
+const PROVIDER_CAPACITY_ERROR_PATTERN = buildProviderErrorPattern([
+	"overloaded",
+	"rate.?limit",
+	"too many requests",
+	"429",
+]);
+
+/**
  * Text signatures of a safety-classifier decline, for providers that do not carry
  * {@link AssistantMessage.refusal} structurally.
  *
@@ -259,6 +303,30 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	const errorMessage = message.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
+}
+
+/**
+ * Classifies whether a failed assistant message means the provider cannot serve
+ * this session at all right now — the endpoint is down/unreachable, or the
+ * account's quota/billing is exhausted. Both share the property that only a
+ * different model or provider can answer the turn, which is what callers use
+ * this for: same-model retries are wasted against a dead endpoint, and are
+ * guaranteed to fail against an exhausted account.
+ *
+ * This does not implement fallback policy. Callers own the model chain, its
+ * cursor, and how a reroute is surfaced.
+ */
+export function isProviderUnavailableAssistantError(message: AssistantMessage): boolean {
+	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	// A decline is about the request content, not the provider's health.
+	if (isRefusalAssistantError(message)) return false;
+	const errorMessage = message.errorMessage;
+	// Account-level exhaustion: deterministic for this provider until a human
+	// intervenes — the "another model is the only way through" case exactly.
+	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return true;
+	// Capacity throttling clears on its own; that is the retry budget's job.
+	if (PROVIDER_CAPACITY_ERROR_PATTERN.test(errorMessage)) return false;
+	return PROVIDER_UNAVAILABLE_ERROR_PATTERN.test(errorMessage);
 }
 
 /**

@@ -116,6 +116,12 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				console.error(
 					`Safety classifier declined on ${event.from}; fallback chain exhausted (${event.tried.join(", ")})`,
 				);
+			} else if (event.type === "error_fallback") {
+				console.error(`${event.from} unavailable — rerouting to ${event.to} (${event.reason})`);
+			} else if (event.type === "error_fallback_exhausted") {
+				console.error(
+					`${event.from} unavailable (${event.reason}); error-fallback chain exhausted (${event.tried.join(", ")})`,
+				);
 			}
 		});
 	};

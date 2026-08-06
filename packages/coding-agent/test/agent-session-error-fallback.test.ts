@@ -1,0 +1,271 @@
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Agent } from "@earendil-works/pi-agent-core";
+import { type AssistantMessage, type AssistantMessageEvent, EventStream, getModel } from "@earendil-works/pi-ai/compat";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AgentSession, type AgentSessionEvent } from "../src/core/agent-session.ts";
+import { AuthStorage } from "../src/core/auth-storage.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
+import { createTestResourceLoader } from "./utilities.ts";
+
+class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
+	constructor() {
+		super(
+			(event) => event.type === "done" || event.type === "error",
+			(event) => {
+				if (event.type === "done") return event.message;
+				if (event.type === "error") return event.error;
+				throw new Error("Unexpected event type");
+			},
+		);
+	}
+}
+
+function createAssistantMessage(text: string, overrides?: Partial<AssistantMessage>): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "mock",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+		...overrides,
+	};
+}
+
+/**
+ * A LiteLLM gateway whose upstream front door is down — the exact shape of the
+ * 2026-08-06 Bedrock Mantle outage: APIConnectionError wrapping an nginx-style
+ * 503 HTML page, with no gateway-side fallback for the model group.
+ */
+const PROVIDER_DOWN_ERROR =
+	'500: {"message":"litellm.APIConnectionError: Bedrock_mantleException - <html><head><title>503 Service Temporarily Unavailable</title></head></html> No fallback model group found for original model_group=sol-mantle"}';
+
+const QUOTA_ERROR = "Error code: insufficient_quota - You exceeded your current quota, please check your plan.";
+
+/** Transient-looking but not provider-down: stays with the same-model retry budget first. */
+const TRANSIENT_ERROR = "500: internal server error";
+
+const HEAD = "anthropic/claude-sonnet-4-5";
+const MIDDLE = "anthropic/claude-opus-4-5";
+const TAIL = "anthropic/claude-haiku-4-5";
+
+describe("AgentSession error fallback (provider-outage rerouting)", () => {
+	let session: AgentSession;
+	let tempDir: string;
+
+	beforeEach(() => {
+		tempDir = join(tmpdir(), `pi-error-fallback-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+	});
+
+	afterEach(() => {
+		if (session) session.dispose();
+		if (tempDir && existsSync(tempDir)) rmSync(tempDir, { recursive: true });
+		delete process.env.PI_ERROR_FALLBACK_CHAIN;
+	});
+
+	/**
+	 * @param failCount how many leading calls fail with `errorMessage`
+	 * @param chain errorFallback.chain, or undefined to leave the shipped default in place
+	 */
+	async function createSession(options: {
+		failCount: number;
+		errorMessage?: string;
+		chain?: string[];
+		sticky?: boolean;
+		enabled?: boolean;
+		maxRetries?: number;
+	}) {
+		const modelsUsed: string[] = [];
+		let callCount = 0;
+
+		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: "Test", tools: [] },
+			streamFn: (streamModel) => {
+				callCount++;
+				modelsUsed.push(`${streamModel.provider}/${streamModel.id}`);
+				const stream = new MockAssistantStream();
+				queueMicrotask(() => {
+					if (callCount <= options.failCount) {
+						const msg = createAssistantMessage("", {
+							stopReason: "error",
+							errorMessage: options.errorMessage ?? PROVIDER_DOWN_ERROR,
+						});
+						stream.push({ type: "start", partial: msg });
+						stream.push({ type: "error", reason: "error", error: msg });
+					} else {
+						const msg = createAssistantMessage("Answered");
+						stream.push({ type: "start", partial: msg });
+						stream.push({ type: "done", reason: "stop", message: msg });
+					}
+				});
+				return stream;
+			},
+		});
+
+		const sessionManager = SessionManager.inMemory();
+		const settingsManager = SettingsManager.create(tempDir, tempDir);
+		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
+		const modelRegistry = await createModelRegistry(authStorage, tempDir);
+		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+		settingsManager.applyOverrides({
+			retry: { enabled: true, maxRetries: options.maxRetries ?? 3, baseDelayMs: 1 },
+			defaultProvider: "anthropic",
+			defaultModel: "claude-sonnet-4-5",
+			...(options.chain
+				? {
+						errorFallback: {
+							enabled: options.enabled ?? true,
+							chain: options.chain,
+							sticky: options.sticky ?? true,
+						},
+					}
+				: {}),
+		});
+
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: getModelRuntime(modelRegistry),
+			resourceLoader: createTestResourceLoader(),
+		});
+
+		const events: AgentSessionEvent[] = [];
+		session.subscribe((event) => {
+			if (event.type.startsWith("error_fallback") || event.type.startsWith("auto_retry")) events.push(event);
+		});
+
+		return { session, settingsManager, sessionManager, events, modelsUsed, getCallCount: () => callCount };
+	}
+
+	it("reroutes a provider-down error to the next model immediately, without spending retries", async () => {
+		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE, TAIL] });
+
+		await created.session.prompt("Test");
+
+		expect(created.getCallCount()).toBe(2);
+		expect(created.modelsUsed).toEqual([HEAD, MIDDLE]);
+		// A dead endpoint must not consume the same-model retry budget.
+		expect(created.events.filter((event) => event.type === "auto_retry_start")).toHaveLength(0);
+		const reroutes = created.events.filter((event) => event.type === "error_fallback");
+		expect(reroutes).toHaveLength(1);
+		expect(reroutes[0]).toMatchObject({ from: HEAD, to: MIDDLE, rung: 2, chainLength: 3 });
+		// The session now runs on the fallback model (sticky default).
+		expect(`${created.session.model?.provider}/${created.session.model?.id}`).toBe(MIDDLE);
+	});
+
+	it("reroutes quota/billing exhaustion immediately (non-retryable, but another provider can answer)", async () => {
+		const created = await createSession({ failCount: 1, errorMessage: QUOTA_ERROR, chain: [HEAD, MIDDLE] });
+
+		await created.session.prompt("Test");
+
+		expect(created.modelsUsed).toEqual([HEAD, MIDDLE]);
+		expect(created.events.filter((event) => event.type === "auto_retry_start")).toHaveLength(0);
+		expect(created.events.filter((event) => event.type === "error_fallback")).toHaveLength(1);
+	});
+
+	it("lets ordinary transient errors spend the retry budget first, then reroutes on exhaustion", async () => {
+		const created = await createSession({
+			failCount: 2,
+			errorMessage: TRANSIENT_ERROR,
+			chain: [HEAD, MIDDLE],
+			maxRetries: 1,
+		});
+
+		await created.session.prompt("Test");
+
+		// Initial call + 1 same-model retry, then the reroute answers.
+		expect(created.modelsUsed).toEqual([HEAD, HEAD, MIDDLE]);
+		expect(created.events.filter((event) => event.type === "auto_retry_start")).toHaveLength(1);
+		const reroutes = created.events.filter((event) => event.type === "error_fallback");
+		expect(reroutes).toHaveLength(1);
+		expect(reroutes[0]).toMatchObject({ from: HEAD, to: MIDDLE });
+	});
+
+	it("walks the whole chain when everything is down, and reports exhaustion once", async () => {
+		const created = await createSession({ failCount: 99, chain: [HEAD, MIDDLE, TAIL], maxRetries: 1 });
+
+		await created.session.prompt("Test");
+
+		// Every rung is tried once; the trailing retry on the last rung is the
+		// ordinary same-model budget taking over after the ladder gave up.
+		expect(created.modelsUsed.slice(0, 3)).toEqual([HEAD, MIDDLE, TAIL]);
+		expect(created.modelsUsed.slice(3).every((ref) => ref === TAIL)).toBe(true);
+		const exhausted = created.events.filter((event) => event.type === "error_fallback_exhausted");
+		expect(exhausted).toHaveLength(1);
+		expect(exhausted[0]).toMatchObject({ from: TAIL });
+	});
+
+	it("restores the original model after the run when sticky is false", async () => {
+		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE], sticky: false });
+
+		await created.session.prompt("Test");
+
+		expect(`${created.session.model?.provider}/${created.session.model?.id}`).toBe(HEAD);
+		expect(created.events.filter((event) => event.type === "error_fallback_restored")).toHaveLength(1);
+	});
+
+	it("does not overwrite the user's default model when rerouting", async () => {
+		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE] });
+
+		await created.session.prompt("Test");
+
+		expect(created.settingsManager.getDefaultModel()).toBe("claude-sonnet-4-5");
+		expect(created.settingsManager.getDefaultProvider()).toBe("anthropic");
+	});
+
+	it("PI_ERROR_FALLBACK_CHAIN=off disables a configured chain", async () => {
+		process.env.PI_ERROR_FALLBACK_CHAIN = "off";
+		const created = await createSession({ failCount: 99, chain: [HEAD, MIDDLE], maxRetries: 1 });
+
+		await created.session.prompt("Test");
+
+		expect(created.modelsUsed.every((ref) => ref === HEAD)).toBe(true);
+		expect(created.events.filter((event) => event.type === "error_fallback")).toHaveLength(0);
+	});
+
+	it("the shipped default chain is silently inert when its provider is not configured", async () => {
+		// No errorFallback in settings: the default exowatt/* chain applies, and no
+		// exowatt provider exists in this registry — behave as if the feature were
+		// absent (retries only, no exhausted noise).
+		const created = await createSession({ failCount: 99, maxRetries: 1 });
+
+		await created.session.prompt("Test");
+
+		expect(created.getCallCount()).toBe(2);
+		expect(created.modelsUsed.every((ref) => ref === HEAD)).toBe(true);
+		expect(created.events.filter((event) => event.type.startsWith("error_fallback"))).toHaveLength(0);
+	});
+
+	it("leaves refusal-shaped errors to the refusal ladder", async () => {
+		const created = await createSession({
+			failCount: 1,
+			errorMessage: "litellm.BadRequestError: response was blocked by content filter",
+			chain: [HEAD, MIDDLE],
+		});
+
+		await created.session.prompt("Test");
+
+		// No refusalFallback chain is configured, so the decline is terminal — the
+		// error ladder must not treat request-content problems as provider outages.
+		expect(created.getCallCount()).toBe(1);
+		expect(created.events.filter((event) => event.type.startsWith("error_fallback"))).toHaveLength(0);
+	});
+});
