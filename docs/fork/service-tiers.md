@@ -72,9 +72,12 @@ Or persist it: **`/settings` → Service tier** writes `serviceTier` to `~/.pi/a
 { "serviceTier": "fast" }
 ```
 
-phi forwards the resolved tier on OpenAI Chat Completions and Responses requests. On non-OpenAI
-upstreams behind the gateway the parameter is dropped by LiteLLM's `drop_params`, so a
-session-wide `fast` does not break a hop over to `sonnet`.
+phi forwards the resolved tier on OpenAI Chat Completions and Responses requests — except when it
+resolves to `default`, which is omitted from the wire entirely (it is a no-op at OpenAI, and
+providers without processing tiers reject the parameter). GitHub Copilot is excluded even for
+explicit `fast`/`flex`: its API 400s on `service_tier` outright. On non-OpenAI upstreams behind
+the gateway the parameter is dropped by LiteLLM's `drop_params`, so a session-wide `fast` does
+not break a hop over to `sonnet`.
 
 ### Which one wins
 

@@ -127,6 +127,26 @@ describe("openai-completions empty tools handling", () => {
 		expect((mockState.lastParams as { service_tier?: string }).service_tier).toBe(serviceTier);
 	});
 
+	it("omits service_tier for github-copilot models", async () => {
+		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
+		const model = {
+			...baseModel,
+			api: "openai-completions",
+			provider: "github-copilot",
+			baseUrl: "https://api.individual.githubcopilot.com",
+		} as const;
+
+		await streamSimple(
+			model,
+			{
+				messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+			},
+			{ apiKey: "test", serviceTier: "fast" },
+		).result();
+
+		expect("service_tier" in (mockState.lastParams as object)).toBe(false);
+	});
+
 	it("uses the actual returned tier for local cost accounting", async () => {
 		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
 		const model = { ...baseModel, api: "openai-completions" } as const;

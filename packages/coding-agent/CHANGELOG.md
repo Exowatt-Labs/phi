@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Fixed the resolved service tier being forwarded as `service_tier: "default"` on every request; the default tier is now omitted from the wire, so providers without processing tiers (e.g. GitHub Copilot) no longer reject requests with HTTP 400.
 - Fixed Kitty image previews in fullscreen mode overlapping the sticky editor and footer dock while scrolling.
 - Fixed spaces in `/settings` searches toggling the highlighted setting while typing multi-word queries such as **UI mode** or **Quiet startup**.
 - Fixed custom editors not inheriting the default editor's autocomplete dropdown item limit ([#7333](https://github.com/earendil-works/pi/issues/7333)).

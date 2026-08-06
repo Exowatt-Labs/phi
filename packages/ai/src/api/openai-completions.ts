@@ -715,7 +715,8 @@ function buildParams(
 		params.store = false;
 	}
 
-	if (options?.serviceTier !== undefined) {
+	// GitHub Copilot has no processing-tier concept and 400s on the param.
+	if (options?.serviceTier !== undefined && model.provider !== "github-copilot") {
 		(params as unknown as { service_tier?: ServiceTier }).service_tier = options.serviceTier;
 	}
 

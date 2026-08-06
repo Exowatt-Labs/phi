@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed `service_tier` being sent to GitHub Copilot, whose API rejects the parameter with HTTP 400 (`unsupported_value`); the tier is now omitted for `github-copilot` models on both Chat Completions and Responses.
 - Updated GPT-5.6 Terra and Luna pricing across OpenAI and passthrough model catalogs.
 - Fixed Fireworks Kimi K3 models to use the OpenAI-compatible API with native reasoning-effort levels and deferred tools ([#7199](https://github.com/earendil-works/pi/issues/7199), [#7230](https://github.com/earendil-works/pi/pull/7230) by [@XBeg9](https://github.com/XBeg9)).
 

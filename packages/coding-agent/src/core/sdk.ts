@@ -321,9 +321,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const websocketConnectTimeoutMs =
 				options?.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs();
 			const headerRunner = extensionRunnerRef.current;
+			// Omit the tier when it resolves to "default": the wire param is a no-op
+			// there, and providers without tiers (e.g. GitHub Copilot) reject it.
+			const resolvedServiceTier = serviceTierOverride ?? settingsManager.getServiceTierForModel(model.id);
 			return modelRuntime.streamSimple(model, context, {
 				...options,
-				serviceTier: serviceTierOverride ?? settingsManager.getServiceTierForModel(model.id),
+				serviceTier: resolvedServiceTier === "default" ? undefined : resolvedServiceTier,
 				timeoutMs,
 				websocketConnectTimeoutMs,
 				maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,
