@@ -50,6 +50,10 @@
         {
           "title": "Memory",
           "path": "memory.md"
+        },
+        {
+          "title": "Tool Display",
+          "path": "tool-display.md"
         }
       ]
     },
