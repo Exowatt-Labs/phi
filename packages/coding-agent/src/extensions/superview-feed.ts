@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "../core/extensions/types.ts";
+import { isNestedSubagent } from "./subagents/index.ts";
 import { SuperviewTransport } from "./superview-transport.ts";
 
 function preview(value: unknown): string | undefined {
@@ -11,6 +12,9 @@ function preview(value: unknown): string | undefined {
 }
 
 export default function superviewFeedExtension(pi: ExtensionAPI): void {
+	// The parent-side publisher is authoritative for child rows and preserves lineage.
+	if (isNestedSubagent()) return;
+
 	let transport: SuperviewTransport | undefined;
 	let sessionId = "unknown";
 	let startedAt = 0;
