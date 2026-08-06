@@ -252,6 +252,8 @@ export interface AgentSessionConfig {
 	cwd: string;
 	/** Models to cycle through with Ctrl+P (from --models flag) */
 	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
+	/** Requested level before initial model-capability clamping. */
+	preferredThinkingLevel?: ThinkingLevel;
 	/** Resource loader for extensions, skills, prompts, themes, context files, and system prompt */
 	resourceLoader: ResourceLoader;
 	/** SDK custom tools registered outside extensions */
@@ -298,6 +300,16 @@ export interface PromptOptions {
 	source?: InputSource;
 	/** Internal hook used by RPC mode to observe prompt preflight acceptance or rejection. */
 	preflightResult?: (success: boolean) => void;
+}
+
+/** Options for {@link AgentSession.setModel} and {@link AgentSession.setThinkingLevel} */
+export interface ModelChangeOptions {
+	/**
+	 * Persist an explicit user preference as the default for new sessions
+	 * (default: true). Internal model changes use `false`; they still update live
+	 * state, session history, and events without touching `settings.json`.
+	 */
+	persist?: boolean;
 }
 
 /** Result from cycleModel() */
@@ -358,6 +370,9 @@ export class AgentSession {
 	readonly settingsManager: SettingsManager;
 
 	private _scopedModels: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
+	/** Last requested level before model-capability clamping; lets session-only
+	 * switches survive a temporary hop through a non-reasoning model. */
+	private _preferredThinkingLevel: ThinkingLevel;
 
 	// Event subscription state
 	private _unsubscribeAgent?: () => void;
@@ -445,6 +460,11 @@ export class AgentSession {
 		this.sessionManager = config.sessionManager;
 		this.settingsManager = config.settingsManager;
 		this._scopedModels = config.scopedModels ?? [];
+		this._preferredThinkingLevel =
+			config.preferredThinkingLevel ??
+			(config.agent.state.model.reasoning
+				? config.agent.state.thinkingLevel
+				: (config.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL));
 		this._resourceLoader = config.resourceLoader;
 		this._customTools = config.customTools ?? [];
 		this._cwd = config.cwd;
@@ -1690,22 +1710,30 @@ export class AgentSession {
 
 	/**
 	 * Set model directly.
-	 * Validates that auth is configured, saves to session and settings.
+	 * Validates that auth is configured, saves to session and (unless
+	 * `options.persist` is false) to settings as the default for new sessions.
 	 * @throws Error if no auth is configured for the model
 	 */
-	async setModel(model: Model<any>): Promise<void> {
+	async setModel(model: Model<any>, options?: ModelChangeOptions): Promise<void> {
 		if (!(await this._modelRuntime.checkAuth(model.provider))) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
+		const persist = options?.persist ?? true;
 		const previousModel = this.model;
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
-		this.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
+		if (persist) {
+			this.settingsManager.setDefaultModelAndProvider(model.provider, model.id);
+		}
 
-		// Re-clamp thinking level for new model's capabilities
-		this.setThinkingLevel(thinkingLevel);
+		// Re-clamp thinking level for new model's capabilities. A session-only model
+		// change must not persist the clamped level either, otherwise switching to a
+		// non-reasoning model would still overwrite the default thinking level. Keep
+		// the pre-switch preference separately: this call applies a clamp, it is not
+		// a new user preference.
+		this._applyThinkingLevel(thinkingLevel);
 
 		await this._emitModelSelect(model, previousModel, "set");
 	}
@@ -1748,10 +1776,14 @@ export class AgentSession {
 		this.settingsManager.setDefaultModelAndProvider(next.model.provider, next.model.id);
 
 		// Apply thinking level.
-		// - Explicit scoped model thinking level overrides current session level
-		// - Undefined scoped model thinking level inherits the current session preference
-		// setThinkingLevel clamps to model capabilities.
-		this.setThinkingLevel(thinkingLevel);
+		// - Explicit scoped model thinking level is an explicit persisted preference.
+		// - Undefined inherits the current session preference; applying a model clamp
+		//   must not overwrite that preference or its persisted default.
+		if (next.thinkingLevel !== undefined) {
+			this.setThinkingLevel(thinkingLevel);
+		} else {
+			this._applyThinkingLevel(thinkingLevel);
+		}
 
 		await this._emitModelSelect(next.model, currentModel, "cycle");
 
@@ -1775,8 +1807,10 @@ export class AgentSession {
 		this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
 		this.settingsManager.setDefaultModelAndProvider(nextModel.provider, nextModel.id);
 
-		// Re-clamp thinking level for new model's capabilities
-		this.setThinkingLevel(thinkingLevel);
+		// Re-clamp thinking level for new model's capabilities without treating the
+		// clamp as a new thinking preference. Model cycling persists the selected
+		// model, but only explicit thinking controls persist a thinking level.
+		this._applyThinkingLevel(thinkingLevel);
 
 		await this._emitModelSelect(nextModel, currentModel, "cycle");
 
@@ -1790,9 +1824,25 @@ export class AgentSession {
 	/**
 	 * Set thinking level.
 	 * Clamps to model capabilities based on available thinking levels.
-	 * Saves to session and settings only if the level actually changes.
+	 * The effective (possibly clamped) level is saved to session history/events.
+	 * The requested preference is persisted as the default unless
+	 * `options.persist` is false.
 	 */
-	setThinkingLevel(level: ThinkingLevel): void {
+	setThinkingLevel(level: ThinkingLevel, options?: ModelChangeOptions): void {
+		// Preserve the requested level independently of the current model's ceiling.
+		// Without this, a session-only hop through a non-reasoning model would lose
+		// its own preference and read another process's persisted default on return.
+		this._preferredThinkingLevel = level;
+		this._applyThinkingLevel(level);
+		if (options?.persist ?? true) {
+			// Persist the requested preference, not a capability clamp. Otherwise a
+			// model picker/cycle after an extension switch could leak a clamped level,
+			// and `off` on a non-reasoning model could erase the user's real default.
+			this.settingsManager.setDefaultThinkingLevel(level);
+		}
+	}
+
+	private _applyThinkingLevel(level: ThinkingLevel): void {
 		const availableLevels = this.getAvailableThinkingLevels();
 		const effectiveLevel = availableLevels.includes(level) ? level : this._clampThinkingLevel(level, availableLevels);
 
@@ -1804,9 +1854,6 @@ export class AgentSession {
 
 		if (isChanging) {
 			this.sessionManager.appendThinkingLevelChange(effectiveLevel);
-			if (this.supportsThinking() || effectiveLevel !== "off") {
-				this.settingsManager.setDefaultThinkingLevel(effectiveLevel);
-			}
 			this._emit({ type: "thinking_level_changed", level: effectiveLevel });
 			void this._extensionRunner.emit({
 				type: "thinking_level_select",
@@ -1852,10 +1899,7 @@ export class AgentSession {
 		if (explicitLevel !== undefined) {
 			return explicitLevel;
 		}
-		if (!this.supportsThinking()) {
-			return this.settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
-		}
-		return this.thinkingLevel;
+		return this._preferredThinkingLevel;
 	}
 
 	private _clampThinkingLevel(level: ThinkingLevel, _availableLevels: ThinkingLevel[]): ThinkingLevel {
@@ -2513,13 +2557,15 @@ export class AgentSession {
 				setActiveTools: (toolNames) => this.setActiveToolsByName(toolNames),
 				refreshTools: () => this._refreshToolRegistry(),
 				getCommands,
+				// Extension-driven changes are session-scoped: they must not rewrite the
+				// user's default model/thinking level for other running or future sessions.
 				setModel: async (model) => {
 					if (!this._modelRuntime.hasConfiguredAuth(model.provider)) return false;
-					await this.setModel(model);
+					await this.setModel(model, { persist: false });
 					return true;
 				},
 				getThinkingLevel: () => this.thinkingLevel,
-				setThinkingLevel: (level) => this.setThinkingLevel(level),
+				setThinkingLevel: (level) => this.setThinkingLevel(level, { persist: false }),
 			},
 			{
 				getModel: () => this.model,
@@ -3005,7 +3051,7 @@ export class AgentSession {
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
-		this.setThinkingLevel(thinkingLevel);
+		this._applyThinkingLevel(thinkingLevel);
 		await this._emitModelSelect(model, previousModel, "set");
 	}
 

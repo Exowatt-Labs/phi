@@ -84,10 +84,12 @@ interface AgentSession {
   sessionId: string;
 
   // Model control
-  setModel(model: Model): Promise<void>;
-  setThinkingLevel(level: ThinkingLevel): void;
+  setModel(model: Model, options?: { persist?: boolean }): Promise<void>;
+  setThinkingLevel(level: ThinkingLevel, options?: { persist?: boolean }): void;
   cycleModel(): Promise<ModelCycleResult | undefined>;
   cycleThinkingLevel(): ThinkingLevel | undefined;
+  // Pass persist: false to keep a programmatic change scoped to this session;
+  // the default persists it for explicit user-facing controls.
 
   // State access
   agent: Agent;

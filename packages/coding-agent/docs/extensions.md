@@ -1712,6 +1712,8 @@ if (model) {
 }
 ```
 
+The change is scoped to the current session: it updates the live session's model plus its session history and events, and does not change the default model in `settings.json`. Other sessions already running keep their own model, and new sessions still start on the configured default. Explicit user selection through the built-in UI or RPC (`/model`, the model picker, model cycling, `set_model`) may still persist the choice as the default.
+
 ### pi.getThinkingLevel() / pi.setThinkingLevel(level)
 
 Get or set the thinking level. Level is clamped to model capabilities (non-reasoning models always use "off"). Changes emit `thinking_level_select`.
@@ -1720,6 +1722,8 @@ Get or set the thinking level. Level is clamped to model capabilities (non-reaso
 const current = pi.getThinkingLevel();  // "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 pi.setThinkingLevel("high");
 ```
+
+Like `pi.setModel()`, this is scoped to the current session and does not change `defaultThinkingLevel` in `settings.json` — including the clamped level applied when `pi.setModel()` switches to a model with fewer thinking levels. Built-in thinking-level controls (settings, keybindings, RPC) may still persist the level as the default.
 
 ### pi.events
 

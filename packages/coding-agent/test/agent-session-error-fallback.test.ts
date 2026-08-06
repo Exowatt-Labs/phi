@@ -222,13 +222,16 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		expect(created.events.filter((event) => event.type === "error_fallback_restored")).toHaveLength(1);
 	});
 
-	it("does not overwrite the user's default model when rerouting", async () => {
+	it("does not overwrite the user's default model or thinking level when rerouting", async () => {
 		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE] });
+		created.settingsManager.applyOverrides({ defaultThinkingLevel: "low" });
+		created.session.setThinkingLevel("high", { persist: false });
 
 		await created.session.prompt("Test");
 
 		expect(created.settingsManager.getDefaultModel()).toBe("claude-sonnet-4-5");
 		expect(created.settingsManager.getDefaultProvider()).toBe("anthropic");
+		expect(created.settingsManager.getDefaultThinkingLevel()).toBe("low");
 	});
 
 	it("PI_ERROR_FALLBACK_CHAIN=off disables a configured chain", async () => {

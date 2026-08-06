@@ -784,8 +784,10 @@ export async function main(args: string[], options?: MainOptions) {
 			customTools: sessionOptions.customTools,
 		});
 		const cliThinkingOverride = parsed.thinking !== undefined || cliThinkingFromModel;
-		if (created.session.model && cliThinkingOverride) {
-			created.session.setThinkingLevel(created.session.thinkingLevel);
+		if (created.session.model && cliThinkingOverride && sessionOptions.thinkingLevel !== undefined) {
+			// Persist the requested CLI preference, not the capability-clamped live
+			// level (which may be "off" on a non-reasoning model).
+			created.session.setThinkingLevel(sessionOptions.thinkingLevel);
 		}
 
 		return {

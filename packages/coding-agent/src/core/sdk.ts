@@ -246,6 +246,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		thinkingLevel = settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL;
 	}
 
+	// Keep the requested preference separate from the effective initial clamp so
+	// later model switches in this session can restore it on a more capable model.
+	const preferredThinkingLevel = thinkingLevel;
+
 	// Clamp to model capabilities
 	if (!model) {
 		thinkingLevel = "off";
@@ -395,6 +399,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		settingsManager,
 		cwd,
 		scopedModels: options.scopedModels,
+		preferredThinkingLevel,
 		resourceLoader,
 		customTools: options.customTools,
 		modelRuntime,
