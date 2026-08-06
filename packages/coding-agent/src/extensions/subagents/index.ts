@@ -298,7 +298,18 @@ function capTaskOutput(output: string): string {
 	return `${truncated}\n\n[Output truncated: ${byteLength - Buffer.byteLength(truncated, "utf8")} bytes omitted. Details are preserved in the tool result.]`;
 }
 
+export function isNestedSubagent(env: NodeJS.ProcessEnv = process.env): boolean {
+	return Boolean(env.PI_SUBAGENT_ID);
+}
+
 export default function subagentsExtension(pi: ExtensionAPI): void {
+	// A subagent is already an isolated child process. Letting it register this
+	// tool again permits unbounded recursive spawning: each descendant also
+	// starts its configured MCP servers, which can multiply processes and OAuth
+	// browser prompts until the machine is exhausted. The runner sets
+	// PI_SUBAGENT_ID on every child, so omit the entire extension surface there.
+	if (isNestedSubagent()) return;
+
 	const dashboard = new SubagentDashboard();
 	let publisher: SubagentStatusPublisher | undefined;
 	// Kill handles for every launched run (background or blocking), so the

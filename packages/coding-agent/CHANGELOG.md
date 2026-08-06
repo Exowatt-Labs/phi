@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- Fixed child subagents registering the `subagent` tool and recursively spawning descendants, which could create an unbounded process tree and repeated MCP OAuth browser prompts.
 - Fixed the resolved service tier being forwarded as `service_tier: "default"` on every request; the default tier is now omitted from the wire, so providers without processing tiers (e.g. GitHub Copilot) no longer reject requests with HTTP 400.
 - Fixed Kitty image previews in fullscreen mode overlapping the sticky editor and footer dock while scrolling.
 - Fixed spaces in `/settings` searches toggling the highlighted setting while typing multi-word queries such as **UI mode** or **Quiet startup**.

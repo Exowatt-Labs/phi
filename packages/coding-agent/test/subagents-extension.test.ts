@@ -11,6 +11,7 @@ import {
 	statusGlyph,
 	truncateText,
 } from "../src/extensions/subagents/format.ts";
+import { isNestedSubagent } from "../src/extensions/subagents/index.ts";
 import { buildBoardLines, fitSubagentLines } from "../src/extensions/subagents/render.ts";
 import {
 	accumulateUsage,
@@ -134,6 +135,14 @@ describe("subagents format helpers", () => {
 		expect(statusGlyph("aborted", 0)).toBe("⊘");
 		expect(statusGlyph("pending", 0)).toBe("◌");
 		expect(statusGlyph("running", 0).length).toBe(1);
+	});
+});
+
+describe("subagents recursion guard", () => {
+	it("disables the extension in child subagent processes", () => {
+		expect(isNestedSubagent({})).toBe(false);
+		expect(isNestedSubagent({ PI_SUBAGENT_ID: "" })).toBe(false);
+		expect(isNestedSubagent({ PI_SUBAGENT_ID: "019fc..." })).toBe(true);
 	});
 });
 
