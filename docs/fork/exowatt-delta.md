@@ -16,6 +16,7 @@ should be offered upstream instead of growing private divergence.
 | Outbound-network defaults hardened: install telemetry, pi.dev version check and the pi.dev model-catalog overlay are all **off unless opted in**, and `/share` no longer uploads to a GitHub gist by default (`src/core/exowatt-hardening.ts` + four one-line call sites) | this repo | Upstream reaches pi.dev on its own initiative and `/share` pushes a full transcript off Exowatt infrastructure. Defaults are flipped rather than code paths deleted, so the delta stays small and every switch can be turned back on — see [Hardening](#hardening) below. |
 | Server-side refusal fallback for first-party Anthropic API-key requests (`server-side-fallback-2026-07-01` beta + `fallbacks` param, `PI_ANTHROPIC_FALLBACKS`) | `4f7ea10` | A safety-classifier decline used to kill the agent turn with a bare error. The API can retry it on another model inside the same stream. Not available on OAuth (subscription) auth, which is what motivated the client-side ladder below. |
 | Client-side refusal ladder: `AssistantMessage.refusal`, `isRefusalAssistantError()`, `refusalFallback` settings, escalation in `agent-session.ts` | `2db2b09` | Escalates a declined turn to the next model in a configured chain, across providers and on OAuth — see [Refusal fallback](#refusal-fallback) below. |
+| Client-side error-fallback ladder: `isProviderUnavailableAssistantError()`, `errorFallback` settings (default chain `exowatt/claude-opus-5` → `exowatt/opus`), rerouting in `agent-session.ts` | `738d916` | A provider outage (the 2026-08-06 Bedrock Mantle 503s behind the gateway, quota exhaustion) used to burn the retry budget against a dead endpoint and surface the error. The turn now reroutes to Bedrock Opus via the gateway immediately — see [Error fallback](#error-fallback) below. |
 | Built-in `hub` extension (`packages/coding-agent/src/extensions/hub/`, one line in `src/extensions/index.ts`) | this repo | Every phi binary can export/import/share agent configuration from minute 0 against [phi-hub](https://github.com/Exowatt-Labs/phi-hub). Ships built-in rather than as an installable package precisely because a config-sharing tool you must first install solves nothing. Imports stay isolated behind a single `packages` entry. Includes a first-class `models` bundle kind: a shared `models.json` (published as `models/models.json`) whose credential fields must be `$ENV`/`!command` indirection, layered beneath the recipient's own `models.json` at startup/reload — see [Sharing config with the phi hub](hub-sharing.md). |
 | OpenAI service-tier controls: `--service-tier` (`fast`, `default`, `flex`), a `serviceTier` setting + `/settings` row, `SimpleStreamOptions.serviceTier`, Chat Completions + Responses serialization, response-tier-aware cost multipliers, and the tier in the footer | this repo | The GPT-5.6 line sells Fast mode (up to 2.5× faster, 2× the price) and Flex (0.5×), and upstream only wired `serviceTier` into the low-level Responses API — no flag, no setting, nothing on Chat Completions, which is the API our gateway provider uses. Billing follows the tier the response reports, so a ramp-limit downgrade is charged as standard — see [Service tiers](service-tiers.md). |
 | Built-in `/btw` command (non-blocking side questions) — `core/side-question.ts`, `BtwPanel` TUI component, Phase 0 reference spike at `packages/coding-agent/examples/extensions/btw.ts`, settings `btw.model`/`btw.persist`/`btw.maxHistory` | this repo | Ask a question while the main agent turn streams without interrupting it. Full behaviour documented in [`/btw`](../btw.md). |
@@ -91,6 +92,27 @@ PI_DEBUG_FORCE_REFUSAL=2 phi -p "Reply with exactly: OK"
 ```
 
 Full reference: `settings.md` and `environment-variables.md` in the CLI docs (`phi docs`).
+
+## Error fallback
+
+The availability sibling of the refusal ladder, added after the 2026-08-06 Bedrock Mantle outage:
+`sol`/`terra`/`luna` streaming calls hard-failed with a gateway `APIConnectionError` wrapping an
+nginx `503 Service Temporarily Unavailable` page, the LiteLLM model groups had no fallbacks wired,
+and phi spent its whole retry budget re-asking the dead endpoint before surfacing the error.
+
+When a turn fails because the provider cannot serve anyone — upstream 502/503, connection refused,
+gateway `APIConnectionError`, account quota exhaustion — phi now reroutes the turn to the next
+usable model in `errorFallback.chain` immediately and replays it, exactly like a refusal
+escalation (transcript notice, session `model_change`, `defaultModel` untouched). The chain is
+also tried as a last resort when the retry budget exhausts on any other transient error. Capacity
+throttling (`overloaded`, rate limits, 429) stays with the same-model retry budget.
+
+Unlike `refusalFallback`, the chain has a shipped default: `exowatt/claude-opus-5` then
+`exowatt/opus` — Bedrock Claude Opus through the LLM gateway, the escape hatch that stays up when
+an individual upstream (Mantle, OpenAI-direct credit exhaustion, Anthropic) goes down. A machine
+whose `models.json` has no `exowatt` provider resolves the default to nothing and behaves as if
+the feature were absent. Override per run with `PI_ERROR_FALLBACK_CHAIN` (`off` disables), or set
+`errorFallback` in settings; reference in `settings.md#error-fallback`.
 
 ## `/btw` — non-blocking side questions
 
