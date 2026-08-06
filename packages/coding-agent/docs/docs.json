@@ -46,6 +46,10 @@
         {
           "title": "/loop",
           "path": "loop.md"
+        },
+        {
+          "title": "Memory",
+          "path": "memory.md"
         }
       ]
     },

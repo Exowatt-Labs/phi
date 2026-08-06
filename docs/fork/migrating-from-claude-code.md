@@ -93,22 +93,29 @@ Longer term, skills that are genuinely phi-first belong in `.pi/skills/` (or a
 [hub bundle](hub-sharing.md) if they're shared), but referencing the existing
 directory is the correct first move — it avoids a fork-and-drift copy.
 
-## 3. Accumulated knowledge ("memory") — no port; use reference skills
+## 3. Accumulated knowledge ("memory") — native port
 
-Claude Code's bespoke agent-memory conventions (an `.claude/agent-memory/` tree
-with an always-loaded `MEMORY.md` index and on-demand detail files) have **no
-phi equivalent that reads them automatically.** The files are still valuable —
-they're often the only record of why an app broke and how it was fixed — but
-phi will never open them on its own.
+phi now has the same mechanism Claude Code uses: it auto-loads
+`~/.pi/agent/memory/<encoded-cwd>/MEMORY.md` as an index in the system prompt at
+session start, and the one-fact-per-file details it points at are read on demand
+by the agent's own read tool. The encoded-cwd path uses the same `--path-encoding`
+sessions use, so each project gets its own memory dir.
 
-The good news: the pattern those files use (a small always-loaded index that
-points at detail files read only when relevant) is **exactly what phi skills do
-natively.** A skill's `description` is always in the system prompt; its full
-`SKILL.md` (and any `references/` files) load only when the agent judges them
-relevant. That progressive disclosure *is* the "look it up when needed"
-mechanism — you do not need to build one.
+To migrate the old tree: copy `~/.claude/projects/<claude-slug>/memory/*.md`
+into the phi memory dir for that project (`/memory path` prints the exact
+directory), keeping `MEMORY.md` as the always-loaded index and the detail files
+alongside it. From then on phi maintains and reads them the same way Claude Code
+did — no rewrite, just a re-home.
 
-So the recommended shape for durable project knowledge on phi:
+### Shareable knowledge — reference skills
+
+Memory is per-project and machine-local. For durable knowledge you want to
+*share* across the team, phi skills give the same progressive-disclosure shape:
+a skill's `description` is always in the system prompt; its full `SKILL.md` (and
+any `references/` files) load only when the agent judges them relevant. That
+progressive disclosure *is* the "look it up when needed" mechanism.
+
+So the recommended shape for durable *shareable* project knowledge on phi:
 
 - Put each knowledge domain in a **reference skill** — a `SKILL.md` whose
   `description` names precisely when to read it ("deploy-pipeline failure
@@ -121,10 +128,10 @@ So the recommended shape for durable project knowledge on phi:
   (always loaded) is fine — reserve it for what must be in context every turn,
   and push everything conditional into reference skills.
 
-Migrating the old tree is therefore a re-home, not a rewrite: an
-`.claude/agent-memory/<topic>.md` becomes `references/<topic>.md` under a
-reference skill (or its own skill), and the `MEMORY.md` index becomes the set of
-skill descriptions.
+When a memory fact turns out to be broadly useful rather than project-local,
+promote it out of the memory dir into a reference skill: the detail file becomes
+`references/<topic>.md` under a `SKILL.md` whose `description` names when to read
+it. That is the shareable counterpart to the per-project memory port above.
 
 ## 4. MCP servers — separate wiring
 
@@ -163,5 +170,5 @@ Two practical corollaries:
 | Project `CLAUDE.md` | Works unchanged; migrate to `AGENTS.md` + `@AGENTS.md` stub when convenient | Yes — **one** per directory (`AGENTS.md` shadows `CLAUDE.md`), walking up from `cwd` |
 | Project `.claude/skills/` | Reference from `.pi/settings.json` `skills` | Only after trust |
 | Global `~/.claude/skills/` | `~/.pi/agent/settings.json` `skills` | Yes |
-| `.claude/agent-memory/` tree | Reference skills (`SKILL.md` + `references/`) | Description always; body on match |
+| `.claude/agent-memory/` tree | phi memory dir (`/memory path`) — index auto-loaded; or reference skills for curated shareable knowledge | Index yes; bodies on demand |
 | Claude Code MCP config | `~/.pi/agent/mcp.json` | Tools load on demand — re-check the auth identity |

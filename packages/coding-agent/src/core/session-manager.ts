@@ -26,6 +26,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.ts";
+import { projectDirName } from "./project-dir-name.ts";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -476,7 +477,7 @@ export function buildSessionContext(
 function getDefaultSessionDirPath(cwd: string, agentDir: string = getDefaultAgentDir()): string {
 	const resolvedCwd = resolvePath(cwd);
 	const resolvedAgentDir = resolvePath(agentDir);
-	const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+	const safePath = projectDirName(resolvedCwd);
 	return join(resolvedAgentDir, "sessions", safePath);
 }
 
