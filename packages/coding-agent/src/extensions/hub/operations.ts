@@ -8,6 +8,7 @@ import { HubClient, HubError } from "./client.ts";
 import { buildBundleFiles, type ExportCandidate, inferBundleKind } from "./export.ts";
 import { type HubConfig, isHubToken, readHubConfig, resolveHubUrl, writeHubConfig } from "./hub-config.ts";
 import { InstructionsProvider } from "./instructions.ts";
+import { type HubLinkRepair, repairHubPackageLinks } from "./link-repair.ts";
 import { bundleSlugDir, bundleVersionDir, createHubPaths, type HubPaths } from "./paths.ts";
 import { type BundleRef, bundleKey, isSafeRefSegment, parseBundleRef } from "./refs.ts";
 import { linkPackage, readLinkedPackagePaths, relinkPackage, unlinkPackage } from "./settings-file.ts";
@@ -24,6 +25,7 @@ import {
 	type HubState,
 	type HubTrack,
 	readHubState,
+	shouldLinkBundle,
 	withEnabled,
 	withImported,
 	withRemoved,
@@ -32,6 +34,7 @@ import {
 } from "./state.ts";
 import {
 	detectBundleKinds,
+	hasLoadableBundleKinds,
 	materializeBundle,
 	removeStoreDir,
 	validateBundleFilePath,
@@ -80,6 +83,12 @@ export interface HubStatusRow {
 	path: string;
 	/** Whether the store path is present in the global `packages` array. */
 	linked: boolean;
+	/**
+	 * Whether this bundle belongs in `packages` at all. Only the four pi resource
+	 * kinds are loaded from there; a models/instructions/settings-only bundle is
+	 * enabled through `hub/state.json` and must stay unlinked.
+	 */
+	linkable: boolean;
 	/** Whether the materialized store directory still exists on disk. */
 	present: boolean;
 	track: HubTrack;
@@ -110,6 +119,7 @@ export async function hubStatus(env: HubEnvironment): Promise<HubStatus> {
 			kinds: row.kinds,
 			path: row.path,
 			linked: linked.has(row.path),
+			linkable: hasLoadableBundleKinds(row.kinds),
 			present: await pathExists(row.path),
 			track: row.track,
 			title: row.title,
@@ -130,7 +140,10 @@ export function formatStatus(status: HubStatus): string {
 	lines.push("");
 	for (const row of status.rows) {
 		const flags = [row.enabled ? "enabled" : "disabled", row.track === "latest" ? "tracking latest" : "pinned"];
-		if (row.enabled !== row.linked) flags.push(row.linked ? "link drift: still linked" : "link drift: not linked");
+		if (!row.linkable) flags.push("no packages link needed");
+		if (shouldLinkBundle(row) !== row.linked) {
+			flags.push(row.linked ? "link drift: still linked" : "link drift: not linked");
+		}
 		if (!row.present) flags.push("files missing");
 		if (row.settingsApplied) flags.push("settings applied");
 		const kinds = row.kinds.length > 0 ? ` [${row.kinds.join(", ")}]` : "";
@@ -254,6 +267,8 @@ export interface ImportResult {
 	kinds: string[];
 	path: string;
 	enabled: boolean;
+	/** Whether the bundle got a `packages` entry; false for hub-only kinds. */
+	linked: boolean;
 	fileCount: number;
 	previousVersion?: number;
 	hasSettingsFragment: boolean;
@@ -270,9 +285,15 @@ export interface ImportOptions {
 }
 
 /**
- * Materialize into the isolated store and link with exactly one absolute-path
- * entry in the global `packages` array. Nothing else in the user's settings or
- * resource directories is touched.
+ * Materialize into the isolated store and, when the bundle ships a resource kind
+ * pi's package loader can resolve, link it with exactly one absolute-path entry
+ * in the global `packages` array. Nothing else in the user's settings or resource
+ * directories is touched.
+ *
+ * A models/instructions/settings-only bundle is never linked: those kinds load
+ * from `hub/state.json` through their own loaders, and a `packages` entry
+ * pointing at a root with no `skills/`, `extensions/`, `prompts/`, or `themes/`
+ * makes pi resolve the root itself as an extension and fail to import it.
  *
  * A ref without `@v` follows the hub (`track: "latest"`); a pinned ref stays put
  * (`track: "pinned"`).
@@ -311,12 +332,21 @@ export async function importBundle(
 
 	const kinds = detectBundleKinds(files.map((file) => file.path));
 	const enabled = previous?.enabled ?? true;
-	if (enabled) {
+	const linked = shouldLinkBundle({ enabled, kinds });
+	if (linked) {
 		if (previous && previous.path !== versionDir) {
 			relinkPackage(env.storage, previous.path, versionDir);
 		} else {
 			linkPackage(env.storage, versionDir);
 		}
+	} else {
+		// Nothing here the package loader can resolve, so neither version dir may be
+		// left in `packages`: not the superseded one (a version that dropped its last
+		// loadable kind), and not this one (a hub-only bundle an older client linked,
+		// whose entry can outlive its state row). Unlink is idempotent and skips the
+		// write when there is no match, so the common fresh-import case costs nothing.
+		if (previous) unlinkPackage(env.storage, previous.path);
+		unlinkPackage(env.storage, versionDir);
 	}
 
 	await writeHubState(
@@ -347,6 +377,7 @@ export async function importBundle(
 		kinds,
 		path: versionDir,
 		enabled,
+		linked,
 		fileCount: files.length,
 		previousVersion: previous?.version,
 		hasSettingsFragment: kinds.includes("settings"),
@@ -379,24 +410,37 @@ function requireRow(state: HubState, key: string) {
 	return row;
 }
 
+/**
+ * Enable/disable is a state change first and a link change only when the bundle
+ * is linkable. Enabling a hub-only bundle takes effect through its own loader, so
+ * `unlinkPackage` runs on that path too: it is the idempotent way to clear an
+ * entry a pre-fix client may have left behind.
+ */
 export async function setBundleEnabled(
 	env: HubEnvironment,
 	input: string,
 	enabled: boolean,
-): Promise<{ key: string; changed: boolean; version: number }> {
+): Promise<{ key: string; changed: boolean; version: number; linked: boolean; linkable: boolean }> {
 	const ref = parseBundleRef(input);
 	const key = bundleKey(ref);
 	const state = await readHubState(env.paths.statePath);
 	const row = requireRow(state, key);
 
-	const changed = enabled ? linkPackage(env.storage, row.path) : unlinkPackage(env.storage, row.path);
+	const linked = shouldLinkBundle({ enabled, kinds: row.kinds });
+	const changed = linked ? linkPackage(env.storage, row.path) : unlinkPackage(env.storage, row.path);
 	await writeHubState(env.paths.statePath, withEnabled(state, key, enabled));
 	env.instructions.invalidate();
 
 	const { client } = await loadClient(env);
 	await client.recordEvent(ref, enabled ? "enabled" : "disabled", row.version);
 
-	return { key, changed: changed || row.enabled !== enabled, version: row.version };
+	return {
+		key,
+		changed: changed || row.enabled !== enabled,
+		version: row.version,
+		linked,
+		linkable: hasLoadableBundleKinds(row.kinds),
+	};
 }
 
 export async function removeBundle(env: HubEnvironment, input: string): Promise<{ key: string; version: number }> {
@@ -470,23 +514,30 @@ export interface SyncRow {
 	error?: string;
 }
 
-/** Reconcile local state with the hub: repair link drift, report newer versions. */
+/**
+ * Reconcile local state with the hub: repair link drift, report newer versions.
+ *
+ * The link half is `repairHubPackageLinks` — the same code the startup migration
+ * runs, with `relink` on because `/hub sync` is explicitly asked to fix drift in
+ * both directions. So a models/instructions/settings-only bundle an older client
+ * linked is unlinked here too, and the rule cannot drift between the two callers.
+ */
 export async function syncBundles(env: HubEnvironment, signal?: AbortSignal): Promise<SyncRow[]> {
 	const state = await readHubState(env.paths.statePath);
 	const { client, config } = await loadClient(env);
-	const linked = new Set(readLinkedPackagePaths(env.storage));
+	const repairsByKey = new Map<string, HubLinkRepair>();
+	for (const repair of repairHubPackageLinks(env.storage, state, { relink: true })) {
+		repairsByKey.set(repair.key, repair);
+	}
 	const rows: SyncRow[] = [];
 
 	for (const key of Object.keys(state).sort()) {
 		const row = state[key];
+		const repair = repairsByKey.get(key);
 		const repaired: string[] = [];
-		if (row.enabled && !linked.has(row.path) && (await pathExists(row.path))) {
-			linkPackage(env.storage, row.path);
-			repaired.push("relinked");
-		}
-		if (!row.enabled && linked.has(row.path)) {
-			unlinkPackage(env.storage, row.path);
-			repaired.push("unlinked");
+		if (repair?.action === "linked") repaired.push("relinked");
+		if (repair?.action === "unlinked") {
+			repaired.push(repair.stale ? "unlinked (no loadable resources)" : "unlinked");
 		}
 
 		const entry: SyncRow = { key, version: row.version, updateAvailable: false, repaired };

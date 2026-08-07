@@ -10,16 +10,36 @@ export const MAX_BUNDLE_TOTAL_BYTES = 5 * 1024 * 1024;
 /** Marker written next to every materialized version so a store dir is self-describing. */
 export const PROVENANCE_FILE = ".phi-hub.json";
 
-/** Top-level directories a bundle may contain (pi resources + the hub-only kinds). */
-export const BUNDLE_KINDS = [
-	"skills",
-	"extensions",
-	"prompts",
-	"themes",
-	"instructions",
-	"settings",
-	"models",
-] as const;
+/**
+ * Top-level directories a bundle may contain: the four pi resource kinds the
+ * `packages` array can resolve, then the hub-only kinds that have their own
+ * loaders.
+ */
+export const LOADABLE_BUNDLE_KINDS = ["skills", "extensions", "prompts", "themes"] as const;
+
+/**
+ * Kinds pi's package loader knows nothing about. Each has a dedicated loader
+ * driven by `hub/state.json` instead: `instructions/` is injected per turn,
+ * `settings/` is only ever merged by `/hub apply-settings`, and `models/` is
+ * layered beneath the user's own `models.json` by the model runtime.
+ */
+export const HUB_ONLY_BUNDLE_KINDS = ["instructions", "settings", "models"] as const;
+
+export const BUNDLE_KINDS = [...LOADABLE_BUNDLE_KINDS, ...HUB_ONLY_BUNDLE_KINDS] as const;
+
+/**
+ * Whether pi's package loader has anything to load from this bundle root.
+ *
+ * A `packages` entry points at the bundle root, and pi resolves it by looking
+ * for `skills/`, `extensions/`, `prompts/`, or `themes/` beneath it. A root with
+ * none of those is not a package at all: the resolver falls back to treating the
+ * directory itself as an extension and the extension loader then fails to import
+ * it. So a bundle carrying only hub-only kinds (models, instructions, settings)
+ * must never be linked — it is enabled through `hub/state.json` alone.
+ */
+export function hasLoadableBundleKinds(kinds: readonly string[]): boolean {
+	return kinds.some((kind) => (LOADABLE_BUNDLE_KINDS as readonly string[]).includes(kind));
+}
 
 export interface BundleFile {
 	path: string;

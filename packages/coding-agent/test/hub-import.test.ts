@@ -9,10 +9,17 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadExtensions } from "../src/core/extensions/loader.ts";
+import { DefaultPackageManager } from "../src/core/package-manager.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { writeHubConfig } from "../src/extensions/hub/hub-config.ts";
+import { repairHubPackageLinks } from "../src/extensions/hub/link-repair.ts";
+import { enabledModelBundlePaths } from "../src/extensions/hub/model-bundles.ts";
 import {
 	createHubEnvironment,
+	formatStatus,
 	type HubEnvironment,
+	hubStatus,
 	importBundle,
 	installBundle,
 	publishBundle,
@@ -427,6 +434,271 @@ describe("hub publish: models bundle", () => {
 		const result = await importBundle(env, "felipe/routing");
 		expect(result.kinds).toEqual(["models"]);
 		expect(readFileSync(join(result.path, "models/models.json"), "utf-8")).toContain("$K");
+	});
+});
+
+/**
+ * A `packages` entry points at the bundle root, and pi resolves it by looking for
+ * `skills/`, `extensions/`, `prompts/`, or `themes/` beneath it. A root with none
+ * of those is resolved as an extension instead, and the extension loader then
+ * fails to import a directory. So a bundle carrying only hub-only kinds must
+ * never be linked — it is enabled through `hub/state.json` alone.
+ */
+describe("only bundles with loadable resources are linked", () => {
+	const MODELS_FILE = {
+		path: "models/models.json",
+		content: JSON.stringify({ providers: { gateway: { baseUrl: "https://g", apiKey: "$K" } } }),
+	};
+	const INSTRUCTIONS_FILE = { path: "instructions/AGENTS.md", content: "# Rules\nBe careful.\n" };
+	const SETTINGS_FILE = { path: "settings/settings.json", content: JSON.stringify({ theme: "exowatt" }) };
+	const SKILL_FILE = { path: "skills/routing/SKILL.md", content: "# Routing\nv1 skill\n" };
+
+	it.each([
+		["models-only", [MODELS_FILE], ["models"]],
+		["instructions-only", [INSTRUCTIONS_FILE], ["instructions"]],
+		["settings-only", [SETTINGS_FILE], ["settings"]],
+		[
+			"every hub-only kind at once",
+			[MODELS_FILE, INSTRUCTIONS_FILE, SETTINGS_FILE],
+			["instructions", "models", "settings"],
+		],
+	])("a %s bundle imports enabled but unlinked", async (_label, files, kinds) => {
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-skills"] }));
+		hub.filesByVersion.set(1, files);
+
+		const result = await importBundle(env, "felipe/routing");
+
+		expect(result.kinds).toEqual(kinds);
+		// Enabled is the state that matters: the dedicated loaders read it from hub state.
+		expect(result.enabled).toBe(true);
+		expect(result.linked).toBe(false);
+		// The unrelated entry the user already had is untouched.
+		expect(readSettings().packages).toEqual(["npm:pi-skills"]);
+		expect((await readHubState(env.paths.statePath))["felipe/routing"].enabled).toBe(true);
+	});
+
+	it.each([
+		["skills", [SKILL_FILE]],
+		["extensions", [{ path: "extensions/thing/index.ts", content: "export default () => {};\n" }]],
+		["prompts", [{ path: "prompts/review.md", content: "Review it.\n" }]],
+		["themes", [{ path: "themes/exowatt.json", content: "{}\n" }]],
+	])("a %s bundle still gets exactly one packages entry", async (_kind, files) => {
+		hub.filesByVersion.set(1, files);
+
+		const result = await importBundle(env, "felipe/routing");
+
+		expect(result.linked).toBe(true);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([result.path]);
+	});
+
+	it("a mixed bundle links on the strength of its one loadable kind", async () => {
+		hub.filesByVersion.set(1, [MODELS_FILE, INSTRUCTIONS_FILE, SETTINGS_FILE, SKILL_FILE]);
+
+		const result = await importBundle(env, "felipe/routing");
+
+		expect(result.kinds).toEqual(["instructions", "models", "settings", "skills"]);
+		expect(result.linked).toBe(true);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([result.path]);
+	});
+
+	it("enable and disable of a hub-only bundle never adds a packages entry", async () => {
+		hub.filesByVersion.set(1, [MODELS_FILE]);
+		await importBundle(env, "felipe/routing");
+
+		const disabled = await setBundleEnabled(env, "felipe/routing", false);
+		expect(disabled).toMatchObject({ linked: false, linkable: false });
+		expect(readLinkedPackagePaths(env.storage)).toEqual([]);
+
+		const enabled = await setBundleEnabled(env, "felipe/routing", true);
+		// Enabled in state — which is what the model runtime reads — but still unlinked.
+		expect(enabled).toMatchObject({ linked: false, linkable: false });
+		expect(readLinkedPackagePaths(env.storage)).toEqual([]);
+		expect((await readHubState(env.paths.statePath))["felipe/routing"].enabled).toBe(true);
+	});
+
+	it("an update that drops the last loadable kind removes the stale entry", async () => {
+		const first = await importBundle(env, "felipe/routing");
+		expect(readLinkedPackagePaths(env.storage)).toEqual([first.path]);
+
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [MODELS_FILE]);
+		const second = await importBundle(env, "felipe/routing");
+
+		expect(second.linked).toBe(false);
+		// Neither the superseded nor the new version dir may be left in `packages`.
+		expect(readLinkedPackagePaths(env.storage)).toEqual([]);
+		expect(existsSync(first.path)).toBe(false);
+	});
+
+	it("an update that gains a loadable kind links the new version", async () => {
+		hub.filesByVersion.set(1, [MODELS_FILE]);
+		const first = await importBundle(env, "felipe/routing");
+		expect(first.linked).toBe(false);
+
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [MODELS_FILE, SKILL_FILE]);
+		const second = await importBundle(env, "felipe/routing");
+
+		expect(second.linked).toBe(true);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([second.path]);
+	});
+
+	it("re-importing a hub-only bundle linked by an older client drops that entry", async () => {
+		hub.filesByVersion.set(1, [MODELS_FILE]);
+		const first = await importBundle(env, "felipe/routing");
+		// Simulate the pre-fix client, which linked every bundle root unconditionally.
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-skills", first.path] }));
+
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [MODELS_FILE]);
+		const second = await importBundle(env, "felipe/routing");
+
+		expect(second.linked).toBe(false);
+		expect(readSettings().packages).toEqual(["npm:pi-skills"]);
+	});
+
+	/**
+	 * The version dir is derived from owner/slug/version, so a stale entry for the
+	 * *same* version can outlive its state row — remove the bundle by hand-editing
+	 * `hub/state.json`, or import at a version that was linked before, and there is
+	 * no `previous` row to clean up from. A fresh import must still not leave one.
+	 */
+	it("a fresh import clears a stale entry for its own version dir", async () => {
+		hub.filesByVersion.set(1, [MODELS_FILE]);
+		const first = await importBundle(env, "felipe/routing");
+		// The entry an older client left, with the state row gone: nothing links the
+		// two, so only unlinking this version dir unconditionally can catch it.
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-skills", first.path] }));
+		await writeHubState(env.paths.statePath, {});
+
+		const reimported = await importBundle(env, "felipe/routing");
+
+		expect(reimported.path).toBe(first.path);
+		expect(reimported.linked).toBe(false);
+		expect(readSettings().packages).toEqual(["npm:pi-skills"]);
+	});
+
+	it("sync and repair unlink a hub-only bundle an older client linked", async () => {
+		hub.filesByVersion.set(1, [MODELS_FILE]);
+		const result = await importBundle(env, "felipe/routing");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-skills", result.path] }));
+
+		// The shared reconciler, which is also what the startup migration runs.
+		const state = await readHubState(env.paths.statePath);
+		expect(repairHubPackageLinks(env.storage, state)).toEqual([
+			{ key: "felipe/routing", path: result.path, action: "unlinked", stale: true },
+		]);
+		expect(readSettings().packages).toEqual(["npm:pi-skills"]);
+		// Idempotent: a second pass finds nothing left to fix.
+		expect(repairHubPackageLinks(env.storage, state)).toEqual([]);
+
+		// /hub sync reports the same repair through the hub-aware path.
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [result.path] }));
+		const rows = await syncBundles(env);
+		expect(rows[0].repaired).toEqual(["unlinked (no loadable resources)"]);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([]);
+	});
+
+	it("only /hub sync relinks a loadable bundle whose entry was hand-deleted", async () => {
+		const result = await importBundle(env, "felipe/routing");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [] }));
+		const state = await readHubState(env.paths.statePath);
+
+		// The startup migration is deliberately subtractive: a missing link cannot
+		// break startup, so it does not second-guess a hand-deleted entry.
+		expect(repairHubPackageLinks(env.storage, state)).toEqual([]);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([]);
+
+		expect(repairHubPackageLinks(env.storage, state, { relink: true })).toEqual([
+			{ key: "felipe/routing", path: result.path, action: "linked", stale: false },
+		]);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([result.path]);
+	});
+
+	it("repair leaves a missing store dir alone rather than linking a dead path", async () => {
+		const result = await importBundle(env, "felipe/routing");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [] }));
+		rmSync(result.path, { recursive: true, force: true });
+
+		const state = await readHubState(env.paths.statePath);
+		expect(repairHubPackageLinks(env.storage, state, { relink: true })).toEqual([]);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([]);
+	});
+
+	it("status calls an unlinked hub-only bundle correct, and a linked one drift", async () => {
+		hub.filesByVersion.set(1, [MODELS_FILE]);
+		const result = await importBundle(env, "felipe/routing");
+
+		const clean = await hubStatus(env);
+		expect(clean.rows[0]).toMatchObject({ enabled: true, linked: false, linkable: false });
+		expect(formatStatus(clean)).toContain("no packages link needed");
+		// Enabled-but-unlinked is the correct state here, so it must not read as drift.
+		expect(formatStatus(clean)).not.toContain("link drift");
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [result.path] }));
+		expect(formatStatus(await hubStatus(env))).toContain("link drift: still linked");
+	});
+
+	it("status reports a linkable bundle that lost its entry as drift", async () => {
+		await importBundle(env, "felipe/routing");
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [] }));
+
+		const status = await hubStatus(env);
+		expect(status.rows[0]).toMatchObject({ enabled: true, linked: false, linkable: true });
+		expect(formatStatus(status)).toContain("link drift: not linked");
+	});
+
+	/**
+	 * The end of the causal chain, asserted against pi's own package manager and
+	 * extension loader rather than restated: this is the failure the linking rule
+	 * exists to prevent.
+	 */
+	describe("against pi's package loader", () => {
+		async function resolvedExtensionPaths(): Promise<string[]> {
+			const settingsManager = SettingsManager.create(projectDir, agentDir);
+			const manager = new DefaultPackageManager({ cwd: projectDir, agentDir, settingsManager });
+			return (await manager.resolve(async () => "skip")).extensions.map((resource) => resource.path);
+		}
+
+		it("a linked models-only root is resolved as an extension and fails to load", async () => {
+			hub.filesByVersion.set(1, [MODELS_FILE]);
+			const result = await importBundle(env, "felipe/routing");
+			// The pre-fix state: the bundle root itself sits in `packages`.
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [result.path] }));
+
+			// With no skills/extensions/prompts/themes under it, the resolver falls
+			// back to treating the root as an extension file.
+			expect(await resolvedExtensionPaths()).toEqual([result.path]);
+			const loaded = await loadExtensions([result.path], projectDir);
+			expect(loaded.extensions).toEqual([]);
+			expect(loaded.errors).toHaveLength(1);
+			expect(loaded.errors[0].path).toBe(result.path);
+		});
+
+		it("the same bundle imported by this client is never handed to the loader", async () => {
+			hub.filesByVersion.set(1, [MODELS_FILE]);
+			const result = await importBundle(env, "felipe/routing");
+
+			expect(result.linked).toBe(false);
+			expect(await resolvedExtensionPaths()).toEqual([]);
+			// The models file is still on disk and still enabled in hub state — the
+			// model runtime, not the package loader, is what reads it.
+			expect(await enabledModelBundlePaths(agentDir)).toEqual([join(result.path, "models", "models.json")]);
+		});
+
+		it("a skills bundle is still resolved from its linked root", async () => {
+			const result = await importBundle(env, "felipe/routing");
+
+			expect(result.linked).toBe(true);
+			// Resolved as a package: its skill, and no bogus extension entry.
+			expect(await resolvedExtensionPaths()).toEqual([]);
+			const settingsManager = SettingsManager.create(projectDir, agentDir);
+			const manager = new DefaultPackageManager({ cwd: projectDir, agentDir, settingsManager });
+			const resolved = await manager.resolve(async () => "skip");
+			expect(resolved.skills.map((resource) => resource.path)).toContain(
+				join(result.path, "skills", "routing", "SKILL.md"),
+			);
+		});
 	});
 });
 

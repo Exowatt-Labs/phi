@@ -322,6 +322,8 @@ function formatLoginProviderCompletionDescription(provider: LoginProviderComplet
 export interface InteractiveModeOptions {
 	/** Providers that were migrated to auth.json (shows warning) */
 	migratedProviders?: string[];
+	/** Hub bundles whose unloadable `packages` entry the startup migration dropped. */
+	unlinkedHubBundles?: string[];
 	/** Warning message if session model couldn't be restored */
 	modelFallbackMessage?: string;
 	/** Cwd to trust after reload if it gained a .pi directory during this implicitly trusted session. */
@@ -944,10 +946,23 @@ export class InteractiveMode {
 		});
 
 		// Show startup warnings
-		const { migratedProviders, modelFallbackMessage, initialMessage, initialImages, initialMessages } = this.options;
+		const {
+			migratedProviders,
+			unlinkedHubBundles,
+			modelFallbackMessage,
+			initialMessage,
+			initialImages,
+			initialMessages,
+		} = this.options;
 
 		if (migratedProviders && migratedProviders.length > 0) {
 			this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
+		}
+
+		if (unlinkedHubBundles && unlinkedHubBundles.length > 0) {
+			this.showWarning(
+				`Removed stale packages entr${unlinkedHubBundles.length === 1 ? "y" : "ies"} for hub bundle(s) with no loadable resources: ${unlinkedHubBundles.join(", ")}. They stay enabled and load from hub state.`,
+			);
 		}
 
 		const modelsJsonError = this.session.modelRuntime.getError();

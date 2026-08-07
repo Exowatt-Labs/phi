@@ -51,7 +51,14 @@ import {
 	writeHubState,
 	writeHubStateFile,
 } from "../src/extensions/hub/state.ts";
-import { detectBundleKinds, validateBundleFilePath } from "../src/extensions/hub/store.ts";
+import {
+	BUNDLE_KINDS,
+	detectBundleKinds,
+	HUB_ONLY_BUNDLE_KINDS,
+	hasLoadableBundleKinds,
+	LOADABLE_BUNDLE_KINDS,
+	validateBundleFilePath,
+} from "../src/extensions/hub/store.ts";
 import {
 	formatStartupStatus,
 	type StartupCheckOutcome,
@@ -294,6 +301,32 @@ describe("bundle path safety", () => {
 		]);
 		expect(detectBundleKinds(["models/models.json"])).toEqual(["models"]);
 		expect(detectBundleKinds(["README.md"])).toEqual([]);
+	});
+});
+
+describe("loadable bundle kinds", () => {
+	it("splits the kinds pi's package loader can resolve from the hub-only ones", () => {
+		expect([...LOADABLE_BUNDLE_KINDS]).toEqual(["skills", "extensions", "prompts", "themes"]);
+		expect([...HUB_ONLY_BUNDLE_KINDS]).toEqual(["instructions", "settings", "models"]);
+		// Every known kind is on exactly one side of the line.
+		expect([...BUNDLE_KINDS]).toEqual([...LOADABLE_BUNDLE_KINDS, ...HUB_ONLY_BUNDLE_KINDS]);
+	});
+
+	it("only a loadable kind earns a packages entry", () => {
+		for (const kind of LOADABLE_BUNDLE_KINDS) {
+			expect(hasLoadableBundleKinds([kind]), kind).toBe(true);
+		}
+		for (const kind of HUB_ONLY_BUNDLE_KINDS) {
+			expect(hasLoadableBundleKinds([kind]), kind).toBe(false);
+		}
+		// The whole set of hub-only kinds together is still not loadable.
+		expect(hasLoadableBundleKinds([...HUB_ONLY_BUNDLE_KINDS])).toBe(false);
+		// A mixed bundle links on the strength of its one loadable kind.
+		expect(hasLoadableBundleKinds(["models", "skills"])).toBe(true);
+		expect(hasLoadableBundleKinds(["instructions", "themes"])).toBe(true);
+		// A bundle whose files matched no known kind has nothing to load either.
+		expect(hasLoadableBundleKinds([])).toBe(false);
+		expect(hasLoadableBundleKinds(["docs"])).toBe(false);
 	});
 });
 

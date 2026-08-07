@@ -46,6 +46,13 @@ const SUBCOMMANDS: Array<{ name: string; description: string }> = [
 
 const RELOAD_HINT = "Restart phi or run /reload to pick up the change.";
 
+/**
+ * Said whenever an enabled bundle deliberately has no `packages` entry, so "no
+ * link" never reads as a failed import.
+ */
+const UNLINKED_HINT =
+	"It ships no skills/extensions/prompts/themes, so it loads through hub state rather than a packages entry.";
+
 function splitArgs(args: string): { subcommand: string; rest: string } {
 	const trimmed = args.trim();
 	if (!trimmed) return { subcommand: "", rest: "" };
@@ -66,6 +73,7 @@ function formatImportResult(result: ImportResult): string {
 			? "Tracking the latest version; /hub update moves it forward."
 			: `Pinned to v${result.version}; /hub update leaves it alone.`,
 		result.enabled ? RELOAD_HINT : "The bundle stays disabled; enable it with /hub enable.",
+		result.enabled && !result.linked ? UNLINKED_HINT : "",
 		result.hasSettingsFragment ? `Settings fragment available: /hub apply-settings ${result.key}` : "",
 	]
 		.filter(Boolean)
@@ -137,8 +145,9 @@ async function manageBundles(ctx: ExtensionCommandContext, env: HubEnvironment):
 			continue;
 		}
 		const enable = action === "Enable";
-		await setBundleEnabled(env, row.key, enable);
-		ctx.ui.notify(`${enable ? "Enabled" : "Disabled"} ${row.key}. ${RELOAD_HINT}`, "info");
+		const toggled = await setBundleEnabled(env, row.key, enable);
+		const hint = enable && !toggled.linkable ? `\n${UNLINKED_HINT}` : "";
+		ctx.ui.notify(`${enable ? "Enabled" : "Disabled"} ${row.key}. ${RELOAD_HINT}${hint}`, "info");
 	}
 }
 
@@ -299,7 +308,11 @@ async function runSubcommand(ctx: ExtensionCommandContext, env: HubEnvironment, 
 			if (!ref) return;
 			const enable = subcommand === "enable";
 			const result = await setBundleEnabled(env, ref, enable);
-			ctx.ui.notify(`${enable ? "Enabled" : "Disabled"} ${result.key}. ${RELOAD_HINT}`, "info");
+			const hint = enable && !result.linkable ? UNLINKED_HINT : "";
+			ctx.ui.notify(
+				`${enable ? "Enabled" : "Disabled"} ${result.key}. ${RELOAD_HINT}${hint ? `\n${hint}` : ""}`,
+				"info",
+			);
 			return;
 		}
 		case "remove": {

@@ -10,9 +10,15 @@ import { announceStartupUpdateCheck } from "./updates.ts";
  * (`Exowatt-Labs/phi-hub`, `docs/contract.md`).
  *
  * Bundles of agent configuration are imported into an isolated store under the
- * agent dir and linked with exactly one absolute-path entry in the global
- * `packages` array, so enable/disable/remove stay single reversible operations
- * that never touch the user's own resource directories or settings values.
+ * agent dir. A bundle carrying skills, extensions, prompts, or themes is linked
+ * with exactly one absolute-path entry in the global `packages` array, so
+ * enable/disable/remove stay single reversible operations that never touch the
+ * user's own resource directories or settings values. A bundle carrying only
+ * hub-only kinds (models, instructions, settings) is never linked: those load
+ * from `hub/state.json` through their own loaders. A `packages` entry an older
+ * client left behind for such a bundle is dropped by a synchronous startup
+ * migration (`link-repair.ts`), which has to run before resource discovery to
+ * prevent the extension-load error rather than merely report it.
  *
  * No network or filesystem work happens here at load time — every call is
  * inside a command, a tool, or a session event.

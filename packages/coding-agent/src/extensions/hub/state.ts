@@ -1,6 +1,8 @@
+import { readFileSync } from "fs";
 import { mkdir, readFile, writeFile } from "fs/promises";
 import { dirname } from "path";
 import { asRecord, readBoolean, readNumber, readString, readStringArray } from "./json.ts";
+import { hasLoadableBundleKinds } from "./store.ts";
 
 /**
  * Whether a bundle follows the hub (`latest`) or stays on the version it was
@@ -37,6 +39,20 @@ export interface HubBundleState {
 
 export type HubState = Record<string, HubBundleState>;
 
+/**
+ * The one linking rule, applied by import, enable/disable, sync, and the startup
+ * migration alike: a bundle earns its `packages` entry only when it is enabled
+ * *and* ships a resource kind pi's package loader can resolve.
+ *
+ * Enabling a hub-only bundle (models / instructions / settings) is still
+ * meaningful — its dedicated loaders read this state file — it just must not be
+ * handed to the package loader, which would resolve the bundle root as an
+ * extension and fail to import it.
+ */
+export function shouldLinkBundle(row: Pick<HubBundleState, "enabled" | "kinds">): boolean {
+	return row.enabled && hasLoadableBundleKinds(row.kinds);
+}
+
 /** The whole `hub/state.json` document: the bundle rows plus client-wide fields. */
 export interface HubStateFile {
 	bundles: HubState;
@@ -70,14 +86,7 @@ function parseBundles(record: Record<string, unknown>): HubState {
  * original bare `{"owner/slug": row}` map. Bundle keys always contain a slash,
  * so a legacy row can never be mistaken for the `bundles` field.
  */
-export async function readHubStateFile(statePath: string): Promise<HubStateFile> {
-	let raw: string;
-	try {
-		raw = await readFile(statePath, "utf-8");
-	} catch {
-		return { bundles: {} };
-	}
-
+function parseHubStateFile(statePath: string, raw: string): HubStateFile {
 	let parsed: Record<string, unknown> | undefined;
 	try {
 		parsed = asRecord(JSON.parse(raw));
@@ -89,6 +98,31 @@ export async function readHubStateFile(statePath: string): Promise<HubStateFile>
 	const nested = asRecord(parsed.bundles);
 	if (!nested) return { bundles: parseBundles(parsed) };
 	return { bundles: parseBundles(nested), lastUpdateCheck: readString(parsed, "lastUpdateCheck") };
+}
+
+export async function readHubStateFile(statePath: string): Promise<HubStateFile> {
+	let raw: string;
+	try {
+		raw = await readFile(statePath, "utf-8");
+	} catch {
+		return { bundles: {} };
+	}
+	return parseHubStateFile(statePath, raw);
+}
+
+/**
+ * Same parse, read synchronously. Used only by the startup link migration, which
+ * runs in the synchronous migration phase before `packages` is resolved and so
+ * cannot await anything.
+ */
+export function readHubStateFileSync(statePath: string): HubStateFile {
+	let raw: string;
+	try {
+		raw = readFileSync(statePath, "utf-8");
+	} catch {
+		return { bundles: {} };
+	}
+	return parseHubStateFile(statePath, raw);
 }
 
 export async function readHubState(statePath: string): Promise<HubState> {

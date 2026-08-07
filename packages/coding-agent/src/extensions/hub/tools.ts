@@ -31,6 +31,9 @@ function describeImport(result: ImportResult): string {
 		result.enabled
 			? `The bundle is enabled and its resources load after a reload. ${RELOAD_HINT}`
 			: "The bundle was previously disabled and stays disabled; use hub_toggle with action=enable.",
+		result.enabled && !result.linked
+			? "It ships no skills/extensions/prompts/themes, so it deliberately gets no packages entry in settings.json; its loaders read hub state directly. This is correct, not a failed import."
+			: "",
 		result.hasSettingsFragment
 			? "It also ships a settings fragment. Settings are never auto-applied; tell the user to run /hub apply-settings to review the diff."
 			: "",
@@ -105,7 +108,7 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 		name: "hub_import",
 		label: "Hub Import",
 		description:
-			"Import a phi hub bundle into the isolated bundle store and link it with a single packages entry in global settings. Never writes into the user's own skills/extensions directories. A bare ref tracks the latest version; an @N ref pins it.",
+			"Import a phi hub bundle into the isolated bundle store. A bundle shipping skills/extensions/prompts/themes is linked with a single packages entry in global settings; a models/instructions/settings-only bundle is enabled through hub state and gets no packages entry. Never writes into the user's own skills/extensions directories. A bare ref tracks the latest version; an @N ref pins it.",
 		parameters: Type.Object({
 			ref: Type.String({ description: 'Bundle reference: "owner/slug", optionally pinned as "owner/slug@3"' }),
 		}),
@@ -152,9 +155,10 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 			}
 			const enable = params.action === "enable";
 			const result = await setBundleEnabled(env, params.ref, enable);
-			const detail = enable
+			const enabledDetail = result.linkable
 				? "its resources load from the isolated store"
-				: "its packages entry was removed; files and state are untouched";
+				: "it ships no skills/extensions/prompts/themes, so it loads through hub state and gets no packages entry";
+			const detail = enable ? enabledDetail : "its packages entry was removed; files and state are untouched";
 			return textResult(`${enable ? "Enabled" : "Disabled"} ${result.key} — ${detail}. ${RELOAD_HINT}`, result);
 		},
 	});

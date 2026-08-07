@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Fixed hub bundles that ship only `models/`, `instructions/`, or `settings/` being linked into the global `packages` array, where pi resolved the bundle root as an extension and failed to import it on every session start. Those kinds are hub-only: they load from `hub/state.json` through their own loaders and are now never linked, while a bundle with any of `skills/`, `extensions/`, `prompts/`, `themes/` still gets exactly one entry. A synchronous startup migration drops stale entries an earlier client left behind, before packages are discovered, and reports what it unlinked; it is idempotent, only ever subtractive, and a missing or malformed `hub/state.json` or `settings.json` leaves everything untouched. `/hub` no longer reports an unlinked hub-only bundle as link drift, and `/hub sync` repairs drift in both directions. See [Sharing config with the phi hub](https://phi.docs.exowatt.com/fork/hub-sharing/).
 - Fixed child subagents registering the `subagent` tool and recursively spawning descendants, which could create an unbounded process tree and repeated MCP OAuth browser prompts.
 - Fixed the resolved service tier being forwarded as `service_tier: "default"` on every request; the default tier is now omitted from the wire, so providers without processing tiers (e.g. GitHub Copilot) no longer reject requests with HTTP 400.
 - Fixed Kitty image previews in fullscreen mode overlapping the sticky editor and footer dock while scrolling.

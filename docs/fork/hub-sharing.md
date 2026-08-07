@@ -13,8 +13,8 @@ There is no install step and no setup: `/hub` works from minute 0.
 The one thing to understand about the hub is what an import *does not* do.
 
 An imported bundle is **never merged into your own configuration**. It is
-materialized into an isolated store under your agent dir and linked with
-exactly one entry:
+materialized into an isolated store under your agent dir and, when it ships
+resources pi can load as a package, linked with exactly one entry:
 
 ```
 ~/.pi/agent/
@@ -32,13 +32,43 @@ and are visible to `pi config` like any other package.
 
 The consequences are what make this safe:
 
-| Operation | What changes |
-|---|---|
-| `import` | Store dir written, one `packages` entry added |
-| `disable` | That one entry removed. Files, state, and version stay |
-| `enable` | That one entry added back |
-| `remove` | Entry removed, store dir deleted, state row dropped |
-| upgrade (`update`, re-`import`) | New version dir written, entry repointed, old version dir deleted |
+| Operation | Loadable bundle | Hub-only bundle |
+|---|---|---|
+| `import` | Store dir written; one `packages` entry added | Store dir and state row written; no link |
+| `disable` | Entry removed; files, state, and version stay | State disabled; files and version stay |
+| `enable` | Entry added back | State enabled; no link |
+| `remove` | Entry removed, store dir deleted, state row dropped | Store dir deleted, state row dropped |
+| upgrade (`update`, re-`import`) | New version written, entry repointed, old version deleted | New version written, state repointed, old version deleted |
+
+### Hub-only bundles are state-loaded and never linked
+
+Only four bundle kinds are pi resources that a `packages` entry can resolve:
+`skills/`, `extensions/`, `prompts/`, `themes/`. The other three — `models/`,
+`instructions/`, `settings/` — are **hub-only kinds** with their own loaders,
+which read `hub/state.json` directly.
+
+So a bundle carrying **only** hub-only kinds is imported, enabled, and fully
+functional with **no `packages` entry at all**. `/hub` reports it as
+`no packages link needed`, and that is the correct state, not a failed import.
+A mixed bundle (say `models/` plus `skills/`) is linked on the strength of its
+one loadable kind.
+
+The reason this matters: a `packages` entry points at the bundle *root*, and pi
+resolves it by looking for those four directories beneath it. A root with none
+of them is not a package — the resolver falls back to treating the directory
+itself as an extension, and the extension loader then fails to import a
+directory. Linking a models-only bundle therefore produced a
+`Failed to load extension` error on **every** session start.
+
+Earlier clients did link every bundle root. If yours has such an entry, a
+**synchronous startup migration removes it before packages are discovered** —
+that ordering is the whole point, since a repair that ran after resolution would
+report the error rather than prevent it. The bundle stays enabled and keeps
+loading from hub state; you get one startup notice naming what was unlinked. The
+migration is idempotent, only ever subtractive, and silently does nothing if
+`hub/state.json` or `settings.json` is missing or malformed — a hub problem must
+never stop phi from starting. `/hub sync` repairs drift in both directions,
+including relinking a loadable bundle whose entry you deleted by hand.
 
 Your own `~/.pi/agent/skills/`, `extensions/`, `prompts/`, `themes/` and every
 settings key other than `packages` are never written to by import, enable, or
@@ -144,6 +174,10 @@ This is deliberately a per-turn append and not a stored message: nothing is
 written into your session, so the turn after you disable the bundle simply no
 longer contains it. There is nothing to clean up.
 
+An instructions-only bundle is a hub-only bundle: it gets **no `packages` entry**
+and loads from `hub/state.json` alone (see
+[Hub-only bundles](#hub-only-bundles-are-state-loaded-and-never-linked)).
+
 ## Settings fragments are never auto-applied
 
 A bundle may also ship `settings/settings.json` and `settings/keybindings.json`
@@ -153,6 +187,9 @@ fragments. Importing such a bundle changes **nothing** about your settings.
 backup to `hub/backups/`, and only then deep-merges. `/hub revert-settings`
 restores the newest backup. Plain pi ignores `instructions/` and `settings/`
 entirely, so an imported bundle is inert on that front until you say otherwise.
+
+A settings-only bundle is likewise a hub-only bundle with no `packages` entry
+(see [Hub-only bundles](#hub-only-bundles-are-state-loaded-and-never-linked)).
 
 ## What `/hub push` will and will not export
 
@@ -228,6 +265,10 @@ and on `/reload`, because the model runtime re-reads hub state and the layered
 models bundle changes what is available in your **next** session (or after
 `/reload`).
 
+**No `packages` entry.** A models-only bundle is a hub-only bundle: the model
+runtime reads it from `hub/state.json`, so it is never linked into `packages`
+(see [Hub-only bundles](#hub-only-bundles-are-state-loaded-and-never-linked)).
+
 ## Publishing on behalf of an org
 
 `/hub push` asks who to publish under: blank for you, or an org handle such as
@@ -246,9 +287,13 @@ gate — treat adding a publisher as the security decision it is.
   whole hub store follows a relocated config dir
 
 If the hub is unreachable, hub commands report it and suggest checking your VPN.
-The only thing that runs at phi startup is the throttled update check, which is
-fired without being awaited and swallows every failure, so an unreachable hub
-can never slow down or break a session. `hubAutoUpdate: "off"` still checks and
-still tells you what is available; it just never upgrades anything for you. With
-no bundle tracking `latest` — the state of a fresh install — the check does not
-touch the network at all.
+Nothing at phi startup touches the network except the throttled update check,
+which is fired without being awaited and swallows every failure, so an
+unreachable hub can never slow down or break a session. The stale-link migration
+is the one startup step that runs synchronously — it has to, to beat package
+discovery — but it is purely local: two small file reads and, only when there is
+something stale to drop, one settings write.
+
+`hubAutoUpdate: "off"` still checks and still tells you what is available; it just
+never upgrades anything for you. With no bundle tracking `latest` — the state of a
+fresh install — the check does not touch the network at all.
