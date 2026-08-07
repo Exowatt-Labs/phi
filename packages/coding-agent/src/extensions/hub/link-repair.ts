@@ -17,9 +17,9 @@ import { statSync } from "fs";
 import { join } from "path";
 import { FileSettingsStorage, type SettingsStorage } from "../../core/settings-manager.ts";
 import { createHubPaths } from "./paths.ts";
-import { linkPackage, readLinkedPackagePaths, unlinkPackage } from "./settings-file.ts";
-import { type HubBundleState, type HubState, readHubStateFileSync, shouldLinkBundle } from "./state.ts";
-import { LOADABLE_BUNDLE_KINDS } from "./store.ts";
+import { reconcilePackages } from "./settings-file.ts";
+import { type HubBundleState, type HubState, readHubStateFileSync } from "./state.ts";
+import { hasLoadableBundleKinds, LOADABLE_BUNDLE_KINDS } from "./store.ts";
 
 export interface HubLinkRepair {
 	key: string;
@@ -54,19 +54,39 @@ function isPresent(path: string): boolean {
 }
 
 /**
- * `shouldLinkBundle`, with a safety net for a row that records no `kinds` at all.
+ * Whether this bundle ships anything the package loader can resolve.
  *
- * An empty `kinds` array is ambiguous: it is what a bundle with nothing
- * recognizable genuinely produces, but also what a hand-edited, truncated, or
- * partially-written state row looks like — and `parseBundles` defaults the field
- * to `[]` for any row whose `kinds` is missing or not an array of strings.
- * Unlinking is the destructive direction, so when the row cannot say what the
- * bundle ships, ask the directory instead of assuming the answer that removes a
- * working link.
+ * `hasLoadableBundleKinds(row.kinds)`, with a safety net for a row that records
+ * no `kinds` at all. An empty `kinds` array is ambiguous: it is what a bundle
+ * with nothing recognizable genuinely produces, but also what a hand-edited,
+ * truncated, or partially-written state row looks like — and `parseBundles`
+ * defaults the field to `[]` for any row whose `kinds` is missing or not an array
+ * of strings. Unlinking is the destructive direction, so when the row cannot say
+ * what the bundle ships, ask the directory instead of assuming the answer that
+ * removes a working link.
+ *
+ * Every caller that can drop a link — the startup migration, `/hub sync`,
+ * `/hub enable|disable`, and what `/hub status` reports as drift — resolves it
+ * through here, so the three cannot disagree about the same legacy row.
  */
-function shouldBeLinked(row: HubBundleState): boolean {
-	if (row.kinds.length > 0) return shouldLinkBundle(row);
-	return row.enabled && LOADABLE_BUNDLE_KINDS.some((kind) => isPresent(join(row.path, kind)));
+export function isBundleLinkable(row: Pick<HubBundleState, "kinds" | "path">): boolean {
+	if (row.kinds.length > 0) return hasLoadableBundleKinds(row.kinds);
+	return LOADABLE_BUNDLE_KINDS.some((kind) => isPresent(join(row.path, kind)));
+}
+
+/**
+ * Whether this row should hold a `packages` entry: `true` link it, `false` drop
+ * it, `undefined` leave it exactly as it is.
+ *
+ * `undefined` is for a row whose `enabled` field was missing or not a boolean.
+ * It is read as disabled so the rest of the client keeps working, but that is a
+ * fallback rather than recorded intent, and "disabled" is the value that unlinks
+ * — so malformed state gets the non-destructive answer instead.
+ */
+export function resolveBundleLinkIntent(row: HubBundleState): boolean | undefined {
+	if (row.enabledUnknown) return undefined;
+	if (!row.enabled) return false;
+	return isBundleLinkable(row);
 }
 
 /**
@@ -81,30 +101,45 @@ export function repairHubPackageLinks(
 	state: HubState,
 	options: RepairOptions = {},
 ): HubLinkRepair[] {
-	const linked = new Set(readLinkedPackagePaths(storage));
-	const repairs: HubLinkRepair[] = [];
+	const link: string[] = [];
+	const unlink: string[] = [];
+	const keyByPath = new Map<string, string>();
 
 	for (const key of Object.keys(state).sort()) {
 		const row = state[key];
-		const wanted = shouldBeLinked(row);
-		if (wanted === linked.has(row.path)) continue;
 		// A store dir that is not there resolves to nothing, so its entry cannot be
 		// the startup error this repairs — and linking a dead path would just be a
 		// second kind of stale. Dropping it would also mean a transiently unavailable
 		// store (unmounted volume, half-written import) silently costs a working link,
 		// so leave it either way and let `/hub sync` report it missing.
 		if (!isPresent(row.path)) continue;
-
+		const wanted = resolveBundleLinkIntent(row);
+		if (wanted === undefined) continue;
+		if (!keyByPath.has(row.path)) keyByPath.set(row.path, key);
 		if (wanted) {
-			if (!options.relink) continue;
-			linkPackage(storage, row.path);
-			repairs.push({ key, path: row.path, action: "linked", stale: false });
+			if (options.relink) link.push(row.path);
 			continue;
 		}
-		unlinkPackage(storage, row.path);
-		repairs.push({ key, path: row.path, action: "unlinked", stale: row.enabled });
+		unlink.push(row.path);
 	}
-	return repairs;
+
+	const enabledByPath = new Map<string, boolean>();
+	for (const key of Object.keys(state)) enabledByPath.set(state[key].path, state[key].enabled);
+
+	const applied = reconcilePackages(storage, { link, unlink });
+	const repairs: HubLinkRepair[] = [];
+	for (const path of applied.linked) {
+		repairs.push({ key: keyByPath.get(path) ?? path, path, action: "linked", stale: false });
+	}
+	for (const path of applied.unlinked) {
+		repairs.push({
+			key: keyByPath.get(path) ?? path,
+			path,
+			action: "unlinked",
+			stale: enabledByPath.get(path) ?? false,
+		});
+	}
+	return repairs.sort((a, b) => a.key.localeCompare(b.key));
 }
 
 /**
@@ -120,6 +155,11 @@ export function repairHubPackageLinks(
  * Never throws: a malformed `hub/state.json` or `settings.json` is a hub problem
  * and must not stop pi from starting. Returns the keys whose stale entry was
  * removed, for the one line startup is allowed to print.
+ *
+ * Idempotent, and cheap on a clean machine (one state read, no settings write),
+ * because it is called from more than one place: every path that can resolve
+ * `packages` has to run it first, and `pi package` / `pi config` resolve before
+ * the normal migration phase is reached.
  */
 export function migrateHubPackageLinks(cwd: string, agentDir: string): string[] {
 	try {

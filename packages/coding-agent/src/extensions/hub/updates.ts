@@ -303,7 +303,7 @@ export function formatStartupNotice(outcome: StartupCheckOutcome): string | unde
 		);
 	}
 	if (outcome.applied.some((entry) => entry.ok)) {
-		lines.push("Updated bundles are already linked; their resources take effect in your next session.");
+		lines.push("Updated bundles are wired up already; their resources take effect in your next session.");
 	}
 	for (const row of outcome.deferred) {
 		lines.push(`  ${row.key} v${row.latestVersion} available — /hub update`);

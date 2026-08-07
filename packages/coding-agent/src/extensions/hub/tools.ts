@@ -158,7 +158,10 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 			const enabledDetail = result.linkable
 				? "its resources load from the isolated store"
 				: "it ships no skills/extensions/prompts/themes, so it loads through hub state and gets no packages entry";
-			const detail = enable ? enabledDetail : "its packages entry was removed; files and state are untouched";
+			const disabledDetail = result.linkable
+				? "its packages entry was removed; files and state are untouched"
+				: "it stopped loading through hub state; files and state are untouched";
+			const detail = enable ? enabledDetail : disabledDetail;
 			return textResult(`${enable ? "Enabled" : "Disabled"} ${result.key} — ${detail}. ${RELOAD_HINT}`, result);
 		},
 	});

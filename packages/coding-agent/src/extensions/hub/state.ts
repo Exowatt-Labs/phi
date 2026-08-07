@@ -35,6 +35,13 @@ export interface HubBundleState {
 	importedAt?: string;
 	/** True once `/hub apply-settings` merged this bundle's settings fragment. */
 	settingsApplied?: boolean;
+	/**
+	 * True when the row on disk recorded no usable `enabled` field — missing, or
+	 * not a boolean. `enabled` is then read as `false` so the row stays usable,
+	 * but the value is a fallback rather than the user's recorded intent, and
+	 * reconciliation must not unlink on the strength of it. Never persisted.
+	 */
+	enabledUnknown?: boolean;
 }
 
 export type HubState = Record<string, HubBundleState>;
@@ -67,9 +74,11 @@ function parseBundles(record: Record<string, unknown>): HubState {
 		const version = readNumber(row, "version");
 		const path = readString(row, "path");
 		if (version === undefined || !path) continue;
+		const enabled = readBoolean(row, "enabled");
 		state[key] = {
 			version,
-			enabled: readBoolean(row, "enabled") ?? false,
+			enabled: enabled ?? false,
+			enabledUnknown: enabled === undefined ? true : undefined,
 			path,
 			kinds: readStringArray(row, "kinds") ?? [],
 			track: readString(row, "track") === "latest" ? "latest" : LEGACY_TRACK,
@@ -129,11 +138,28 @@ export async function readHubState(statePath: string): Promise<HubState> {
 	return (await readHubStateFile(statePath)).bundles;
 }
 
+/**
+ * Project a row down to the fields that belong on disk, so a parse-time marker
+ * like `enabledUnknown` can never be written back as if it were recorded state.
+ */
+function serializeBundle(row: HubBundleState): Record<string, unknown> {
+	return {
+		version: row.version,
+		enabled: row.enabled,
+		path: row.path,
+		kinds: row.kinds,
+		track: row.track,
+		title: row.title,
+		importedAt: row.importedAt,
+		settingsApplied: row.settingsApplied,
+	};
+}
+
 export async function writeHubStateFile(statePath: string, file: HubStateFile): Promise<void> {
 	await mkdir(dirname(statePath), { recursive: true });
-	const bundles: HubState = {};
+	const bundles: Record<string, unknown> = {};
 	for (const key of Object.keys(file.bundles).sort()) {
-		bundles[key] = file.bundles[key];
+		bundles[key] = serializeBundle(file.bundles[key]);
 	}
 	const document: Record<string, unknown> = { bundles };
 	if (file.lastUpdateCheck) document.lastUpdateCheck = file.lastUpdateCheck;

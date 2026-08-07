@@ -50,6 +50,7 @@ import { assertValidSessionId, SessionManager } from "./core/session-manager.ts"
 import { SettingsManager } from "./core/settings-manager.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+import { migrateHubPackageLinks } from "./extensions/hub/link-repair.ts";
 import { builtInExtensions } from "./extensions/index.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
@@ -541,6 +542,14 @@ export async function main(args: string[], options?: MainOptions) {
 	applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy);
 	configureHttpDispatcher();
 
+	// Before anything can resolve `packages`. `pi package` and `pi config` both
+	// build a package manager of their own and would hit a stale hub-only entry
+	// while trying to report or fix it, so the repair cannot wait for the normal
+	// migration phase further down. It is idempotent and writes nothing when there
+	// is nothing stale, so running it here and in `runMigrations` costs one extra
+	// state read on the interactive path.
+	const earlyUnlinkedHubBundles = migrateHubPackageLinks(cwd, agentDir);
+
 	if (await handlePackageCommand(args, { extensionFactories })) {
 		const exitCode = process.exitCode ?? 0;
 		if (process.platform === "win32" && exitCode === 0 && args[0] === "update") {
@@ -608,7 +617,14 @@ export async function main(args: string[], options?: MainOptions) {
 	validateSessionIdFlags(parsed);
 
 	// Run migrations (pass cwd for project-local migrations)
-	const { migratedAuthProviders: migratedProviders, deprecationWarnings, unlinkedHubBundles } = runMigrations(cwd);
+	const {
+		migratedAuthProviders: migratedProviders,
+		deprecationWarnings,
+		unlinkedHubBundles: migratedUnlinkedHubBundles,
+	} = runMigrations(cwd);
+	// The early repair above normally does the work, so attribute the notice to
+	// whichever call actually found something.
+	const unlinkedHubBundles = earlyUnlinkedHubBundles.length > 0 ? earlyUnlinkedHubBundles : migratedUnlinkedHubBundles;
 	time("runMigrations");
 
 	const startupSettingsManager = SettingsManager.create(cwd, agentDir);

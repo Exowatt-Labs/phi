@@ -8,7 +8,7 @@ import { HubClient, HubError } from "./client.ts";
 import { buildBundleFiles, type ExportCandidate, inferBundleKind } from "./export.ts";
 import { type HubConfig, isHubToken, readHubConfig, resolveHubUrl, writeHubConfig } from "./hub-config.ts";
 import { InstructionsProvider } from "./instructions.ts";
-import { type HubLinkRepair, repairHubPackageLinks } from "./link-repair.ts";
+import { type HubLinkRepair, isBundleLinkable, repairHubPackageLinks, resolveBundleLinkIntent } from "./link-repair.ts";
 import { bundleSlugDir, bundleVersionDir, createHubPaths, type HubPaths } from "./paths.ts";
 import { type BundleRef, bundleKey, isSafeRefSegment, parseBundleRef } from "./refs.ts";
 import { linkPackage, readLinkedPackagePaths, relinkPackage, unlinkPackage } from "./settings-file.ts";
@@ -34,7 +34,6 @@ import {
 } from "./state.ts";
 import {
 	detectBundleKinds,
-	hasLoadableBundleKinds,
 	materializeBundle,
 	removeStoreDir,
 	validateBundleFilePath,
@@ -89,6 +88,13 @@ export interface HubStatusRow {
 	 * enabled through `hub/state.json` and must stay unlinked.
 	 */
 	linkable: boolean;
+	/**
+	 * What reconciliation would do with this row: `true` it belongs in `packages`,
+	 * `false` it does not, `undefined` the row is too malformed to say and both
+	 * `/hub sync` and the startup migration will leave it alone. Reported drift is
+	 * derived from this, so status cannot advertise a repair sync then declines.
+	 */
+	expectedLink: boolean | undefined;
 	/** Whether the materialized store directory still exists on disk. */
 	present: boolean;
 	track: HubTrack;
@@ -119,7 +125,8 @@ export async function hubStatus(env: HubEnvironment): Promise<HubStatus> {
 			kinds: row.kinds,
 			path: row.path,
 			linked: linked.has(row.path),
-			linkable: hasLoadableBundleKinds(row.kinds),
+			linkable: isBundleLinkable(row),
+			expectedLink: resolveBundleLinkIntent(row),
 			present: await pathExists(row.path),
 			track: row.track,
 			title: row.title,
@@ -141,7 +148,7 @@ export function formatStatus(status: HubStatus): string {
 	for (const row of status.rows) {
 		const flags = [row.enabled ? "enabled" : "disabled", row.track === "latest" ? "tracking latest" : "pinned"];
 		if (!row.linkable) flags.push("no packages link needed");
-		if (shouldLinkBundle(row) !== row.linked) {
+		if (row.expectedLink !== undefined && row.expectedLink !== row.linked) {
 			flags.push(row.linked ? "link drift: still linked" : "link drift: not linked");
 		}
 		if (!row.present) flags.push("files missing");
@@ -426,7 +433,11 @@ export async function setBundleEnabled(
 	const state = await readHubState(env.paths.statePath);
 	const row = requireRow(state, key);
 
-	const linked = shouldLinkBundle({ enabled, kinds: row.kinds });
+	// `enabled` is the caller's explicit intent, so the row's own (possibly
+	// unrecorded) flag is irrelevant here; what still needs resolving is whether
+	// the bundle is loadable, which a legacy empty-`kinds` row can only answer
+	// from disk.
+	const linked = resolveBundleLinkIntent({ ...row, enabled, enabledUnknown: undefined }) ?? false;
 	const changed = linked ? linkPackage(env.storage, row.path) : unlinkPackage(env.storage, row.path);
 	await writeHubState(env.paths.statePath, withEnabled(state, key, enabled));
 	env.instructions.invalidate();
@@ -439,7 +450,7 @@ export async function setBundleEnabled(
 		changed: changed || row.enabled !== enabled,
 		version: row.version,
 		linked,
-		linkable: hasLoadableBundleKinds(row.kinds),
+		linkable: isBundleLinkable(row),
 	};
 }
 

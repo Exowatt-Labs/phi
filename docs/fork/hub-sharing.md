@@ -63,11 +63,16 @@ directory. Linking a models-only bundle therefore produced a
 Earlier clients did link every bundle root. If yours has such an entry, a
 **synchronous startup migration removes it before packages are discovered** —
 that ordering is the whole point, since a repair that ran after resolution would
-report the error rather than prevent it. The bundle stays enabled and keeps
-loading from hub state; you get one startup notice naming what was unlinked. The
+report the error rather than prevent it. It therefore runs ahead of `pi package`
+and `pi config` too, which resolve packages of their own before the normal
+migration phase. The bundle stays enabled and keeps loading from hub state; an
+interactive session shows one startup notice naming what was unlinked, while
+`-p` and RPC sessions heal silently rather than print into their output. The
 migration is idempotent, only ever subtractive, and silently does nothing if
 `hub/state.json` or `settings.json` is missing or malformed — a hub problem must
-never stop phi from starting. `/hub sync` repairs drift in both directions,
+never stop phi from starting. A single row too damaged to state whether it is
+enabled is left linked exactly as it is: unlinking is the destructive direction,
+so an unreadable row never provokes it. `/hub sync` repairs drift in both directions,
 including relinking a loadable bundle whose entry you deleted by hand.
 
 Your own `~/.pi/agent/skills/`, `extensions/`, `prompts/`, `themes/` and every
@@ -84,7 +89,7 @@ disable. Uninstalling a bundle leaves no residue.
 | `/hub whoami` | Show the signed-in profile |
 | `/hub search <query>` | Search the registry |
 | `/hub install <owner>/<slug>` | Install and follow new versions |
-| `/hub import <owner>/<slug>[@v]` | Import and link; `@v` pins, no `@v` follows |
+| `/hub import <owner>/<slug>[@v]` | Import, linking only what needs it; `@v` pins, no `@v` follows |
 | `/hub update [ref]` | Move every bundle that follows the hub to its newest version |
 | `/hub push` | Pick local resources, name the bundle, publish a version |
 | `/hub enable\|disable\|remove <ref>` | The lifecycle above |
@@ -115,8 +120,11 @@ before tracking existed have no track recorded and are read as **pinned**, so an
 upgrade of phi never silently moves a bundle you already had. Run
 `/hub import <ref>` (no `@v`) once to opt those into following the hub.
 
-An update reuses the import path exactly: new version dir, the one `packages`
-entry repointed, old version dir deleted. Nothing else moves.
+An update reuses the import path exactly: new version dir, old version dir
+deleted, and the `packages` entry brought in line with what the new version
+ships — repointed for a loadable bundle, left absent for a hub-only one, and
+added or dropped outright when a new version gains or loses its last loadable
+kind. Nothing else moves.
 
 ## Automatic updates
 
@@ -292,7 +300,8 @@ which is fired without being awaited and swallows every failure, so an
 unreachable hub can never slow down or break a session. The stale-link migration
 is the one startup step that runs synchronously — it has to, to beat package
 discovery — but it is purely local: two small file reads and, only when there is
-something stale to drop, one settings write.
+something stale to drop, a single settings write that reconciles every stale
+entry at once under one lock.
 
 `hubAutoUpdate: "off"` still checks and still tells you what is available; it just
 never upgrades anything for you. With no bundle tracking `latest` — the state of a

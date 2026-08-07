@@ -639,6 +639,34 @@ describe("only bundles with loadable resources are linked", () => {
 		expect(formatStatus(await hubStatus(env))).toContain("link drift: still linked");
 	});
 
+	it("enable, status, and sync agree about a legacy row that records no kinds", async () => {
+		const result = await importBundle(env, "felipe/routing");
+		// A row written by a client that predates `kinds`: the array says nothing,
+		// while the bundle on disk genuinely ships skills.
+		const file = JSON.parse(readFileSync(env.paths.statePath, "utf-8"));
+		file.bundles["felipe/routing"].kinds = [];
+		writeFileSync(env.paths.statePath, JSON.stringify(file, null, 2));
+
+		// Enable must not read the empty array as "ships nothing" and drop the link.
+		const toggled = await setBundleEnabled(env, "felipe/routing", true);
+		expect(toggled).toMatchObject({ linked: true, linkable: true });
+		expect(readLinkedPackagePaths(env.storage)).toEqual([result.path]);
+
+		// Status agrees, so it cannot advertise drift that sync then declines to fix.
+		const status = await hubStatus(env);
+		expect(status.rows[0]).toMatchObject({ linked: true, linkable: true, expectedLink: true });
+		expect(formatStatus(status)).not.toContain("link drift");
+		expect(formatStatus(status)).not.toContain("no packages link needed");
+
+		const state = await readHubState(env.paths.statePath);
+		expect(repairHubPackageLinks(env.storage, state, { relink: true })).toEqual([]);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([result.path]);
+
+		// And disable still clears it, so the safety net is not a one-way door.
+		await setBundleEnabled(env, "felipe/routing", false);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([]);
+	});
+
 	it("status reports a linkable bundle that lost its entry as drift", async () => {
 		await importBundle(env, "felipe/routing");
 		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [] }));

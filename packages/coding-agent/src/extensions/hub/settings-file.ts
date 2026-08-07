@@ -105,6 +105,45 @@ export function unlinkPackage(storage: SettingsStorage, packagePath: string): bo
 	});
 }
 
+/**
+ * Apply many link/unlink decisions in one locked read-modify-write.
+ *
+ * Reconciliation has to be atomic: deciding from a snapshot taken outside the
+ * lock and then writing once per bundle leaves a window where a concurrent hub
+ * command sees a half-reconciled `packages` array, and turns one repair into
+ * several writes. The wanted set is computed from `hub/state.json`, which does
+ * not depend on the current `packages` contents, so the only thing that must be
+ * read under the lock is what is already linked — which is exactly what decides
+ * whether each entry still needs adding or dropping.
+ *
+ * Returns the paths actually added and removed, so callers report real changes
+ * rather than intentions. No net change means no write at all.
+ */
+export function reconcilePackages(
+	storage: SettingsStorage,
+	plan: { link: readonly string[]; unlink: readonly string[] },
+): { linked: string[]; unlinked: string[] } {
+	const linked: string[] = [];
+	const unlinked: string[] = [];
+	// Two state rows can name the same store path (a hand-edited duplicate key).
+	// Contradictory intents cancel out rather than letting the destructive one win.
+	const contested = new Set(plan.link.filter((path) => plan.unlink.includes(path)));
+	updatePackages(storage, (packages) => {
+		const present = new Set(packages.map(packageSourceValue).filter((value): value is string => value !== undefined));
+		const drop = new Set(plan.unlink.filter((path) => present.has(path) && !contested.has(path)));
+		const add = plan.link.filter((path) => !present.has(path) && !contested.has(path));
+		if (drop.size === 0 && add.length === 0) return undefined;
+		unlinked.push(...drop);
+		linked.push(...add);
+		const kept = packages.filter((entry) => {
+			const value = packageSourceValue(entry);
+			return value === undefined || !drop.has(value);
+		});
+		return [...kept, ...add];
+	});
+	return { linked, unlinked };
+}
+
 /** Repoint an existing entry in place so an upgrade never leaves both versions linked. */
 export function relinkPackage(storage: SettingsStorage, previousPath: string, nextPath: string): boolean {
 	return updatePackages(storage, (packages) => {

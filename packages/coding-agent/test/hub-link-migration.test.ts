@@ -329,3 +329,132 @@ describe("startup migration: hostile inputs never break startup", () => {
 		expect(runMigrations(projectDir).unlinkedHubBundles).toEqual([]);
 	});
 });
+
+describe("startup migration: malformed rows never lose a working link", () => {
+	it.each([
+		["a missing enabled field", undefined],
+		["enabled recorded as a string", "yes"],
+		["enabled recorded as a number", 1],
+	])("%s leaves a loadable bundle linked", (_label, enabled) => {
+		const bundlePath = writeBundle("felipe", "shared", 1, ["skills"]);
+		const row: Record<string, unknown> = { version: 1, path: bundlePath, kinds: ["skills"], track: "latest" };
+		if (enabled !== undefined) row.enabled = enabled;
+		writeFileSync(join(agentDir, "hub", "state.json"), JSON.stringify({ bundles: { "felipe/shared": row } }));
+		writeSettings({ packages: [bundlePath] });
+
+		// `enabled` is read as false so the client keeps working, but that fallback
+		// must not be mistaken for the user having disabled the bundle: unlinking is
+		// the destructive direction, so an unreadable row gets left alone.
+		expect(runMigrations(projectDir).unlinkedHubBundles).toEqual([]);
+		expect(readPackages()).toEqual([bundlePath]);
+	});
+
+	it("keeps the malformed marker out of the state file when the row is rewritten", async () => {
+		const bundlePath = writeBundle("felipe", "shared", 1, ["skills"]);
+		writeFileSync(
+			join(agentDir, "hub", "state.json"),
+			JSON.stringify({ bundles: { "felipe/shared": { version: 1, path: bundlePath, kinds: ["skills"] } } }),
+		);
+
+		const { readHubStateFile, withEnabled, writeHubState } = await import("../src/extensions/hub/state.ts");
+		const statePath = join(agentDir, "hub", "state.json");
+		const before = await readHubStateFile(statePath);
+		expect(before.bundles["felipe/shared"].enabledUnknown).toBe(true);
+
+		await writeHubState(statePath, withEnabled(before.bundles, "felipe/shared", true));
+
+		const raw = JSON.parse(readFileSync(statePath, "utf-8"));
+		expect(raw.bundles["felipe/shared"].enabled).toBe(true);
+		expect("enabledUnknown" in raw.bundles["felipe/shared"]).toBe(false);
+	});
+});
+
+describe("startup migration: reconciliation is one atomic settings write", () => {
+	it("drops several stale entries under a single lock", async () => {
+		const models = writeBundle("exowatt", "gateway-models", 1, ["models"]);
+		const instructions = writeBundle("exowatt", "house-rules", 1, ["instructions"]);
+		const loadable = writeBundle("felipe", "shared", 1, ["skills"]);
+		writeState({
+			"exowatt/gateway-models": { path: models, kinds: ["models"] },
+			"exowatt/house-rules": { path: instructions, kinds: ["instructions"] },
+			"felipe/shared": { path: loadable, kinds: ["skills"] },
+		});
+		writeSettings({ packages: [models, "npm:pi-skills", instructions, loadable] });
+
+		const { repairHubPackageLinks } = await import("../src/extensions/hub/link-repair.ts");
+		const { FileSettingsStorage } = await import("../src/core/settings-manager.ts");
+		const storage = new FileSettingsStorage(projectDir, agentDir);
+		const withLock = vi.spyOn(storage, "withLock");
+
+		const repairs = repairHubPackageLinks(storage, {
+			"exowatt/gateway-models": {
+				version: 1,
+				enabled: true,
+				path: models,
+				kinds: ["models"],
+				track: "latest",
+			},
+			"exowatt/house-rules": {
+				version: 1,
+				enabled: true,
+				path: instructions,
+				kinds: ["instructions"],
+				track: "latest",
+			},
+			"felipe/shared": { version: 1, enabled: true, path: loadable, kinds: ["skills"], track: "latest" },
+		});
+
+		// Two stale entries, one write: a snapshot taken outside the lock and a write
+		// per bundle would leave a window where `packages` is half-reconciled.
+		expect(withLock).toHaveBeenCalledTimes(1);
+		expect(repairs.map((repair) => repair.key)).toEqual(["exowatt/gateway-models", "exowatt/house-rules"]);
+		expect(repairs.every((repair) => repair.action === "unlinked" && repair.stale)).toBe(true);
+		// Order and unrelated entries survive.
+		expect(readPackages()).toEqual(["npm:pi-skills", loadable]);
+	});
+
+	it("writes nothing when there is nothing to reconcile", async () => {
+		const loadable = writeBundle("felipe", "shared", 1, ["skills"]);
+		writeSettings({ packages: [loadable] });
+		const before = readFileSync(join(agentDir, "settings.json"), "utf-8");
+
+		const { repairHubPackageLinks } = await import("../src/extensions/hub/link-repair.ts");
+		const { FileSettingsStorage } = await import("../src/core/settings-manager.ts");
+		const storage = new FileSettingsStorage(projectDir, agentDir);
+
+		expect(
+			repairHubPackageLinks(storage, {
+				"felipe/shared": { version: 1, enabled: true, path: loadable, kinds: ["skills"], track: "latest" },
+			}),
+		).toEqual([]);
+		expect(readFileSync(join(agentDir, "settings.json"), "utf-8")).toBe(before);
+	});
+});
+
+describe("legacy rows that record no kinds resolve the same way everywhere", () => {
+	it("the disk answer, not the empty array, decides link intent", async () => {
+		const loadable = writeBundle("felipe", "shared", 1, ["skills"]);
+		const hubOnly = writeBundle("exowatt", "gateway-models", 1, ["models"]);
+		const { isBundleLinkable, resolveBundleLinkIntent } = await import("../src/extensions/hub/link-repair.ts");
+
+		// A row written before `kinds` was recorded says nothing about what it ships.
+		expect(isBundleLinkable({ kinds: [], path: loadable })).toBe(true);
+		expect(isBundleLinkable({ kinds: [], path: hubOnly })).toBe(false);
+		// A row that does record kinds is taken at its word — no disk access needed.
+		expect(isBundleLinkable({ kinds: ["skills"], path: hubOnly })).toBe(true);
+
+		const row = { version: 1, enabled: true, path: loadable, kinds: [], track: "latest" as const };
+		expect(resolveBundleLinkIntent(row)).toBe(true);
+		expect(resolveBundleLinkIntent({ ...row, enabled: false })).toBe(false);
+		expect(resolveBundleLinkIntent({ ...row, enabledUnknown: true })).toBeUndefined();
+	});
+
+	it("startup keeps the link of an empty-kinds bundle that ships skills", () => {
+		const loadable = writeBundle("felipe", "shared", 1, ["skills"]);
+		writeState({ "felipe/shared": { path: loadable, kinds: [] } });
+		writeSettings({ packages: [loadable] });
+
+		expect(runMigrations(projectDir).unlinkedHubBundles).toEqual([]);
+		expect(readPackages()).toEqual([loadable]);
+	});
+});
