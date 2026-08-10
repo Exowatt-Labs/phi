@@ -133,21 +133,27 @@ function applyExowattGatewayCompatibility(
 
 	const alias = model.id.toLowerCase().replace(/-mantle$/, "") as "luna" | "terra" | "sol";
 	const hasStaleCost = EXOWATT_GPT56_STALE_COSTS[alias].some((cost) => hasSameCost(model.cost, cost));
-	const explicitCacheMode = model.compat?.supportsExplicitPromptCacheMode ?? true;
+	const compat = model.compat as
+		| (NonNullable<Model<"openai-responses">["compat"]> & {
+				supportsExplicitPromptCacheBreakpoints?: boolean;
+		  })
+		| undefined;
+	const explicitCacheMode = compat?.supportsExplicitPromptCacheMode ?? true;
 
+	const migratedCompat = {
+		...(compat ?? {}),
+		supportsExplicitPromptCacheMode: explicitCacheMode,
+		supportsExplicitPromptCacheBreakpoints: explicitCacheMode
+			? (compat?.supportsExplicitPromptCacheBreakpoints ?? true)
+			: false,
+	} as Model<"openai-responses">["compat"];
 	return {
 		...model,
 		api: "openai-responses",
 		input: model.input.length === 1 && model.input[0] === "text" ? ["text", "image"] : model.input,
 		cost: hasStaleCost ? EXOWATT_GPT56_COSTS[alias] : model.cost,
 		contextWindow: model.contextWindow === 1_050_000 ? 272_000 : model.contextWindow,
-		compat: {
-			...(model.compat ?? {}),
-			supportsExplicitPromptCacheMode: explicitCacheMode,
-			supportsExplicitPromptCacheBreakpoints: explicitCacheMode
-				? (model.compat?.supportsExplicitPromptCacheBreakpoints ?? true)
-				: false,
-		},
+		compat: migratedCompat,
 	};
 }
 
