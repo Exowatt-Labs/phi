@@ -11,11 +11,14 @@ function preview(value: unknown): string | undefined {
 	}
 }
 
+type AgentStatus = "working" | "idle" | "done" | "failed" | "aborted" | "unknown";
+
 export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	// The parent-side publisher is authoritative for child rows and preserves lineage.
 	if (isNestedSubagent()) return;
 
 	let transport: SuperviewTransport | undefined;
+	let lastStatus: AgentStatus = "idle";
 	let sessionId = "unknown";
 	let startedAt = 0;
 	let turns = 0;
@@ -26,11 +29,11 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let model: string | undefined;
 
-	const agent = (ctx: ExtensionContext, status: "working" | "idle" | "done" | "failed" | "aborted" | "unknown") => ({
+	const agent = (ctx: ExtensionContext, status: AgentStatus) => ({
 		agentKey: sessionId,
 		runId: process.env.PI_SUBAGENT_ID,
 		handle: process.env.PI_SUBAGENT_HANDLE,
-		displayName: process.env.PI_SUBAGENT_NAME ?? "main",
+		displayName: ctx.sessionManager.getSessionName() ?? process.env.PI_SUBAGENT_NAME ?? "main",
 		kind: process.env.PI_SUBAGENT_ID ? "subagent" : "main",
 		pid: process.pid,
 		parentAgentKey: undefined,
@@ -50,11 +53,10 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 		lastSeenAt: Date.now(),
 		source: "socket",
 	});
-	const publish = (
-		ctx: ExtensionContext,
-		event: string,
-		status: "working" | "idle" | "done" | "failed" | "aborted" | "unknown",
-	) => transport?.publish({ v: 1, event, ts: Date.now(), agent: agent(ctx, status) });
+	const publish = (ctx: ExtensionContext, event: string, status: AgentStatus) => {
+		lastStatus = status;
+		transport?.publish({ v: 1, event, ts: Date.now(), agent: agent(ctx, status) });
+	};
 
 	pi.on("session_start", (_event, ctx) => {
 		sessionId = ctx.sessionManager.getSessionId();
@@ -90,6 +92,8 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 		model = event.model.id;
 		publish(ctx, "subagent_update", "idle");
 	});
+	// A rename must reach the feed immediately; republish with the last real status so a mid-turn auto-name can't flip a working row to idle.
+	pi.on("session_info_changed", (_event, ctx) => publish(ctx, "subagent_update", lastStatus));
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (heartbeat) clearInterval(heartbeat);
 		publish(ctx, "agent_end", "done");

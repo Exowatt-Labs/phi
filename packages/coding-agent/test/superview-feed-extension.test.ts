@@ -4,9 +4,11 @@ import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/ex
 import superviewFeedExtension from "../src/extensions/superview-feed.ts";
 import { SuperviewTransport } from "../src/extensions/superview-transport.ts";
 
+let sessionName: string | undefined;
+
 const context = {
 	cwd: "/tmp/project",
-	sessionManager: { getSessionId: () => "session-main" },
+	sessionManager: { getSessionId: () => "session-main", getSessionName: () => sessionName },
 	model: { id: "model-1" },
 	getContextUsage: () => ({ tokens: 10, contextWindow: 100 }),
 } as never;
@@ -15,6 +17,7 @@ describe("superview feed extension", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
+		sessionName = undefined;
 	});
 
 	it("registers main and lifecycle/activity handlers", async () => {
@@ -77,5 +80,67 @@ describe("superview feed extension", () => {
 		expect(() => invoke("tool_execution_end", {})).not.toThrow();
 		expect(() => invoke("session_shutdown", {})).not.toThrow();
 		expect(publish).toHaveBeenCalledWith(expect.objectContaining({ event: "agent_register" }));
+	});
+
+	it("names the main row after the friendly session name and falls back to main without one", async () => {
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
+		const extension = await loadExtensionFromFactory(
+			superviewFeedExtension,
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:superview-feed>",
+		);
+		const handlers = extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
+		const invoke = (name: string, event: unknown): void => {
+			for (const handler of handlers.get(name) ?? []) handler(event, context);
+		};
+
+		sessionName = "night shift";
+		invoke("session_start", {});
+		expect(publish).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				event: "agent_register",
+				agent: expect.objectContaining({ displayName: "night shift" }),
+			}),
+		);
+
+		sessionName = undefined;
+		invoke("message_end", { message: { role: "assistant", usage: { input: 1, output: 2, cost: { total: 0 } } } });
+		expect(publish).toHaveBeenLastCalledWith(
+			expect.objectContaining({ agent: expect.objectContaining({ displayName: "main" }) }),
+		);
+		invoke("session_shutdown", {});
+	});
+
+	it("republishes the row when the session is renamed", async () => {
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
+		const extension = await loadExtensionFromFactory(
+			superviewFeedExtension,
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:superview-feed>",
+		);
+		const handlers = extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
+		expect([...handlers.keys()]).toContain("session_info_changed");
+		const invoke = (name: string, event: unknown): void => {
+			for (const handler of handlers.get(name) ?? []) handler(event, context);
+		};
+
+		invoke("session_start", {});
+		invoke("agent_start", {});
+		sessionName = "renamed";
+		invoke("session_info_changed", { type: "session_info_changed", name: sessionName });
+		// A mid-turn rename (Forca's auto-namer fires during the first turn) must not flip the row to idle.
+		expect(publish).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				event: "subagent_update",
+				agent: expect.objectContaining({ displayName: "renamed", status: "working" }),
+			}),
+		);
+		invoke("session_shutdown", {});
 	});
 });
