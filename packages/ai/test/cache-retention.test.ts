@@ -1,7 +1,8 @@
+import type { ResponseInput, ResponseInputContent } from "openai/resources/responses/responses.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
-import { stream as streamOpenAIResponses } from "../src/api/openai-responses.ts";
+import { type OpenAIResponsesOptions, stream as streamOpenAIResponses } from "../src/api/openai-responses.ts";
 import { getModel, stream } from "../src/compat.ts";
 import { MODELS } from "../src/models.generated.ts";
 import type { Context, Model } from "../src/types.ts";
@@ -18,15 +19,55 @@ interface OpenAICompletionsCachePayload {
 	prompt_cache_retention?: string;
 }
 
+type OpenAIResponsesCacheContent = ResponseInputContent & {
+	prompt_cache_breakpoint?: { mode: "explicit" };
+};
+
 interface OpenAIResponsesCachePayload extends OpenAICompletionsCachePayload {
-	prompt_cache_options?: { mode: "explicit" };
+	input?: ResponseInput;
+	prompt_cache_options?: { mode: "explicit"; ttl?: "30m" };
 }
+
+type InstructionMessage = {
+	role: "system" | "developer";
+	content: string | OpenAIResponsesCacheContent[];
+};
 
 function stopAfterPayload<TPayload>(capture: (payload: TPayload) => void): (payload: unknown) => never {
 	return (payload: unknown): never => {
 		capture(payload as TPayload);
 		throw new PayloadCaptured();
 	};
+}
+
+async function captureOpenAIResponsesPayload(
+	model: Model<"openai-responses">,
+	context: Context,
+	options?: Omit<OpenAIResponsesOptions, "apiKey" | "onPayload">,
+): Promise<OpenAIResponsesCachePayload> {
+	let capturedPayload: OpenAIResponsesCachePayload | undefined;
+	const s = streamOpenAIResponses(model, context, {
+		...options,
+		apiKey: "fake-key",
+		onPayload: stopAfterPayload<OpenAIResponsesCachePayload>((payload) => {
+			capturedPayload = payload;
+		}),
+	});
+
+	for await (const event of s) {
+		if (event.type === "error") break;
+	}
+
+	if (!capturedPayload) throw new Error("Expected OpenAI Responses payload to be captured");
+	return capturedPayload;
+}
+
+function getInstructionMessage(payload: OpenAIResponsesCachePayload): InstructionMessage {
+	const item = payload.input?.[0];
+	if (!item || !("role" in item) || !("content" in item) || (item.role !== "system" && item.role !== "developer")) {
+		throw new Error("Expected an instruction message at the start of the input");
+	}
+	return item as InstructionMessage;
 }
 
 describe("Cache Retention (PI_CACHE_RETENTION)", () => {
@@ -370,6 +411,19 @@ describe("Cache Retention (PI_CACHE_RETENTION)", () => {
 			expect(capturedPayload?.prompt_cache_key).toBeUndefined();
 			expect(capturedPayload?.prompt_cache_retention).toBeUndefined();
 			expect(capturedPayload?.prompt_cache_options).toEqual({ mode: "explicit" });
+			expect(JSON.stringify(capturedPayload?.input)).not.toContain("prompt_cache_breakpoint");
+		});
+
+		it("keeps legacy cache fields and input shape for models without explicit caching", async () => {
+			const payload = await captureOpenAIResponsesPayload(getModel("openai", "gpt-4o-mini"), context, {
+				sessionId: "session-legacy",
+				cacheRetention: "short",
+			});
+
+			expect(payload.prompt_cache_key).toBe("session-legacy");
+			expect(payload.prompt_cache_retention).toBeUndefined();
+			expect(payload.prompt_cache_options).toBeUndefined();
+			expect(JSON.stringify(payload.input)).not.toContain("prompt_cache_breakpoint");
 		});
 
 		it("should omit prompt_cache_options for models that reject it", async () => {
@@ -396,6 +450,82 @@ describe("Cache Retention (PI_CACHE_RETENTION)", () => {
 			expect(capturedPayload).toBeDefined();
 			expect(capturedPayload?.prompt_cache_key).toBeUndefined();
 			expect(capturedPayload?.prompt_cache_options).toBeUndefined();
+		});
+
+		it("should use explicit GPT-5.6 caching for the stable instruction prefix", async () => {
+			const model = getModel("openai", "gpt-5.6-sol");
+			const payload = await captureOpenAIResponsesPayload(model, context, {
+				sessionId: "session-explicit",
+				cacheRetention: "long",
+			});
+			const instruction = getInstructionMessage(payload);
+
+			expect(instruction.role).toBe("developer");
+			expect(payload.prompt_cache_key).toBe("session-explicit");
+			expect(payload.prompt_cache_retention).toBeUndefined();
+			expect(payload.prompt_cache_options).toEqual({ mode: "explicit", ttl: "30m" });
+			expect(instruction.content).toEqual([
+				expect.objectContaining({
+					type: "input_text",
+					text: context.systemPrompt,
+					prompt_cache_breakpoint: { mode: "explicit" },
+				}),
+			]);
+
+			const userMessage = payload.input?.find((item) => "role" in item && item.role === "user");
+			expect(userMessage).not.toMatchObject({
+				content: [expect.objectContaining({ prompt_cache_breakpoint: expect.anything() })],
+			});
+		});
+
+		it("does not add an explicit breakpoint without a stable instruction prefix", async () => {
+			const payload = await captureOpenAIResponsesPayload(
+				getModel("openai", "gpt-5.6-sol"),
+				{
+					messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
+				},
+				{ sessionId: "session-no-prefix" },
+			);
+
+			expect(payload.prompt_cache_key).toBe("session-no-prefix");
+			expect(payload.prompt_cache_options).toEqual({ mode: "explicit", ttl: "30m" });
+			expect(payload.input?.some((item) => JSON.stringify(item).includes("prompt_cache_breakpoint"))).toBe(false);
+		});
+
+		it("marks the last cacheable block in a multi-block instruction prefix", async () => {
+			const payload = await captureOpenAIResponsesPayload(
+				getModel("openai", "gpt-5.6-sol"),
+				{
+					systemPrompt: "Use the attached reference.",
+					messages: [
+						{
+							role: "user",
+							content: [{ type: "text", text: "Question" }],
+							timestamp: Date.now(),
+						},
+					],
+				},
+				{ sessionId: "session-multi-block" },
+			);
+			const instruction = getInstructionMessage(payload);
+			if (typeof instruction.content === "string") throw new Error("Expected structured instruction content");
+			expect(instruction.content).toEqual([
+				expect.objectContaining({ type: "input_text", prompt_cache_breakpoint: { mode: "explicit" } }),
+			]);
+		});
+
+		it("does not mutate the context while adding an explicit breakpoint", async () => {
+			const immutableContext: Context = {
+				systemPrompt: "Stable instructions",
+				messages: [{ role: "user", content: [{ type: "text", text: "Hello" }], timestamp: 1 }],
+			};
+			const before = structuredClone(immutableContext);
+
+			await captureOpenAIResponsesPayload(getModel("openai", "gpt-5.6-sol"), immutableContext, {
+				sessionId: "session-immutable",
+			});
+
+			expect(immutableContext).toEqual(before);
 		});
 
 		it("should set prompt_cache_retention when cacheRetention is long", async () => {

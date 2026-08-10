@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InMemoryModelsStore, type Model, type Provider } from "@earendil-works/pi-ai";
@@ -23,6 +23,185 @@ function model(id: string): Model<"openai-completions"> {
 }
 
 describe("extension provider model lifecycle", () => {
+	function writeGatewayModels(
+		tempDir: string,
+		options: { provider?: string; baseUrl?: string; api?: string; modelId?: string } = {},
+	): string {
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					[options.provider ?? "exowatt"]: {
+						baseUrl: options.baseUrl ?? "https://llm.dev.exowatt.com/v1",
+						apiKey: "gateway-key",
+						api: options.api ?? "openai-completions",
+						models: [
+							{
+								id: options.modelId ?? "luna",
+								name: options.modelId ?? "luna",
+								reasoning: true,
+								input: ["text"],
+							},
+						],
+					},
+				},
+			}),
+		);
+		return modelsPath;
+	}
+
+	it.each(["sol", "terra", "luna", "sol-mantle", "terra-mantle", "luna-mantle"])(
+		"migrates stale Exowatt gateway alias %s in memory",
+		async (modelId) => {
+			const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-compat-"));
+			const modelsPath = writeGatewayModels(tempDir, { modelId });
+			const before = readFileSync(modelsPath, "utf8");
+			try {
+				const runtime = await ModelRuntime.create({
+					credentials: AuthStorage.inMemory(),
+					modelsStore: new InMemoryModelsStore(),
+					modelsPath,
+					allowModelNetwork: false,
+				});
+				const migrated = runtime.getModel("exowatt", modelId);
+				expect(migrated?.api).toBe("openai-responses");
+				expect(migrated?.compat).toMatchObject({
+					supportsExplicitPromptCacheMode: true,
+					supportsExplicitPromptCacheBreakpoints: true,
+				});
+				expect(readFileSync(modelsPath, "utf8")).toBe(before);
+			} finally {
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("honors an explicit model-level API override before compatibility migration", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-model-override-"));
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					exowatt: {
+						baseUrl: "https://llm.dev.exowatt.com/v1",
+						apiKey: "gateway-key",
+						api: "openai-completions",
+						models: [{ id: "luna", name: "luna", reasoning: true, input: ["text"] }],
+						modelOverrides: { luna: { api: "openai-responses" } },
+					},
+				},
+			}),
+		);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			expect(runtime.getModel("exowatt", "luna")?.api).toBe("openai-responses");
+			expect(runtime.getModel("exowatt", "luna")?.compat).toBeUndefined();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("leaves an already-correct Responses config unchanged", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-correct-"));
+		const modelsPath = writeGatewayModels(tempDir, { api: "openai-responses", modelId: "luna" });
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			const model = runtime.getModel("exowatt", "luna");
+			expect(model?.api).toBe("openai-responses");
+			expect(model?.compat).toBeUndefined();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it.each([
+		["provider", "other", "https://llm.dev.exowatt.com/v1"],
+		["origin", "exowatt", "https://llm.example.com/v1"],
+	])("does not migrate a noncanonical %s identity", async (_label, provider, baseUrl) => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-safe-"));
+		const modelsPath = writeGatewayModels(tempDir, { provider, baseUrl, modelId: "luna" });
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			expect(runtime.getModel(provider, "luna")?.api).toBe("openai-completions");
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves unrelated aliases on the canonical gateway", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-unrelated-"));
+		const modelsPath = writeGatewayModels(tempDir, { modelId: "sonnet" });
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			expect(runtime.getModel("exowatt", "sonnet")?.api).toBe("openai-completions");
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("composes the migration across hub and user model layers", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-layers-"));
+		const hubPath = join(tempDir, "hub-models.json");
+		const userPath = join(tempDir, "models.json");
+		writeFileSync(
+			hubPath,
+			JSON.stringify({
+				providers: {
+					exowatt: {
+						baseUrl: "https://llm.dev.exowatt.com/v1",
+						api: "openai-completions",
+						models: [{ id: "luna", name: "Hub Luna", reasoning: true, input: ["text"] }],
+					},
+				},
+			}),
+		);
+		writeFileSync(
+			userPath,
+			JSON.stringify({
+				providers: {
+					exowatt: {
+						apiKey: "gateway-key",
+						models: [{ id: "sonnet", name: "User Sonnet", reasoning: true, input: ["text"] }],
+					},
+				},
+			}),
+		);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath: userPath,
+				modelLayerPathsResolver: () => [hubPath],
+				allowModelNetwork: false,
+			});
+			expect(runtime.getModel("exowatt", "luna")?.api).toBe("openai-responses");
+			expect(runtime.getModel("exowatt", "sonnet")?.api).toBe("openai-completions");
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
 	it("registers native pi-ai providers with their auth implementation", async () => {
 		const runtime = await ModelRuntime.create({
 			credentials: AuthStorage.inMemory(),

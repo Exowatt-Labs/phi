@@ -1,5 +1,10 @@
 import OpenAI from "openai";
-import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses.js";
+import type {
+	ResponseCreateParamsStreaming,
+	ResponseInput,
+	ResponseInputContent,
+	ResponseInputItem,
+} from "openai/resources/responses/responses.js";
 import { clampThinkingLevel } from "../models.ts";
 import type {
 	Api,
@@ -31,6 +36,77 @@ import { buildBaseOptions } from "./simple-options.ts";
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 // OpenAI Responses rejects max_output_tokens below 16: https://github.com/earendil-works/pi/issues/6265
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16;
+
+type ExplicitPromptCacheOptions = {
+	mode: "explicit";
+	ttl?: "30m";
+};
+
+type ExplicitPromptCacheBreakpoint = {
+	mode: "explicit";
+};
+
+type ExplicitPromptCacheContent = ResponseInputContent & {
+	prompt_cache_breakpoint?: ExplicitPromptCacheBreakpoint;
+};
+
+type InstructionMessage = {
+	item: ResponseInputItem;
+	role: "system" | "developer";
+	content: string | ResponseInputContent[];
+};
+
+function getInstructionMessage(item: ResponseInputItem | undefined): InstructionMessage | undefined {
+	if (!item || !("role" in item) || !("content" in item)) return undefined;
+	if (item.role !== "system" && item.role !== "developer") return undefined;
+	if (typeof item.content === "string") return { item, role: item.role, content: item.content };
+	if (Array.isArray(item.content)) return { item, role: item.role, content: item.content };
+	return undefined;
+}
+
+function isCacheableContent(content: ResponseInputContent): boolean {
+	return content.type === "input_text" || content.type === "input_image" || content.type === "input_file";
+}
+
+function addExplicitPromptCacheBreakpoint(messages: ResponseInput): ResponseInput {
+	let breakpointMessageIndex = -1;
+	let breakpointContentIndex = -1;
+
+	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+		const instruction = getInstructionMessage(messages[messageIndex]);
+		if (!instruction) break;
+
+		const content =
+			typeof instruction.content === "string"
+				? [{ type: "input_text", text: instruction.content } satisfies ResponseInputContent]
+				: instruction.content;
+		for (let contentIndex = content.length - 1; contentIndex >= 0; contentIndex--) {
+			if (isCacheableContent(content[contentIndex])) {
+				breakpointMessageIndex = messageIndex;
+				breakpointContentIndex = contentIndex;
+				break;
+			}
+		}
+	}
+
+	if (breakpointMessageIndex < 0) return messages;
+
+	return messages.map((item, messageIndex) => {
+		if (messageIndex !== breakpointMessageIndex) return item;
+		const instruction = getInstructionMessage(item);
+		if (!instruction) return item;
+		const content =
+			typeof instruction.content === "string"
+				? [{ type: "input_text", text: instruction.content } satisfies ResponseInputContent]
+				: instruction.content;
+		const nextContent: ResponseInputContent[] = content.map((block, contentIndex) =>
+			contentIndex === breakpointContentIndex
+				? ({ ...block, prompt_cache_breakpoint: { mode: "explicit" } } satisfies ExplicitPromptCacheContent)
+				: block,
+		);
+		return { ...instruction.item, content: nextContent } as ResponseInputItem;
+	});
+}
 
 function hasHeader(headers: ProviderHeaders | undefined, name: string): boolean {
 	if (!headers) return false;
@@ -74,6 +150,8 @@ function getCompat(model: Model<"openai-responses">): Required<OpenAIResponsesCo
 		supportsOpenAIGrammarTools: model.compat?.supportsOpenAIGrammarTools ?? false,
 		supportsToolSearch: model.compat?.supportsToolSearch ?? false,
 		supportsExplicitPromptCacheMode: model.compat?.supportsExplicitPromptCacheMode ?? false,
+		supportsExplicitPromptCacheBreakpoints:
+			model.compat?.supportsExplicitPromptCacheBreakpoints ?? model.compat?.supportsExplicitPromptCacheMode ?? false,
 	};
 }
 
@@ -277,14 +355,23 @@ function buildParams(
 	});
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
-	const disableImplicitPromptCache = cacheRetention === "none" && compat.supportsExplicitPromptCacheMode;
-	const params: ResponseCreateParamsStreaming & { prompt_cache_options?: { mode: "explicit" } } = {
+	const explicitPromptCacheEnabled = compat.supportsExplicitPromptCacheMode;
+	const explicitPromptCacheBreakpointsEnabled = compat.supportsExplicitPromptCacheBreakpoints;
+	const input =
+		explicitPromptCacheBreakpointsEnabled && cacheRetention !== "none"
+			? addExplicitPromptCacheBreakpoint(messages)
+			: messages;
+	const params: ResponseCreateParamsStreaming & { prompt_cache_options?: ExplicitPromptCacheOptions } = {
 		model: model.id,
-		input: messages,
+		input,
 		stream: true,
 		prompt_cache_key: cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId),
-		prompt_cache_retention: getPromptCacheRetention(compat, cacheRetention),
-		prompt_cache_options: disableImplicitPromptCache ? { mode: "explicit" } : undefined,
+		prompt_cache_retention: explicitPromptCacheEnabled ? undefined : getPromptCacheRetention(compat, cacheRetention),
+		prompt_cache_options: explicitPromptCacheEnabled
+			? cacheRetention === "none"
+				? { mode: "explicit" }
+				: { mode: "explicit", ttl: "30m" }
+			: undefined,
 		store: false,
 	};
 

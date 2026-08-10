@@ -615,8 +615,10 @@ export interface OpenAIResponsesCompat {
 	supportsOpenAIGrammarTools?: boolean;
 	/** Whether the model supports client-executed tool search for deferred tools. Default: false. */
 	supportsToolSearch?: boolean;
-	/** Whether the model accepts `prompt_cache_options` (OpenAI GPT-5.6+ explicit prompt caching). Older OpenAI models reject the parameter. Default: false. */
+	/** Whether the model accepts OpenAI GPT-5.6+ explicit prompt cache options. Older OpenAI models reject this field. Default: false. */
 	supportsExplicitPromptCacheMode?: boolean;
+	/** Whether the model accepts OpenAI GPT-5.6+ explicit prompt cache breakpoints on input content. Default: follows supportsExplicitPromptCacheMode. */
+	supportsExplicitPromptCacheBreakpoints?: boolean;
 }
 
 /** Compatibility settings for Anthropic Messages-compatible APIs. */

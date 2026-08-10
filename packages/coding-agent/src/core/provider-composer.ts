@@ -75,6 +75,43 @@ export type AuthStatus = {
 
 export const clearApiKeyCache = clearConfigValueCache;
 
+const EXOWATT_GATEWAY_ORIGIN = "https://llm.dev.exowatt.com";
+const EXOWATT_GPT56_ALIASES = new Set(["sol", "terra", "luna", "sol-mantle", "terra-mantle", "luna-mantle"]);
+
+function isExowattGatewayModel(providerId: string, model: Model<Api>): boolean {
+	if (providerId !== "exowatt" || model.provider !== "exowatt" || model.api !== "openai-completions") return false;
+	if (!EXOWATT_GPT56_ALIASES.has(model.id.toLowerCase())) return false;
+	try {
+		const url = new URL(model.baseUrl);
+		return url.origin === EXOWATT_GATEWAY_ORIGIN;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Keep the legacy gateway config readable while routing only its known GPT-5.6
+ * aliases through the Responses adapter. This is deliberately an in-memory
+ * composition migration: the user's models.json and hub layers are untouched.
+ */
+function applyExowattGatewayCompatibility(
+	providerId: string,
+	model: Model<Api>,
+	legacyProviderApi: boolean,
+): Model<Api> {
+	if (!legacyProviderApi || !isExowattGatewayModel(providerId, model)) return model;
+
+	return {
+		...model,
+		api: "openai-responses",
+		compat: {
+			...(model.compat ?? {}),
+			supportsExplicitPromptCacheMode: true,
+			supportsExplicitPromptCacheBreakpoints: true,
+		},
+	};
+}
+
 function mergeCompat(
 	base: Model<Api>["compat"],
 	override: Model<Api>["compat"] | ModelsJsonModelOverride["compat"],
@@ -100,6 +137,7 @@ function mergeCompat(
 function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride): Model<Api> {
 	return {
 		...model,
+		api: (override.api as Api | undefined) ?? model.api,
 		name: override.name ?? model.name,
 		reasoning: override.reasoning ?? model.reasoning,
 		thinkingLevelMap: override.thinkingLevelMap
@@ -431,9 +469,11 @@ export function composeModelProvider(
 		if (extensionOAuthCredential && extension?.oauth?.modifyModels) {
 			models = extension.oauth.modifyModels(models, extensionOAuthCredential);
 		}
+		const legacyProviderApi = (currentExtension()?.api ?? config?.api) === "openai-completions";
 		return models.map((model) => {
 			const override = config?.modelOverrides?.[model.id];
-			return override ? applyModelOverride(model, override) : model;
+			const composed = override ? applyModelOverride(model, override) : model;
+			return applyExowattGatewayCompatibility(providerId, composed, legacyProviderApi);
 		});
 	};
 	// Validate eagerly so registration/reload reports structural errors immediately.

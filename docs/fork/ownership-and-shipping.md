@@ -5,7 +5,7 @@ somebody else's code. It is not.
 
 ## We own this
 
-`Exowatt-EMS/phi` **is Exowatt's.** It is our fork of
+`Exowatt-Labs/phi` **is Exowatt's.** It is our fork of
 [earendil-works/pi](https://github.com/earendil-works/pi), it is the source of
 the binary the whole team installs, and we change it when it needs changing.
 

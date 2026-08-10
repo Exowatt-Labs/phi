@@ -76,9 +76,12 @@ list for you, and its managed extensions and per-pane overlays are already wired
 ```
 
 That bundle includes the credential-free Exowatt catalog for the bare `sol`, `terra`, and `luna`
-routes. Set the environment variable referenced by the catalog or provide recipient-local auth;
-the hub never distributes API keys. An existing `~/.pi/agent/models.json` has higher precedence
-than imported catalogs. See [Sharing config with the phi hub](fork/hub-sharing.md#sharing-model-catalogs-safely).
+routes. Those GPT-5.6 aliases use the native Responses path and explicit 30-minute prompt caching;
+phi derives the cache key from the session and places the breakpoint at the end of the stable
+instruction prefix. Set the environment variable referenced by the catalog or provide
+recipient-local auth; the hub never distributes API keys. An existing
+`~/.pi/agent/models.json` has higher precedence than imported catalogs. See
+[Sharing config with the phi hub](fork/hub-sharing.md#sharing-model-catalogs-safely).
 
 **Manual path:** edit the files under `~/.pi/agent/`:
 

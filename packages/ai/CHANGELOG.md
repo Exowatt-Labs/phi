@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added opt-in GPT-5.6 explicit prompt caching for OpenAI Responses-compatible gateways, including stable session cache keys, 30-minute cache options, and breakpoints at the end of the stable instruction prefix.
 - Added `SimpleStreamOptions.serviceTier` with `fast`, `default`, and `flex` support for OpenAI Chat Completions and Responses, including actual-response-tier cost accounting.
 
 ### Fixed
