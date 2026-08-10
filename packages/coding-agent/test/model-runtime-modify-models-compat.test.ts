@@ -77,7 +77,7 @@ describe("extension provider model lifecycle", () => {
 		},
 	);
 
-	it("honors an explicit model-level API override before compatibility migration", async () => {
+	it("honors an explicit Responses model-level API override before compatibility migration", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-model-override-"));
 		const modelsPath = join(tempDir, "models.json");
 		writeFileSync(
@@ -103,6 +103,116 @@ describe("extension provider model lifecycle", () => {
 			});
 			expect(runtime.getModel("exowatt", "luna")?.api).toBe("openai-responses");
 			expect(runtime.getModel("exowatt", "luna")?.compat).toBeUndefined();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("honors an explicit Chat Completions model-level API opt-out", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-model-opt-out-"));
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					exowatt: {
+						baseUrl: "https://llm.dev.exowatt.com/v1",
+						apiKey: "gateway-key",
+						api: "openai-completions",
+						models: [{ id: "luna", name: "luna", reasoning: true, input: ["text"] }],
+						modelOverrides: { luna: { api: "openai-completions" } },
+					},
+				},
+			}),
+		);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			expect(runtime.getModel("exowatt", "luna")?.api).toBe("openai-completions");
+			expect(runtime.getModel("exowatt", "luna")?.compat).toBeUndefined();
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves explicit cache compatibility opt-outs", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-cache-opt-out-"));
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					exowatt: {
+						baseUrl: "https://llm.dev.exowatt.com/v1",
+						apiKey: "gateway-key",
+						api: "openai-completions",
+						compat: { supportsExplicitPromptCacheMode: false },
+						models: [{ id: "luna", name: "luna", reasoning: true, input: ["text"] }],
+					},
+				},
+			}),
+		);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			const migrated = runtime.getModel("exowatt", "luna");
+			expect(migrated?.api).toBe("openai-responses");
+			expect(migrated?.compat).toMatchObject({
+				supportsExplicitPromptCacheMode: false,
+				supportsExplicitPromptCacheBreakpoints: false,
+			});
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("refreshes only known stale GPT-5.6 gateway metadata", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-stale-metadata-"));
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					exowatt: {
+						baseUrl: "https://llm.dev.exowatt.com/v1",
+						apiKey: "gateway-key",
+						api: "openai-completions",
+						models: [
+							{
+								id: "sol",
+								name: "Legacy Sol",
+								reasoning: true,
+								input: ["text"],
+								contextWindow: 1_050_000,
+								cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 },
+							},
+						],
+					},
+				},
+			}),
+		);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			const migrated = runtime.getModel("exowatt", "sol");
+			expect(migrated).toMatchObject({
+				api: "openai-responses",
+				input: ["text", "image"],
+				contextWindow: 272_000,
+				cost: { input: 5.5, output: 33, cacheRead: 0.55, cacheWrite: 6.875 },
+			});
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}

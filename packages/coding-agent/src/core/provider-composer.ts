@@ -77,6 +77,25 @@ export const clearApiKeyCache = clearConfigValueCache;
 
 const EXOWATT_GATEWAY_ORIGIN = "https://llm.dev.exowatt.com";
 const EXOWATT_GPT56_ALIASES = new Set(["sol", "terra", "luna", "sol-mantle", "terra-mantle", "luna-mantle"]);
+const EXOWATT_GPT56_COSTS: Record<"luna" | "terra" | "sol", Model<Api>["cost"]> = {
+	luna: { input: 0.22, output: 1.32, cacheRead: 0.022, cacheWrite: 0.275 },
+	terra: { input: 2.2, output: 13.2, cacheRead: 0.22, cacheWrite: 2.75 },
+	sol: { input: 5.5, output: 33, cacheRead: 0.55, cacheWrite: 6.875 },
+};
+const EXOWATT_GPT56_STALE_COSTS: Record<"luna" | "terra" | "sol", Model<Api>["cost"][]> = {
+	luna: [
+		{ input: 0.1, output: 0.6, cacheRead: 0.01, cacheWrite: 0 },
+		{ input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25 },
+	],
+	terra: [
+		{ input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 },
+		{ input: 2, output: 12, cacheRead: 0.2, cacheWrite: 2.5 },
+	],
+	sol: [
+		{ input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 },
+		{ input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25 },
+	],
+};
 
 function isExowattGatewayModel(providerId: string, model: Model<Api>): boolean {
 	if (providerId !== "exowatt" || model.provider !== "exowatt" || model.api !== "openai-completions") return false;
@@ -94,20 +113,40 @@ function isExowattGatewayModel(providerId: string, model: Model<Api>): boolean {
  * aliases through the Responses adapter. This is deliberately an in-memory
  * composition migration: the user's models.json and hub layers are untouched.
  */
+function hasSameCost(left: Model<Api>["cost"], right: Model<Api>["cost"]): boolean {
+	return (
+		left.input === right.input &&
+		left.output === right.output &&
+		left.cacheRead === right.cacheRead &&
+		left.cacheWrite === right.cacheWrite &&
+		left.tiers === undefined
+	);
+}
+
 function applyExowattGatewayCompatibility(
 	providerId: string,
 	model: Model<Api>,
 	legacyProviderApi: boolean,
+	hasExplicitApi: boolean,
 ): Model<Api> {
-	if (!legacyProviderApi || !isExowattGatewayModel(providerId, model)) return model;
+	if (!legacyProviderApi || hasExplicitApi || !isExowattGatewayModel(providerId, model)) return model;
+
+	const alias = model.id.toLowerCase().replace(/-mantle$/, "") as "luna" | "terra" | "sol";
+	const hasStaleCost = EXOWATT_GPT56_STALE_COSTS[alias].some((cost) => hasSameCost(model.cost, cost));
+	const explicitCacheMode = model.compat?.supportsExplicitPromptCacheMode ?? true;
 
 	return {
 		...model,
 		api: "openai-responses",
+		input: model.input.length === 1 && model.input[0] === "text" ? ["text", "image"] : model.input,
+		cost: hasStaleCost ? EXOWATT_GPT56_COSTS[alias] : model.cost,
+		contextWindow: model.contextWindow === 1_050_000 ? 272_000 : model.contextWindow,
 		compat: {
 			...(model.compat ?? {}),
-			supportsExplicitPromptCacheMode: true,
-			supportsExplicitPromptCacheBreakpoints: true,
+			supportsExplicitPromptCacheMode: explicitCacheMode,
+			supportsExplicitPromptCacheBreakpoints: explicitCacheMode
+				? (model.compat?.supportsExplicitPromptCacheBreakpoints ?? true)
+				: false,
 		},
 	};
 }
@@ -473,7 +512,11 @@ export function composeModelProvider(
 		return models.map((model) => {
 			const override = config?.modelOverrides?.[model.id];
 			const composed = override ? applyModelOverride(model, override) : model;
-			return applyExowattGatewayCompatibility(providerId, composed, legacyProviderApi);
+			const hasExplicitApi =
+				override?.api !== undefined ||
+				config?.models?.find((entry) => entry.id === model.id)?.api !== undefined ||
+				currentExtension()?.models?.find((entry) => entry.id === model.id)?.api !== undefined;
+			return applyExowattGatewayCompatibility(providerId, composed, legacyProviderApi, hasExplicitApi);
 		});
 	};
 	// Validate eagerly so registration/reload reports structural errors immediately.
