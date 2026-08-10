@@ -1535,6 +1535,18 @@ pi.registerCommand("stats", {
 });
 ```
 
+Commands that take no arguments should declare `acceptsArgs: false`. Trailing text after such a command is then treated as a normal prompt instead of being silently swallowed — `/no-feads fix the tests` runs the command, then sends "fix the tests" to the model:
+
+```typescript
+pi.registerCommand("no-feads", {
+  description: "Disable all Feads requests for this session",
+  acceptsArgs: false, // "/no-feads <prompt>" forwards <prompt> to the model
+  handler: async (_args, ctx) => {
+    ctx.ui.notify("Feads disabled for this session.", "info");
+  },
+});
+```
+
 Optional: add argument auto-completion for `/command ...`:
 
 ```typescript

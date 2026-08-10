@@ -153,6 +153,11 @@ describe("feads-agent extension", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
+	it("declares acceptsArgs false so a trailing prompt is forwarded, not swallowed", async () => {
+		const extension = await load();
+		expect(extension.commands.get("no-feads")?.acceptsArgs).toBe(false);
+	});
+
 	it("activates the same guard through the disable-model-invocation skill command", async () => {
 		process.env.FEADS_AGENT_TOKEN = "parent";
 		const fetchMock = vi.spyOn(globalThis, "fetch");

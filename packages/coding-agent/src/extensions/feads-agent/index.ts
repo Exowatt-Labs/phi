@@ -101,6 +101,7 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 
 	pi.registerCommand("no-feads", {
 		description: "Disable all Feads requests for this session",
+		acceptsArgs: false,
 		handler: async (_args, ctx) => {
 			disable();
 			ctx.ui.notify("Feads disabled for this session; subagents still launch normally.", "info");

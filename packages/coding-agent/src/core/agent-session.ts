@@ -1257,13 +1257,18 @@ export class AgentSession {
 		try {
 			// Handle extension commands first (execute immediately, even during streaming)
 			// Extension commands manage their own LLM interaction via pi.sendMessage()
-			if (expandPromptTemplates && text.startsWith("/")) {
-				const handled = await this._tryExecuteExtensionCommand(text);
-				if (handled) {
+			// Loop: a no-args command may forward its trailing text, which can itself
+			// be a command. forwardText is strictly shorter each pass, so this ends.
+			while (expandPromptTemplates && text.startsWith("/")) {
+				const result = await this._tryExecuteExtensionCommand(text);
+				if (!result.handled) break;
+				if (!result.forwardText) {
 					// Extension command executed, no prompt to send
 					preflightResult?.(true);
 					return;
 				}
+				// The command takes no args: the remainder is the real prompt.
+				text = result.forwardText;
 			}
 
 			// Emit input event for extension interception (before skill/template expansion)
@@ -1405,21 +1410,29 @@ export class AgentSession {
 	/**
 	 * Try to execute an extension command. Returns true if command was found and executed.
 	 */
-	private async _tryExecuteExtensionCommand(text: string): Promise<boolean> {
+	private async _tryExecuteExtensionCommand(text: string): Promise<{ handled: boolean; forwardText?: string }> {
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
 		const commandName = spaceIndex === -1 ? text.slice(1) : text.slice(1, spaceIndex);
-		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
+		let args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
 		const command = this._extensionRunner.getCommand(commandName);
-		if (!command) return false;
+		if (!command) return { handled: false };
+
+		// A command that declares it takes no arguments must not swallow a trailing
+		// prompt: "/no-feads say hello" runs the command, then "say hello" is the prompt.
+		let forwardText: string | undefined;
+		if (command.acceptsArgs === false && args.trim()) {
+			forwardText = args.trim();
+			args = "";
+		}
 
 		// Get command context from extension runner (includes session control methods)
 		const ctx = this._extensionRunner.createCommandContext();
 
 		try {
 			await command.handler(args, ctx);
-			return true;
+			return { handled: true, forwardText };
 		} catch (err) {
 			// Emit error via extension runner
 			this._extensionRunner.emitError({
@@ -1427,7 +1440,7 @@ export class AgentSession {
 				event: "command",
 				error: err instanceof Error ? err.message : String(err),
 			});
-			return true;
+			return { handled: true };
 		}
 	}
 

@@ -52,6 +52,7 @@ export default function updaterExtension(pi: ExtensionAPI): void {
 
 	pi.registerCommand("upgrade", {
 		description: "Install the latest phi release from the internal Forca feed",
+		acceptsArgs: false,
 		handler: async (_args, ctx) => {
 			ctx.ui.notify("Installing the latest phi release…", "info");
 			try {

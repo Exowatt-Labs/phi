@@ -661,6 +661,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 
 	pi.registerCommand("subagents", {
 		description: "Inspect subagents: live board, per-agent threads, kill runs, pin snapshots",
+		acceptsArgs: false,
 		handler: async (_args, ctx) => {
 			dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
 

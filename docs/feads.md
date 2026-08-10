@@ -44,6 +44,11 @@ The state belongs to the current session. Starting a fresh session restores the 
 default. The guard is checked at the request boundary so a no-Feads session plus subagent
 spawn produces zero built-in Feads network requests.
 
+`/no-feads` takes no arguments, so trailing text is not swallowed: `/no-feads fix the
+tests` activates the guard and then sends "fix the tests" to the model as a normal
+prompt. The same rule applies to every built-in command that takes no arguments
+(`/upgrade`, `/subagents`, `/llama`).
+
 ## Normal delegation behavior
 
 In normal mode, Feads identity delegation is opportunistic and fail-open. The request is

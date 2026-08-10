@@ -15,6 +15,8 @@ A child (`PI_SUBAGENT_ID` is set) observes `mcp_feads_*` and `feads_*` tool call
 
 `/no-feads` and `/skill:no-feads` activate the same session-local runtime guard. It suppresses delegation, raises, drops, and heartbeats, and blocks explicit Feads extension/MCP tools. A new session id resets the guard. Subagents still launch normally.
 
+The command registers with `acceptsArgs: false`, so `/no-feads <prompt>` activates the guard and forwards `<prompt>` to the model as a normal user message instead of swallowing it.
+
 ## MCP configuration
 
 The Feads HTTP server must use the per-process token rather than a literal bearer. In `mcp.json`, migrate the Feads server headers to:

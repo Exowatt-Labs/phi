@@ -1244,6 +1244,12 @@ export interface RegisteredCommand {
 	name: string;
 	sourceInfo: SourceInfo;
 	description?: string;
+	/**
+	 * Whether trailing text is arguments to this command. Defaults to true.
+	 * When false, "/cmd rest of line" runs the handler with empty args and the
+	 * remainder is processed as a normal prompt instead of being swallowed.
+	 */
+	acceptsArgs?: boolean;
 	getArgumentCompletions?: (argumentPrefix: string) => AutocompleteItem[] | null | Promise<AutocompleteItem[] | null>;
 	handler: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
 }
