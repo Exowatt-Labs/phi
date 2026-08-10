@@ -22,6 +22,7 @@ nav:
   - Distribution & updates: distribution.md
   - '"/btw" — side questions': btw.md
   - Memory — persistent project knowledge: memory.md
+  - Feads coordination and /no-feads: feads.md
   - Tool display: tool-display.md
   - Fork guide:
       - We own phi — change it, then ship it: fork/ownership-and-shipping.md

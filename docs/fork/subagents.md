@@ -92,7 +92,11 @@ Each task resolves its model in this order:
 3. Neither: the child **inherits the parent session's current model and thinking level**.
 
 Children run as fresh `phi --mode json -p --no-session` processes (isolated context, no session
-files), and the parent consumes their event streams live.
+files), and the parent consumes their event streams live. Feads identity delegation is
+opportunistic and fail-open: it never delays process launch. When `/no-feads` is active for
+the parent session, the built-in runtime guard skips delegation, flares, and heartbeats
+entirely, so spawning a child makes zero built-in Feads requests. See
+[Feads coordination and `/no-feads`](../feads.md).
 
 ## Usage accounting
 
