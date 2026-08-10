@@ -3,8 +3,12 @@ import type { ExtensionAPI, SubagentSpawnEvent } from "../../core/extensions/typ
 const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
 const HEARTBEAT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2_500;
+const NO_FEADS_ENV = "PI_NO_FEADS";
+const NO_FEADS_INPUT = /^\/(?:skill:)?no-feads(?:\s|$)/;
 
 type Flare = { board_id: string; issue_id: string };
+
+type SessionState = { disabled: boolean; generation: string | undefined };
 
 function feadsUrl(): string {
 	return (process.env.FEADS_URL ?? DEFAULT_FEADS_URL).replace(/\/$/, "");
@@ -56,46 +60,94 @@ function drop(token: string, flare: Flare): void {
 	});
 }
 
-async function delegate(event: SubagentSpawnEvent, token: string): Promise<Record<string, string>> {
-	try {
-		const response = await fetch(`${feadsUrl()}/api/agent/delegate`, {
-			method: "POST",
-			headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-			body: JSON.stringify({ handle: event.handle, display_name: event.name }),
-			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-		});
-		if (!response.ok) throw new Error(`HTTP ${response.status}`);
-		const body = (await response.json()) as { token?: unknown; identity?: { actor?: unknown } };
-		if (typeof body.token !== "string" || typeof body.identity?.actor !== "string")
-			throw new Error("invalid response");
-		return { FEADS_AGENT_TOKEN: body.token, BEADS_ACTOR: body.identity.actor };
-	} catch (error) {
-		console.warn(
-			`[feads-agent] delegation failed for ${event.handle}: ${error instanceof Error ? error.message : "unknown error"}`,
-		);
-		return {};
-	}
+function delegate(event: SubagentSpawnEvent, token: string): void {
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+	void fetch(`${feadsUrl()}/api/agent/delegate`, {
+		method: "POST",
+		headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+		body: JSON.stringify({ handle: event.handle, display_name: event.name }),
+		signal: controller.signal,
+	})
+		.then((response) => {
+			if (!response.ok) throw new Error(`HTTP ${response.status}`);
+		})
+		.catch((error) => {
+			console.warn(
+				`[feads-agent] delegation failed for ${event.handle}: ${error instanceof Error ? error.message : "unknown error"}`,
+			);
+		})
+		.finally(() => clearTimeout(timeout));
 }
 
 export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	const parentToken = process.env.FEADS_AGENT_TOKEN;
+	const state: SessionState = { disabled: process.env[NO_FEADS_ENV] === "1", generation: undefined };
+	const flares = new Map<string, Flare>();
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+	const clear = (dropFlares: boolean) => {
+		if (heartbeat) clearInterval(heartbeat);
+		heartbeat = undefined;
+		if (dropFlares && parentToken && !state.disabled) {
+			for (const flare of flares.values()) drop(parentToken, flare);
+		}
+		flares.clear();
+	};
+	const disable = () => {
+		state.disabled = true;
+		clear(false);
+	};
+
+	pi.registerCommand("no-feads", {
+		description: "Disable all Feads requests for this session",
+		handler: async (_args, ctx) => {
+			disable();
+			ctx.ui.notify("Feads disabled for this session; subagents still launch normally.", "info");
+		},
+	});
+
+	pi.on("input", (event) => {
+		if (!NO_FEADS_INPUT.test(event.text.trim())) return { action: "continue" };
+		disable();
+		// /skill:no-feads still expands and reaches the model; this hook only owns
+		// deterministic runtime state. The built-in /no-feads command is handled first.
+		return { action: "continue" };
+	});
+
+	pi.on("tool_call", (event) => {
+		if (!state.disabled || (!event.toolName.startsWith("mcp_feads_") && !event.toolName.startsWith("feads_"))) {
+			return;
+		}
+		return { block: true, reason: "Feads is disabled for this session by /no-feads." };
+	});
+
 	if (parentToken) {
-		const leases = new Map<string, Promise<Record<string, string>>>();
 		pi.onSubagentSpawn((event) => {
-			let lease = leases.get(event.runId);
-			if (!lease) {
-				lease = delegate(event, parentToken);
-				leases.set(event.runId, lease);
-			}
-			return lease;
+			if (state.disabled) return {};
+			// Fire the request and return before its first network settlement. A lease
+			// cannot be injected without making process launch wait, so the child keeps
+			// inherited identity if it uses Feads at all.
+			delegate(event, parentToken);
+			return {};
 		});
 	}
 
+	pi.on("session_start", (_event, ctx) => {
+		const generation = ctx.sessionManager.getSessionId();
+		if (state.generation !== generation) {
+			clear(false);
+			state.generation = generation;
+			state.disabled = process.env[NO_FEADS_ENV] === "1";
+			delete process.env[NO_FEADS_ENV];
+		}
+	});
+	pi.on("session_shutdown", () => clear(true));
+
 	if (!process.env.PI_SUBAGENT_ID || !parentToken) return;
 
-	const flares = new Map<string, Flare>();
-	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	const touch = (args: unknown) => {
+		if (state.disabled) return;
 		const issues = new Set<string>();
 		issueValues(args, issues);
 		for (const issueId of issues) {
@@ -103,22 +155,17 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 			flares.set(`${flare.board_id}:${flare.issue_id}`, flare);
 			raise(parentToken, flare);
 		}
-	};
-	const clear = () => {
-		if (heartbeat) clearInterval(heartbeat);
-		for (const flare of flares.values()) drop(parentToken, flare);
-		flares.clear();
+		if (flares.size > 0 && !heartbeat) {
+			heartbeat = setInterval(() => {
+				if (state.disabled) return;
+				for (const flare of flares.values()) raise(parentToken, flare);
+			}, HEARTBEAT_MS);
+		}
 	};
 
-	pi.on("session_start", () => {
-		heartbeat = setInterval(() => {
-			for (const flare of flares.values()) raise(parentToken, flare);
-		}, HEARTBEAT_MS);
-	});
 	pi.on("tool_execution_start", (event) => {
 		if (event.toolName.startsWith("mcp_feads_") || event.toolName.startsWith("feads_")) touch(event.args);
 	});
-	pi.on("session_shutdown", clear);
 }
 
-export const __testing = { delegate, issueValues, flareFor };
+export const __testing = { delegate, issueValues, flareFor, NO_FEADS_ENV, NO_FEADS_INPUT };
