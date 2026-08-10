@@ -46,7 +46,8 @@ spawn produces zero built-in Feads network requests.
 
 ## Normal delegation behavior
 
-In normal mode, Feads identity delegation is opportunistic and fail-open. It does not
-block subagent launch; a lease may be supplied asynchronously when available, and errors
-are ignored after a concise diagnostic. Heartbeats begin only after the subagent actually
-touches a Feads issue, so idle subagents generate no heartbeat traffic.
+In normal mode, Feads identity delegation is opportunistic and fail-open. The request is
+started without awaiting network settlement, so it cannot block subagent launch and its
+response is not required for the child process. Errors are ignored after a concise
+diagnostic. Heartbeats begin only after the subagent actually touches a Feads issue, so
+idle subagents generate no heartbeat traffic.

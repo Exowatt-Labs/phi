@@ -1,19 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
-import feadsAgentExtension from "../src/extensions/feads-agent/index.ts";
+import feadsAgentExtension, { __testing } from "../src/extensions/feads-agent/index.ts";
 
 const context = { cwd: "/tmp", sessionManager: { getSessionId: () => "s" } } as never;
-const invokeHandlers = (
+const invokeHandlers = async (
 	extension: Awaited<ReturnType<typeof loadExtensionFromFactory>>,
 	name: string,
 	event: unknown,
 ) => {
+	const results = [];
 	for (const handler of (extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>).get(
 		name,
 	) ?? []) {
-		void handler(event, context);
+		results.push(await handler(event, context));
 	}
+	return results;
 };
 
 const load = async () =>
@@ -30,24 +32,32 @@ afterEach(() => {
 	vi.useRealTimers();
 	delete process.env.FEADS_AGENT_TOKEN;
 	delete process.env.PI_SUBAGENT_ID;
+	delete process.env[__testing.NO_FEADS_ENV];
 });
 
 describe("feads-agent extension", () => {
-	it("delegates on spawn and injects the child lease", async () => {
+	it("delegates opportunistically without delaying spawn", async () => {
 		process.env.FEADS_AGENT_TOKEN = "parent";
-		const fetchMock = vi
-			.spyOn(globalThis, "fetch")
-			.mockResolvedValue(
-				new Response(JSON.stringify({ token: "child", identity: { actor: "parent-ws-a" } }), { status: 200 }),
-			);
+		const fetchMock = vi.spyOn(globalThis, "fetch");
 		const extension = await load();
 		const shared = createExtensionRuntime();
 		await loadExtensionFromFactory(feadsAgentExtension, process.cwd(), createEventBus(), shared, "<inline>");
+		let settled = false;
+		fetchMock.mockImplementation(
+			() =>
+				new Promise((resolve) => {
+					setTimeout(() => {
+						settled = true;
+						resolve(new Response("{}", { status: 200 }));
+					}, 100);
+				}),
+		);
 		const env = await shared.subagentSpawnHooks[0](
 			{ type: "subagent_spawn", runId: "run-1", handle: "ws-a-x7k2", name: "ws-a", toolCallId: "t", env: {} },
 			context,
 		);
-		expect(env).toEqual({ FEADS_AGENT_TOKEN: "child", BEADS_ACTOR: "parent-ws-a" });
+		expect(env).toEqual({});
+		expect(settled).toBe(false);
 		expect(fetchMock).toHaveBeenCalledWith(
 			expect.stringContaining("/api/agent/delegate"),
 			expect.objectContaining({ method: "POST" }),
@@ -63,7 +73,7 @@ describe("feads-agent extension", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("degrades to inherited identity when delegation fails", async () => {
+	it("delegation failure stays fail-open", async () => {
 		process.env.FEADS_AGENT_TOKEN = "parent";
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -75,17 +85,28 @@ describe("feads-agent extension", () => {
 				context,
 			),
 		).toEqual({});
-		expect(warn).toHaveBeenCalledOnce();
+		await vi.waitFor(() => expect(warn).toHaveBeenCalledOnce());
 	});
 
-	it("raises, heartbeats, and drops child flares", async () => {
+	it("does not start an idle heartbeat", async () => {
 		process.env.FEADS_AGENT_TOKEN = "child";
 		process.env.PI_SUBAGENT_ID = "run";
 		vi.useFakeTimers();
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
 		const extension = await load();
-		invokeHandlers(extension, "session_start", {});
-		invokeHandlers(extension, "tool_execution_start", {
+		await invokeHandlers(extension, "session_start", {});
+		await vi.advanceTimersByTimeAsync(90_000);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("raises, then heartbeats and drops child flares after issue touch", async () => {
+		process.env.FEADS_AGENT_TOKEN = "child";
+		process.env.PI_SUBAGENT_ID = "run";
+		vi.useFakeTimers();
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+		const extension = await load();
+		await invokeHandlers(extension, "session_start", {});
+		await invokeHandlers(extension, "tool_execution_start", {
 			toolName: "mcp_feads_artifact_add",
 			args: { issue_id: "forca-4qs" },
 		});
@@ -97,10 +118,101 @@ describe("feads-agent extension", () => {
 		);
 		await vi.advanceTimersByTimeAsync(30_000);
 		expect(fetchMock).toHaveBeenCalledTimes(2);
-		invokeHandlers(extension, "session_shutdown", {});
+		await invokeHandlers(extension, "session_shutdown", {});
 		expect(fetchMock).toHaveBeenLastCalledWith(
 			expect.stringContaining("/api/flares"),
 			expect.objectContaining({ method: "DELETE" }),
 		);
+	});
+
+	it("/no-feads plus spawn and issue touch makes zero requests", async () => {
+		process.env.FEADS_AGENT_TOKEN = "parent";
+		process.env.PI_SUBAGENT_ID = "run";
+		const fetchMock = vi.spyOn(globalThis, "fetch");
+		const shared = createExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			feadsAgentExtension,
+			process.cwd(),
+			createEventBus(),
+			shared,
+			"<inline>",
+		);
+		const command = extension.commands.get("no-feads");
+		expect(command).toBeDefined();
+		await command?.handler("", { ui: { notify: vi.fn() } } as never);
+		expect(
+			await shared.subagentSpawnHooks[0](
+				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
+				context,
+			),
+		).toEqual({});
+		await invokeHandlers(extension, "tool_execution_start", {
+			toolName: "mcp_feads_artifact_add",
+			args: { issue_id: "forca-4qs" },
+		});
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("activates the same guard through the disable-model-invocation skill command", async () => {
+		process.env.FEADS_AGENT_TOKEN = "parent";
+		const fetchMock = vi.spyOn(globalThis, "fetch");
+		const shared = createExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			feadsAgentExtension,
+			process.cwd(),
+			createEventBus(),
+			shared,
+			"<inline>",
+		);
+		expect(await invokeHandlers(extension, "input", { text: "/skill:no-feads", source: "interactive" })).toEqual([
+			{ action: "continue" },
+		]);
+		expect(
+			await shared.subagentSpawnHooks[0](
+				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
+				context,
+			),
+		).toEqual({});
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("blocks explicit Feads tools after the guard is active", async () => {
+		process.env.FEADS_AGENT_TOKEN = "parent";
+		const extension = await load();
+		await extension.commands.get("no-feads")?.handler("", { ui: { notify: vi.fn() } } as never);
+		expect(
+			await invokeHandlers(extension, "tool_call", {
+				type: "tool_call",
+				toolName: "mcp_feads_notifications",
+				toolCallId: "t",
+				input: {},
+			}),
+		).toEqual([{ block: true, reason: "Feads is disabled for this session by /no-feads." }]);
+	});
+
+	it("resets the guard when the extension observes a new session generation", async () => {
+		process.env.FEADS_AGENT_TOKEN = "parent";
+		let sessionId = "one";
+		const dynamicContext = { cwd: "/tmp", sessionManager: { getSessionId: () => sessionId } } as never;
+		const shared = createExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			feadsAgentExtension,
+			process.cwd(),
+			createEventBus(),
+			shared,
+			"<inline>",
+		);
+		for (const handler of extension.handlers.get("session_start") ?? []) await handler({}, dynamicContext);
+		await extension.commands.get("no-feads")?.handler("", { ui: { notify: vi.fn() } } as never);
+		sessionId = "two";
+		for (const handler of extension.handlers.get("session_start") ?? []) await handler({}, dynamicContext);
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+		expect(
+			await shared.subagentSpawnHooks[0](
+				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
+				dynamicContext,
+			),
+		).toEqual({});
+		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 });
