@@ -1,0 +1,52 @@
+# Feads coordination and `/no-feads`
+
+phi integrates with Feads as an optional, fail-open coordination aid. Feads is always
+subordinate to the user's requested task: authentication, routing, similarity,
+bookkeeping, or cleanup failures must not delay implementation, subagent launch, or
+shipping.
+
+The canonical workflow is published at
+[feads.docs.exowatt.com/workflow](https://feads.docs.exowatt.com/workflow/).
+
+## Lightweight session contract
+
+Use Feads only when active coordination adds value. When it will actually be used,
+startup is bounded to an identity check and notification read. Generic startup and
+shutdown do **not** fetch a live protocol as a gate, scan historical work, sweep stale or
+dead items, inspect aging-ready work, check a binary floor, offer a watcher, or repair
+setup.
+
+Create only useful work intended to finish in the current session. Every item is assigned
+at creation to its authenticated creator or an explicitly named active same-session
+worker. Do not file future backlog, reminders, speculative follow-ups, parking tickets,
+or one bead per subagent/chunk by default.
+
+A session epic is optional. When genuinely useful, route once, create a new assigned
+same-session epic, perform one bounded similarity search, link/comment relevant matches,
+and continue. Similarity never blocks, replaces, redirects, or waits for approval.
+
+Close continuously. Every session-created child and epic finishes terminal: completed
+work closes; work not proceeding closes/cancels with an honest reason. Closure gets one
+bounded retry, then explicit reporting. Feads errors always fail open.
+
+## `/no-feads` is a runtime guard
+
+Invoking `/no-feads` disables Feads for the current phi session. This is enforced inside
+phi's built-in Feads extension, not only by agent instructions:
+
+- subagent spawn makes no automatic `/api/agent/delegate` request;
+- no work flare is raised or dropped;
+- no heartbeat timer starts;
+- subagents launch normally without waiting for Feads;
+- explicit instructions still require zero manual Feads MCP/CLI calls.
+
+The state belongs to the current session. Starting a fresh session restores the normal
+default. The guard is checked at the request boundary so a no-Feads session plus subagent
+spawn produces zero built-in Feads network requests.
+
+## Normal delegation behavior
+
+In normal mode, Feads identity delegation is opportunistic and fail-open. It does not
+block subagent launch; a lease may be supplied asynchronously when available, and errors
+are ignored after a concise diagnostic. Heartbeats begin only after the subagent actually
+touches a Feads issue, so idle subagents generate no heartbeat traffic.
