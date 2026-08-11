@@ -1,0 +1,704 @@
+/**
+ * Native OAuth for the builtin HTTP MCP transport.
+ *
+ * These tests drive a real loopback HTTP server that plays both roles a live MCP
+ * deployment plays — the resource server that answers 401 and the authorization
+ * server that issues tokens — so discovery, PKCE, the refresh grant, dynamic
+ * client registration and the callback are exercised end to end rather than
+ * mocked. Nothing here reaches the network: every URL is 127.0.0.1.
+ */
+
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
+import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
+import { runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
+import { acquireLoginLock } from "../src/extensions/mcp/oauth/lock.ts";
+import { createOAuthAuthorizer, type OAuthAuthorizerOptions } from "../src/extensions/mcp/oauth/provider.ts";
+import {
+	CredentialStore,
+	credentialPaths,
+	MCP_AUTH_DIR_ENV_VAR,
+	MCP_REMOTE_CONFIG_DIR_ENV_VAR,
+	type OAuthClientInfo,
+	type OAuthTokens,
+	resolveCredentialPaths,
+	serverKey,
+} from "../src/extensions/mcp/oauth/store.ts";
+
+const REQUEST_OPTIONS = { timeoutMs: 10_000 };
+
+let authDir: string;
+let fakes: Fake[];
+
+beforeEach(() => {
+	authDir = mkdtempSync(join(tmpdir(), "phi-mcp-oauth-"));
+	fakes = [];
+});
+
+afterEach(async () => {
+	for (const fake of fakes) await fake.close();
+	vi.restoreAllMocks();
+	rmSync(authDir, { recursive: true, force: true });
+});
+
+interface FakeOptions {
+	/** The bearer the resource server currently accepts. */
+	accessToken?: string;
+	/** The refresh token the token endpoint currently accepts. */
+	refreshToken?: string;
+	/** Return a new refresh token on refresh, as a rotating server does. */
+	rotateRefresh?: boolean;
+	/** Reject the refresh grant, as an expired or revoked one is rejected. */
+	refreshRejected?: boolean;
+	/** Publish no authorization-server metadata at all. */
+	noMetadata?: boolean;
+	/** Refuse dynamic client registration. */
+	noRegistration?: boolean;
+	/** Delay before the simulated browser hits the callback, to widen races. */
+	browserDelayMs?: number;
+	expiresIn?: number;
+}
+
+interface Fake {
+	url: string;
+	origin: string;
+	/** "METHOD /path" for every request the server saw, in order. */
+	requests: string[];
+	grants: string[];
+	authorizeUrls: string[];
+	registrations: number;
+	/** Follows the authorize URL like a browser would, completing the callback. */
+	browser(url: string): Promise<void>;
+	browserErrors: string[];
+	close(): Promise<void>;
+}
+
+/**
+ * One server, both roles, exactly as our real deployments are shaped: the MCP
+ * endpoint and the authorization server share an origin, and
+ * `/.well-known/oauth-protected-resource` answers 404 the way the live server
+ * does — so a login that works here cannot be relying on it.
+ */
+async function startFake(options: FakeOptions = {}): Promise<Fake> {
+	const requests: string[] = [];
+	const grants: string[] = [];
+	const authorizeUrls: string[] = [];
+	const browserErrors: string[] = [];
+	let registrations = 0;
+	let accessToken = options.accessToken ?? "seeded-access";
+	let refreshToken = options.refreshToken;
+	let issued = 0;
+	let clientId = "preregistered-client";
+	const challenges = new Map<string, string>();
+
+	const server = createServer((request, response) => {
+		const url = new URL(request.url ?? "/", "http://127.0.0.1");
+		requests.push(`${request.method} ${url.pathname}`);
+		void handle(request, response, url);
+	});
+
+	const handle = async (request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> => {
+		const body = await readBody(request);
+		const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+		if (url.pathname === "/.well-known/oauth-protected-resource") {
+			// The live servers 404 this. Discovery must survive it.
+			json(response, 404, { error: "not_found" });
+			return;
+		}
+		if (url.pathname === "/.well-known/oauth-authorization-server") {
+			if (options.noMetadata) {
+				json(response, 404, { error: "not_found" });
+				return;
+			}
+			json(response, 200, {
+				issuer: origin,
+				authorization_endpoint: `${origin}/authorize`,
+				token_endpoint: `${origin}/token`,
+				registration_endpoint: `${origin}/register`,
+				code_challenge_methods_supported: ["S256"],
+				scopes_supported: ["read", "write"],
+			});
+			return;
+		}
+		if (url.pathname === "/register") {
+			if (options.noRegistration) {
+				json(response, 400, { error: "invalid_client_metadata", error_description: "registration is closed" });
+				return;
+			}
+			registrations++;
+			clientId = `dcr-client-${registrations}`;
+			json(response, 200, {
+				client_id: clientId,
+				client_secret: "dcr-secret",
+				redirect_uris: (JSON.parse(body) as { redirect_uris: string[] }).redirect_uris,
+				scope: "read write",
+			});
+			return;
+		}
+		if (url.pathname === "/token") {
+			const form = new URLSearchParams(body);
+			const grant = form.get("grant_type") ?? "";
+			grants.push(grant);
+			if (grant === "refresh_token") {
+				if (options.refreshRejected || form.get("refresh_token") !== refreshToken) {
+					json(response, 400, { error: "invalid_grant", error_description: "refresh token is not valid" });
+					return;
+				}
+				accessToken = `refreshed-${++issued}`;
+				if (options.rotateRefresh) refreshToken = `rotated-${issued}`;
+				json(response, 200, {
+					access_token: accessToken,
+					token_type: "Bearer",
+					expires_in: options.expiresIn ?? 3600,
+					...(options.rotateRefresh ? { refresh_token: refreshToken } : {}),
+				});
+				return;
+			}
+			if (grant === "authorization_code") {
+				const verifier = form.get("code_verifier") ?? "";
+				const expected = challenges.get(form.get("code") ?? "");
+				// Verify PKCE the way the authorization server does, so a flow that
+				// skipped or mismatched the verifier fails the test.
+				if (!expected || base64Url(createHash("sha256").update(verifier).digest()) !== expected) {
+					json(response, 400, { error: "invalid_grant", error_description: "PKCE verification failed" });
+					return;
+				}
+				accessToken = `granted-${++issued}`;
+				refreshToken = `refresh-${issued}`;
+				json(response, 200, {
+					access_token: accessToken,
+					token_type: "Bearer",
+					refresh_token: refreshToken,
+					expires_in: options.expiresIn ?? 3600,
+					scope: "read write",
+				});
+				return;
+			}
+			json(response, 400, { error: "unsupported_grant_type" });
+			return;
+		}
+		if (url.pathname === "/mcp") {
+			if (request.headers.authorization !== `Bearer ${accessToken}`) {
+				response.writeHead(401, {
+					"content-type": "application/json",
+					"www-authenticate": `Bearer error="invalid_token", resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+				});
+				response.end(JSON.stringify({ error: "unauthorized" }));
+				return;
+			}
+			const message = JSON.parse(body) as { id?: number; method?: string };
+			if (message.method === "initialize") {
+				json(response, 200, {
+					jsonrpc: "2.0",
+					id: message.id,
+					result: {
+						protocolVersion: "2025-06-18",
+						serverInfo: { name: "fake-oauth-mcp", version: "1" },
+					},
+				});
+				return;
+			}
+			if (message.method === "tools/list") {
+				json(response, 200, { jsonrpc: "2.0", id: message.id, result: { tools: [] } });
+				return;
+			}
+			response.writeHead(202).end();
+			return;
+		}
+		json(response, 404, { error: "not_found" });
+	};
+
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+	const fake: Fake = {
+		url: `${origin}/mcp`,
+		origin,
+		requests,
+		grants,
+		authorizeUrls,
+		get registrations() {
+			return registrations;
+		},
+		browserErrors,
+		async browser(target: string): Promise<void> {
+			authorizeUrls.push(target);
+			try {
+				const parsed = new URL(target);
+				const challenge = parsed.searchParams.get("code_challenge");
+				const redirect = parsed.searchParams.get("redirect_uri");
+				const state = parsed.searchParams.get("state");
+				if (!challenge || !redirect || !state) throw new Error(`authorize URL is missing parameters: ${target}`);
+				const code = `code-${authorizeUrls.length}`;
+				challenges.set(code, challenge);
+				if (options.browserDelayMs) await new Promise((resolve) => setTimeout(resolve, options.browserDelayMs));
+				const callback = new URL(redirect);
+				callback.searchParams.set("code", code);
+				callback.searchParams.set("state", state);
+				const answer = await fetch(callback, { redirect: "manual" });
+				await answer.text();
+			} catch (error) {
+				browserErrors.push(String(error));
+			}
+		},
+		close(): Promise<void> {
+			return new Promise<void>((resolve) => {
+				server.closeAllConnections?.();
+				server.close(() => resolve());
+			});
+		},
+	};
+	fakes.push(fake);
+	return fake;
+}
+
+function json(response: ServerResponse, status: number, payload: unknown): void {
+	response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(payload));
+}
+
+function readBody(request: IncomingMessage): Promise<string> {
+	return new Promise<string>((resolve) => {
+		let text = "";
+		request.on("data", (chunk) => {
+			text += String(chunk);
+		});
+		request.on("end", () => resolve(text));
+	});
+}
+
+function base64Url(bytes: Buffer): string {
+	return bytes.toString("base64url");
+}
+
+function storeFor(serverUrl: string): CredentialStore {
+	return new CredentialStore(credentialPaths(authDir, serverKey(serverUrl)));
+}
+
+function seed(serverUrl: string, tokens: OAuthTokens | undefined, client?: OAuthClientInfo): void {
+	const paths = credentialPaths(authDir, serverKey(serverUrl));
+	mkdirSync(authDir, { recursive: true });
+	if (tokens) writeFileSync(paths.tokens, JSON.stringify(tokens), { mode: 0o600 });
+	if (client) writeFileSync(paths.clientInfo, JSON.stringify(client), { mode: 0o600 });
+}
+
+function readJsonFile(path: string): Record<string, unknown> {
+	return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+}
+
+function authorizerFor(fake: Fake, overrides: Partial<OAuthAuthorizerOptions> = {}) {
+	const openBrowser = vi.fn((url: string) => void fake.browser(url));
+	const notice = vi.fn();
+	const authorizer = createOAuthAuthorizer({
+		notice,
+		serverUrl: fake.url,
+		serverName: "demo",
+		interactive: true,
+		store: storeFor(fake.url),
+		openBrowser,
+		lockPollIntervalMs: 20,
+		lockWaitTimeoutMs: 15_000,
+		browserTimeoutMs: 15_000,
+		...overrides,
+	});
+	return { authorizer, openBrowser, notice };
+}
+
+describe("MCP native OAuth", () => {
+	it("turns a 401 into discovery, registration, a PKCE login, and one retry", async () => {
+		const fake = await startFake({ accessToken: "unknown-to-us" });
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		const identity = (await transport.request("initialize", {}, REQUEST_OPTIONS)) as {
+			serverInfo: { name: string };
+		};
+		expect(identity.serverInfo.name).toBe("fake-oauth-mcp");
+
+		// Discovery went to the authorization-server document; the protected-resource
+		// document was consulted but 404s, so the login cannot have depended on it.
+		expect(fake.requests).toContain("GET /.well-known/oauth-authorization-server");
+		expect(fake.requests).toContain("GET /.well-known/oauth-protected-resource");
+		expect(fake.browserErrors).toEqual([]);
+		expect(openBrowser).toHaveBeenCalledTimes(1);
+		expect(fake.registrations).toBe(1);
+		expect(fake.grants).toEqual(["authorization_code"]);
+
+		const authorize = new URL(fake.authorizeUrls[0] as string);
+		expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
+		expect(authorize.searchParams.get("code_challenge")).toBeTruthy();
+		expect(authorize.searchParams.get("code_verifier")).toBeNull();
+		expect(authorize.searchParams.get("redirect_uri")).toMatch(/^http:\/\/localhost:\d+\/oauth\/callback$/);
+
+		// Exactly one 401 and one retry, not a loop.
+		expect(fake.requests.filter((entry) => entry === "POST /mcp")).toHaveLength(2);
+
+		const paths = credentialPaths(authDir, serverKey(fake.url));
+		const stored = readJsonFile(paths.tokens);
+		expect(stored.access_token).toBe("granted-1");
+		expect(stored.refresh_token).toBe("refresh-1");
+		expect(stored.expires_at).toBeTypeOf("number");
+		expect(statSync(paths.tokens).mode & 0o777).toBe(0o600);
+		expect(readJsonFile(paths.clientInfo).client_id).toBe("dcr-client-1");
+		expect(statSync(paths.clientInfo).mode & 0o777).toBe(0o600);
+		// The lock is released, not left for the next session to reason about.
+		expect(() => statSync(paths.lock)).toThrow();
+
+		await transport.close();
+	});
+
+	it("renews an expired token silently, without a browser or a listening socket", async () => {
+		const fake = await startFake({ accessToken: "stale-access", refreshToken: "seeded-refresh" });
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "seeded-refresh", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		// No browser means no callback server was ever bound: that code path is the
+		// only thing in the implementation that listens.
+		expect(openBrowser).not.toHaveBeenCalled();
+		expect(fake.grants).toEqual(["refresh_token"]);
+		expect(fake.registrations).toBe(0);
+		// The expiry was known, so the 401 round trip was skipped entirely.
+		expect(fake.requests.filter((entry) => entry === "POST /mcp")).toHaveLength(1);
+
+		const stored = readJsonFile(credentialPaths(authDir, serverKey(fake.url)).tokens);
+		expect(stored.access_token).toBe("refreshed-1");
+		// The server returned no new refresh token, so the working one is kept.
+		expect(stored.refresh_token).toBe("seeded-refresh");
+		await transport.close();
+	});
+
+	it("renews on a 401 when the cached token carries no expiry, and persists a rotated refresh token", async () => {
+		const fake = await startFake({
+			accessToken: "server-side-only",
+			refreshToken: "seeded-refresh",
+			rotateRefresh: true,
+		});
+		seed(
+			fake.url,
+			{ access_token: "cached-but-dead", refresh_token: "seeded-refresh" },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		expect(openBrowser).not.toHaveBeenCalled();
+		expect(fake.grants).toEqual(["refresh_token"]);
+		const stored = readJsonFile(credentialPaths(authDir, serverKey(fake.url)).tokens);
+		expect(stored.access_token).toBe("refreshed-1");
+		expect(stored.refresh_token).toBe("rotated-1");
+		await transport.close();
+	});
+
+	it("falls back to the browser when the refresh token is rejected, and drops the dead one", async () => {
+		const fake = await startFake({
+			accessToken: "server-side-only",
+			refreshToken: "seeded-refresh",
+			refreshRejected: true,
+		});
+		seed(
+			fake.url,
+			{ access_token: "cached-but-dead", refresh_token: "seeded-refresh" },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		expect(fake.grants).toEqual(["refresh_token", "authorization_code"]);
+		expect(openBrowser).toHaveBeenCalledTimes(1);
+		// A client was already cached, so the fallback reuses it instead of registering.
+		expect(fake.registrations).toBe(0);
+		const stored = readJsonFile(credentialPaths(authDir, serverKey(fake.url)).tokens);
+		expect(stored.access_token).toBe("granted-1");
+		expect(stored.refresh_token).toBe("refresh-1");
+		await transport.close();
+	});
+
+	it("serializes concurrent first-time logins into a single browser prompt", async () => {
+		const fake = await startFake({ accessToken: "unknown-to-us", browserDelayMs: 120 });
+		const first = authorizerFor(fake);
+		const second = authorizerFor(fake);
+		const transports = [
+			createHttpTransport({ url: fake.url, authorizer: first.authorizer }),
+			createHttpTransport({ url: fake.url, authorizer: second.authorizer }),
+		];
+
+		await Promise.all(transports.map((transport) => transport.request("initialize", {}, REQUEST_OPTIONS)));
+
+		const prompts = first.openBrowser.mock.calls.length + second.openBrowser.mock.calls.length;
+		expect(prompts).toBe(1);
+		expect(fake.registrations).toBe(1);
+		expect(fake.grants).toEqual(["authorization_code"]);
+		// The loser waited on the lock and adopted the winner's tokens; it did not
+		// merely find them already cached before trying.
+		expect(fake.authorizeUrls).toHaveLength(1);
+		const notices = [...first.notice.mock.calls, ...second.notice.mock.calls].map(([message]) => String(message));
+		expect(
+			notices.filter((message) => message.includes("reused an OAuth login from another phi session")),
+		).toHaveLength(1);
+		expect(readJsonFile(credentialPaths(authDir, serverKey(fake.url)).tokens).access_token).toBe("granted-1");
+		for (const transport of transports) await transport.close();
+	});
+
+	it("leaves a statically authenticated server untouched", async () => {
+		const fake = await startFake({ accessToken: "static-token" });
+		const working = createHttpTransport({ url: fake.url, headers: { Authorization: "Bearer static-token" } });
+		await working.request("initialize", {}, REQUEST_OPTIONS);
+		await working.close();
+
+		const broken = createHttpTransport({ url: fake.url, headers: { Authorization: "Bearer wrong" } });
+		await expect(broken.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow(
+			/returned HTTP 401: \{"error":"unauthorized"\}$/,
+		);
+		await broken.close();
+
+		// No authorizer, so nothing discovered anything and no credential was stored.
+		expect(fake.requests.some((entry) => entry.includes(".well-known"))).toBe(false);
+		expect(fake.grants).toEqual([]);
+		expect(() => statSync(credentialPaths(authDir, serverKey(fake.url)).tokens)).toThrow();
+	});
+
+	it("reports why a login failed instead of a bare 401", async () => {
+		// No metadata anywhere, so the spec's assumed endpoints are tried, and
+		// registration there is refused: the surviving 401 has to say so.
+		const fake = await startFake({ accessToken: "unknown-to-us", noMetadata: true, noRegistration: true });
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow(
+			/HTTP 401.*refused client registration \(HTTP 400: invalid_client_metadata/s,
+		);
+		expect(openBrowser).not.toHaveBeenCalled();
+		await transport.close();
+	});
+
+	it("refuses a callback that carries the wrong state", async () => {
+		const fake = await startFake();
+		await expect(
+			runAuthorizationCodeFlow({
+				metadata: {
+					issuer: fake.origin,
+					authorization_endpoint: `${fake.origin}/authorize`,
+					token_endpoint: `${fake.origin}/token`,
+					registration_endpoint: `${fake.origin}/register`,
+				},
+				serverName: "demo",
+				timeoutMs: 10_000,
+				openBrowser: (target) => {
+					const tampered = new URL(target);
+					tampered.searchParams.set("state", "not-the-state-we-sent");
+					void fake.browser(tampered.toString());
+				},
+			}),
+		).rejects.toThrow(/state/);
+	});
+});
+
+describe("MCP OAuth login lock", () => {
+	const paths = () => credentialPaths(authDir, "lock-test");
+	const noTokens = () => Promise.resolve(false);
+
+	it("takes over a lock whose holder is gone, however recently it was written", async () => {
+		// A wall-clock rule would still be honouring this one: it is seconds old.
+		writeFileSync(paths().lock, JSON.stringify({ pid: 0x7ffffff0, port: 0, timestamp: Date.now() }));
+		const acquisition = await acquireLoginLock(paths(), { hasTokens: noTokens, waitTimeoutMs: 500 });
+		expect(acquisition.kind).toBe("held");
+		if (acquisition.kind === "held") await acquisition.holder.release();
+		expect(() => statSync(paths().lock)).toThrow();
+	});
+
+	it("treats a lock this process wrote but no longer holds as abandoned", async () => {
+		// mcp-remote's own lock shape, and the shape phi leaves behind after a crash.
+		writeFileSync(paths().lock, JSON.stringify({ pid: process.pid, port: 0, timestamp: Date.now() }));
+		const acquisition = await acquireLoginLock(paths(), { hasTokens: noTokens, waitTimeoutMs: 500 });
+		expect(acquisition.kind).toBe("held");
+		if (acquisition.kind === "held") await acquisition.holder.release();
+	});
+
+	it("steals a live holder's lock only when its published callback port is dead", async () => {
+		// pid 1 is always alive, so the port probe is the only thing that can decide.
+		writeFileSync(paths().lock, JSON.stringify({ pid: 1, port: 65_000, timestamp: Date.now() }));
+		const dead = await acquireLoginLock(paths(), {
+			hasTokens: noTokens,
+			probePort: () => Promise.resolve(false),
+			waitTimeoutMs: 500,
+		});
+		expect(dead.kind).toBe("held");
+		if (dead.kind === "held") await dead.holder.release();
+
+		writeFileSync(paths().lock, JSON.stringify({ pid: 1, port: 65_000, timestamp: Date.now() }));
+		const alive = await acquireLoginLock(paths(), {
+			hasTokens: noTokens,
+			probePort: () => Promise.resolve(true),
+			pollIntervalMs: 10,
+			waitTimeoutMs: 60,
+		});
+		// A live holder is waited for, never interrupted.
+		expect(alive.kind).toBe("timeout");
+		expect(statSync(paths().lock).isFile()).toBe(true);
+	});
+
+	it("ends a wait as soon as the holder's tokens appear", async () => {
+		writeFileSync(paths().lock, JSON.stringify({ pid: 1, port: 65_000, timestamp: Date.now() }));
+		let polls = 0;
+		const acquisition = await acquireLoginLock(paths(), {
+			hasTokens: () => Promise.resolve(++polls > 2),
+			probePort: () => Promise.resolve(true),
+			pollIntervalMs: 10,
+			waitTimeoutMs: 5_000,
+		});
+		expect(acquisition.kind).toBe("tokens");
+		// Somebody else's lock is left for them to release.
+		expect(statSync(paths().lock).isFile()).toBe(true);
+	});
+});
+
+describe("MCP OAuth credential store", () => {
+	it("keys a server exactly as mcp-remote does", () => {
+		// Regression on interoperability: these hashes name real files in ~/.mcp-auth.
+		expect(serverKey("https://mcp.monday.com/mcp")).toBe("1c5d0321d13e058d07a48b098dce764c");
+		expect(serverKey("https://mcp.atlassian.com/v1/mcp/authv2")).toBe("8d8bab2a93ad41172215aecfb4b6d869");
+	});
+
+	it("prefers the mcp-remote version directory that already holds the login", async () => {
+		const base = mkdtempSync(join(tmpdir(), "phi-mcp-auth-base-"));
+		const previousBase = process.env[MCP_REMOTE_CONFIG_DIR_ENV_VAR];
+		const previousOverride = process.env[MCP_AUTH_DIR_ENV_VAR];
+		delete process.env[MCP_AUTH_DIR_ENV_VAR];
+		process.env[MCP_REMOTE_CONFIG_DIR_ENV_VAR] = base;
+		try {
+			const url = "https://example.test/mcp";
+			mkdirSync(join(base, "mcp-remote-0.1.30"), { recursive: true });
+			mkdirSync(join(base, "mcp-remote-0.1.37"), { recursive: true });
+			// Newest directory wins when nothing is cached anywhere.
+			expect((await resolveCredentialPaths(url)).dir).toBe(join(base, "mcp-remote-0.1.37"));
+
+			writeFileSync(
+				join(base, "mcp-remote-0.1.30", `${serverKey(url)}_tokens.json`),
+				JSON.stringify({ access_token: "old" }),
+			);
+			// An existing login is followed, so an old mcp-remote session still counts.
+			expect((await resolveCredentialPaths(url)).dir).toBe(join(base, "mcp-remote-0.1.30"));
+		} finally {
+			if (previousBase === undefined) delete process.env[MCP_REMOTE_CONFIG_DIR_ENV_VAR];
+			else process.env[MCP_REMOTE_CONFIG_DIR_ENV_VAR] = previousBase;
+			if (previousOverride !== undefined) process.env[MCP_AUTH_DIR_ENV_VAR] = previousOverride;
+			rmSync(base, { recursive: true, force: true });
+		}
+	});
+
+	it("writes credentials 0600 into a 0700 directory and tolerates unreadable ones", async () => {
+		const nested = join(authDir, "fresh");
+		const store = new CredentialStore(credentialPaths(nested, serverKey("https://example.test/mcp")));
+		await store.writeTokens({ access_token: "a", refresh_token: "r", expires_at: 42 });
+		await store.writeClientInfo({ client_id: "c", client_secret: "s" });
+
+		expect(statSync(nested).mode & 0o777).toBe(0o700);
+		expect(statSync(store.paths.tokens).mode & 0o777).toBe(0o600);
+		expect(statSync(store.paths.clientInfo).mode & 0o777).toBe(0o600);
+		expect((await store.readTokens())?.access_token).toBe("a");
+		expect((await store.readClientInfo())?.client_secret).toBe("s");
+
+		writeFileSync(store.paths.tokens, "{ not json");
+		expect(await store.readTokens()).toBeUndefined();
+		await store.discardTokens();
+		expect(await store.readTokens()).toBeUndefined();
+	});
+});
+
+describe("MCP OAuth configuration", () => {
+	let agentDir: string;
+
+	beforeEach(() => {
+		agentDir = mkdtempSync(join(tmpdir(), "phi-mcp-oauth-config-"));
+	});
+
+	afterEach(() => {
+		rmSync(agentDir, { recursive: true, force: true });
+	});
+
+	async function parse(servers: Record<string, unknown>) {
+		// 0600 keeps the loader's own permission warning out of the assertions.
+		writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: servers }), {
+			encoding: "utf8",
+			mode: 0o600,
+		});
+		return loadBridgeConfig(agentDir);
+	}
+
+	it("defaults HTTP servers to OAuth and opts out for a configured Authorization header", async () => {
+		const config = await parse({
+			plain: { type: "http", url: "https://plain.test/mcp" },
+			static: { type: "http", url: "https://static.test/mcp", headers: { authorization: "Bearer x" } },
+			stdio: { command: "echo", args: ["hi"] },
+		});
+		const byName = new Map(config.servers.map((entry) => [entry.name, entry.config]));
+		expect(byName.get("plain")).toMatchObject({ auth: { mode: "oauth", browser: true } });
+		expect(byName.get("static")).toMatchObject({ auth: { mode: "none" } });
+		expect(byName.get("stdio")?.type).toBe("stdio");
+		expect(config.warnings).toEqual([]);
+	});
+
+	it("accepts the shorthand, the object form, and warns on anything else", async () => {
+		const config = await parse({
+			off: { type: "http", url: "https://a.test/mcp", auth: "none" },
+			on: { type: "http", url: "https://b.test/mcp", auth: "oauth" },
+			detailed: {
+				type: "http",
+				url: "https://c.test/mcp",
+				auth: {
+					clientId: "abc",
+					clientSecret: "shh",
+					scope: "read",
+					authorizationServer: "https://issuer.test",
+					browser: false,
+				},
+			},
+			bogus: { type: "http", url: "https://d.test/mcp", auth: "magic" },
+		});
+		const byName = new Map(config.servers.map((entry) => [entry.name, entry.config]));
+		expect(byName.get("off")).toMatchObject({ auth: { mode: "none" } });
+		expect(byName.get("on")).toMatchObject({ auth: { mode: "oauth", browser: true } });
+		expect(byName.get("detailed")).toMatchObject({
+			auth: {
+				mode: "oauth",
+				clientId: "abc",
+				clientSecret: "shh",
+				scope: "read",
+				authorizationServer: "https://issuer.test",
+				browser: false,
+			},
+		});
+		expect(byName.get("bogus")).toMatchObject({ auth: { mode: "oauth" } });
+		expect(config.warnings.join(" ")).toMatch(/"auth" is "magic"/);
+	});
+
+	it("keeps client secrets out of the cache fingerprint but keeps the client identity", () => {
+		const fingerprint = (auth: Record<string, unknown>): string =>
+			serverConfigFingerprint("demo", { type: "http", url: "https://c.test/mcp", auth });
+		// Rotating a secret must not invalidate a cached catalogue...
+		expect(fingerprint({ clientId: "abc", clientSecret: "shh" })).toBe(
+			fingerprint({ clientId: "abc", clientSecret: "rotated" }),
+		);
+		// ...but pointing at a different client, or turning OAuth off, must.
+		expect(fingerprint({ clientId: "abc" })).not.toBe(fingerprint({ clientId: "xyz" }));
+		expect(fingerprint({ clientId: "abc" })).not.toBe(
+			serverConfigFingerprint("demo", { type: "http", url: "https://c.test/mcp", auth: "none" }),
+		);
+	});
+});

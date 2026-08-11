@@ -12,6 +12,10 @@
  * tools are active from the first turn or discovered on demand, and
  * `injectInstructions` decides whether its `initialize` instructions reach the
  * system prompt.
+ *
+ * A third, `auth`, is per server and only meaningful for HTTP: it tunes or turns
+ * off the OAuth login the transport performs when a server answers 401. It needs
+ * no value in the common case, so an existing config keeps working unchanged.
  */
 
 import { createHash } from "node:crypto";
@@ -33,10 +37,37 @@ export const CONFIG_FILE_NAME = "mcp.json";
 /** Set to point the bridge at a different config file, mainly for testing. */
 export const CONFIG_PATH_ENV_VAR = "PHI_MCP_CONFIG";
 
+/**
+ * How an HTTP server is authenticated. `oauth` is the default because it costs
+ * nothing until the server actually answers 401: discovery only starts once a
+ * request is refused, so no configuration change is needed to adopt it and a
+ * server that never challenges never sees an OAuth code path.
+ *
+ * `none` is the opt-out, and it is also the default for an entry that already
+ * carries an `Authorization` header: an explicitly configured credential is a
+ * deliberate choice, and phi must not silently replace it with an OAuth login.
+ */
+export type HttpAuthConfig =
+	| { mode: "none" }
+	| {
+			mode: "oauth";
+			/** Overrides the scope from a registered client or from server metadata. */
+			scope?: string;
+			/** Set for a pre-registered client on a server without dynamic registration. */
+			clientId?: string;
+			clientSecret?: string;
+			/** Skip discovery and use this authorization server (issuer or metadata URL). */
+			authorizationServer?: string;
+			/** False keeps the session silent: renew a stored login, never open a browser. */
+			browser: boolean;
+	  };
+
 export interface HttpServerConfig {
 	type: "http";
 	url: string;
 	headers?: Record<string, string>;
+	/** Always resolved, so the transport never re-derives the default. */
+	auth: HttpAuthConfig;
 	timeoutMs?: number;
 	callTimeoutMs?: number;
 }
@@ -140,7 +171,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 		try {
 			entries.push({
 				name,
-				config: parseServer(name, record),
+				config: parseServer(name, record, warnings),
 				fingerprint: serverConfigFingerprint(name, record),
 				toolMode: parseToolMode(record, `Server "${name}"`, defaults.toolMode, warnings),
 				injectInstructions: readBoolean(record, "injectInstructions") ?? defaults.injectInstructions,
@@ -195,6 +226,7 @@ export function serverConfigFingerprint(name: string, record: Record<string, unk
 		"transport",
 		"url",
 		"headers",
+		"auth",
 		"command",
 		"args",
 		"env",
@@ -215,6 +247,8 @@ export function serverConfigFingerprint(name: string, record: Record<string, unk
 							.map((entry) => [entry, "<secret>"]),
 					)
 				: "<invalid>";
+		} else if (key === "auth") {
+			shape[key] = redactAuth(value);
 		} else if (key === "args" && Array.isArray(value)) {
 			// Command arguments are an unrestricted credential channel: positional
 			// tokens do not necessarily have a revealing --token prefix. Preserve
@@ -229,6 +263,20 @@ export function serverConfigFingerprint(name: string, record: Record<string, unk
 		}
 	}
 	return createHash("sha256").update(stableJson(shape)).digest("hex");
+}
+
+/** Keep the auth shape in the fingerprint, but never a client secret. */
+function redactAuth(value: unknown): unknown {
+	const record = asRecord(value);
+	if (!record) return typeof value === "string" ? interpolateMarker(value) : value;
+	const shape: Record<string, unknown> = {};
+	for (const key of Object.keys(record).sort()) {
+		const entry = record[key];
+		if (/secret/i.test(key)) shape[key] = "<secret>";
+		else if (typeof entry === "string") shape[key] = interpolateMarker(entry);
+		else shape[key] = entry;
+	}
+	return shape;
 }
 
 function redactArgument(value: unknown): string {
@@ -267,7 +315,7 @@ function stableJson(value: unknown): string {
 	return JSON.stringify(value);
 }
 
-function parseServer(name: string, record: Record<string, unknown>): ServerConfig {
+function parseServer(name: string, record: Record<string, unknown>, warnings: string[]): ServerConfig {
 	const declared = readString(record, "type", "transport");
 	const url = readString(record, "url");
 	const command = readString(record, "command");
@@ -278,10 +326,12 @@ function parseServer(name: string, record: Record<string, unknown>): ServerConfi
 
 	if (kind === "http" || kind === "streamable-http" || kind === "sse") {
 		if (!url) throw new Error(`Server "${name}" is type ${kind} but has no "url".`);
+		const headers = interpolateMap(readStringMap(record, "headers"), `${name}.headers`);
 		return {
 			type: "http",
 			url: interpolate(url, `${name}.url`),
-			headers: interpolateMap(readStringMap(record, "headers"), `${name}.headers`),
+			headers,
+			auth: parseHttpAuth(name, record, headers, warnings),
 			timeoutMs,
 			callTimeoutMs,
 		};
@@ -303,6 +353,71 @@ function parseServer(name: string, record: Record<string, unknown>): ServerConfi
 	}
 
 	throw new Error(`Server "${name}" has no usable transport. Set "url" for http or "command" for stdio.`);
+}
+
+/**
+ * `"auth": "oauth"` / `"auth": "none"` covers the common cases; the object form
+ * adds the fields a non-discoverable or non-interactive server needs. An
+ * unrecognised value warns and falls back rather than dropping the server.
+ */
+function parseHttpAuth(
+	name: string,
+	record: Record<string, unknown>,
+	headers: Record<string, string> | undefined,
+	warnings: string[],
+): HttpAuthConfig {
+	const value = record.auth;
+	if (value === undefined) return defaultHttpAuth(headers);
+	if (typeof value === "boolean") return value ? { mode: "oauth", browser: true } : { mode: "none" };
+
+	if (typeof value === "string") {
+		const mode = readAuthMode(value);
+		if (mode) return mode === "none" ? { mode: "none" } : { mode: "oauth", browser: true };
+		warnings.push(`Server "${name}" "auth" is "${value}"; expected "oauth" or "none". Using the default.`);
+		return defaultHttpAuth(headers);
+	}
+
+	const nested = asRecord(value);
+	if (!nested) {
+		warnings.push(`Server "${name}" "auth" is not a string or object; using the default.`);
+		return defaultHttpAuth(headers);
+	}
+	const declared = readString(nested, "type", "mode");
+	const mode = declared === undefined ? "oauth" : readAuthMode(declared);
+	if (!mode) {
+		warnings.push(`Server "${name}" "auth.type" is "${declared}"; expected "oauth" or "none". Using the default.`);
+		return defaultHttpAuth(headers);
+	}
+	if (mode === "none") return { mode: "none" };
+
+	const clientId = readString(nested, "clientId", "client_id");
+	const clientSecret = readString(nested, "clientSecret", "client_secret");
+	const authorizationServer = readString(nested, "authorizationServer", "authorization_server", "issuer");
+	const scope = readString(nested, "scope");
+	return {
+		mode: "oauth",
+		scope: scope === undefined ? undefined : interpolate(scope, `${name}.auth.scope`),
+		clientId: clientId === undefined ? undefined : interpolate(clientId, `${name}.auth.clientId`),
+		clientSecret: clientSecret === undefined ? undefined : interpolate(clientSecret, `${name}.auth.clientSecret`),
+		authorizationServer:
+			authorizationServer === undefined
+				? undefined
+				: interpolate(authorizationServer, `${name}.auth.authorizationServer`),
+		browser: readBoolean(nested, "browser", "interactive") ?? true,
+	};
+}
+
+function readAuthMode(value: string): "oauth" | "none" | undefined {
+	const normalized = value.trim().toLowerCase();
+	if (normalized === "oauth") return "oauth";
+	if (normalized === "none" || normalized === "off") return "none";
+	return undefined;
+}
+
+/** A hand-configured `Authorization` header wins: that path must behave exactly as before. */
+function defaultHttpAuth(headers: Record<string, string> | undefined): HttpAuthConfig {
+	const configured = Object.keys(headers ?? {}).some((key) => key.toLowerCase() === "authorization");
+	return configured ? { mode: "none" } : { mode: "oauth", browser: true };
 }
 
 function interpolateMap(map: Record<string, string> | undefined, where: string): Record<string, string> | undefined {

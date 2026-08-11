@@ -41,9 +41,9 @@ Top-level defaults apply to every server and can be overridden per entry:
 - `injectInstructions`: whether `initialize` instructions from a server are
   added to the system prompt (default `true`).
 
-A server entry uses `type: "http"` with `url` and optional `headers`, or
-`type: "stdio"` with `command`, optional `args`, `env`, and `cwd`. `type` can
-be inferred from `url` or `command`. `disabled`, per-server mode and
+A server entry uses `type: "http"` with `url` and optional `headers` and
+`auth`, or `type: "stdio"` with `command`, optional `args`, `env`, and `cwd`.
+`type` can be inferred from `url` or `command`. `disabled`, per-server mode and
 instruction settings, `timeoutMs` (default 15,000), and `callTimeoutMs`
 (default 120,000) are also supported. `servers` is accepted as an alias for
 `mcpServers`.
@@ -56,6 +56,82 @@ Keep `mcp.json` mode `600`. It may contain bearer tokens in plaintext, so do
 not commit, publish, or paste it. Prefer environment references. The phi hub
 refuses `mcp.json`; share wiring only as an `mcp.json.example` with environment
 references instead.
+
+## OAuth for HTTP servers
+
+phi speaks OAuth natively. An HTTP server that answers `401` is not a failed
+server: phi reads the `WWW-Authenticate` challenge, discovers the authorization
+server, obtains a token, and retries the request once. There is nothing to
+install and no `mcp-remote` subprocess to supervise.
+
+Most entries need no `auth` key at all:
+
+```json
+{
+  "mcpServers": {
+    "monday": { "type": "http", "url": "https://mcp.monday.com/mcp" }
+  }
+}
+```
+
+OAuth is the default for an HTTP entry, but it costs nothing until a server
+actually challenges: no discovery request, no file read, no browser. An entry
+that sets its own `Authorization` header defaults to `auth: "none"` instead, so
+a static bearer token keeps working exactly as before and is never replaced by
+a login.
+
+How phi gets a token, in the order it tries:
+
+1. **A cached access token**, if one is stored for that exact server URL.
+2. **A silent refresh** (`grant_type=refresh_token`) when the cached token is
+   expired or rejected. This is the normal path, it makes one POST, it opens no
+   browser, and it binds no socket — which is what lets many concurrent phi
+   sessions share one login.
+3. **A browser login** (authorization code + PKCE `S256`) only when there is no
+   usable refresh token. phi registers a client dynamically if the
+   authorization server supports it, opens the authorization URL, and listens on
+   an **ephemeral** loopback port for the callback. Concurrent sessions
+   serialize: one opens a browser tab, the rest wait for its tokens and reuse
+   them.
+
+Discovery uses `/.well-known/oauth-authorization-server` at the server's origin
+first, then the path-scoped and OpenID variants, and finally the endpoints the
+MCP spec assumes. `resource_metadata` from the challenge is consulted when
+present but never required — real deployments 404 it.
+
+`auth` accepts a shorthand or an object:
+
+| Value | Meaning |
+| --- | --- |
+| omitted | OAuth on a 401, unless the entry sets an `Authorization` header |
+| `"none"` | Never authenticate; a 401 is an error, as before |
+| `"oauth"` | Force OAuth even alongside a configured `Authorization` header |
+| `{ … }` | OAuth with the fields below |
+
+Object fields, all optional:
+
+- `clientId` / `clientSecret`: use a pre-registered client instead of dynamic
+  registration.
+- `scope`: override the scope from the registered client or server metadata.
+- `authorizationServer`: an issuer or a metadata URL, for a server whose
+  authorization server cannot be discovered.
+- `browser`: set `false` to keep a session silent — it will refresh a stored
+  login but never open a browser. Useful for CI and headless runs.
+
+### Where tokens are stored
+
+phi reuses `mcp-remote`'s layout rather than inventing a second store:
+`~/.mcp-auth/mcp-remote-<version>/<md5-of-server-url>_tokens.json` and
+`…_client_info.json`, written mode `600` in a `700` directory. An existing
+`npx mcp-remote` login is therefore picked up without a new browser round, and a
+phi login keeps working if you fall back to `mcp-remote`. `MCP_REMOTE_CONFIG_DIR`
+relocates the whole store, as it does for `mcp-remote`; `PHI_MCP_AUTH_DIR`
+points phi at one specific directory.
+
+Tokens, authorization codes, and PKCE verifiers are never logged, never written
+to the catalog cache, and never included in an error message. To force a fresh
+login, delete that server's `_tokens.json` (and `_client_info.json` to also
+discard the client) and run `/reload`.
 
 ## Startup and connection lifecycle
 

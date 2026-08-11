@@ -6,9 +6,16 @@
  * `data:` events carry the JSON-RPC messages. The SSE branch reads
  * incrementally and stops at the matching response id, because servers are
  * allowed to hold the stream open after answering.
+ *
+ * A 401 is not terminal. When the server entry allows OAuth, an authorizer
+ * attaches the cached bearer token to every request and gets one chance to renew
+ * it after a rejection, after which the request is retried exactly once. A server
+ * with static `headers` and no authorizer keeps the original behaviour, down to
+ * the error text.
  */
 
 import { errorMessage, safeJsonParse } from "./json.ts";
+import type { McpAuthorizer } from "./oauth/provider.ts";
 import {
 	CLIENT_INFO,
 	isResponseTo,
@@ -24,36 +31,45 @@ import {
 export interface HttpTransportOptions {
 	url: string;
 	headers?: Record<string, string>;
+	/** Absent for a server that opted out of OAuth, or for one using static headers. */
+	authorizer?: McpAuthorizer;
 }
 
 export function createHttpTransport(options: HttpTransportOptions): McpTransport {
 	const endpoint = options.url;
 	const configuredHeaders = options.headers ?? {};
+	const authorizer = options.authorizer;
 	let nextId = 1;
 	let sessionId: string | undefined;
 	let protocolVersion: string | undefined;
 	let reinitializePromise: Promise<void> | undefined;
+	let lastAuthorization: string | undefined;
 	let closed = false;
 
-	const buildHeaders = (): Record<string, string> => {
+	const buildHeaders = (authorization?: string): Record<string, string> => {
 		const headers: Record<string, string> = {
 			"Content-Type": "application/json",
 			// Both are legal response bodies; advertise support for each.
 			Accept: "application/json, text/event-stream",
 			...configuredHeaders,
 		};
+		// A configured Authorization header stays authoritative; the authorizer only
+		// exists for entries that did not set one.
+		if (authorization && !hasAuthorizationHeader(configuredHeaders)) headers.Authorization = authorization;
 		if (sessionId) headers["Mcp-Session-Id"] = sessionId;
 		if (protocolVersion) headers["MCP-Protocol-Version"] = protocolVersion;
 		return headers;
 	};
 
 	const post = async (message: Record<string, unknown>, requestOptions: RequestOptions): Promise<Response> => {
+		const authorization = await authorizer?.authorization(requestOptions);
+		if (authorization) lastAuthorization = authorization;
 		const { signal, timedOut } = withTimeout(requestOptions);
 		let response: Response;
 		try {
 			response = await fetch(endpoint, {
 				method: "POST",
-				headers: buildHeaders(),
+				headers: buildHeaders(authorization),
 				body: JSON.stringify(message),
 				signal,
 			});
@@ -72,12 +88,33 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 		return response;
 	};
 
+	/**
+	 * One recovery and one retry per request. The authorizer itself decides whether
+	 * that means a silent refresh or a browser login, and serializes concurrent
+	 * attempts, so several tool calls hitting a stale token cost one renewal.
+	 */
+	const postAuthorized = async (
+		message: Record<string, unknown>,
+		requestOptions: RequestOptions,
+	): Promise<Response> => {
+		const response = await post(message, requestOptions);
+		if (response.status !== 401 || !authorizer) return response;
+		const recovered = await authorizer
+			.handleUnauthorized(response.headers.get("www-authenticate") ?? undefined, requestOptions)
+			.catch(() => false);
+		// Leave the body intact when nothing was recovered: it carries the error the
+		// caller is about to report.
+		if (!recovered) return response;
+		await response.body?.cancel().catch(() => {});
+		return post(message, requestOptions);
+	};
+
 	const reinitialize = async (requestOptions: RequestOptions): Promise<void> => {
 		if (reinitializePromise) return reinitializePromise;
 
 		const attempt = (async (): Promise<void> => {
 			const id = nextId++;
-			const response = await post(
+			const response = await postAuthorized(
 				{
 					jsonrpc: "2.0",
 					id,
@@ -90,17 +127,17 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 				},
 				requestOptions,
 			);
-			if (!response.ok) throw await httpError(endpoint, response);
+			if (!response.ok) throw await httpError(endpoint, response, authorizer);
 
 			const payload = await readResponsePayload(response, id, endpoint, requestOptions);
 			const identity = parseInitializeResult(unwrapJsonRpcResult(payload, "initialize", endpoint));
 			protocolVersion = identity.protocolVersion;
 
-			const initialized = await post(
+			const initialized = await postAuthorized(
 				{ jsonrpc: "2.0", method: "notifications/initialized", params: {} },
 				requestOptions,
 			);
-			if (!initialized.ok) throw await httpError(endpoint, initialized);
+			if (!initialized.ok) throw await httpError(endpoint, initialized, authorizer);
 			await initialized.body?.cancel().catch(() => {});
 		})();
 
@@ -124,10 +161,10 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 		// after another call has already replaced it, and must not tear down that fresh
 		// session or start a second concurrent handshake.
 		const requestSessionId = sessionId;
-		const response = await post(message, requestOptions);
+		const response = await postAuthorized(message, requestOptions);
 		if (!requestSessionId || !isStaleSessionStatus(response.status)) return response;
 
-		const originalError = await httpError(endpoint, response);
+		const originalError = await httpError(endpoint, response, authorizer);
 		if (reinitializePromise) {
 			try {
 				await reinitializePromise;
@@ -137,12 +174,12 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 				throw originalError;
 			}
 			// Another call owns recovery; this call gets the one permitted retry.
-			return post(message, requestOptions);
+			return postAuthorized(message, requestOptions);
 		}
 		if (sessionId !== requestSessionId) {
 			// Another call completed recovery after this request was sent. Reuse its
 			// fresh session instead of invalidating it with a redundant handshake.
-			return post(message, requestOptions);
+			return postAuthorized(message, requestOptions);
 		}
 
 		sessionId = undefined;
@@ -154,7 +191,7 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			throw originalError;
 		}
 		// Recovery is deliberately capped at one reinitialize and one retry.
-		return post(message, requestOptions);
+		return postAuthorized(message, requestOptions);
 	};
 
 	return {
@@ -164,7 +201,7 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			if (closed) throw new McpError(`${endpoint} transport is closed.`);
 			const id = nextId++;
 			const response = await postWithRecovery({ jsonrpc: "2.0", id, method, params }, requestOptions);
-			if (!response.ok) throw await httpError(endpoint, response);
+			if (!response.ok) throw await httpError(endpoint, response, authorizer);
 			const payload = await readResponsePayload(response, id, endpoint, requestOptions);
 			return unwrapJsonRpcResult(payload, method, endpoint);
 		},
@@ -173,7 +210,7 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			if (closed) return;
 			// Notifications carry no id; a compliant server answers 202 with an empty body.
 			const response = await postWithRecovery({ jsonrpc: "2.0", method, params }, requestOptions);
-			if (!response.ok) throw await httpError(endpoint, response);
+			if (!response.ok) throw await httpError(endpoint, response, authorizer);
 			await response.body?.cancel().catch(() => {});
 		},
 
@@ -186,9 +223,10 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			if (!sessionId) return;
 			// Best effort: releasing the server-side session is politeness, not correctness.
 			try {
+				// Releasing a session must not trigger a renewal, so reuse the last header.
 				await fetch(endpoint, {
 					method: "DELETE",
-					headers: buildHeaders(),
+					headers: buildHeaders(lastAuthorization),
 					signal: AbortSignal.timeout(3000),
 				});
 			} catch {
@@ -286,10 +324,17 @@ function isStaleSessionStatus(status: number): boolean {
 	return status === 400 || status === 404;
 }
 
-async function httpError(endpoint: string, response: Response): Promise<McpError> {
+function hasAuthorizationHeader(headers: Record<string, string>): boolean {
+	return Object.keys(headers).some((key) => key.toLowerCase() === "authorization");
+}
+
+async function httpError(endpoint: string, response: Response, authorizer?: McpAuthorizer): Promise<McpError> {
 	const body = await response.text().catch(() => "");
+	// A surviving 401 means OAuth could not produce a credential; say why, since
+	// the server's own body usually just says "unauthorized".
+	const reason = response.status === 401 ? authorizer?.describeFailure() : undefined;
 	return new McpError(
-		`${endpoint} returned HTTP ${response.status}${body ? `: ${truncate(body)}` : ""}`,
+		`${endpoint} returned HTTP ${response.status}${body ? `: ${truncate(body)}` : ""}${reason ? ` (${reason})` : ""}`,
 		response.status,
 	);
 }

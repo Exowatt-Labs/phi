@@ -282,7 +282,10 @@ class McpManager implements McpFinderRuntime {
 		state.controller = controller;
 		state.status = "connecting";
 		state.error = undefined;
-		const promise = connectServer(state.serverName, state.entry.config, controller.signal)
+		const promise = connectServer(state.serverName, state.entry.config, controller.signal, {
+			// An OAuth login has to be visible: the user is being sent to a browser.
+			notice: (message, level) => this.report(this.reportContext as ExtensionContext, message, level),
+		})
 			.then(async (client) => {
 				if (!this.isCurrent(state, epoch, operation)) {
 					await client.close().catch(() => undefined);
