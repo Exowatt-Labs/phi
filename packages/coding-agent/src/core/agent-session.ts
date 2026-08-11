@@ -618,15 +618,28 @@ export class AgentSession {
 			const settings = this.settingsManager.getCompactionSettings();
 			const contextWindow = this.model?.contextWindow ?? 0;
 			const hasToolCall = turn.message.content.some((part) => part.type === "toolCall");
+			// Providers report tool-calling turns as "toolUse" ("stop" shows up on some
+			// gateways, "length"-truncated tool calls are failed but the loop continues);
+			// error/aborted turns never reach this hook.
+			const runContinues =
+				hasToolCall &&
+				(turn.message.stopReason === "toolUse" ||
+					turn.message.stopReason === "stop" ||
+					turn.message.stopReason === "length");
+			// Usage from the just-finished LLM call plus a chars/4 estimate of the
+			// trailing tool results, which that usage cannot include yet. Without the
+			// trailing estimate a turn that just read huge files still looks "under"
+			// the threshold and the next LLM call overflows instead of compacting here.
+			const contextEstimate = runContinues ? estimateContextTokens(turn.context.messages) : undefined;
 			const shouldCompactMidRun =
 				settings.enabled &&
-				turn.message.stopReason === "stop" &&
-				hasToolCall &&
+				runContinues &&
 				contextWindow > 0 &&
 				this._autoCompactionAbortController === undefined &&
 				this._compactionAbortController === undefined &&
-				calculateContextTokens(turn.message.usage) > 0 &&
-				shouldCompact(calculateContextTokens(turn.message.usage), contextWindow, settings);
+				contextEstimate !== undefined &&
+				contextEstimate.usageTokens > 0 &&
+				shouldCompact(contextEstimate.tokens, contextWindow, settings);
 
 			if (shouldCompactMidRun) {
 				const messagesBeforeCompaction = this.agent.state.messages;
@@ -638,7 +651,11 @@ export class AgentSession {
 					this.agent.state.messages !== messagesBeforeCompaction ||
 					latestCompactionAfter !== latestCompactionBefore
 				) {
-					nextContext = { ...previousContext, messages: this.agent.state.messages };
+					// Copy: state.messages is the agent's live internal array. Handing it to
+					// the loop as its context would alias the two — the loop pushes streamed
+					// partials into its context while message_end pushes into agent state, so
+					// a shared array double-appends every subsequent message.
+					nextContext = { ...previousContext, messages: this.agent.state.messages.slice() };
 				}
 			}
 
@@ -1189,6 +1206,37 @@ export class AgentSession {
 		}
 	}
 
+	/**
+	 * Start a continuation run that delivers messages queued while the agent was
+	 * not running (e.g. subagent results that arrived during an idle-time
+	 * compaction). No-op when a run is active, a compaction/branch summary is
+	 * still in flight, or nothing is queued.
+	 */
+	private _maybeStartQueuedRun(): void {
+		if (this._isAgentRunActive || this.isCompacting || !this.agent.hasQueuedMessages()) {
+			return;
+		}
+		// Run failures surface as error assistant messages inside the run itself;
+		// a residual throw here has no caller to report to.
+		void this._runQueuedContinuation().catch(() => {});
+	}
+
+	private async _runQueuedContinuation(): Promise<void> {
+		this._isAgentRunActive = true;
+		try {
+			await this.agent.continue();
+			while (await this._handlePostAgentRun()) {
+				await this.agent.continue();
+			}
+		} finally {
+			this._systemPromptOverride = undefined;
+			this._flushPendingBashMessages();
+			await this._finishRefusalFallback();
+			await this._finishErrorFallback();
+			await this._emitAgentSettled();
+		}
+	}
+
 	private async _handlePostAgentRun(): Promise<boolean> {
 		const msg = this._takeForcedRefusal(this._lastAssistantMessage);
 		this._lastAssistantMessage = undefined;
@@ -1310,6 +1358,16 @@ export class AgentSession {
 				} else {
 					await this._queueSteer(expandedText, currentImages);
 				}
+				preflightResult?.(true);
+				return;
+			}
+
+			// A compaction is rewriting agent state while the agent is idle. Starting
+			// a run now would race it (the compaction's context rebuild replaces
+			// agent.state.messages mid-run). Queue the prompt; it is delivered when
+			// compaction finishes.
+			if (this.isCompacting) {
+				await this._queueFollowUp(expandedText, currentImages);
 				preflightResult?.(true);
 				return;
 			}
@@ -1599,7 +1657,15 @@ export class AgentSession {
 				this.agent.steer(appMessage);
 			}
 		} else if (options?.triggerTurn) {
-			await this._runAgentPrompt(appMessage);
+			if (this.isCompacting) {
+				// An idle-time compaction is rewriting agent state. Starting a turn now
+				// would race it: the compaction's context rebuild clobbers the run and
+				// the message can be dropped with an "already processing" error. Queue
+				// it; the session flushes the queue when compaction ends.
+				this.agent.followUp(appMessage);
+			} else {
+				await this._runAgentPrompt(appMessage);
+			}
 		} else {
 			this.agent.state.messages.push(appMessage);
 			this.sessionManager.appendCustomMessageEntry(
@@ -2096,6 +2162,10 @@ export class AgentSession {
 		} finally {
 			this._compactionAbortController = undefined;
 			this._reconnectToAgent();
+			// Deliver anything that queued while compaction had the session locked
+			// (e.g. background subagent results). The UI's own queued submissions go
+			// through prompt(), which tolerates an already-running continuation.
+			this._maybeStartQueuedRun();
 		}
 	}
 
@@ -2126,6 +2196,8 @@ export class AgentSession {
 	 * @param skipAbortedCheck If false, include aborted messages (for pre-prompt check). Default: true
 	 */
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+		// Never stack compactions: a second one would snapshot the branch mid-rewrite.
+		if (this.isCompacting) return false;
 		const settings = this.settingsManager.getCompactionSettings();
 		if (!settings.enabled) return false;
 
@@ -2220,6 +2292,9 @@ export class AgentSession {
 	 * Internal: Run auto-compaction with events.
 	 */
 	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+		// Never stack compactions: a second one would snapshot the branch mid-rewrite
+		// and both would append conflicting compaction entries.
+		if (this.isCompacting) return false;
 		const settings = this.settingsManager.getCompactionSettings();
 		let started = false;
 

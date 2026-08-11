@@ -40,6 +40,7 @@ import {
 	isRunActive,
 	isRunFailed,
 	newUsageTotals,
+	SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE,
 	SUBAGENT_RESULTS_MESSAGE_TYPE,
 	type SubagentMode,
 	type SubagentResultsMessageDetails,
@@ -302,6 +303,18 @@ export function isNestedSubagent(env: NodeJS.ProcessEnv = process.env): boolean 
 	return Boolean(env.PI_SUBAGENT_ID);
 }
 
+/**
+ * Text of the continuity note injected after a compaction while background
+ * subagents are still running. Undefined when there is nothing in flight.
+ */
+export function compactionNoteText(names: string[]): string | undefined {
+	if (names.length === 0) return undefined;
+	return (
+		`[context checkpoint] ${names.length} background subagent${names.length === 1 ? " is" : "s are"} still running: ${names.join(", ")}. ` +
+		"Their results will be delivered automatically as a follow-up message when they finish — do not re-launch or poll for them."
+	);
+}
+
 export default function subagentsExtension(pi: ExtensionAPI): void {
 	// A subagent is already an isolated child process. Letting it register this
 	// tool again permits unbounded recursive spawning: each descendant also
@@ -364,6 +377,28 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		dashboard.dispose();
 		publisher?.dispose();
 		publisher = undefined;
+	});
+
+	// Compaction never touches the child processes — they are independent — but it
+	// can summarize away the launch receipts the model needs to remember that
+	// results are still on their way. Re-anchor that expectation in fresh context:
+	// steered into the next LLM call mid-run, or appended directly when idle.
+	pi.on("session_compact", (_event, _ctx) => {
+		const names = dashboard
+			.activeRuns()
+			.filter(isRunActive)
+			.map((run) => run.name);
+		const content = compactionNoteText(names);
+		if (!content) return;
+		pi.sendMessage(
+			{
+				customType: SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE,
+				content,
+				display: true,
+				details: { names },
+			},
+			{ deliverAs: "steer" },
+		);
 	});
 
 	pi.registerTool<typeof SubagentParams, SubagentToolDetails>({
@@ -629,6 +664,20 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			return renderSubagentResult(result, options, theme);
 		},
 	});
+
+	// Post-compaction continuity notes render as a single muted line.
+	pi.registerMessageRenderer<{ names: string[] }>(
+		SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE,
+		(message, _options, theme) => {
+			const names = message.details?.names?.join(", ");
+			const text = names
+				? `subagents still running after compaction: ${names}`
+				: typeof message.content === "string"
+					? message.content
+					: "subagents still running after compaction";
+			return new Text(theme.fg("muted", truncateText(text, 200)), 0, 0);
+		},
+	);
 
 	// Background results arrive as a custom message; render them like a settled
 	// tool result (board + totals collapsed, full per-run sections expanded).

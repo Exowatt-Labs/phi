@@ -13,6 +13,9 @@ export type SubagentMode = "single" | "parallel" | "chain";
 /** customType of the message that delivers background subagent results. */
 export const SUBAGENT_RESULTS_MESSAGE_TYPE = "subagent-results";
 
+/** Custom message reminding the model, after a compaction, that background runs are still in flight. */
+export const SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE = "subagent-compaction-note";
+
 export type AgentScope = "user" | "project" | "both";
 
 export type SubagentStatus = "pending" | "running" | "done" | "failed" | "aborted";

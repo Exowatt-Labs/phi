@@ -11,7 +11,7 @@ import {
 	statusGlyph,
 	truncateText,
 } from "../src/extensions/subagents/format.ts";
-import { isNestedSubagent } from "../src/extensions/subagents/index.ts";
+import { compactionNoteText, isNestedSubagent } from "../src/extensions/subagents/index.ts";
 import { buildBoardLines, fitSubagentLines } from "../src/extensions/subagents/render.ts";
 import {
 	accumulateUsage,
@@ -135,6 +135,22 @@ describe("subagents format helpers", () => {
 		expect(statusGlyph("aborted", 0)).toBe("⊘");
 		expect(statusGlyph("pending", 0)).toBe("◌");
 		expect(statusGlyph("running", 0).length).toBe(1);
+	});
+});
+
+describe("subagents compaction continuity note", () => {
+	it("is silent when nothing is in flight", () => {
+		expect(compactionNoteText([])).toBeUndefined();
+	});
+
+	it("names every running background subagent and says results arrive on their own", () => {
+		const single = compactionNoteText(["ws-a"]);
+		expect(single).toContain("1 background subagent is still running: ws-a");
+		expect(single).toContain("do not re-launch or poll");
+
+		const multiple = compactionNoteText(["ws-a", "ws-b"]);
+		expect(multiple).toContain("2 background subagents are still running: ws-a, ws-b");
+		expect(multiple).toContain("delivered automatically as a follow-up message");
 	});
 });
 
