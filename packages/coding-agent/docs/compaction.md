@@ -34,7 +34,36 @@ contextTokens > contextWindow - reserveTokens
 
 By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response.
 
+The threshold is checked at three points:
+
+1. **Mid-run, at every tool-calling turn boundary** (`prepareNextTurnWithContext`). This is
+   what keeps a long autonomous run alive: the summary replaces old history between turns and
+   the run continues into the next LLM call **without user input**. `contextTokens` here is
+   the last call's reported usage **plus a chars/4 estimate of the trailing tool results**,
+   which that usage cannot include yet — a turn that just read huge files compacts at the
+   boundary instead of overflowing on the next call.
+2. **After a run ends** (`agent_end`). The turn is complete, so nothing is resumed; the next
+   prompt starts against the compacted context. Error responses without usable usage fall
+   back to the last valid usage plus trailing estimates.
+3. **Before sending a prompt**, catching aborted responses whose usage never got checked.
+
+As a backstop, a **context-overflow error** from the provider (the input already filled the
+window) triggers compact-and-retry: the error message is dropped from context, compaction
+runs, and the request is retried once automatically.
+
 You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
+
+### Compaction Never Loses Concurrent Input
+
+While a compaction is in flight, the session is rewriting agent state, so anything that
+would start a turn is **queued instead of raced**: programmatic prompts and turn-triggering
+extension messages (e.g. background `subagent-results`) go to the follow-up queue, and
+stacking a second compaction on top of a running one is refused. When compaction ends, the
+queue is flushed — delivered by the continuing run (mid-run/agent_end cases), by the user's
+pending prompt (pre-prompt case), or by a queued continuation started after a manual
+`/compact`. The subagents extension additionally injects a continuity note after a
+compaction while background runs are still in flight, so the model keeps expecting their
+results message (see the subagents docs).
 
 ### How It Works
 

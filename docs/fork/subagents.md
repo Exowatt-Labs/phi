@@ -29,6 +29,12 @@ the parent model picks the work back up from there.
 - Because the tool result is written before the children finish, background child usage is
   reported in the results-message header (`↑ ↓ tokens · cost`) rather than on the tool
   result's `usage` field. Blocking mode still reports `usage` as before.
+- **Compaction never touches the children.** They are independent processes; the parent
+  compacting (auto or `/compact`) does not pause, kill, or summarize them. Results that
+  arrive while a compaction is running are queued and delivered when it finishes — never
+  dropped. If a compaction completes while background runs are still in flight, the
+  extension injects a `subagent-compaction-note` message naming them, so the model keeps
+  expecting the results message in its fresh context instead of re-launching the work.
 
 ## What you see
 
