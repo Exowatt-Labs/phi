@@ -227,6 +227,7 @@ describe("InteractiveMode.showExtensionCustom", () => {
 			editor,
 			editorContainer,
 			keybindings: {},
+			restoreEditorContainer: (InteractiveMode as any).prototype.restoreEditorContainer,
 			ui,
 		};
 		const showExtensionCustom = <T>(

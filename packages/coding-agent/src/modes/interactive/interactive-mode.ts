@@ -44,6 +44,7 @@ import {
 } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { spawn, spawnSync } from "child_process";
+import type { StartupProgressHandle } from "../../cli/startup-ui.ts";
 import {
 	APP_NAME,
 	APP_TITLE,
@@ -145,6 +146,7 @@ import { ScopedModelsSelectorComponent } from "./components/scoped-models-select
 import { SessionSelectorComponent } from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { SkillInvocationMessageComponent } from "./components/skill-invocation-message.ts";
+import { StartupProgressComponent } from "./components/startup-progress.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -338,6 +340,8 @@ export interface InteractiveModeOptions {
 	verbose?: boolean;
 	/** UI layout mode. */
 	uiMode?: UiMode;
+	/** @internal */
+	startupProgress?: StartupProgressHandle;
 }
 
 interface InteractiveTuiOptions {
@@ -447,6 +451,9 @@ export class InteractiveMode {
 	// Shutdown state
 	private shutdownRequested = false;
 
+	// Startup progress shown while extensions and provider state are initialized.
+	private startupProgressComponent: StartupProgressComponent | undefined;
+
 	// Extension UI state
 	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
 	private extensionInput: ExtensionInputComponent | undefined = undefined;
@@ -487,6 +494,57 @@ export class InteractiveMode {
 	}
 	private get settingsManager() {
 		return this.session.settingsManager;
+	}
+
+	private restoreEditorContainer(): void {
+		this.editorContainer.clear();
+		const component = this.startupProgressComponent ?? (this.editor as Component);
+		this.editorContainer.addChild(component);
+		this.ui.setFocus(component);
+		this.ui.requestRender();
+	}
+
+	private mountStartupProgress(): void {
+		const component = new StartupProgressComponent(
+			this.ui,
+			{ current: 6, total: 6, message: "Activating commands and autocomplete" },
+			() => {
+				this.shutdownRequested = true;
+				void this.shutdown();
+			},
+		);
+		this.startupProgressComponent = component;
+		this.restoreEditorContainer();
+	}
+
+	private finishStartupProgress(): void {
+		const component = this.startupProgressComponent;
+		this.startupProgressComponent = undefined;
+		try {
+			component?.dispose();
+		} finally {
+			this.restoreEditorContainer();
+		}
+	}
+
+	private disposeStartupProgress(): void {
+		const component = this.startupProgressComponent;
+		this.startupProgressComponent = undefined;
+		try {
+			component?.dispose();
+		} finally {
+			if (component && this.editorContainer.children.includes(component)) {
+				this.editorContainer.removeChild(component);
+			}
+		}
+	}
+
+	private async closeStartupProgress(): Promise<void> {
+		try {
+			await this.options.startupProgress?.close();
+		} catch {
+			// Startup progress cleanup must not hide the actual initialization result.
+		}
 	}
 
 	constructor(runtimeHost: AgentSessionRuntime, options: InteractiveModeOptions = {}) {
@@ -743,7 +801,9 @@ export class InteractiveMode {
 
 		// Ensure fd and rg are available (downloads if missing, adds to PATH via getBinDir)
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands
-		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
+		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]).finally(() =>
+			this.closeStartupProgress(),
+		);
 		this.fdPath = fdPath;
 
 		if (this.session.scopedModels.length > 0 && (this.options.verbose || !this.settingsManager.getQuietStartup())) {
@@ -794,7 +854,7 @@ export class InteractiveMode {
 			this.ui.addChild(this.widgetContainerBelow);
 			this.ui.addChild(this.footerContainer);
 		}
-		this.ui.setFocus(this.editor);
+		this.mountStartupProgress();
 
 		this.setupKeyHandlers();
 		this.setupEditorSubmitHandler();
@@ -867,26 +927,34 @@ export class InteractiveMode {
 		}
 		this.ui.requestRender();
 
-		// Initialize extensions first so resources are shown before messages
-		await this.rebindCurrentSession();
+		try {
+			// Initialize extensions first so resources are shown before messages
+			await this.rebindCurrentSession();
 
-		// Render initial messages AFTER showing loaded resources
-		this.renderInitialMessages();
+			// Render initial messages AFTER showing loaded resources
+			this.renderInitialMessages();
 
-		// Set up theme file watcher
-		onThemeChange(() => {
-			this.ui.invalidate();
-			this.updateEditorBorderColor();
-			this.ui.requestRender();
-		});
+			// Set up theme file watcher
+			onThemeChange(() => {
+				this.ui.invalidate();
+				this.updateEditorBorderColor();
+				this.ui.requestRender();
+			});
 
-		// Set up git branch watcher (uses provider instead of footer)
-		this.footerDataProvider.onBranchChange(() => {
-			this.ui.requestRender();
-		});
+			// Set up git branch watcher (uses provider instead of footer)
+			this.footerDataProvider.onBranchChange(() => {
+				this.ui.requestRender();
+			});
 
-		// Initialize available provider count for footer display
-		await this.updateAvailableProviderCount();
+			// Initialize available provider count for footer display
+			await this.updateAvailableProviderCount();
+		} finally {
+			if (!this.isShuttingDown && !this.shutdownRequested) {
+				this.finishStartupProgress();
+			} else {
+				this.disposeStartupProgress();
+			}
+		}
 	}
 
 	/**
@@ -2402,11 +2470,8 @@ export class InteractiveMode {
 	 */
 	private hideExtensionSelector(): void {
 		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
 		this.extensionSelector = undefined;
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		this.restoreEditorContainer();
 	}
 
 	/**
@@ -2477,11 +2542,8 @@ export class InteractiveMode {
 	 */
 	private hideExtensionInput(): void {
 		this.extensionInput?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
 		this.extensionInput = undefined;
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		this.restoreEditorContainer();
 	}
 
 	/**
@@ -2517,11 +2579,8 @@ export class InteractiveMode {
 	 * Hide the extension editor.
 	 */
 	private hideExtensionEditor(): void {
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
 		this.extensionEditor = undefined;
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		this.restoreEditorContainer();
 	}
 
 	/**
@@ -2592,9 +2651,7 @@ export class InteractiveMode {
 			this.editor = this.defaultEditor;
 		}
 
-		this.editorContainer.addChild(this.editor as Component);
-		this.ui.setFocus(this.editor as Component);
-		this.ui.requestRender();
+		this.restoreEditorContainer();
 	}
 
 	/**
@@ -2628,11 +2685,8 @@ export class InteractiveMode {
 		const isOverlay = options?.overlay ?? false;
 
 		const restoreEditor = () => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
 			this.editor.setText(savedText);
-			this.ui.setFocus(this.editor);
-			this.ui.requestRender();
+			this.restoreEditorContainer();
 		};
 
 		return new Promise((resolve, reject) => {
@@ -6580,6 +6634,7 @@ export class InteractiveMode {
 	}
 
 	stop(): void {
+		this.disposeStartupProgress();
 		if (this.settingsManager.getShowTerminalProgress()) {
 			this.ui.terminal.setProgress(false);
 		}

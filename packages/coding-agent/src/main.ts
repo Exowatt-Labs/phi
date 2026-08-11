@@ -23,7 +23,13 @@ import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
-import { shouldRunFirstTimeSetup, showFirstTimeSetup, showStartupSelector } from "./cli/startup-ui.ts";
+import {
+	type StartupProgressHandle,
+	shouldRunFirstTimeSetup,
+	showFirstTimeSetup,
+	showStartupSelector,
+	startStartupProgress,
+} from "./cli/startup-ui.ts";
 import { APP_NAME, expandTildePath, getAgentDir, getEnvSessionDir, getPackageDir, VERSION } from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
 import {
@@ -251,6 +257,21 @@ async function promptConfirm(message: string): Promise<boolean> {
 	});
 }
 
+async function withStartupProgressPaused<T>(
+	startupProgress: Pick<StartupProgressHandle, "pause" | "resume"> | undefined,
+	prompt: () => Promise<T>,
+): Promise<T> {
+	if (!startupProgress) {
+		return prompt();
+	}
+	await startupProgress.pause();
+	try {
+		return await prompt();
+	} finally {
+		await startupProgress.resume();
+	}
+}
+
 function validateForkFlags(parsed: Args): void {
 	if (!parsed.fork) return;
 
@@ -315,6 +336,7 @@ async function createSessionManager(
 	cwd: string,
 	sessionDir: string | undefined,
 	settingsManager: SettingsManager,
+	startupProgress?: Pick<StartupProgressHandle, "pause" | "resume">,
 ): Promise<SessionManager> {
 	if (parsed.noSession || parsed.help || parsed.listModels !== undefined) {
 		return SessionManager.inMemory(cwd, parsed.sessionId !== undefined ? { id: parsed.sessionId } : undefined);
@@ -352,12 +374,14 @@ async function createSessionManager(
 				return openSessionOrExit(resolved.path, sessionDir);
 
 			case "global": {
-				console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
-				const shouldFork = await promptConfirm("Fork this session into current directory?");
-				if (!shouldFork) {
-					console.log(chalk.dim("Aborted."));
-					process.exit(0);
-				}
+				await withStartupProgressPaused(startupProgress, async () => {
+					console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
+					const shouldFork = await promptConfirm("Fork this session into current directory?");
+					if (!shouldFork) {
+						console.log(chalk.dim("Aborted."));
+						process.exit(0);
+					}
+				});
 				return forkSessionOrExit(resolved.path, cwd, sessionDir);
 			}
 
@@ -369,10 +393,12 @@ async function createSessionManager(
 
 	if (parsed.resume) {
 		try {
-			const selectedPath = await selectSession(
-				(onProgress) => SessionManager.list(cwd, sessionDir, onProgress),
-				(onProgress) => SessionManager.listAll(sessionDir, onProgress),
-				settingsManager,
+			const selectedPath = await withStartupProgressPaused(startupProgress, () =>
+				selectSession(
+					(onProgress) => SessionManager.list(cwd, sessionDir, onProgress),
+					(onProgress) => SessionManager.listAll(sessionDir, onProgress),
+					settingsManager,
+				),
 			);
 			if (!selectedPath) {
 				console.log(chalk.dim("No session selected"));
@@ -637,6 +663,13 @@ export async function main(args: string[], options?: MainOptions) {
 		time("firstTimeSetup");
 	}
 
+	// The progress UI starts only after settings and first-time setup, and only for
+	// the interactive path. It deliberately stays out of help/list-models startup.
+	const startupProgress =
+		appMode === "interactive" && !parsed.help && parsed.listModels === undefined
+			? startStartupProgress(startupSettingsManager)
+			: undefined;
+
 	// Decide the final runtime cwd before creating cwd-bound runtime services.
 	// --session and --resume may select a session from another project, so project-local
 	// settings, resources, provider registrations, and models must be resolved only after
@@ -647,11 +680,14 @@ export async function main(args: string[], options?: MainOptions) {
 		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
 		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
 		startupSettingsManager.getSessionDir();
-	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
+	let sessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager, startupProgress);
+	startupProgress?.update({ current: 2, total: 6, message: "Checking project" });
 	const missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManager, cwd);
 	if (missingSessionCwdIssue) {
 		if (appMode === "interactive") {
-			const selectedCwd = await promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager);
+			const selectedCwd = await withStartupProgressPaused(startupProgress, () =>
+				promptForMissingSessionCwd(missingSessionCwdIssue, startupSettingsManager),
+			);
 			if (!selectedCwd) {
 				process.exit(0);
 			}
@@ -684,6 +720,7 @@ export async function main(args: string[], options?: MainOptions) {
 	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
 	const resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
+	startupProgress?.update({ current: 3, total: 6, message: "Loading extensions, skills, and tools" });
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
@@ -724,6 +761,14 @@ export async function main(args: string[], options?: MainOptions) {
 										mode: isInitialRuntime ? trustPromptMode : appMode,
 										settingsManager: startupSettingsManager,
 										hasUI: isInitialRuntime && trustPromptMode === "interactive",
+										pauseStartupProgress:
+											isInitialRuntime && trustPromptMode === "interactive"
+												? () => startupProgress?.pause() ?? Promise.resolve()
+												: undefined,
+										resumeStartupProgress:
+											isInitialRuntime && trustPromptMode === "interactive"
+												? () => startupProgress?.resume() ?? Promise.resolve()
+												: undefined,
 									}),
 								onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
 							});
@@ -758,6 +803,9 @@ export async function main(args: string[], options?: MainOptions) {
 			})),
 		];
 
+		if (isInitialRuntime) {
+			startupProgress?.update({ current: 4, total: 6, message: "Resolving models" });
+		}
 		const modelPatterns = parsed.models ?? settingsManager.getEnabledModels();
 		const scopedModels =
 			modelPatterns && modelPatterns.length > 0 ? await resolveModelScope(modelPatterns, modelRuntime) : [];
@@ -819,6 +867,7 @@ export async function main(args: string[], options?: MainOptions) {
 		sessionManager,
 	});
 	time("createAgentSessionRuntime");
+	startupProgress?.update({ current: 5, total: 6, message: "Preparing interface" });
 	const { services, session, modelFallbackMessage } = runtime;
 	const { settingsManager, modelRuntime, resourceLoader } = services;
 	applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
@@ -859,16 +908,21 @@ export async function main(args: string[], options?: MainOptions) {
 
 	// Show deprecation warnings in interactive mode
 	if (appMode === "interactive" && deprecationWarnings.length > 0) {
-		await showDeprecationWarnings(deprecationWarnings);
+		await withStartupProgressPaused(startupProgress, () => showDeprecationWarnings(deprecationWarnings));
 	}
 
 	time("resolveModelScope");
-	reportDiagnostics(runtime.diagnostics);
-	if (runtime.diagnostics.some((diagnostic) => diagnostic.type === "error")) {
-		if (runtime.diagnostics.some((diagnostic) => diagnostic.message.includes("Failed to load extension"))) {
-			console.error(chalk.yellow(EXTENSION_LOAD_FAILURE_HINT));
+	if (runtime.diagnostics.length > 0) {
+		await startupProgress?.pause();
+		reportDiagnostics(runtime.diagnostics);
+		if (runtime.diagnostics.some((diagnostic) => diagnostic.type === "error")) {
+			if (runtime.diagnostics.some((diagnostic) => diagnostic.message.includes("Failed to load extension"))) {
+				console.error(chalk.yellow(EXTENSION_LOAD_FAILURE_HINT));
+			}
+			await startupProgress?.close();
+			process.exit(1);
 		}
-		process.exit(1);
+		await startupProgress?.resume();
 	}
 	time("createAgentSession");
 
@@ -893,6 +947,7 @@ export async function main(args: string[], options?: MainOptions) {
 		await runRpcMode(runtime);
 	} else if (appMode === "interactive") {
 		const interactiveMode = new InteractiveMode(runtime, {
+			startupProgress,
 			migratedProviders,
 			unlinkedHubBundles,
 			modelFallbackMessage,
@@ -905,6 +960,7 @@ export async function main(args: string[], options?: MainOptions) {
 		});
 		if (startupBenchmark) {
 			await interactiveMode.init();
+			await startupProgress?.close();
 			time("interactiveMode.init");
 			// Give the TUI's stdin handler a brief chance to consume terminal query replies
 			// (Kitty keyboard protocol, device attributes, cell size) before restoring the terminal.
@@ -921,7 +977,13 @@ export async function main(args: string[], options?: MainOptions) {
 			return;
 		}
 
-		printTimings();
+		if (process.env.PI_TIMING === "1") {
+			await withStartupProgressPaused(startupProgress, async () => {
+				printTimings();
+			});
+		} else {
+			printTimings();
+		}
 		await interactiveMode.run();
 	} else {
 		printTimings();
