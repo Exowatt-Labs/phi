@@ -11,6 +11,8 @@ import { type RegisteredTool, registerServerTools, ToolNameRegistry } from "./to
 
 type Reporter = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error") => void;
 
+const MCP_STATUS_KEY = "mcp";
+
 class ServerState implements McpServerRuntime {
 	readonly serverName: string;
 	readonly entry: ServerEntry;
@@ -51,6 +53,7 @@ class McpManager implements McpFinderRuntime {
 	private finderRegistered = false;
 	private reportContext: ExtensionContext | undefined;
 	private report: Reporter = () => undefined;
+	private announcedReadyEpoch = -1;
 	private readonly pi: ExtensionAPI;
 
 	constructor(pi: ExtensionAPI) {
@@ -87,6 +90,7 @@ class McpManager implements McpFinderRuntime {
 		this.closing = false;
 		this.reportContext = ctx;
 		this.report = report;
+		this.announcedReadyEpoch = -1;
 		this.cache = undefined;
 		this.states.clear();
 		this.registered.clear();
@@ -126,6 +130,7 @@ class McpManager implements McpFinderRuntime {
 	}
 
 	async stop(): Promise<void> {
+		this.reportContext?.ui.setStatus(MCP_STATUS_KEY, undefined);
 		this.closing = true;
 		this.epoch++;
 		const states = [...this.states.values()];
@@ -351,11 +356,54 @@ class McpManager implements McpFinderRuntime {
 				for (const tool of tools) this.owned.add(tool.name);
 			}
 			this.applyToolModes();
+			this.updateConnectionStatus();
 		} catch (error) {
 			// A stale extension runtime can reject registrations during teardown. It
 			// must not turn a late background handshake into an unhandled rejection.
 			if (!this.closing) console.error(`mcp: could not register catalogue — ${errorMessage(error)}`);
 		}
+	}
+
+	private updateConnectionStatus(): void {
+		const ctx = this.reportContext;
+		if (!ctx || this.states.size === 0 || this.closing) return;
+
+		const states = [...this.states.values()];
+		const total = states.length;
+		const connected = states.filter((state) => state.status === "ready").length;
+		const failed = states.filter((state) => state.status === "failed").length;
+		const pending = total - connected - failed;
+
+		if (pending > 0) {
+			const unavailable = failed > 0 ? ` · ${failed} unavailable` : "";
+			ctx.ui.setStatus(MCP_STATUS_KEY, `MCP ${connected}/${total} connected${unavailable} · connecting…`);
+			return;
+		}
+
+		if (this.announcedReadyEpoch === this.epoch) return;
+		this.announcedReadyEpoch = this.epoch;
+		const tools = states
+			.filter((state) => state.status === "ready")
+			.reduce((sum, state) => sum + state.catalog.length, 0);
+		const serverLabel = total === 1 ? "server" : "servers";
+		const toolLabel = tools === 1 ? "tool" : "tools";
+
+		if (failed === 0) {
+			ctx.ui.setStatus(MCP_STATUS_KEY, `✓ MCP ${connected}/${total} connected`);
+			this.report(ctx, `✓ MCP connected — ${connected} ${serverLabel}, ${tools} ${toolLabel} ready`, "info");
+			return;
+		}
+
+		ctx.ui.setStatus(MCP_STATUS_KEY, `⚠ MCP ${connected}/${total} connected · ${failed} unavailable`);
+		if (connected === 0) {
+			this.report(ctx, `MCP unavailable — all ${total} ${serverLabel} failed; run /mcp for details`, "warning");
+			return;
+		}
+		this.report(
+			ctx,
+			`MCP ready — ${connected}/${total} ${serverLabel} connected, ${failed} unavailable, ${tools} ${toolLabel} ready; run /mcp for details`,
+			"warning",
+		);
 	}
 
 	private applyToolModes(): void {
@@ -405,10 +453,12 @@ export default function mcpExtension(pi: ExtensionAPI): void {
 		}
 		configPath = config.path;
 		configDefaults = config.defaults;
+		if (config.present && config.servers.length > 0) {
+			for (const warning of config.warnings) report(ctx, `mcp: ${warning}`, "warning");
+			const serverLabel = config.servers.length === 1 ? "server" : "servers";
+			report(ctx, `mcp: connecting ${config.servers.length} ${serverLabel} in the background`, "info");
+		}
 		await manager.beginSession(config, ctx);
-		if (!config.present || config.servers.length === 0) return;
-		for (const warning of config.warnings) report(ctx, `mcp: ${warning}`, "warning");
-		report(ctx, `mcp: connecting ${config.servers.length} server(s) in the background`, "info");
 	});
 
 	pi.on("before_agent_start", async (event) => {

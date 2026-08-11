@@ -35,14 +35,17 @@ let previousAgentDir: string | undefined;
 let previousBrandedAgentDir: string | undefined;
 let previousConfigPath: string | undefined;
 
+const notify = vi.fn();
+const setStatus = vi.fn();
 const context = {
 	cwd: "/tmp/mcp-native-test",
-	hasUI: false,
-	ui: { notify: vi.fn() },
+	hasUI: true,
+	ui: { notify, setStatus },
 	sessionManager: { getSessionId: () => "mcp-test-session" },
 } as unknown as ExtensionContext;
 
 beforeEach(() => {
+	vi.clearAllMocks();
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	previousBrandedAgentDir = process.env.PHI_CODING_AGENT_DIR;
 	previousConfigPath = process.env.PHI_MCP_CONFIG;
@@ -197,6 +200,29 @@ describe("native MCP extension", () => {
 		expect(extension.tools.has(FINDER_TOOL_NAME)).toBe(true);
 		expect(extension.tools.has("mcp_demo_ping")).toBe(false);
 		release();
+	});
+
+	it("updates progress and announces when every server is connected", async () => {
+		writeConfig();
+		installFakeServer();
+		const extension = await load();
+
+		await invoke(extension, "session_start", { type: "session_start" });
+		expect(setStatus).toHaveBeenCalledWith("mcp", "MCP 0/1 connected · connecting…");
+		await vi.waitFor(() => expect(notify).toHaveBeenCalledWith("✓ MCP connected — 1 server, 1 tool ready", "info"));
+		expect(setStatus).toHaveBeenLastCalledWith("mcp", "✓ MCP 1/1 connected");
+	});
+
+	it("summarizes connection failures and leaves a warning status", async () => {
+		writeConfig();
+		fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+		const extension = await load();
+
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() =>
+			expect(notify).toHaveBeenCalledWith("MCP unavailable — all 1 server failed; run /mcp for details", "warning"),
+		);
+		expect(setStatus).toHaveBeenLastCalledWith("mcp", "⚠ MCP 0/1 connected · 1 unavailable");
 	});
 
 	it("makes a server-scoped finder wait for that server's in-flight connection", async () => {

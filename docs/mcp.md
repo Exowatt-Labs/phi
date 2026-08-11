@@ -67,10 +67,11 @@ MCP startup is progressive and nonblocking:
 3. Server handshakes and catalog refreshes continue in the background.
 
 A slow, offline, or broken server does not hold up the editor or fail the
-session. Its error is reported as background status; other servers and normal
-phi tools continue to work. In interactive mode, notifications are shown in
-the UI. `/mcp` is the authoritative diagnostic view, including in sessions
-where notifications are unavailable.
+session. While connections settle, the footer shows live connected/total and
+unavailable counts. When all servers finish, phi posts a checkmarked ready
+notification or a warning summary and leaves the final status visible. Other
+servers and normal phi tools continue to work. `/mcp` is the authoritative
+diagnostic view, including in sessions where notifications are unavailable.
 
 Connections are session-scoped. `/reload` closes the old MCP connections,
 re-reads `mcp.json`, and starts the new runtime; a fresh phi process does the
