@@ -1,0 +1,334 @@
+/**
+ * `mcp.json` — the list of MCP servers to bridge.
+ *
+ * The shape is deliberately the same as Claude Code's `mcpServers` block so a
+ * working server entry can be copied across without translation. Secrets may be
+ * written literally or as `$ENV_VAR` / `${ENV_VAR}` references; references are
+ * resolved at session start, and a missing variable names itself in the error
+ * without ever echoing a value.
+ *
+ * Two keys are ours rather than Claude Code's, and both may be set once at the
+ * top level and overridden per server: `toolMode` decides whether a server's
+ * tools are active from the first turn or discovered on demand, and
+ * `injectInstructions` decides whether its `initialize` instructions reach the
+ * system prompt.
+ */
+
+import { createHash } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import { join } from "node:path";
+import {
+	asArray,
+	asRecord,
+	errorMessage,
+	readBoolean,
+	readNumber,
+	readString,
+	readStringMap,
+	safeJsonParse,
+} from "./json.ts";
+
+export const CONFIG_FILE_NAME = "mcp.json";
+
+/** Set to point the bridge at a different config file, mainly for testing. */
+export const CONFIG_PATH_ENV_VAR = "PHI_MCP_CONFIG";
+
+export interface HttpServerConfig {
+	type: "http";
+	url: string;
+	headers?: Record<string, string>;
+	timeoutMs?: number;
+	callTimeoutMs?: number;
+}
+
+export interface StdioServerConfig {
+	type: "stdio";
+	command: string;
+	args?: string[];
+	env?: Record<string, string>;
+	cwd?: string;
+	timeoutMs?: number;
+	callTimeoutMs?: number;
+}
+
+export type ServerConfig = HttpServerConfig | StdioServerConfig;
+
+/**
+ * `eager` puts every tool of a server in the active set from the first turn, as
+ * the bridge always did. `lazy` registers them but leaves them inactive until
+ * the discovery tool activates the ones a task actually needs, which keeps a
+ * 100-tool catalogue out of every request.
+ */
+export type ToolMode = "lazy" | "eager";
+
+export const TOOL_MODES: readonly ToolMode[] = ["lazy", "eager"];
+
+/** Lazy by default: a large catalogue costs context on every turn, and most of it goes unused. */
+export const DEFAULT_TOOL_MODE: ToolMode = "lazy";
+
+/** Instructions are usage contract for some servers (feads ships its session protocol there). */
+export const DEFAULT_INJECT_INSTRUCTIONS = true;
+
+export interface ServerEntry {
+	name: string;
+	config: ServerConfig;
+	/** Stable hash of the redacted transport shape; never includes resolved credentials. */
+	fingerprint: string;
+	toolMode: ToolMode;
+	injectInstructions: boolean;
+}
+
+export interface BridgeConfig {
+	path: string;
+	/** False when no config file exists, which is the normal state for someone not using MCP. */
+	present: boolean;
+	servers: ServerEntry[];
+	/** Top-level defaults, after applying the built-in ones. */
+	defaults: { toolMode: ToolMode; injectInstructions: boolean };
+	/** Non-fatal problems: a malformed entry, or a file readable by other users. */
+	warnings: string[];
+}
+
+export function resolveConfigPath(agentDir: string): string {
+	return process.env[CONFIG_PATH_ENV_VAR] ?? join(agentDir, CONFIG_FILE_NAME);
+}
+
+export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> {
+	const path = resolveConfigPath(agentDir);
+	const warnings: string[] = [];
+
+	const builtInDefaults = { toolMode: DEFAULT_TOOL_MODE, injectInstructions: DEFAULT_INJECT_INSTRUCTIONS };
+
+	let raw: string;
+	try {
+		raw = await readFile(path, "utf-8");
+	} catch {
+		return { path, present: false, servers: [], defaults: builtInDefaults, warnings };
+	}
+
+	await checkPermissions(path, warnings);
+
+	const payload = asRecord(safeJsonParse(raw));
+	if (!payload) {
+		throw new Error(`${path} is not a JSON object. Expected {"mcpServers": { ... }}.`);
+	}
+
+	const defaults = {
+		toolMode: parseToolMode(payload, "top-level", DEFAULT_TOOL_MODE, warnings),
+		injectInstructions: readBoolean(payload, "injectInstructions") ?? DEFAULT_INJECT_INSTRUCTIONS,
+	};
+
+	const servers = asRecord(payload.mcpServers) ?? asRecord(payload.servers);
+	if (!servers) {
+		return {
+			path,
+			present: true,
+			servers: [],
+			defaults,
+			warnings: [...warnings, `${path} has no "mcpServers" object.`],
+		};
+	}
+
+	const entries: ServerEntry[] = [];
+	for (const [name, value] of Object.entries(servers)) {
+		const record = asRecord(value);
+		if (!record) {
+			warnings.push(`Server "${name}" is not an object; skipped.`);
+			continue;
+		}
+		if (record.disabled === true) continue;
+		try {
+			entries.push({
+				name,
+				config: parseServer(name, record),
+				fingerprint: serverConfigFingerprint(name, record),
+				toolMode: parseToolMode(record, `Server "${name}"`, defaults.toolMode, warnings),
+				injectInstructions: readBoolean(record, "injectInstructions") ?? defaults.injectInstructions,
+			});
+		} catch (error) {
+			warnings.push(errorMessage(error));
+		}
+	}
+
+	return { path, present: true, servers: entries, defaults, warnings };
+}
+
+/** An unrecognised mode is a typo, not a reason to refuse the whole config; warn and fall back. */
+function parseToolMode(
+	record: Record<string, unknown>,
+	where: string,
+	fallback: ToolMode,
+	warnings: string[],
+): ToolMode {
+	const declared = readString(record, "toolMode");
+	if (declared === undefined) return fallback;
+	if (isToolMode(declared)) return declared;
+	warnings.push(`${where} "toolMode" is "${declared}"; expected ${TOOL_MODES.join(" or ")}. Using "${fallback}".`);
+	return fallback;
+}
+
+function isToolMode(value: string): value is ToolMode {
+	return (TOOL_MODES as readonly string[]).includes(value);
+}
+
+/** `mcp.json` holds bearer tokens, so flag it if anyone but the owner can read it. */
+async function checkPermissions(path: string, warnings: string[]): Promise<void> {
+	try {
+		const info = await stat(path);
+		if ((info.mode & 0o077) !== 0) {
+			warnings.push(`${path} is readable by other users. Run: chmod 600 ${path}`);
+		}
+	} catch {
+		// Permission reporting is advisory; a stat failure must not block loading.
+	}
+}
+
+/**
+ * Fingerprint only the transport's redacted shape. In particular, resolved
+ * environment values, header values, and token-like arguments never affect the
+ * cache identity. This is deliberately computed from the raw JSON record,
+ * before interpolation.
+ */
+export function serverConfigFingerprint(name: string, record: Record<string, unknown>): string {
+	const transportKeys = new Set([
+		"type",
+		"transport",
+		"url",
+		"headers",
+		"command",
+		"args",
+		"env",
+		"cwd",
+		"timeoutMs",
+		"callTimeoutMs",
+	]);
+	const shape: Record<string, unknown> = { name };
+	for (const key of [...transportKeys].sort()) {
+		if (!(key in record)) continue;
+		const value = record[key];
+		if (key === "headers" || key === "env") {
+			const map = asRecord(value);
+			shape[key] = map
+				? Object.fromEntries(
+						Object.keys(map)
+							.sort()
+							.map((entry) => [entry, "<secret>"]),
+					)
+				: "<invalid>";
+		} else if (key === "args" && Array.isArray(value)) {
+			// Command arguments are an unrestricted credential channel: positional
+			// tokens do not necessarily have a revealing --token prefix. Preserve
+			// only flag names and argument shape, never literal or resolved values.
+			shape[key] = value.map(redactArgument);
+		} else if (key === "url" && typeof value === "string") {
+			shape[key] = redactUrl(value);
+		} else if (typeof value === "string") {
+			shape[key] = interpolateMarker(value);
+		} else {
+			shape[key] = value;
+		}
+	}
+	return createHash("sha256").update(stableJson(shape)).digest("hex");
+}
+
+function redactArgument(value: unknown): string {
+	if (typeof value !== "string") return "<invalid>";
+	const flag = value.match(/^(--?[A-Za-z][A-Za-z0-9_-]*)(?:=.*)?$/);
+	if (flag?.[1]) return value.includes("=") ? `${flag[1]}=<value>` : flag[1];
+	return "<arg>";
+}
+
+function interpolateMarker(value: string): string {
+	return value.replace(ENV_REFERENCE, "<env>");
+}
+
+function redactUrl(value: string): string {
+	const marked = interpolateMarker(value);
+	try {
+		const parsed = new URL(marked);
+		parsed.username = "";
+		parsed.password = "";
+		parsed.search = "";
+		parsed.hash = "";
+		return parsed.toString().replace(/\/$/, "");
+	} catch {
+		return marked.split(/[?#]/, 1)[0] ?? marked;
+	}
+}
+
+function stableJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+	if (value && typeof value === "object") {
+		return `{${Object.entries(value as Record<string, unknown>)
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([key, child]) => `${JSON.stringify(key)}:${stableJson(child)}`)
+			.join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+function parseServer(name: string, record: Record<string, unknown>): ServerConfig {
+	const declared = readString(record, "type", "transport");
+	const url = readString(record, "url");
+	const command = readString(record, "command");
+	const kind = declared ?? (command ? "stdio" : url ? "http" : undefined);
+
+	const timeoutMs = readNumber(record, "timeoutMs");
+	const callTimeoutMs = readNumber(record, "callTimeoutMs");
+
+	if (kind === "http" || kind === "streamable-http" || kind === "sse") {
+		if (!url) throw new Error(`Server "${name}" is type ${kind} but has no "url".`);
+		return {
+			type: "http",
+			url: interpolate(url, `${name}.url`),
+			headers: interpolateMap(readStringMap(record, "headers"), `${name}.headers`),
+			timeoutMs,
+			callTimeoutMs,
+		};
+	}
+
+	if (kind === "stdio") {
+		if (!command) throw new Error(`Server "${name}" is type stdio but has no "command".`);
+		const args = (asArray(record.args) ?? []).filter((entry): entry is string => typeof entry === "string");
+		const cwd = readString(record, "cwd");
+		return {
+			type: "stdio",
+			command: interpolate(command, `${name}.command`),
+			args: args.map((arg, index) => interpolate(arg, `${name}.args[${index}]`)),
+			env: interpolateMap(readStringMap(record, "env"), `${name}.env`),
+			cwd: cwd === undefined ? undefined : interpolate(cwd, `${name}.cwd`),
+			timeoutMs,
+			callTimeoutMs,
+		};
+	}
+
+	throw new Error(`Server "${name}" has no usable transport. Set "url" for http or "command" for stdio.`);
+}
+
+function interpolateMap(map: Record<string, string> | undefined, where: string): Record<string, string> | undefined {
+	if (!map) return undefined;
+	const out: Record<string, string> = {};
+	for (const [key, value] of Object.entries(map)) {
+		out[key] = interpolate(value, `${where}.${key}`);
+	}
+	return out;
+}
+
+const ENV_REFERENCE = /\$(\$|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+
+/**
+ * Replace `$NAME` and `${NAME}` with the environment value; `$$` is a literal `$`.
+ * Errors name the variable and the field, never the resolved value.
+ */
+export function interpolate(value: string, where: string): string {
+	return value.replace(ENV_REFERENCE, (match, escaped: string, braced?: string, bare?: string) => {
+		if (escaped === "$") return "$";
+		const name = braced ?? bare;
+		if (!name) return match;
+		const resolved = process.env[name];
+		if (resolved === undefined) {
+			throw new Error(`${where} references $${name}, which is not set in the environment.`);
+		}
+		return resolved;
+	});
+}

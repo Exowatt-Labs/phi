@@ -1,0 +1,300 @@
+/**
+ * Streamable HTTP transport: every JSON-RPC message is a POST to a single URL.
+ *
+ * Two response shapes are legal for the same endpoint, so both are handled:
+ * a plain `application/json` body, and a `text/event-stream` body whose
+ * `data:` events carry the JSON-RPC messages. The SSE branch reads
+ * incrementally and stops at the matching response id, because servers are
+ * allowed to hold the stream open after answering.
+ */
+
+import { errorMessage, safeJsonParse } from "./json.ts";
+import {
+	CLIENT_INFO,
+	isResponseTo,
+	MCP_PROTOCOL_VERSION,
+	McpError,
+	type McpTransport,
+	parseInitializeResult,
+	type RequestOptions,
+	unwrapJsonRpcResult,
+	withTimeout,
+} from "./protocol.ts";
+
+export interface HttpTransportOptions {
+	url: string;
+	headers?: Record<string, string>;
+}
+
+export function createHttpTransport(options: HttpTransportOptions): McpTransport {
+	const endpoint = options.url;
+	const configuredHeaders = options.headers ?? {};
+	let nextId = 1;
+	let sessionId: string | undefined;
+	let protocolVersion: string | undefined;
+	let reinitializePromise: Promise<void> | undefined;
+	let closed = false;
+
+	const buildHeaders = (): Record<string, string> => {
+		const headers: Record<string, string> = {
+			"Content-Type": "application/json",
+			// Both are legal response bodies; advertise support for each.
+			Accept: "application/json, text/event-stream",
+			...configuredHeaders,
+		};
+		if (sessionId) headers["Mcp-Session-Id"] = sessionId;
+		if (protocolVersion) headers["MCP-Protocol-Version"] = protocolVersion;
+		return headers;
+	};
+
+	const post = async (message: Record<string, unknown>, requestOptions: RequestOptions): Promise<Response> => {
+		const { signal, timedOut } = withTimeout(requestOptions);
+		let response: Response;
+		try {
+			response = await fetch(endpoint, {
+				method: "POST",
+				headers: buildHeaders(),
+				body: JSON.stringify(message),
+				signal,
+			});
+		} catch (error) {
+			if (requestOptions.signal?.aborted) throw new McpError(`Request to ${endpoint} was cancelled.`);
+			if (timedOut()) {
+				throw new McpError(`${endpoint} did not respond within ${requestOptions.timeoutMs}ms.`);
+			}
+			throw new McpError(`Could not reach ${endpoint} (${errorMessage(error)}). Check network or VPN.`);
+		}
+
+		// The server assigns the session on the initialize response and expects it echoed thereafter.
+		const assigned = response.headers.get("mcp-session-id");
+		if (assigned) sessionId = assigned;
+
+		return response;
+	};
+
+	const reinitialize = async (requestOptions: RequestOptions): Promise<void> => {
+		if (reinitializePromise) return reinitializePromise;
+
+		const attempt = (async (): Promise<void> => {
+			const id = nextId++;
+			const response = await post(
+				{
+					jsonrpc: "2.0",
+					id,
+					method: "initialize",
+					params: {
+						protocolVersion: protocolVersion ?? MCP_PROTOCOL_VERSION,
+						capabilities: {},
+						clientInfo: CLIENT_INFO,
+					},
+				},
+				requestOptions,
+			);
+			if (!response.ok) throw await httpError(endpoint, response);
+
+			const payload = await readResponsePayload(response, id, endpoint, requestOptions);
+			const identity = parseInitializeResult(unwrapJsonRpcResult(payload, "initialize", endpoint));
+			protocolVersion = identity.protocolVersion;
+
+			const initialized = await post(
+				{ jsonrpc: "2.0", method: "notifications/initialized", params: {} },
+				requestOptions,
+			);
+			if (!initialized.ok) throw await httpError(endpoint, initialized);
+			await initialized.body?.cancel().catch(() => {});
+		})();
+
+		reinitializePromise = attempt;
+		try {
+			await attempt;
+		} finally {
+			if (reinitializePromise === attempt) reinitializePromise = undefined;
+		}
+	};
+
+	const postWithRecovery = async (
+		message: Record<string, unknown>,
+		requestOptions: RequestOptions,
+	): Promise<Response> => {
+		// Do not send a request without a session while another call is minting one.
+		// This matters when phi executes several MCP tools in one turn.
+		if (reinitializePromise) await reinitializePromise;
+
+		// Capture the exact id this request carries. A later stale response may arrive
+		// after another call has already replaced it, and must not tear down that fresh
+		// session or start a second concurrent handshake.
+		const requestSessionId = sessionId;
+		const response = await post(message, requestOptions);
+		if (!requestSessionId || !isStaleSessionStatus(response.status)) return response;
+
+		const originalError = await httpError(endpoint, response);
+		if (reinitializePromise) {
+			try {
+				await reinitializePromise;
+			} catch {
+				// Preserve the useful error that triggered recovery rather than hiding it
+				// behind a failed handshake.
+				throw originalError;
+			}
+			// Another call owns recovery; this call gets the one permitted retry.
+			return post(message, requestOptions);
+		}
+		if (sessionId !== requestSessionId) {
+			// Another call completed recovery after this request was sent. Reuse its
+			// fresh session instead of invalidating it with a redundant handshake.
+			return post(message, requestOptions);
+		}
+
+		sessionId = undefined;
+		try {
+			await reinitialize(requestOptions);
+		} catch {
+			// Preserve the useful error that triggered recovery rather than hiding it
+			// behind a failed handshake.
+			throw originalError;
+		}
+		// Recovery is deliberately capped at one reinitialize and one retry.
+		return post(message, requestOptions);
+	};
+
+	return {
+		endpoint,
+
+		async request(method, params, requestOptions) {
+			if (closed) throw new McpError(`${endpoint} transport is closed.`);
+			const id = nextId++;
+			const response = await postWithRecovery({ jsonrpc: "2.0", id, method, params }, requestOptions);
+			if (!response.ok) throw await httpError(endpoint, response);
+			const payload = await readResponsePayload(response, id, endpoint, requestOptions);
+			return unwrapJsonRpcResult(payload, method, endpoint);
+		},
+
+		async notify(method, params, requestOptions) {
+			if (closed) return;
+			// Notifications carry no id; a compliant server answers 202 with an empty body.
+			const response = await postWithRecovery({ jsonrpc: "2.0", method, params }, requestOptions);
+			if (!response.ok) throw await httpError(endpoint, response);
+			await response.body?.cancel().catch(() => {});
+		},
+
+		setProtocolVersion(version) {
+			protocolVersion = version;
+		},
+
+		async close() {
+			closed = true;
+			if (!sessionId) return;
+			// Best effort: releasing the server-side session is politeness, not correctness.
+			try {
+				await fetch(endpoint, {
+					method: "DELETE",
+					headers: buildHeaders(),
+					signal: AbortSignal.timeout(3000),
+				});
+			} catch {
+				// The session expires on its own.
+			}
+			sessionId = undefined;
+		},
+	};
+}
+
+async function readResponsePayload(
+	response: Response,
+	id: number,
+	endpoint: string,
+	requestOptions: RequestOptions,
+): Promise<unknown> {
+	const contentType = response.headers.get("content-type") ?? "";
+	if (contentType.includes("text/event-stream")) {
+		const payload = await readSseResponse(response, id, requestOptions);
+		if (payload === undefined) {
+			throw new McpError(`${endpoint} closed its event stream before answering request ${id}.`);
+		}
+		return payload;
+	}
+
+	const text = await response.text();
+	if (!text.trim()) {
+		throw new McpError(`${endpoint} returned an empty body for request ${id}.`);
+	}
+	const payload = safeJsonParse(text);
+	if (payload === undefined) {
+		throw new McpError(`${endpoint} returned a non-JSON body: ${truncate(text)}`);
+	}
+	// A batched array response is legal; pick out our own id.
+	if (Array.isArray(payload)) {
+		const match = payload.find((entry) => isResponseTo(entry, id));
+		if (!match) throw new McpError(`${endpoint} returned a batch without a response to request ${id}.`);
+		return match;
+	}
+	return payload;
+}
+
+/**
+ * Consume `text/event-stream` frames until the response to `id` arrives, then
+ * stop reading. Server-initiated notifications interleaved on the stream are
+ * ignored — this bridge does not act on them.
+ */
+async function readSseResponse(response: Response, id: number, requestOptions: RequestOptions): Promise<unknown> {
+	const body = response.body;
+	if (!body) return undefined;
+
+	const reader = body.getReader();
+	const decoder = new TextDecoder();
+	let buffer = "";
+
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
+
+			let boundary = buffer.indexOf("\n\n");
+			while (boundary !== -1) {
+				const frame = buffer.slice(0, boundary);
+				buffer = buffer.slice(boundary + 2);
+				const payload = decodeSseFrame(frame);
+				if (payload !== undefined && isResponseTo(payload, id)) return payload;
+				boundary = buffer.indexOf("\n\n");
+			}
+
+			if (requestOptions.signal?.aborted) return undefined;
+		}
+		// A stream that ends without a blank-line terminator still has a usable last frame.
+		const trailing = decodeSseFrame(buffer);
+		if (trailing !== undefined && isResponseTo(trailing, id)) return trailing;
+		return undefined;
+	} finally {
+		await reader.cancel().catch(() => {});
+	}
+}
+
+function decodeSseFrame(frame: string): unknown {
+	const data: string[] = [];
+	for (const line of frame.split("\n")) {
+		if (!line.startsWith("data:")) continue;
+		const value = line.slice(5);
+		data.push(value.startsWith(" ") ? value.slice(1) : value);
+	}
+	if (data.length === 0) return undefined;
+	// Keep-alive comments and non-JSON events decode to undefined and are skipped by the caller.
+	return safeJsonParse(data.join("\n"));
+}
+
+function isStaleSessionStatus(status: number): boolean {
+	return status === 400 || status === 404;
+}
+
+async function httpError(endpoint: string, response: Response): Promise<McpError> {
+	const body = await response.text().catch(() => "");
+	return new McpError(
+		`${endpoint} returned HTTP ${response.status}${body ? `: ${truncate(body)}` : ""}`,
+		response.status,
+	);
+}
+
+function truncate(text: string): string {
+	const flat = text.replaceAll("\n", " ").trim();
+	return flat.length > 300 ? `${flat.slice(0, 300)}…` : flat;
+}

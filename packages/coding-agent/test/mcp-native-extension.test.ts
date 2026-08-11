@@ -1,0 +1,402 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createEventBus } from "../src/core/event-bus.ts";
+import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
+import type { ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
+import {
+	CatalogCache,
+	catalogCachePath,
+	DEFAULT_CATALOG_CACHE_TTL_MS,
+	loadCatalogCache,
+} from "../src/extensions/mcp/cache.ts";
+import { serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
+import { FINDER_TOOL_NAME } from "../src/extensions/mcp/finder.ts";
+import mcpExtension from "../src/extensions/mcp/index.ts";
+import type { McpToolInfo } from "../src/extensions/mcp/protocol.ts";
+
+type Loaded = Awaited<ReturnType<typeof loadExtensionFromFactory>>;
+type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+
+type FakeServerOptions = {
+	gate?: Promise<void>;
+	tools?: McpToolInfo[];
+	instructions?: string;
+	callError?: { code: number; message: string };
+	onCall?: (toolName: string) => void;
+};
+
+let agentDir: string;
+let configPath: string;
+let loaded: Loaded[];
+let fetchMock: ReturnType<typeof vi.spyOn>;
+let previousAgentDir: string | undefined;
+let previousBrandedAgentDir: string | undefined;
+let previousConfigPath: string | undefined;
+
+const context = {
+	cwd: "/tmp/mcp-native-test",
+	hasUI: false,
+	ui: { notify: vi.fn() },
+	sessionManager: { getSessionId: () => "mcp-test-session" },
+} as unknown as ExtensionContext;
+
+beforeEach(() => {
+	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	previousBrandedAgentDir = process.env.PHI_CODING_AGENT_DIR;
+	previousConfigPath = process.env.PHI_MCP_CONFIG;
+	agentDir = mkdtempSync(join(tmpdir(), "phi-mcp-native-"));
+	configPath = join(agentDir, "mcp.json");
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	delete process.env.PHI_CODING_AGENT_DIR;
+	process.env.PHI_MCP_CONFIG = configPath;
+	loaded = [];
+});
+
+afterEach(async () => {
+	for (const extension of loaded) await invoke(extension, "session_shutdown", { type: "session_shutdown" });
+	vi.restoreAllMocks();
+	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+	if (previousBrandedAgentDir === undefined) delete process.env.PHI_CODING_AGENT_DIR;
+	else process.env.PHI_CODING_AGENT_DIR = previousBrandedAgentDir;
+	if (previousConfigPath === undefined) delete process.env.PHI_MCP_CONFIG;
+	else process.env.PHI_MCP_CONFIG = previousConfigPath;
+	try {
+		chmodSync(agentDir, 0o755);
+	} catch {
+		// The temporary directory may already have been removed by a failed test.
+	}
+	rmSync(agentDir, { recursive: true, force: true });
+});
+
+function writeConfig(entry: Record<string, unknown> = { type: "http", url: "http://mcp.test/mcp" }): void {
+	writeFileSync(configPath, JSON.stringify({ mcpServers: { demo: entry } }), "utf8");
+}
+
+async function load(): Promise<Loaded> {
+	const runtime = createExtensionRuntime();
+	const extension = await loadExtensionFromFactory(
+		mcpExtension,
+		process.cwd(),
+		createEventBus(),
+		runtime,
+		"<inline:mcp-test>",
+	);
+	let active: string[] = [];
+	runtime.getActiveTools = () => active;
+	runtime.setActiveTools = (names) => {
+		active = [...names];
+	};
+	// The tests do not add an unrelated extension, so this is enough to exercise
+	// the registration and active-set logic without constructing a full session.
+	runtime.getAllTools = () => [];
+	loaded.push(extension);
+	return extension;
+}
+
+async function invoke(extension: Loaded, eventName: string, event: unknown): Promise<unknown[]> {
+	const handlers = (extension.handlers as Map<string, Handler[]>).get(eventName) ?? [];
+	const results: unknown[] = [];
+	for (const handler of handlers) results.push(await handler(event, context));
+	return results;
+}
+
+function definition(extension: Loaded, name: string): ToolDefinition {
+	const tool = extension.tools.get(name)?.definition;
+	if (!tool) throw new Error(`Missing tool ${name}`);
+	return tool as ToolDefinition;
+}
+
+function jsonRpc(result: unknown, id: number): Response {
+	return new Response(JSON.stringify({ jsonrpc: "2.0", id, result }), {
+		status: 200,
+		headers: { "content-type": "application/json" },
+	});
+}
+
+function jsonRpcError(error: { code: number; message: string }, id: number): Response {
+	return new Response(JSON.stringify({ jsonrpc: "2.0", id, error }), {
+		status: 200,
+		headers: { "content-type": "application/json" },
+	});
+}
+
+function waitForGate(gate: Promise<void>, signal: AbortSignal | null | undefined): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => reject(new DOMException("aborted", "AbortError"));
+		if (signal?.aborted) {
+			onAbort();
+			return;
+		}
+		signal?.addEventListener("abort", onAbort, { once: true });
+		gate.then(
+			() => {
+				signal?.removeEventListener("abort", onAbort);
+				resolve();
+			},
+			(error: unknown) => {
+				signal?.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+function installFakeServer(options: FakeServerOptions = {}): { release: () => void } {
+	let releaseGate: (() => void) | undefined;
+	const gate =
+		options.gate ??
+		new Promise<void>((resolve) => {
+			releaseGate = resolve;
+		});
+	const tools = options.tools ?? [
+		{
+			name: "ping",
+			description: "ping the test server",
+			inputSchema: { type: "object", properties: {}, required: [] },
+		},
+	];
+	let nextId = 0;
+	fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+		if (init?.method === "DELETE") return new Response("", { status: 204 });
+		const body = JSON.parse(String(init?.body)) as { id?: number; method?: string; params?: { name?: string } };
+		if (options.gate && body.method === "initialize") await waitForGate(gate, init?.signal);
+		if (body.method === "initialize") {
+			return jsonRpc(
+				{
+					protocolVersion: "2025-06-18",
+					serverInfo: { name: "fake-mcp", version: "1" },
+					instructions: options.instructions,
+				},
+				body.id ?? ++nextId,
+			);
+		}
+		if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+		if (body.method === "tools/list") return jsonRpc({ tools }, body.id ?? ++nextId);
+		if (body.method === "tools/call") {
+			options.onCall?.(body.params?.name ?? "");
+			if (options.callError) return jsonRpcError(options.callError, body.id ?? ++nextId);
+			return jsonRpc({ content: [{ type: "text", text: "pong" }] }, body.id ?? ++nextId);
+		}
+		if (body.method === undefined) return new Response("", { status: 202 });
+		return new Response("not found", { status: 404 });
+	});
+	return { release: () => releaseGate?.() };
+}
+
+describe("native MCP extension", () => {
+	it("returns from session_start while a handshake is delayed", async () => {
+		writeConfig();
+		const { release } = installFakeServer({ gate: new Promise<void>(() => undefined) });
+		const extension = await load();
+
+		await expect(invoke(extension, "session_start", { type: "session_start" })).resolves.toBeDefined();
+		expect(fetchMock).toHaveBeenCalled();
+		expect(extension.tools.has(FINDER_TOOL_NAME)).toBe(true);
+		expect(extension.tools.has("mcp_demo_ping")).toBe(false);
+		release();
+	});
+
+	it("makes a server-scoped finder wait for that server's in-flight connection", async () => {
+		writeConfig();
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		installFakeServer({ gate });
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+
+		const finder = definition(extension, FINDER_TOOL_NAME);
+		let settled = false;
+		const search = finder
+			.execute("find", { query: "ping", server: "demo" } as never, undefined, undefined, context)
+			.then(() => {
+				settled = true;
+			});
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(settled).toBe(false);
+		release();
+		await search;
+		expect(settled).toBe(true);
+	});
+
+	it("uses a valid cached catalogue and cached instructions before refresh completes", async () => {
+		writeConfig();
+		const entry = { type: "http", url: "http://mcp.test/mcp" };
+		const fingerprint = serverConfigFingerprint("demo", entry);
+		const cache = await CatalogCache.open(agentDir);
+		await cache.put({
+			serverName: "demo",
+			fingerprint,
+			timestamp: Date.now(),
+			identity: {
+				protocolVersion: "2025-06-18",
+				serverName: "cached-server",
+				instructions: "Use the cached MCP contract.",
+			},
+			tools: [{ name: "ping", description: "cached ping", inputSchema: { type: "object" } }],
+		});
+		installFakeServer({ gate: new Promise<void>(() => undefined), instructions: "live instructions" });
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+
+		expect(extension.tools.has("mcp_demo_ping")).toBe(true);
+		const beforeStart = await invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "first",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		expect((beforeStart[0] as { systemPrompt: string }).systemPrompt).toContain("Use the cached MCP contract.");
+	});
+
+	it("does not wait for a live refresh when cached identity records no instructions", async () => {
+		writeConfig();
+		const entry = { type: "http", url: "http://mcp.test/mcp" };
+		const cache = await CatalogCache.open(agentDir);
+		await cache.put({
+			serverName: "demo",
+			fingerprint: serverConfigFingerprint("demo", entry),
+			timestamp: Date.now(),
+			identity: { protocolVersion: "2025-06-18", serverName: "cached-server" },
+			tools: [{ name: "ping", description: "cached ping", inputSchema: { type: "object" } }],
+		});
+		installFakeServer({ gate: new Promise<void>(() => undefined) });
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+
+		const beforeStart = invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "first",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		await expect(
+			Promise.race([
+				beforeStart.then(() => "ready"),
+				new Promise<string>((resolve) => setTimeout(() => resolve("blocked"), 100)),
+			]),
+		).resolves.toBe("ready");
+	});
+
+	it("redacts credentials from fingerprints, expires stale cache, and writes mode 0600 atomically", async () => {
+		const first = {
+			type: "http",
+			url: "https://mcp.example.test/tools?access_token=first-secret",
+			headers: { Authorization: "Bearer first-secret" },
+		};
+		const second = {
+			...first,
+			url: "https://mcp.example.test/tools?access_token=second-secret",
+			headers: { Authorization: "Bearer second-secret" },
+		};
+		const changed = { ...first, url: "https://mcp.example.test/other" };
+		const positionalSecret = {
+			type: "stdio",
+			command: "server",
+			args: ["serve", "sk-first-secret", "--token=first-secret"],
+		};
+		const changedPositionalSecret = {
+			...positionalSecret,
+			args: ["serve", "sk-second-secret", "--token=second-secret"],
+		};
+		expect(serverConfigFingerprint("demo", first)).toBe(serverConfigFingerprint("demo", second));
+		expect(serverConfigFingerprint("demo", first)).not.toBe(serverConfigFingerprint("demo", changed));
+		expect(serverConfigFingerprint("demo", positionalSecret)).toBe(
+			serverConfigFingerprint("demo", changedPositionalSecret),
+		);
+
+		const cache = await CatalogCache.open(agentDir);
+		await cache.put({
+			serverName: "demo",
+			fingerprint: serverConfigFingerprint("demo", first),
+			timestamp: Date.now(),
+			tools: [{ name: "safe", title: "Safe", description: "safe", inputSchema: { type: "object" } }],
+		});
+		const cachePath = catalogCachePath(agentDir);
+		const raw = readFileSync(cachePath, "utf8");
+		expect(raw).not.toContain("first-secret");
+		expect(raw).not.toContain("second-secret");
+		expect(statSync(cachePath).mode & 0o777).toBe(0o600);
+
+		writeFileSync(
+			cachePath,
+			JSON.stringify({
+				version: 1,
+				servers: [
+					{
+						serverName: "demo",
+						fingerprint: serverConfigFingerprint("demo", first),
+						timestamp: Date.now() - DEFAULT_CATALOG_CACHE_TTL_MS - 1,
+						tools: [],
+					},
+				],
+			}),
+			"utf8",
+		);
+		expect(await loadCatalogCache(agentDir)).toEqual(new Map());
+	});
+
+	it("invalidates and refetches after an MCP schema/tool error", async () => {
+		writeConfig();
+		let listCalls = 0;
+		let calls = 0;
+		fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+			if (init?.method === "DELETE") return new Response("", { status: 204 });
+			const body = JSON.parse(String(init?.body)) as { id?: number; method?: string };
+			if (body.method === "initialize") {
+				return jsonRpc({ protocolVersion: "2025-06-18", serverInfo: { name: "fake", version: "1" } }, body.id ?? 1);
+			}
+			if (body.method === "notifications/initialized") return new Response("", { status: 202 });
+			if (body.method === "tools/list") {
+				listCalls++;
+				const tools =
+					listCalls === 1
+						? [{ name: "old", description: "old", inputSchema: { type: "object" } }]
+						: [{ name: "new", description: "new", inputSchema: { type: "object" } }];
+				return jsonRpc({ tools }, body.id ?? 1);
+			}
+			if (body.method === "tools/call" && calls++ === 0) {
+				return jsonRpcError({ code: -32602, message: "unknown tool" }, body.id ?? 1);
+			}
+			if (body.method === "tools/call") return jsonRpc({ content: [{ type: "text", text: "ok" }] }, body.id ?? 1);
+			if (body.method === undefined) return new Response("", { status: 202 });
+			if (init?.method === "DELETE") return new Response("", { status: 204 });
+			return new Response("not found", { status: 404 });
+		});
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_old")).toBe(true));
+
+		const oldTool = definition(extension, "mcp_demo_old");
+		await expect(oldTool.execute("old-call", {}, undefined, undefined, context)).rejects.toThrow(/unknown tool/);
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_new")).toBe(true));
+		expect(extension.tools.has("mcp_demo_new")).toBe(true);
+	});
+
+	it("cleans up a superseded generation without unhandled rejections", async () => {
+		writeConfig();
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		installFakeServer({ gate });
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			const extension = await load();
+			await invoke(extension, "session_start", { type: "session_start" });
+			await invoke(extension, "session_start", { type: "session_start" });
+			release();
+			await invoke(extension, "session_shutdown", { type: "session_shutdown" });
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+});

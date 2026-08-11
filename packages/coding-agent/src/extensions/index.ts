@@ -3,6 +3,7 @@ import feadsAgentExtension from "./feads-agent/index.ts";
 import hubExtension from "./hub/index.ts";
 import llamaExtension from "./llama/index.ts";
 import loopExtension from "./loop/index.ts";
+import mcpExtension from "./mcp/index.ts";
 import memoryExtension from "./memory/index.ts";
 import subagentsExtension from "./subagents/index.ts";
 import superviewFeedExtension from "./superview-feed.ts";
@@ -11,6 +12,7 @@ import updaterExtension from "./updater/index.ts";
 export const builtInExtensions: InlineExtension[] = [
 	{ name: "feads-agent", factory: feadsAgentExtension, hidden: true },
 	{ name: "llama.cpp", factory: llamaExtension, hidden: true },
+	{ name: "mcp", factory: mcpExtension, hidden: true },
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
 	{ name: "superview-feed", factory: superviewFeedExtension, hidden: true },
