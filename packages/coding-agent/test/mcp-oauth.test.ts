@@ -380,6 +380,34 @@ describe("MCP native OAuth", () => {
 		await transport.close();
 	});
 
+	it("sends a cached token as `Bearer` even when the server called it `bearer`", async () => {
+		// Regression: platform-ops issues `"token_type": "bearer"` and then rejects
+		// `Authorization: bearer <token>` with 401 while accepting `Bearer`. Echoing
+		// the server's own spelling back cost a pointless refresh on every request,
+		// and a browser login once the refresh token rotated out.
+		const fake = await startFake({ accessToken: "cased-access", refreshToken: "seeded-refresh" });
+		seed(
+			fake.url,
+			{
+				access_token: "cased-access",
+				refresh_token: "seeded-refresh",
+				token_type: "bearer",
+				expires_at: Date.now() + 600_000,
+			},
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		// The cached token was accepted first time: no 401, so no renewal and no login.
+		expect(fake.grants).toEqual([]);
+		expect(openBrowser).not.toHaveBeenCalled();
+		expect(fake.requests.filter((entry) => entry === "POST /mcp")).toHaveLength(1);
+		await transport.close();
+	});
+
 	it("renews on a 401 when the cached token carries no expiry, and persists a rotated refresh token", async () => {
 		const fake = await startFake({
 			accessToken: "server-side-only",

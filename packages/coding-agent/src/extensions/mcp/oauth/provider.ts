@@ -27,6 +27,19 @@ import { CredentialStore, type OAuthClientInfo, type OAuthTokens } from "./store
 /** Renew slightly early so a request does not race its own token expiry. */
 const EXPIRY_SKEW_MS = 60_000;
 
+/**
+ * RFC 6750 says the `Bearer` auth scheme is matched case-insensitively, but real
+ * resource servers disagree: platform-ops issues `"token_type": "bearer"` and
+ * then rejects `Authorization: bearer <token>` with 401 while accepting
+ * `Bearer`. Echoing the server's own spelling back at it is therefore not safe,
+ * so normalize the one scheme we understand and pass anything else through
+ * untouched (a DPoP or Basic token_type must not be rewritten to Bearer).
+ */
+function authScheme(tokenType: string | undefined): string {
+	if (!tokenType) return "Bearer";
+	return tokenType.toLowerCase() === "bearer" ? "Bearer" : tokenType;
+}
+
 export interface OAuthAuthorizerOptions {
 	serverUrl: string;
 	serverName: string;
@@ -94,7 +107,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 		}
 		if (!tokens) return undefined;
 		this.sentAccessToken = tokens.access_token;
-		return `${tokens.token_type ?? "Bearer"} ${tokens.access_token}`;
+		return `${authScheme(tokens.token_type)} ${tokens.access_token}`;
 	}
 
 	handleUnauthorized(challengeHeader: string | undefined, options: RequestOptions): Promise<boolean> {
