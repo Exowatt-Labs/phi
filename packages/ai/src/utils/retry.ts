@@ -62,6 +62,12 @@ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	"timeout",
 	"terminated",
 
+	// aiohttp reports truncated response bodies as payload/transfer-encoding errors.
+	// Match the transport-specific wording, not a bare 400 response.
+	"response payload is not completed",
+	"TransferEncodingError",
+	"not enough data to satisfy transfer length header",
+
 	// WebSocket transports can report close/error text instead of HTTP/fetch text.
 	"websocket.?closed",
 	"websocket.?error",

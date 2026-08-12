@@ -18,6 +18,12 @@ const bunFetchSocketClosedMessage =
 const openAIResponsesEarlyEofMessage = "OpenAI Responses stream ended before a terminal response event";
 const wrappedDnsLookupError =
 	"The pending stream has been canceled (caused by: getaddrinfo ENOTFOUND bedrock-runtime.us-east-1.amazonaws.com)";
+const aiohttpTruncatedTransferMessages = [
+	"Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'>",
+	"aiohttp.client_exceptions.ClientPayloadError: Response payload is not completed",
+	"TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'",
+	'Response payload is not completed: <TransferEncodingError: 400, message="Not enough data to satisfy transfer length header.">',
+];
 
 describe("provider retry classification", () => {
 	it("matches explicit provider retry guidance", () => {
@@ -53,6 +59,14 @@ describe("provider retry classification", () => {
 		"getaddrinfo failed for api.example.com",
 	])("matches DNS transport failure wording: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it.each(aiohttpTruncatedTransferMessages)("matches aiohttp truncated-transfer wording: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+	});
+
+	it.each(["400 Bad Request", "HTTP 400"])("does not retry a bare 400 response: %s", (errorMessage) => {
+		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
 
 	it("matches OpenAI Responses streams that end before terminal events", () => {
