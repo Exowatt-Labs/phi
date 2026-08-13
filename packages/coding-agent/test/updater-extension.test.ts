@@ -7,6 +7,7 @@ import {
 	type PhiRelease,
 	parseVersionsManifest,
 } from "../src/extensions/updater/version.ts";
+import { allowNetwork } from "./test-network-env.ts";
 
 const current: PhiRelease = {
 	version: "0.83.0",
@@ -45,6 +46,10 @@ describe("phi updater manifest", () => {
 	});
 
 	it("fetches versions.json from the configured feed", async () => {
+		// vitest.config.ts sets PI_OFFLINE=1 for every test, and fetchLatestPhiRelease
+		// returns undefined before fetching when it is set. `fetchImpl` below is a mock,
+		// so opting back in reaches no network.
+		allowNetwork();
 		const fetchImpl = vi.fn(
 			async () =>
 				new Response(JSON.stringify({ schemaVersion: 1, channel: "main", latest }), {
