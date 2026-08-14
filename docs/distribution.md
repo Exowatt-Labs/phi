@@ -14,9 +14,9 @@ Nothing is ever published to public npm, GitHub Releases, or any external host.
 |---|---|---|
 | Ships when | every push to `main` | every push to `main` (dev) · manual dispatch (signed) |
 | Built by | `.github/workflows/release-binaries.yml` in [phi](https://github.com/Exowatt-Labs/phi) | `.github/workflows/release.yml` in [forca](https://github.com/Exowatt-Labs/forca) |
-| Published to | `/downloads` (fixed filenames, overwritten) | `/downloads` (dev) · `/updates/{stable,rc}` + `/downloads` (signed) |
-| Teammate gets it by | re-running the install one-liner | re-downloading the DMG (today) · in-app auto-update (once signing lands) |
-| Latency after merge | one CI run (~cross-compile + upload) | one CI run (~macOS build + upload) |
+| Published to | immutable candidate archive; explicit promotion to `/downloads` LKG | `/downloads` (dev) · `/updates/{stable,rc}` + `/downloads` (signed) |
+| Teammate gets it by | re-running the install one-liner after LKG promotion | re-downloading the DMG (today) · in-app auto-update (once signing lands) |
+| Latency after merge | one CI run to archive; manual promotion after testing | one CI run (~macOS build + upload) |
 
 ## phi — the CLI
 
@@ -25,9 +25,13 @@ are skipped):
 
 1. **Build** — a GitHub-hosted runner cross-compiles single-binary builds with bun for
    `darwin-arm64`, `darwin-x64`, and `linux-x64`.
-2. **Publish** — the internal `[self-hosted, app-deploy]` runner pool uploads the tarballs plus
-   `phi-install.sh` to `/downloads` under **fixed names**, overwriting in place. There is one dev
-   channel and the newest `main` push wins; older in-flight builds are cancelled.
+2. **Archive candidate** — the internal `[self-hosted, app-deploy]` runner pool uploads the
+   tarballs, `phi-install.sh`, and `versions.json` with release metadata. The feed archives them
+   under an immutable release URL and does **not** update flat `/downloads` current/LKG aliases.
+   Older in-flight builds are cancelled.
+3. **Promote explicitly** — after candidate testing, the manual `promote-lkg.yml` workflow checks
+   the exact `lkg/phi/v<VERSION>` tag and commit ancestry, then promotes the archived files to the
+   flat names without rebuilding. This is the only step that changes what teammates install.
 
 **Getting it / updating it** — the same command both times:
 
@@ -80,8 +84,9 @@ teammate action.
 
 ## Rules of the road
 
-- **Merging to `main` is publishing.** Both repos ship every `main` push to the whole team within
-  one CI run — treat `main` as the release branch, because it is.
+- **Merging to `main` archives a candidate.** For phi, a main push is not an LKG change: test the
+  immutable candidate archive first, then use the explicit promotion workflow when it is ready.
+  The flat installer URL remains stable throughout candidate testing.
 - **Internal network required** for every download and update; off-network machines simply can't
   resolve the feed.
 - **Never publish these externally** (npm, GitHub Releases, public hosts). The internal feed is
@@ -107,12 +112,15 @@ phi:
   workflow: .github/workflows/release-binaries.yml
   trigger: push to main (skips docs/** and **.md) | workflow_dispatch
   platforms: [darwin-arm64, darwin-x64, linux-x64]
-  artifacts:
+  candidate_archive: "https://forca.apps.exowatt.com/archive/phi/<version>+<sha12>.r<run-id>.<attempt>/downloads/"
+  lkg_artifacts:
     - https://forca.apps.exowatt.com/downloads/phi-darwin-arm64.tar.gz
     - https://forca.apps.exowatt.com/downloads/phi-darwin-x64.tar.gz
     - https://forca.apps.exowatt.com/downloads/phi-linux-x64.tar.gz
     - https://forca.apps.exowatt.com/downloads/phi-install.sh
+    - https://forca.apps.exowatt.com/downloads/versions.json
   install_and_update: "curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh"
+  promotion_workflow: .github/workflows/promote-lkg.yml
   auto_update: false
   self_update_command: none    # `phi update --self` is disabled by design
   public_npm: never
