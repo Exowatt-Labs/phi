@@ -61,8 +61,51 @@ unchanged.
 `phi update --self` remains disabled for these builds: that upstream package-manager path would
 fetch public pi rather than the internal compiled fork. Use `/upgrade` or the installer above.
 
-Every push to `main` publishes a fresh build under the same filenames
-(`.github/workflows/release-binaries.yml`), so "latest" is whatever main last built.
+Every push to `main` archives a fresh **candidate** under an immutable release URL
+(`.github/workflows/release-binaries.yml`). Candidate publication does not change the flat
+`/downloads` files. The flat files are the current **LKG** (last known good) and change only when
+the manual `Promote phi LKG` workflow passes the exact tag and ancestry checks. This keeps a
+main build available for testing without making an unverified build the version that the team
+installs.
+
+## Testing a candidate archive
+
+The candidate workflow summary prints the immutable archive URL and an isolated install/test
+command. The same shape can be run manually by replacing `<release-id>`; the release id is
+`<version>+<sha12>.r<run-id>.<attempt>` in the path, so a deliberate rebuild of
+the same commit remains a separate immutable candidate:
+
+```sh
+tmp_dir="$(mktemp -d)"
+export PHI_INSTALL_BASE_URL="https://forca.apps.exowatt.com/archive/phi/<version>+<sha12>.r<run-id>.<attempt>/downloads"
+export PHI_INSTALL_DIR="$tmp_dir/share/phi"
+export PHI_BIN_DIR="$tmp_dir/bin"
+curl -fsSL "$PHI_INSTALL_BASE_URL/phi-install.sh" | sh
+"$PHI_INSTALL_DIR/phi" --version
+rm -rf "$tmp_dir"
+```
+
+Using `PHI_INSTALL_BASE_URL` is important: it makes the unchanged installer fetch all platform
+artifacts from the immutable candidate archive instead of the flat LKG directory. The candidate
+archive contains the tarballs, installer, and internally consistent `versions.json`; the normal
+installer and updater continue to consume only the flat LKG files.
+
+## Promoting or recovering LKG
+
+A maintainer promotes a tested candidate by running `Promote phi LKG` with its package version and
+full commit SHA. The workflow requires `lkg/phi/v<VERSION>` to resolve exactly to that commit and
+requires the commit to be reachable from `origin/main`. It then promotes the archived tarballs,
+installer, and `versions.json` into the flat `/downloads` names without rebuilding. The ordinary
+team command remains unchanged:
+
+```sh
+curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
+```
+
+To recover from a bad LKG, select any prior archived release, verify its version and commit, and
+run the same promotion workflow after the exact LKG tag has been authorized for that commit. This
+rolls the flat aliases back to the prior archive; no rebuild is required. Candidate archives are
+therefore the recovery history as well as the testing channel.
 
 ## Configuring the Exowatt gateway
 

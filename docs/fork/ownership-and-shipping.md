@@ -44,9 +44,20 @@ So:
 - A hub bundle reaches only people who run `/hub install` — that is opt-in
   config sharing, not distribution.
 - **Merging to `main` and cutting a build are one task, not two.** After a
-  user-visible change lands, build and publish to the feed so that the curl
-  one-liner above installs it. See [Install phi](../install.md) and
-  `.github/workflows/release-binaries.yml`.
+  user-visible change lands, build and archive a candidate to the feed so it
+  can be tested at its immutable release URL. Main candidate publication does
+  not change the flat current/LKG files consumed by the team installer. See
+  [Install phi](../install.md) and `.github/workflows/release-binaries.yml`.
+- **LKG changes are explicit.** A maintainer runs
+  `.github/workflows/promote-lkg.yml` only after testing the candidate. The
+  workflow requires `lkg/phi/v<VERSION>` to resolve exactly to the requested
+  commit and checks that the commit is reachable from `origin/main`, then
+  promotes the archived files into the flat `/downloads` names without a
+  rebuild. This is the only path that changes what the curl command installs.
+- **Recovery uses the archive, not a rebuild.** Any prior candidate archive can
+  be promoted back to LKG after its exact version/commit tag is authorized.
+  That makes rollback an alias promotion while preserving the immutable
+  release history.
 
 The test of "did I ship it?" is whether a coworker who runs the curl command
 gets your change. Nothing else counts.

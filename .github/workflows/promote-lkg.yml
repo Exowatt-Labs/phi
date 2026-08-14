@@ -1,0 +1,140 @@
+name: Promote phi LKG
+
+# Promotion is deliberately separate from release-binaries.yml. It moves
+# already archived candidate bytes; it never rebuilds, uploads a new artifact,
+# or publishes to an external service. The exact LKG tag is the approval and
+# audit boundary for the commit being made last-known-good.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: "Archived phi release id (VERSION+COMMIT12.rRUN.ATTEMPT)"
+        required: true
+        type: string
+      version:
+        description: "Phi package version, used to derive the exact LKG tag"
+        required: true
+        type: string
+      commit:
+        description: "Full 40-character commit expected behind the LKG tag"
+        required: true
+        type: string
+      tag:
+        description: "Must be exactly lkg/phi/v<VERSION>"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-phi-lkg-${{ inputs.release_id }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Verify tag and promote archived phi bytes
+    runs-on: [self-hosted, app-deploy]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout full history and tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '22'
+
+      - name: Verify exact LKG tag and ancestry
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          expected_tag="lkg/phi/v${VERSION}"
+          expected_prefix="${VERSION}+${COMMIT:0:12}.r"
+          if [[ "$RELEASE_ID" != "${expected_prefix}"* ]]; then
+            echo "Refusing promotion: release id must begin ${expected_prefix}, got ${RELEASE_ID}" >&2
+            exit 1
+          fi
+          run_suffix="${RELEASE_ID#"$expected_prefix"}"
+          if [[ ! "$run_suffix" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing promotion: release id must end with <RUN_ID>.<RUN_ATTEMPT>, got ${RELEASE_ID}" >&2
+            exit 1
+          fi
+          if [[ "$TAG" != "$expected_tag" ]]; then
+            echo "Refusing promotion: tag must be exactly ${expected_tag}, got ${TAG}" >&2
+            exit 1
+          fi
+          if [[ ! "$COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Refusing promotion: --commit must be a full 40-character SHA" >&2
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "refs/tags/${TAG}"; then
+            echo "Refusing promotion: tag ${TAG} does not exist" >&2
+            exit 1
+          fi
+          if [[ "$(git cat-file -t "refs/tags/${TAG}")" != tag ]]; then
+            echo "Refusing promotion: ${TAG} is not an annotated tag" >&2
+            exit 1
+          fi
+          tag_commit="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          if [[ "${tag_commit,,}" != "${COMMIT,,}" ]]; then
+            echo "Refusing promotion: ${TAG} resolves to ${tag_commit}, not ${COMMIT}" >&2
+            exit 1
+          fi
+          if ! git cat-file -e "${COMMIT}^{commit}"; then
+            echo "Refusing promotion: commit ${COMMIT} is not present" >&2
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet refs/remotes/origin/main; then
+            echo "Refusing promotion: origin/main is not present in the full checkout" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "Refusing promotion: ${COMMIT} is not reachable from origin/main" >&2
+            exit 1
+          fi
+          echo "Verified ${TAG} -> ${COMMIT}; ${COMMIT} is reachable from origin/main"
+          echo "Promoting archived release ${RELEASE_ID}"
+
+      - name: Promote archived downloads without rebuilding
+        env:
+          FORCA_FEED_UPLOAD_TOKEN: ${{ secrets.FORCA_FEED_UPLOAD_TOKEN }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # The feed copies the archived downloads target into flat downloads.
+          # No upload endpoint is called in this job.
+          node scripts/upload-to-forca-feed.mjs \
+            --promote-lkg \
+            --product phi \
+            --release-id "$RELEASE_ID" \
+            --tag "$TAG" \
+            --mapping downloads:downloads
+
+      - name: Run summary
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+          VERSION: ${{ inputs.version }}
+          TAG: ${{ inputs.tag }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          {
+            echo "### phi LKG promoted"
+            echo ""
+            echo "- release id: \`${RELEASE_ID}\`"
+            echo "- version: \`${VERSION}\`"
+            echo "- tag: \`${TAG}\`"
+            echo "- commit: \`${COMMIT}\`"
+            echo "- downloads: archived \`downloads\` → flat current/LKG download aliases"
+            echo "- rollback: run this workflow for a prior archived release after authorizing its exact LKG tag"
+          } >> "$GITHUB_STEP_SUMMARY"
