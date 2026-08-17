@@ -6,8 +6,9 @@
  * client back knows the server is reachable and has already named its tools.
  */
 
-import type { ServerConfig } from "./config.ts";
+import type { HttpServerConfig, ServerConfig } from "./config.ts";
 import { createHttpTransport } from "./http-transport.ts";
+import { createOAuthAuthorizer, type McpAuthorizer } from "./oauth/provider.ts";
 import {
 	CLIENT_INFO,
 	MCP_FALLBACK_PROTOCOL_VERSION,
@@ -39,12 +40,18 @@ export interface McpClient {
 	close(): Promise<void>;
 }
 
+export interface ConnectHooks {
+	/** Progress a user needs to see, such as an OAuth login opening a browser. */
+	notice?: (message: string, level: "info" | "warning") => void;
+}
+
 export async function connectServer(
 	serverName: string,
 	config: ServerConfig,
 	signal?: AbortSignal,
+	hooks?: ConnectHooks,
 ): Promise<McpClient> {
-	const transport = createTransport(config);
+	const transport = createTransport(serverName, config, hooks);
 	const connectTimeoutMs = config.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 	const callTimeoutMs = config.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
 
@@ -75,15 +82,43 @@ export async function connectServer(
 	}
 }
 
-function createTransport(config: ServerConfig): McpTransport {
+function createTransport(serverName: string, config: ServerConfig, hooks: ConnectHooks | undefined): McpTransport {
 	if (config.type === "http") {
-		return createHttpTransport({ url: config.url, headers: config.headers });
+		return createHttpTransport({
+			url: config.url,
+			headers: config.headers,
+			authorizer: createAuthorizer(serverName, config, hooks),
+		});
 	}
 	return createStdioTransport({
 		command: config.command,
 		args: config.args,
 		env: config.env,
 		cwd: config.cwd,
+	});
+}
+
+/**
+ * An authorizer is constructed eagerly but does nothing until a request needs a
+ * credential: it reads no file and makes no request while the server is happy
+ * with what it is given, so an unauthenticated or statically authenticated server
+ * pays nothing for it.
+ */
+function createAuthorizer(
+	serverName: string,
+	config: HttpServerConfig,
+	hooks: ConnectHooks | undefined,
+): McpAuthorizer | undefined {
+	if (config.auth.mode !== "oauth") return undefined;
+	return createOAuthAuthorizer({
+		serverUrl: config.url,
+		serverName,
+		scope: config.auth.scope,
+		clientId: config.auth.clientId,
+		clientSecret: config.auth.clientSecret,
+		authorizationServer: config.auth.authorizationServer,
+		interactive: config.auth.browser,
+		notice: hooks?.notice,
 	});
 }
 

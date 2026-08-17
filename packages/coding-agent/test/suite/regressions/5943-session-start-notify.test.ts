@@ -76,6 +76,10 @@ type LoadedResourcesContext = {
 };
 
 type RebindContext = {
+	// rebindCurrentSession installs the built-in /btw renderer from the session's
+	// extension runner before it rebinds, so the fake context has to carry both.
+	session: { extensionRunner: unknown };
+	registerBuiltinBtwRenderer: (runner: unknown) => void;
 	unsubscribe?: () => void;
 	applyRuntimeSettings: () => void;
 	renderCurrentSessionState: () => void;
@@ -287,6 +291,8 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				session: harness.session,
+				registerBuiltinBtwRenderer: () => {},
 				applyRuntimeSettings: () => events.push("apply"),
 				renderCurrentSessionState: () => events.push("render"),
 				bindCurrentSessionExtensions: async () => {
@@ -328,6 +334,8 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				session: harness.session,
+				registerBuiltinBtwRenderer: () => {},
 				applyRuntimeSettings: () => {},
 				renderCurrentSessionState: () => events.push("render"),
 				bindCurrentSessionExtensions: async () => {
@@ -380,6 +388,8 @@ describe("regression #5943: session_start transient UI", () => {
 
 		try {
 			const context: RebindContext = {
+				session: harness.session,
+				registerBuiltinBtwRenderer: () => {},
 				applyRuntimeSettings: () => {},
 				renderCurrentSessionState: () => events.push("render"),
 				bindCurrentSessionExtensions: async () => {

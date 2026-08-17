@@ -34,6 +34,7 @@ let fetchMock: ReturnType<typeof vi.spyOn>;
 let previousAgentDir: string | undefined;
 let previousBrandedAgentDir: string | undefined;
 let previousConfigPath: string | undefined;
+let previousAuthDir: string | undefined;
 
 const notify = vi.fn();
 const setStatus = vi.fn();
@@ -49,11 +50,15 @@ beforeEach(() => {
 	previousAgentDir = process.env.PI_CODING_AGENT_DIR;
 	previousBrandedAgentDir = process.env.PHI_CODING_AGENT_DIR;
 	previousConfigPath = process.env.PHI_MCP_CONFIG;
+	previousAuthDir = process.env.PHI_MCP_AUTH_DIR;
 	agentDir = mkdtempSync(join(tmpdir(), "phi-mcp-native-"));
 	configPath = join(agentDir, "mcp.json");
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	delete process.env.PHI_CODING_AGENT_DIR;
 	process.env.PHI_MCP_CONFIG = configPath;
+	// HTTP servers default to OAuth, so keep the credential store inside the
+	// fixture instead of reading the developer's real ~/.mcp-auth.
+	process.env.PHI_MCP_AUTH_DIR = join(agentDir, "mcp-auth");
 	loaded = [];
 });
 
@@ -66,6 +71,8 @@ afterEach(async () => {
 	else process.env.PHI_CODING_AGENT_DIR = previousBrandedAgentDir;
 	if (previousConfigPath === undefined) delete process.env.PHI_MCP_CONFIG;
 	else process.env.PHI_MCP_CONFIG = previousConfigPath;
+	if (previousAuthDir === undefined) delete process.env.PHI_MCP_AUTH_DIR;
+	else process.env.PHI_MCP_AUTH_DIR = previousAuthDir;
 	try {
 		chmodSync(agentDir, 0o755);
 	} catch {
@@ -196,7 +203,9 @@ describe("native MCP extension", () => {
 		const extension = await load();
 
 		await expect(invoke(extension, "session_start", { type: "session_start" })).resolves.toBeDefined();
-		expect(fetchMock).toHaveBeenCalled();
+		// session_start has already returned; the first POST follows a turn later,
+		// because an OAuth-capable server looks for a cached credential first.
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
 		expect(extension.tools.has(FINDER_TOOL_NAME)).toBe(true);
 		expect(extension.tools.has("mcp_demo_ping")).toBe(false);
 		release();
