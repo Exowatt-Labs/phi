@@ -4,9 +4,10 @@ OpenAI sells the same model at different processing speeds. phi and the LiteLLM 
 expose that choice, and this page is the contract between them: what the tiers cost, the two
 ways to select one, which wins, and how phi accounts for the bill.
 
-Applies to the **GPT-5.6 line only** (`sol`, `terra`, `luna`), which the gateway serves from
-`api.openai.com`. Bedrock-backed aliases (`sonnet`, `opus`, `fable`, `kimi`, …) have no such
-concept and ignore the setting.
+Applies to direct OpenAI GPT-5.6 requests and the gateway's `*-fast` aliases. The plain canonical
+Exowatt aliases (`sol`, `terra`, `luna`) are a separate AWS Bedrock Mantle route: they use a 1M
+context window and Mantle pricing, but are not Fast-mode aliases. Bedrock-backed aliases such as
+`sonnet`, `opus`, `fable`, and `kimi` otherwise have no such concept and ignore the setting.
 
 ## The tiers
 
@@ -56,8 +57,9 @@ Use this when a *particular* model should always be fast — a swarm's implement
 rest of your session stays standard. It also works from anything that talks to the gateway, not
 just phi (curl, the Agent SDK, an app).
 
-The plain `sol` / `terra` / `luna` aliases are deliberately **not** fast. Fast mode doubles the
-bill, so it is opt-in by name rather than a silent default.
+The plain `sol` / `terra` / `luna` aliases are deliberately **not** fast. They run through AWS
+Bedrock Mantle with a 1M-token context window; Fast mode is only for the separate direct-OpenAI
+`*-fast` routes. Fast mode doubles the bill, so it is opt-in by name rather than a silent default.
 
 ### 2. `--service-tier` / `/settings` — client-side, whole session
 
@@ -114,9 +116,9 @@ and footer totals should say so too.
 ## Constraints worth knowing before you turn it on
 
 - **Short context only.** Fast mode does not support OpenAI's long-context requests, fine-tuned
-  models, or embeddings. Keep Fast requests under the 272K short-context boundary; use a standard
-  alias for genuinely long context. The Forca-managed catalog therefore advertises **272K** for
-  the `*-fast` entries and the full window for the standard ones.
+  models, or embeddings. Keep Fast requests under the 272K short-context boundary. For genuinely
+  long context, use the plain Mantle alias: the Forca-managed catalog advertises **272K** for the
+  direct-OpenAI `*-fast` entries and **1M** for the standard `sol` / `terra` / `luna` entries.
 - **Ramp rate limits are shared org-wide.** Sending ≥1M TPM and increasing it >50% within 15
   minutes can silently downgrade requests to `default`. Ramp gradually; don't point a large
   batch job at Fast mode.
@@ -129,7 +131,7 @@ and footer totals should say so too.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Every `sol` / `terra` / `luna` call fails `429 … You have no credits remaining`, while `sonnet` and `kimi` still answer | The OpenAI account behind the gateway is out of credit. Nothing to do with Fast mode — it hits standard aliases identically | Add credits on the OpenAI billing page; the gateway needs no restart |
+| Every `*-fast` call fails `429 … You have no credits remaining`, while `sol`, `terra`, `sonnet`, and `kimi` still answer | The OpenAI account behind the direct-OpenAI fast route is out of credit. Nothing to do with Mantle — plain `sol` / `terra` / `luna` use the AWS route | Add credits on the OpenAI billing page; the gateway needs no restart |
 | A tool-enabled turn comes back **empty** — no text, zero tokens, no error | Known phi bug: on the tool-enabled path a failing upstream (e.g. the 429 above) is reported as a successful empty message. `--no-tools` surfaces the real error | Re-run the same prompt with `--no-tools` to see the true failure. Tracked as `forca-msd` |
 | Response says `priority` when you asked for `fast` | Expected for GPT-5.6 | Nothing — see the callout above |
 | Response says `default` when you asked for `fast` | Ramp rate limit downgraded it, or the alias/flag never reached the provider | Check volume ramp first; then confirm with `task litellm:diff` on CT 129 that the alias still carries `service_tier: fast` |

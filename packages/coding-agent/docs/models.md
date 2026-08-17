@@ -340,7 +340,7 @@ Use `modelOverrides` to customize built-in models and matching extension-registe
 
 `modelOverrides` supports these fields per model: `name`, `api`, `reasoning`, `thinkingLevelMap`, `input`, `cost` (partial), `contextWindow`, `maxTokens`, `headers`, `compat`.
 
-Direct OpenAI GPT-5.6 Sol, Terra, and Luna default to a `272000` context window so requests remain within OpenAI's short-context pricing tier. To opt into OpenAI's 1.05M context window, increase it for each model you use:
+Built-in direct OpenAI GPT-5.6 Sol, Terra, and Luna default to a `272000` context window so requests remain within OpenAI's short-context pricing tier. This applies only to the built-in `openai` provider; do not copy this short-context override to the Exowatt gateway aliases. To opt into OpenAI's 1.05M context window, increase it for each direct model you use:
 
 ```json
 {
@@ -357,6 +357,20 @@ Direct OpenAI GPT-5.6 Sol, Terra, and Luna default to a `272000` context window 
 ```
 
 The override preserves the built-in pricing metadata. Requests with more than 272K total input tokens use GPT-5.6's long-context rates for the entire request. Apply the same override to `gpt-5.6-terra` or `gpt-5.6-luna` when needed.
+
+### Exowatt Bedrock Mantle GPT-5.6 aliases
+
+The canonical Exowatt gateway aliases `exowatt/sol`, `exowatt/terra`, and `exowatt/luna` are served through AWS Bedrock Mantle, not the direct OpenAI provider. They use the OpenAI Responses API on the gateway and a 1M-token context window. Legacy Chat Completions configurations, including `*-mantle` IDs, are migrated in memory to the same metadata; `models.json` is not rewritten.
+
+Mantle pricing is request-wide: when total input usage (`input + cacheRead + cacheWrite`) exceeds 272K tokens, phi applies the long-context rates to the whole request. The canonical per-million-token rates are:
+
+| Alias | Short input / output / cache read / cache write | Long input / output / cache read / cache write |
+|-------|-----------------------------------------------|-----------------------------------------------|
+| `sol` | 5.5 / 33 / 0.55 / 6.875 | 11 / 49.5 / 1.1 / 13.75 |
+| `terra` | 2.2 / 13.2 / 0.22 / 2.75 | 4.4 / 19.8 / 0.44 / 5.5 |
+| `luna` | 0.22 / 1.32 / 0.022 / 0.275 | 0.44 / 1.98 / 0.044 / 0.55 |
+
+The Mantle migration changes the context metadata and pricing only. It preserves each configured model's `maxTokens`; direct OpenAI model defaults and pricing remain separate.
 
 Behavior notes:
 - `modelOverrides` are applied to built-in provider models and matching extension-registered provider models.

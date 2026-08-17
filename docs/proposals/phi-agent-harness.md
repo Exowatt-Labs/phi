@@ -41,7 +41,7 @@ work (Bedrock Mantle, SageMaker) that unlocks cross-family model flows.
 | `Exowatt-Labs/phi` | Private full-history fork of `earendil-works/pi` (created by Felipe 2026-07-31; Tim independently started the same fork hours later — direction confirmed aligned). Delta: upstream CI strip + this docs site. First upstream sync merged 2026-08-01 (32 commits, clean, build/typecheck/smoke green). |
 | `Exowatt-Labs/forca` | 27 commits ahead of `stablyai/orca` (rebrand + phi setup layer + e2e). Writes phi's `~/.pi/agent/{models,auth,settings}.json` for gateway use; native pi chat mode. |
 | `Exowatt-Labs/feads` | Live at feads.apps.exowatt.com; boards + MCP server + `bd` CLI + workflow docs. forca board covers phi/forca work. |
-| LiteLLM gateway | CT 129, `https://llm.dev.exowatt.com`. Per-key virtual keys, model allowlists, spend ledger + Grafana. Serves Bedrock: Claude aliases (`haiku`/`sonnet`/`opus`/…), `deepseek`, `glm`, `minimax`, `gpt-oss`, `llama`, `titan-embed`. Per-dev pilot keys minted 2026-08-01 (`phi-dev-{tim,felipe,collin}`, $5K/mo). No Mantle, no SageMaker yet. |
+| LiteLLM gateway | CT 129, `https://llm.dev.exowatt.com`. Per-key virtual keys, model allowlists, spend ledger + Grafana. Serves Bedrock Claude aliases (`haiku`/`sonnet`/`opus`/…), GPT-5.6 Sol/Terra/Luna through AWS Bedrock Mantle, `deepseek`, `glm`, `minimax`, `gpt-oss`, `llama`, and `titan-embed`. The Mantle GPT aliases expose a 1M context window and phi accounts for request-wide long-context rates above 272K. Per-dev pilot keys were minted 2026-08-01 (`phi-dev-{tim,felipe,collin}`, $5K/mo). SageMaker is still future work. |
 | This docs site | Live at `phi.docs.exowatt.com`, house-standard exowatt-mkdocs + proposals lifecycle. |
 | `dev-tools` workspace | `~/github/workspaces/dev-tools` (→ `Exowatt-Labs/dev-tools`): phi + forca + feads + agents-infrastructure + exowatt-software-marketplace; `task upstream:fetch` reports fork divergence across the trio. |
 
@@ -81,8 +81,8 @@ pi gives us two complementary seams, both already proven:
   `pi.registerProvider()` with an **async factory that fetches the gateway's model list** at
   startup — new gateway aliases appear in everyone's phi without touching local config. The
   extension sets per-model `api` types: `anthropic-messages` for Claude aliases (LiteLLM's
-  `/v1/messages` passthrough preserves native thinking/caching behavior), `openai-completions`
-  for the open families, `openai-responses` once Mantle GPT routes exist.
+  `/v1/messages` passthrough preserves native thinking/caching behavior), `openai-completions` for the
+  open families, and `openai-responses` for the GPT-5.6 Mantle aliases.
 
 The extension supersedes the static `models.json` entries once stable; forca's writer then only
 needs to manage `auth.json` (the key) and defaults.
@@ -148,22 +148,19 @@ unnecessary anyway.
 
 ### 7. Gateway extensions (Bedrock Mantle + SageMaker)
 
-The gateway currently routes plain Bedrock only. Two additions, tracked as beads on the `it`
-feads board — `it-k2x`, `it-c92`, `it-19c` — since the gateway config lives in
-`proxmox-management`:
+The gateway now carries both plain Bedrock and the GPT-5.6 Mantle route. The original additions
+were tracked as beads on the `it` feads board — `it-k2x`, `it-c92`, `it-19c` — since the gateway
+config lives in `proxmox-management`:
 
-1. **Bedrock Mantle — available models now.** LiteLLM supports `bedrock_mantle/<model-id>`
-   (AWS's OpenAI-compatible Bedrock surface, launched 2026-06). Add Mantle-served models that
-   work through the existing integration (notably Claude Mythos with 1M context) as new aliases
-   in `litellm/config.yaml`.
-2. **Bedrock Mantle — frontier GPT (luna / terra / sol).** These are **Responses-API-only** on
-   Mantle (`/openai/v1/responses`, us-east-2), and LiteLLM has no route to that path yet
-   ([BerriAI/litellm#29463](https://github.com/BerriAI/litellm/issues/29463)). Options, in
-   preference order: (a) contribute/track the upstream LiteLLM route; (b) LiteLLM pass-through
-   endpoint for the Mantle Responses path as an interim (spend attribution still works at the
-   key level); (c) direct phi provider (`api: "openai-responses"`, Mantle baseUrl) — last resort,
-   bypasses gateway metering. Note the gateway's IAM/agreement checklists apply (Marketplace
-   agreement vs IAM-policy failure modes are distinct).
+1. **Bedrock Mantle aliases.** LiteLLM supports `bedrock_mantle/<model-id>` (AWS's
+   OpenAI-compatible Bedrock surface, launched 2026-06). Mantle-served aliases use the native
+   Responses path where required. The canonical GPT-5.6 `sol`, `terra`, and `luna` aliases expose
+   a 1M-token context window; phi applies their Mantle short rates through 272K and the long rates
+   to the full request above that threshold.
+2. **GPT-5.6 compatibility in phi.** Legacy Exowatt `models.json` entries that describe these
+   aliases as Chat Completions are migrated in memory to `openai-responses`, with explicit prompt
+   caching and Mantle pricing tiers. User model files remain untouched. Direct OpenAI models keep
+   their separate 272K short-context defaults.
 3. **SageMaker.** LiteLLM's `sagemaker_chat/` provider covers self-hosted endpoints; when the
    fine-tuning work lands its first endpoint, register it as a gateway alias with an explicit
    cost map so spend tracking stays honest. Constraints to expect: no native tool-calling on
@@ -210,9 +207,9 @@ our stack; forca already integrates pi first-class; switching costs with no comp
 3. **Phase 2 — SW-team pilot.** Tim + Felipe run phi for a share of real sessions (via forca and
    bare terminal); Collin exercises the forca+phi path alongside Codex. Friction → beads on the
    forca board; weekly notes on the epic.
-4. **Phase 3 — model breadth.** Mantle aliases (`it-k2x`); frontier-GPT route per §7 (`it-c92`,
-   open Q4); first SageMaker endpoint; cross-family flows (e.g. GPT plan / Claude implement) as
-   pi prompts in the shared package.
+4. **Phase 3 — model breadth.** Additional Mantle aliases beyond GPT-5.6 (`it-k2x`); the
+   frontier-GPT compatibility work in §7 (`it-c92`) is shipped; first SageMaker endpoint;
+   cross-family flows (e.g. GPT plan / Claude implement) as pi prompts in the shared package.
 5. **Phase 4 — company distribution.** forca's install flow + internal release channel (open Q1);
    docs + onboarding; revisit after the pilot proves the stack.
 

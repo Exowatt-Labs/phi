@@ -66,9 +66,13 @@ describe("extension provider model lifecycle", () => {
 				});
 				const migrated = runtime.getModel("exowatt", modelId);
 				expect(migrated?.api).toBe("openai-responses");
-				expect(migrated?.compat).toMatchObject({
-					supportsExplicitPromptCacheMode: true,
-					supportsExplicitPromptCacheBreakpoints: true,
+				expect(migrated).toMatchObject({
+					contextWindow: 1_000_000,
+					cost: { tiers: [{ inputTokensAbove: 272_000 }] },
+					compat: {
+						supportsExplicitPromptCacheMode: true,
+						supportsExplicitPromptCacheBreakpoints: true,
+					},
 				});
 				expect(readFileSync(modelsPath, "utf8")).toBe(before);
 			} finally {
@@ -174,7 +178,23 @@ describe("extension provider model lifecycle", () => {
 		}
 	});
 
-	it("refreshes only known stale GPT-5.6 gateway metadata", async () => {
+	it.each([
+		[
+			"sol",
+			{ input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 },
+			{ input: 11, output: 49.5, cacheRead: 1.1, cacheWrite: 13.75 },
+		],
+		[
+			"terra",
+			{ input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 },
+			{ input: 4.4, output: 19.8, cacheRead: 0.44, cacheWrite: 5.5 },
+		],
+		[
+			"luna",
+			{ input: 0.1, output: 0.6, cacheRead: 0.01, cacheWrite: 0 },
+			{ input: 0.44, output: 1.98, cacheRead: 0.044, cacheWrite: 0.55 },
+		],
+	] as const)("migrates stale Mantle GPT-5.6 metadata for %s", async (modelId, staleCost, longCost) => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-stale-metadata-"));
 		const modelsPath = join(tempDir, "models.json");
 		writeFileSync(
@@ -187,12 +207,13 @@ describe("extension provider model lifecycle", () => {
 						api: "openai-completions",
 						models: [
 							{
-								id: "sol",
-								name: "Legacy Sol",
+								id: modelId,
+								name: `Legacy ${modelId}`,
 								reasoning: true,
 								input: ["text"],
 								contextWindow: 1_050_000,
-								cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 },
+								maxTokens: 77_777,
+								cost: staleCost,
 							},
 						],
 					},
@@ -206,12 +227,19 @@ describe("extension provider model lifecycle", () => {
 				modelsPath,
 				allowModelNetwork: false,
 			});
-			const migrated = runtime.getModel("exowatt", "sol");
+			const migrated = runtime.getModel("exowatt", modelId);
 			expect(migrated).toMatchObject({
 				api: "openai-responses",
 				input: ["text", "image"],
-				contextWindow: 272_000,
-				cost: { input: 5.5, output: 33, cacheRead: 0.55, cacheWrite: 6.875 },
+				contextWindow: 1_000_000,
+				maxTokens: 77_777,
+				cost: {
+					input: modelId === "sol" ? 5.5 : modelId === "terra" ? 2.2 : 0.22,
+					output: modelId === "sol" ? 33 : modelId === "terra" ? 13.2 : 1.32,
+					cacheRead: modelId === "sol" ? 0.55 : modelId === "terra" ? 0.22 : 0.022,
+					cacheWrite: modelId === "sol" ? 6.875 : modelId === "terra" ? 2.75 : 0.275,
+					tiers: [{ inputTokensAbove: 272_000, ...longCost }],
+				},
 			});
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });

@@ -77,10 +77,53 @@ export const clearApiKeyCache = clearConfigValueCache;
 
 const EXOWATT_GATEWAY_ORIGIN = "https://llm.dev.exowatt.com";
 const EXOWATT_GPT56_ALIASES = new Set(["sol", "terra", "luna", "sol-mantle", "terra-mantle", "luna-mantle"]);
+const EXOWATT_GPT56_LONG_CONTEXT_INPUT_THRESHOLD = 272_000;
 const EXOWATT_GPT56_COSTS: Record<"luna" | "terra" | "sol", Model<Api>["cost"]> = {
-	luna: { input: 0.22, output: 1.32, cacheRead: 0.022, cacheWrite: 0.275 },
-	terra: { input: 2.2, output: 13.2, cacheRead: 0.22, cacheWrite: 2.75 },
-	sol: { input: 5.5, output: 33, cacheRead: 0.55, cacheWrite: 6.875 },
+	luna: {
+		input: 0.22,
+		output: 1.32,
+		cacheRead: 0.022,
+		cacheWrite: 0.275,
+		tiers: [
+			{
+				inputTokensAbove: EXOWATT_GPT56_LONG_CONTEXT_INPUT_THRESHOLD,
+				input: 0.44,
+				output: 1.98,
+				cacheRead: 0.044,
+				cacheWrite: 0.55,
+			},
+		],
+	},
+	terra: {
+		input: 2.2,
+		output: 13.2,
+		cacheRead: 0.22,
+		cacheWrite: 2.75,
+		tiers: [
+			{
+				inputTokensAbove: EXOWATT_GPT56_LONG_CONTEXT_INPUT_THRESHOLD,
+				input: 4.4,
+				output: 19.8,
+				cacheRead: 0.44,
+				cacheWrite: 5.5,
+			},
+		],
+	},
+	sol: {
+		input: 5.5,
+		output: 33,
+		cacheRead: 0.55,
+		cacheWrite: 6.875,
+		tiers: [
+			{
+				inputTokensAbove: EXOWATT_GPT56_LONG_CONTEXT_INPUT_THRESHOLD,
+				input: 11,
+				output: 49.5,
+				cacheRead: 1.1,
+				cacheWrite: 13.75,
+			},
+		],
+	},
 };
 const EXOWATT_GPT56_STALE_COSTS: Record<"luna" | "terra" | "sol", Model<Api>["cost"][]> = {
 	luna: [
@@ -132,7 +175,15 @@ function applyExowattGatewayCompatibility(
 	if (!legacyProviderApi || hasExplicitApi || !isExowattGatewayModel(providerId, model)) return model;
 
 	const alias = model.id.toLowerCase().replace(/-mantle$/, "") as "luna" | "terra" | "sol";
-	const hasStaleCost = EXOWATT_GPT56_STALE_COSTS[alias].some((cost) => hasSameCost(model.cost, cost));
+	const hasStaleCost = [...EXOWATT_GPT56_STALE_COSTS[alias], EXOWATT_GPT56_COSTS[alias]].some((cost) =>
+		hasSameCost(model.cost, cost),
+	);
+	const hasNoCost =
+		model.cost.input === 0 &&
+		model.cost.output === 0 &&
+		model.cost.cacheRead === 0 &&
+		model.cost.cacheWrite === 0 &&
+		model.cost.tiers === undefined;
 	const compat = model.compat as
 		| (NonNullable<Model<"openai-responses">["compat"]> & {
 				supportsExplicitPromptCacheBreakpoints?: boolean;
@@ -151,8 +202,8 @@ function applyExowattGatewayCompatibility(
 		...model,
 		api: "openai-responses",
 		input: model.input.length === 1 && model.input[0] === "text" ? ["text", "image"] : model.input,
-		cost: hasStaleCost ? EXOWATT_GPT56_COSTS[alias] : model.cost,
-		contextWindow: model.contextWindow === 1_050_000 ? 272_000 : model.contextWindow,
+		cost: hasStaleCost || hasNoCost ? EXOWATT_GPT56_COSTS[alias] : model.cost,
+		contextWindow: 1_000_000,
 		compat: migratedCompat,
 	};
 }
