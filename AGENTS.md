@@ -119,7 +119,14 @@ Attribution:
 
 ## Releasing
 
-**Lockstep versioning**: all packages share one version; every release updates all together. `patch` = fixes + additions, `minor` = breaking changes. No major releases.
+**This fork does not publish to any package registry.** phi ships as a prebuilt binary through the Forca feed. Upstream's npm path does not exist here: the fork removed upstream's workflows in `2976043a2`, so there is no `.github/workflows/build-binaries.yml` and no `publish-npm` job, and nothing consumes `packages/coding-agent/install-lock` at install time. Do not run `npm run release:patch` / `release:minor` / `release:major` / `publish` — those are upstream's registry flow and would tag `vX.Y.Z` and attempt a publish. The authoritative process is [We own phi — change it, then ship it](docs/fork/ownership-and-shipping.md); the user-facing side is [Install phi](docs/install.md).
+
+**Lockstep versioning**: all packages share one version; every release updates all together. `patch` = fixes + additions, `minor` = breaking changes. No major releases. `scripts/generate-coding-agent-install-lock.mjs` enforces this — every `@earendil-works/pi-*` entry must equal the installer version, so bumping one package alone fails `npm run check`.
+
+**Fork versions carry an `-exo.N` suffix** — upstream's number, then our build on top (first use: `0.83.0-exo.1`). Two consequences worth knowing before you bump:
+
+- **Move the internal ranges with the versions.** npm excludes prereleases from caret ranges: `^0.83.0` does **not** match `0.83.0-exo.1`. So the `"@earendil-works/pi-*"` dependency ranges must become `^X.Y.Z-exo.N` too. Leave them and npm quietly stops linking the workspaces and resolves those packages from the **public registry** instead — building against upstream's published code, not this fork's source. After regenerating the locks, confirm every internal entry in `package-lock.json` still has `"link": true`.
+- **Expect upstream-sync conflicts** on both the version fields and those ranges. Mechanical to resolve: take upstream's number, re-apply the suffix.
 
 1. **Update CHANGELOGs**: ask the user whether they ran the `/cl` prompt on the latest commit on `main`. If not, they must run `/cl` first to audit and update each package's `[Unreleased]` section before releasing.
 
@@ -144,18 +151,21 @@ Attribution:
    ```
    Verify both Node and Bun startup, model/account listing, interactive startup, and at least one real prompt with the intended default provider. The bare commands `/tmp/pi-local-release/node/pi` and `/tmp/pi-local-release/bun/pi` start interactive mode; run each in tmux, submit a prompt, and wait for the model reply before considering the interactive smoke test passed. Failures are release blockers unless the user explicitly accepts the risk.
 
-3. **Run the release script**:
+3. **Bump the version by hand** when the build needs to be installable alongside an already-promoted one: every workspace `package.json` plus the internal ranges, per the `-exo.N` rules above. Then regenerate `node scripts/generate-coding-agent-shrinkwrap.mjs`, `node scripts/generate-coding-agent-install-lock.mjs`, and `npm install --package-lock-only --ignore-scripts`, and audit the lock diff for third-party movement (there should be none).
+
+4. **Merge to `main`.** `.github/workflows/release-binaries.yml` builds and archives an immutable candidate at `https://forca.apps.exowatt.com/archive/phi/<release_id>/downloads/`, where `release_id` is `<version>+<sha12>.r<run>.<attempt>`. This does **not** change what the team installs.
+
+5. **Dogfood that candidate** at its archive URL before promoting:
    ```bash
-   PI_ALLOW_LOCKFILE_CHANGE=1 npm_config_min_release_age=0 npm run release:patch    # fixes + additions
-   PI_ALLOW_LOCKFILE_CHANGE=1 npm_config_min_release_age=0 npm run release:minor    # breaking changes
+   BASE="https://forca.apps.exowatt.com/archive/phi/<release_id>/downloads"
+   curl -fsS "$BASE/phi-install.sh" -o /tmp/inst.sh
+   PHI_INSTALL_DIR=/tmp/phi-try PHI_BIN_DIR=/tmp/phi-try/bin PHI_INSTALL_BASE_URL="$BASE" sh /tmp/inst.sh
    ```
-   Use `npm_config_min_release_age=0` only for the release command. The repo's normal npm age gate can otherwise block the release lockfile refresh when the current workspace package version was published recently. Review any lockfile or shrinkwrap diffs the release creates before push.
+   Pass **both** directory variables. The bin variable is `PHI_BIN_DIR`, not `PHI_INSTALL_BIN_DIR`; get the name wrong and it silently defaults to `~/.local/bin`, re-pointing the real `phi` and `pi` symlinks at your throwaway prefix.
 
-   The release script bumps all package versions, updates changelogs, regenerates release artifacts, runs `npm run check`, commits `Release vX.Y.Z`, tags `vX.Y.Z`, adds fresh `## [Unreleased]` changelog sections, commits `Add [Unreleased] section for next cycle`, then pushes `main` and the tag. Do not rerun the release script after a tag was pushed.
+6. **Promote**: create an annotated tag `lkg/phi/v<VERSION>` on the exact release commit, push it, then run `.github/workflows/promote-lkg.yml` with `release_id`, `version`, the full 40-char `commit`, and `tag`. Only this changes what the curl installer and `/upgrade` serve.
 
-4. **CI publishes npm packages**: pushing the `vX.Y.Z` tag triggers `.github/workflows/build-binaries.yml`. The `publish-npm` job uses npm trusted publishing through GitHub Actions OIDC with environment `npm-publish`; no local `npm publish`, `npm whoami`, OTP, or WebAuthn flow is required.
-
-5. **If CI publish fails**: inspect the failed `publish-npm` job. The publish helper is idempotent and skips package versions already present on npm, so rerun the tag workflow after fixing CI or transient npm issues. Do not rerun `npm run release:patch` or `npm run release:minor` for the same version.
+**A promoted LKG tag cannot be reused.** The feed binds each tag to one release id and answers `409 {"detail":"Tag is already used by another release"}`; `scripts/upload-to-forca-feed.mjs` has no rebind flag, and re-pointing the git tag does not help. So a second shippable build at an already-promoted version requires the next `-exo.N`, and rollback means *installing* a prior archive rather than re-promoting it.
 
 ## User Override
 

@@ -54,10 +54,16 @@ So:
   commit and checks that the commit is reachable from `origin/main`, then
   promotes the archived files into the flat `/downloads` names without a
   rebuild. This is the only path that changes what the curl command installs.
-- **Recovery uses the archive, not a rebuild.** Any prior candidate archive can
-  be promoted back to LKG after its exact version/commit tag is authorized.
-  That makes rollback an alias promotion while preserving the immutable
-  release history.
+- **Recovery uses the archive, not a rebuild — by installing it, not by
+  re-promoting it.** Every candidate stays installable forever at its own
+  `PHI_INSTALL_BASE_URL`, which is the supported way to put a specific build on a
+  machine. What rollback is *not* is an alias flip: the feed binds each LKG tag to
+  exactly one release id and answers
+  `409 {"detail":"Tag is already used by another release"}` on reuse, with no
+  rebind flag in `scripts/upload-to-forca-feed.mjs`, and re-pointing the git tag
+  changes nothing. Promoting anything at an already-promoted version therefore
+  needs the next `-exo.N`. See [Install phi](../install.md) for the archive
+  install command.
 
 The test of "did I ship it?" is whether a coworker who runs the curl command
 gets your change. Nothing else counts.
