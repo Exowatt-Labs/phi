@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { compare, parse, type SemVer } from "semver";
 import { getPackageDir } from "../../config.ts";
 
 export const PHI_UPDATE_BASE_URL = "https://forca.apps.exowatt.com/downloads";
@@ -44,8 +45,116 @@ export function parseVersionsManifest(value: unknown): PhiVersionsManifest | und
 	return { schemaVersion: 1, channel: manifest.channel, latest };
 }
 
+interface ParsedPhiReleaseId {
+	version: SemVer;
+	sha: string;
+	run?: bigint;
+	attempt?: bigint;
+}
+
+const PHI_RELEASE_ID_PATTERN = /^([^+]+)\+([0-9a-f]{12})(?:\.r([1-9][0-9]*)\.([1-9][0-9]*))?$/i;
+const FULL_COMMIT_PATTERN = /^[0-9a-f]{40}$/i;
+
+function parsePhiReleaseId(releaseId: string): ParsedPhiReleaseId | undefined {
+	const match = PHI_RELEASE_ID_PATTERN.exec(releaseId);
+	if (!match) return undefined;
+
+	const [, versionText, sha, runText, attemptText] = match;
+	const version = parse(versionText);
+	const fullVersion = parse(releaseId);
+	const expectedBuild = runText ? [sha, `r${runText}`, attemptText] : [sha];
+	if (
+		!version ||
+		!fullVersion ||
+		version.version !== versionText ||
+		fullVersion.version !== versionText ||
+		fullVersion.build.length !== expectedBuild.length ||
+		fullVersion.build.some((part, index) => part !== expectedBuild[index])
+	) {
+		return undefined;
+	}
+
+	return {
+		version,
+		sha: sha.toLowerCase(),
+		run: runText ? BigInt(runText) : undefined,
+		attempt: attemptText ? BigInt(attemptText) : undefined,
+	};
+}
+
+function isComparableRelease(release: PhiRelease, parsed: ParsedPhiReleaseId): boolean {
+	const version = parse(release.version);
+	const commit = release.commit.toLowerCase();
+	return (
+		version !== null &&
+		version.version === release.version &&
+		version.build.length === 0 &&
+		compare(version, parsed.version) === 0 &&
+		FULL_COMMIT_PATTERN.test(commit) &&
+		commit.startsWith(parsed.sha)
+	);
+}
+
+function compareNumber(left: number | bigint, right: number | bigint): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function exoIteration(version: SemVer): bigint | undefined {
+	const [label, iteration, ...rest] = version.prerelease;
+	if (label !== "exo" || typeof iteration !== "number" || iteration < 1 || rest.length > 0) return undefined;
+	return BigInt(iteration);
+}
+
+/**
+ * Compare phi package versions. Fork releases use `X.Y.Z-exo.N` as builds after
+ * upstream `X.Y.Z`, so their chronology is `X.Y.Z < X.Y.Z-exo.1 < ...` even
+ * though generic SemVer precedence puts every prerelease before `X.Y.Z`.
+ */
+function comparePhiVersion(left: SemVer, right: SemVer): number {
+	for (const key of ["major", "minor", "patch"] as const) {
+		const comparison = compareNumber(left[key], right[key]);
+		if (comparison !== 0) return comparison;
+	}
+
+	const leftExo = exoIteration(left);
+	const rightExo = exoIteration(right);
+	const leftIsPhiRelease = left.prerelease.length === 0 || leftExo !== undefined;
+	const rightIsPhiRelease = right.prerelease.length === 0 || rightExo !== undefined;
+	if (leftIsPhiRelease && rightIsPhiRelease) {
+		return compareNumber(leftExo ?? 0n, rightExo ?? 0n);
+	}
+	return compare(left, right);
+}
+
+function compareBuild(left: ParsedPhiReleaseId, right: ParsedPhiReleaseId): number | undefined {
+	if (left.run === undefined || left.attempt === undefined || right.run === undefined || right.attempt === undefined) {
+		return undefined;
+	}
+	const runComparison = compareNumber(left.run, right.run);
+	return runComparison !== 0 ? runComparison : compareNumber(left.attempt, right.attempt);
+}
+
+/** Return true only when the feed contains a strictly newer, consistently ordered phi release. */
 export function isDifferentRelease(current: PhiRelease | undefined, latest: PhiRelease): boolean {
-	return current !== undefined && current.releaseId !== latest.releaseId;
+	if (!current) return false;
+
+	const currentId = parsePhiReleaseId(current.releaseId);
+	const latestId = parsePhiReleaseId(latest.releaseId);
+	if (!currentId || !latestId || !isComparableRelease(current, currentId) || !isComparableRelease(latest, latestId)) {
+		return false;
+	}
+
+	const versionComparison = comparePhiVersion(latestId.version, currentId.version);
+	if (versionComparison < 0) return false;
+
+	const buildComparison = compareBuild(latestId, currentId);
+	if (versionComparison === 0) return buildComparison !== undefined && buildComparison > 0;
+
+	// Do not move from structured chronology back to a legacy ID. When both
+	// releases carry workflow chronology, reject contradictory signals (for
+	// example, an older archived build claiming a higher package version).
+	if (currentId.run !== undefined && latestId.run === undefined) return false;
+	return buildComparison === undefined || buildComparison > 0;
 }
 
 export async function readCurrentPhiRelease(packageDir = getPackageDir()): Promise<PhiRelease | undefined> {

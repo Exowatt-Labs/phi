@@ -10,16 +10,16 @@ import {
 import { allowNetwork } from "./test-network-env.ts";
 
 const current: PhiRelease = {
-	version: "0.83.0",
-	releaseId: "0.83.0+aaaaaaaaaaaa",
-	commit: "aaaaaaaaaaaaaaaa",
+	version: "0.83.0-exo.1",
+	releaseId: "0.83.0-exo.1+aaaaaaaaaaaa.r100.1",
+	commit: "a".repeat(40),
 	publishedAt: "2026-08-03T00:00:00Z",
 	installer: "phi-install.sh",
 };
 const latest: PhiRelease = {
 	...current,
-	releaseId: "0.83.0+bbbbbbbbbbbb",
-	commit: "bbbbbbbbbbbbbbbb",
+	releaseId: "0.83.0-exo.1+bbbbbbbbbbbb.r101.1",
+	commit: "b".repeat(40),
 	publishedAt: "2026-08-03T01:00:00Z",
 };
 
@@ -39,7 +39,7 @@ describe("phi updater manifest", () => {
 		expect(parseVersionsManifest({ schemaVersion: 2, channel: "main", latest })).toBeUndefined();
 	});
 
-	it("detects new builds even when the package semver did not change", () => {
+	it("detects strictly newer builds even when the package version did not change", () => {
 		expect(isDifferentRelease(current, latest)).toBe(true);
 		expect(isDifferentRelease(latest, latest)).toBe(false);
 		expect(isDifferentRelease(undefined, latest)).toBe(false);
@@ -75,14 +75,35 @@ describe("phi upgrade command", () => {
 		const child = Object.assign(new EventEmitter(), { stdout, stderr });
 		const spawn = vi.fn(() => child);
 		vi.doMock("node:child_process", () => ({ spawn }));
-		const { runPhiUpgrade: runMockedUpgrade } = await import("../src/extensions/updater/index.ts");
-		const result = runMockedUpgrade({ installerUrl: "https://feed.example/phi-install.sh" });
+		const { getPhiArchiveBaseUrl, runPhiUpgrade: runMockedUpgrade } = await import(
+			"../src/extensions/updater/index.ts"
+		);
+		expect(getPhiArchiveBaseUrl(latest.releaseId, "https://feed.example/downloads/")).toBe(
+			"https://feed.example/archive/phi/0.83.0-exo.1%2Bbbbbbbbbbbbb.r101.1/downloads",
+		);
+		await expect(runMockedUpgrade({ checkForUpdate: async () => undefined })).rejects.toThrow(
+			"No strictly newer phi release is available",
+		);
+		expect(spawn).not.toHaveBeenCalled();
+
+		const result = runMockedUpgrade({
+			installerUrl: "https://feed.example/archive/phi/release/downloads/phi-install.sh",
+			archiveBaseUrl: "https://feed.example/archive/phi/release/downloads",
+			checkForUpdate: async () => ({ current, latest }),
+		});
+		await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
 		stdout.write("Installed phi\n");
 		child.emit("exit", 0, null);
 		await expect(result).resolves.toBe("Installed phi");
 		expect(spawn).toHaveBeenCalledWith(
 			"sh",
-			["-c", 'curl -fsSL "$1" | sh', "phi-upgrade", "https://feed.example/phi-install.sh"],
+			[
+				"-c",
+				'curl -fsSL "$1" | PHI_INSTALL_BASE_URL="$2" sh',
+				"phi-upgrade",
+				"https://feed.example/archive/phi/release/downloads/phi-install.sh",
+				"https://feed.example/archive/phi/release/downloads",
+			],
 			expect.objectContaining({ stdio: ["ignore", "pipe", "pipe"] }),
 		);
 		vi.doUnmock("node:child_process");
