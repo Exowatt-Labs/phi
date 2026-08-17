@@ -32,6 +32,20 @@ const PROBE_TIMEOUT_MS = 300;
 /** Bound the stale-cleanup/retry cycle so a pathological race cannot spin. */
 const MAX_ACQUIRE_ATTEMPTS = 8;
 
+/**
+ * How long an existing but unreadable lock is given to become readable.
+ *
+ * Creation is atomic (`wx`) but the record lands in a *second* write, so a live
+ * lock is briefly an empty file — and `publishPort` truncates it to empty again
+ * later. A waiter that read one of those windows used to conclude the lock named
+ * no holder, delete it, and become a second holder: two browser prompts, two
+ * client registrations, and one session left presenting tokens the other had
+ * already replaced. An empty-but-present lock is therefore only broken if it
+ * *stays* unreadable. The cost is bounded and one-off: a lock left empty by a
+ * process that died mid-creation delays its cleanup by this much, once.
+ */
+const LOCK_SETTLE_MS = 2_000;
+
 export interface LoginLockHolder {
 	/** Record the callback port, so a waiter can tell a live flow from a dead one. */
 	publishPort(port: number): Promise<void>;
@@ -89,15 +103,16 @@ export async function acquireLoginLock(
 		const holder = await tryCreateLock(paths);
 		if (holder) return { kind: "held", holder };
 
-		const record = await readLock(paths.lock);
-		// An unreadable or truncated lock names no holder, so there is nothing to wait
-		// for and the file is only in the way.
-		if (!record || !(await isHolderAlive(record, probePort))) {
+		const state = await readLockState(paths.lock, pollIntervalMs, options.signal);
+		// A lock that vanished frees the slot: loop round and try to become the holder.
+		if (state.kind === "gone") continue;
+		// A lock that never became readable, or whose holder is gone, is only in the way.
+		if (state.kind === "broken" || !(await isHolderAlive(state.record, probePort))) {
 			await rm(paths.lock, { force: true }).catch(() => undefined);
 			continue;
 		}
 
-		const outcome = await waitForHolder(paths, record, {
+		const outcome = await waitForHolder(paths, state.record, {
 			hasTokens: options.hasTokens,
 			signal: options.signal,
 			pollIntervalMs,
@@ -151,20 +166,38 @@ async function tryCreateLock(paths: CredentialPaths): Promise<LoginLockHolder | 
 	};
 }
 
-async function readLock(path: string): Promise<LockRecord | undefined> {
-	try {
-		const record = asRecord(safeJsonParse(await readFile(path, "utf8")));
-		if (!record) return undefined;
-		return {
-			pid: readNumber(record, "pid"),
-			port: readNumber(record, "port"),
-			timestamp: readNumber(record, "timestamp"),
-			host: readString(record, "host", "hostname"),
-			agent: readString(record, "agent"),
-		};
-	} catch {
-		return undefined;
+/** A present lock is `record` once readable, `broken` if it never becomes readable. */
+type LockState = { kind: "record"; record: LockRecord } | { kind: "gone" } | { kind: "broken" };
+
+async function readLockState(path: string, pollIntervalMs: number, signal?: AbortSignal): Promise<LockState> {
+	const deadline = Date.now() + LOCK_SETTLE_MS;
+	for (;;) {
+		let raw: string;
+		try {
+			raw = await readFile(path, "utf8");
+		} catch (error) {
+			// Missing is decisive; any other read failure is treated as unreadable.
+			return (error as NodeJS.ErrnoException).code === "ENOENT" ? { kind: "gone" } : { kind: "broken" };
+		}
+		const record = parseLockRecord(raw);
+		if (record) return { kind: "record", record };
+		if (Date.now() >= deadline) return { kind: "broken" };
+		// Poll faster than the caller's interval: this window is sub-millisecond in
+		// practice and only widens under load.
+		await sleep(Math.min(pollIntervalMs, 25), signal);
 	}
+}
+
+function parseLockRecord(raw: string): LockRecord | undefined {
+	const record = asRecord(safeJsonParse(raw));
+	if (!record) return undefined;
+	return {
+		pid: readNumber(record, "pid"),
+		port: readNumber(record, "port"),
+		timestamp: readNumber(record, "timestamp"),
+		host: readString(record, "host", "hostname"),
+		agent: readString(record, "agent"),
+	};
 }
 
 /**
@@ -211,9 +244,11 @@ async function waitForHolder(
 		if (options.signal?.aborted) return "timeout";
 		if (await options.hasTokens()) return "tokens";
 
-		const latest = await readLock(paths.lock);
-		if (!latest) return "retry";
-		current = latest.pid ? latest : current;
+		const latest = await readLockState(paths.lock, options.pollIntervalMs, options.signal);
+		// The holder released: it may have written tokens on the way out.
+		if (latest.kind === "gone") return (await options.hasTokens()) ? "tokens" : "retry";
+		if (latest.kind === "broken") return "retry";
+		current = latest.record.pid ? latest.record : current;
 		if (!(await isHolderAlive(current, options.probePort))) {
 			// One last look: the holder may have written tokens and exited between polls.
 			return (await options.hasTokens()) ? "tokens" : "retry";

@@ -558,6 +558,39 @@ describe("MCP OAuth login lock", () => {
 		if (acquisition.kind === "held") await acquisition.holder.release();
 	});
 
+	it("waits for a lock whose record has not been written yet", async () => {
+		// Creating the lock is atomic, but the record lands in a second write, so a
+		// live lock is briefly an empty file. Treating that window as "names no
+		// holder, delete it" let a waiter become a second holder: two browser
+		// prompts, two client registrations, and one session left presenting tokens
+		// the other had already replaced. Only a lock that *stays* unreadable is broken.
+		writeFileSync(paths().lock, "");
+		let tokens = false;
+		// The holder finishes its second write, then completes the login.
+		const wroteRecord = setTimeout(() => {
+			// pid 1 is always alive, and port 0 means "not listening yet".
+			writeFileSync(paths().lock, JSON.stringify({ pid: 1, port: 0, timestamp: Date.now() }));
+		}, 30);
+		const grantedTokens = setTimeout(() => {
+			tokens = true;
+		}, 90);
+
+		try {
+			const acquisition = await acquireLoginLock(paths(), {
+				hasTokens: () => Promise.resolve(tokens),
+				pollIntervalMs: 10,
+				waitTimeoutMs: 2_000,
+			});
+			// It adopted the holder's tokens instead of starting a rival login.
+			expect(acquisition.kind).toBe("tokens");
+			// And it never deleted the lock it was waiting on.
+			expect(statSync(paths().lock).isFile()).toBe(true);
+		} finally {
+			clearTimeout(wroteRecord);
+			clearTimeout(grantedTokens);
+		}
+	});
+
 	it("steals a live holder's lock only when its published callback port is dead", async () => {
 		// pid 1 is always alive, so the port probe is the only thing that can decide.
 		writeFileSync(paths().lock, JSON.stringify({ pid: 1, port: 65_000, timestamp: Date.now() }));
