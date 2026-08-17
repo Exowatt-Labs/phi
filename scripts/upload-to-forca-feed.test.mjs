@@ -92,8 +92,8 @@ test("builds an LKG promotion payload with aliases on the downloads mapping", ()
 		tag: "lkg/phi/v0.83.0",
 		mappings: [
 			{
-				source: "downloads",
-				target: "downloads",
+				source_target: "downloads",
+				destination_target: "downloads",
 				aliases: { "candidate-arm64.tar.gz": "phi-darwin-arm64.tar.gz" },
 			},
 		],

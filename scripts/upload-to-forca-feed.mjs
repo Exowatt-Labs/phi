@@ -220,8 +220,9 @@ export function buildPromotionPayload({ tag, mappings, aliases = [] }) {
 	const indexForAliases = aliasIndex === -1 ? 0 : aliasIndex;
 	return {
 		tag,
-		mappings: mappings.map((mapping, index) => ({
-			...mapping,
+		mappings: mappings.map(({ source, target }, index) => ({
+			source_target: source,
+			destination_target: target,
 			...(Object.keys(aliasMap).length > 0 && index === indexForAliases ? { aliases: aliasMap } : {}),
 		})),
 	};
