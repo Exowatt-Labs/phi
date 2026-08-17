@@ -58,15 +58,18 @@ export function findSecretViolation(path: string, content: string): string | und
 	return undefined;
 }
 
-export function assertNoSecrets(files: Array<{ path: string; content: string }>): void {
+export function assertNoSecrets(files: Array<{ path: string; content: Buffer | string }>): void {
 	for (const file of files) {
-		const violation = findSecretViolation(file.path, file.content);
+		// Bundle files are raw bytes; scan a lossy UTF-8 view of them. Binary
+		// assets simply never match the credential patterns.
+		const text = typeof file.content === "string" ? file.content : file.content.toString("utf-8");
+		const violation = findSecretViolation(file.path, text);
 		if (violation) {
 			throw new Error(`Refusing to publish: ${violation}. Remove it and try again.`);
 		}
 		// The generic scan above still sees the models file; this adds the
 		// schema-aware check that literal apiKeys and auth headers are refused
 		// while $ENV/!command indirection is allowed.
-		assertSafeModelsConfig(file.path, file.content);
+		assertSafeModelsConfig(file.path, text);
 	}
 }

@@ -318,7 +318,7 @@ export class HubClient {
 			const path = readString(record, "path");
 			const encoded = readString(record, "content_b64", "contentB64");
 			if (!path || encoded === undefined) continue;
-			files.push({ path, content: Buffer.from(encoded, "base64").toString("utf-8") });
+			files.push({ path, content: Buffer.from(encoded, "base64") });
 		}
 		if (files.length === 0) {
 			throw new HubError(`Version ${version} of ${bundleKey(ref)} has no files.`);
@@ -340,7 +340,7 @@ export class HubClient {
 		const body: Record<string, unknown> = {
 			files: input.files.map((file) => ({
 				path: file.path,
-				content_b64: Buffer.from(file.content, "utf-8").toString("base64"),
+				content_b64: file.content.toString("base64"),
 			})),
 		};
 		if (input.changelog) body.changelog = input.changelog;

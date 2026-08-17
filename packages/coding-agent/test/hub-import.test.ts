@@ -43,7 +43,7 @@ const TOKEN = `phk_${"a".repeat(40)}`;
 interface StubHub {
 	url: string;
 	latestVersion: number;
-	filesByVersion: Map<number, Array<{ path: string; content: string }>>;
+	filesByVersion: Map<number, Array<{ path: string; content: string | Buffer }>>;
 	events: Array<{ path: string; action: string; version?: number }>;
 	published: Array<{ path: string; body: Record<string, unknown> }>;
 	/** Every `POST /api/bundles` body, so the org owner is assertable. */
@@ -301,6 +301,25 @@ describe("hub import lifecycle", () => {
 		await expect(importBundle(env, "felipe/routing")).rejects.toThrow(/escapes the bundle store/);
 	});
 
+	it("writes binary assets byte-for-byte instead of mangling them as UTF-8", async () => {
+		// A PNG header plus bytes that are not valid UTF-8: decoding this as text
+		// replaces them with U+FFFD and inflates the file, which silently corrupted
+		// every logo/font/template shipped in a bundle.
+		const png = Buffer.concat([
+			Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+			Buffer.from([0xff, 0xfe, 0xc0, 0x80, 0x81, 0xed, 0xa0, 0x80]),
+		]);
+		hub.filesByVersion.set(1, [
+			{ path: "skills/routing/SKILL.md", content: "# Routing\nv1 skill\n" },
+			{ path: "skills/routing/assets/logo.png", content: png },
+		]);
+
+		const result = await importBundle(env, "felipe/routing");
+
+		const written = readFileSync(join(result.path, "skills/routing/assets/logo.png"));
+		expect(written.equals(png)).toBe(true);
+	});
+
 	it("sync repairs link drift and reports newer versions", async () => {
 		const result = await importBundle(env, "felipe/routing");
 		// Simulate the user hand-editing settings.json and dropping the entry.
@@ -342,6 +361,39 @@ describe("hub publish", () => {
 		expect(files).toHaveLength(1);
 		expect(files[0].path).toBe("skills/review/SKILL.md");
 		expect(Buffer.from(files[0].content_b64, "base64").toString("utf-8")).toContain("Be strict.");
+	});
+
+	it("uploads binary assets byte-for-byte and sizes them by raw bytes", async () => {
+		// Bytes that are not valid UTF-8 round-trip unchanged, and the per-file cap
+		// is measured on them directly: a UTF-8 decode both corrupts the payload and
+		// inflates it past the limit.
+		const png = Buffer.concat([
+			Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+			Buffer.alloc(64, 0xff),
+		]);
+		mkdirSync(join(agentDir, "skills", "branded", "assets"), { recursive: true });
+		writeFileSync(join(agentDir, "skills", "branded", "SKILL.md"), "# Branded\nUse the logo.\n");
+		writeFileSync(join(agentDir, "skills", "branded", "assets", "logo.png"), png);
+
+		await publishBundle(env, {
+			slug: "branded",
+			title: "Branded skill",
+			description: "Ships a logo",
+			candidates: [
+				{
+					id: "skills/branded",
+					label: "skills/branded",
+					kind: "skills",
+					target: "skills/branded",
+					sourcePath: join(agentDir, "skills", "branded"),
+				},
+			],
+		});
+
+		const files = hub.published.at(-1)?.body.files as Array<{ path: string; content_b64: string }>;
+		const uploaded = files.find((file) => file.path === "skills/branded/assets/logo.png");
+		expect(uploaded).toBeDefined();
+		expect(Buffer.from(uploaded?.content_b64 ?? "", "base64").equals(png)).toBe(true);
 	});
 
 	it("refuses to upload credential-shaped content", async () => {

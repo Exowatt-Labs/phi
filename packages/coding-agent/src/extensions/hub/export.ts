@@ -52,7 +52,7 @@ async function listDirectory(dir: string): Promise<string[]> {
 async function collectFiles(sourcePath: string, targetPrefix: string): Promise<BundleFile[]> {
 	const info = await stat(sourcePath);
 	if (info.isFile()) {
-		return [{ path: validateBundleFilePath(targetPrefix), content: await readFile(sourcePath, "utf-8") }];
+		return [{ path: validateBundleFilePath(targetPrefix), content: await readFile(sourcePath) }];
 	}
 
 	const files: BundleFile[] = [];
@@ -71,7 +71,7 @@ async function collectFiles(sourcePath: string, targetPrefix: string): Promise<B
 			const suffix = relative(sourcePath, absolute).split(sep).join("/");
 			files.push({
 				path: validateBundleFilePath(`${targetPrefix}/${suffix}`),
-				content: await readFile(absolute, "utf-8"),
+				content: await readFile(absolute),
 			});
 		}
 	}
@@ -154,7 +154,12 @@ export async function discoverExportCandidates(paths: HubPaths, storage: Setting
 			label: `settings/settings.json (${Object.keys(exportableSettings).join(", ")})`,
 			kind: "settings",
 			target: "settings/settings.json",
-			files: [{ path: "settings/settings.json", content: `${JSON.stringify(exportableSettings, null, 2)}\n` }],
+			files: [
+				{
+					path: "settings/settings.json",
+					content: Buffer.from(`${JSON.stringify(exportableSettings, null, 2)}\n`, "utf-8"),
+				},
+			],
 		});
 	}
 
@@ -165,7 +170,12 @@ export async function discoverExportCandidates(paths: HubPaths, storage: Setting
 			label: `settings/keybindings.json (${Object.keys(keybindings).length} bindings)`,
 			kind: "settings",
 			target: "settings/keybindings.json",
-			files: [{ path: "settings/keybindings.json", content: `${JSON.stringify(keybindings, null, 2)}\n` }],
+			files: [
+				{
+					path: "settings/keybindings.json",
+					content: Buffer.from(`${JSON.stringify(keybindings, null, 2)}\n`, "utf-8"),
+				},
+			],
 		});
 	}
 
