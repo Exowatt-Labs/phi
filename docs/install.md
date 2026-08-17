@@ -39,24 +39,28 @@ phi --help    # header says phi
 When a newer internal build is available, interactive phi shows a yellow footer hint:
 
 ```text
-newer phi available (0.83.0+abc123def456) · upgrade with /upgrade
+newer phi available (0.83.0-exo.2+abc123def456.r123456789.1) · upgrade with /upgrade
 ```
 
-Run `/upgrade` inside phi. It executes the same internal installer as the curl command, waits for
-the atomic install to complete, and tells you to restart phi. The currently running process keeps
-using its already-loaded binary until restart.
+Run `/upgrade` inside phi. Before installing, it verifies that the flat feed names a strictly newer,
+consistently ordered release. It then pins the install to that release's immutable archive, so a
+feed change between the check and download cannot move the laptop backward. Older, malformed, or
+incomparable metadata is refused. The currently running process keeps using its already-loaded
+binary until restart.
 
-You can also re-run the one-liner directly. It is idempotent: it downloads the current build,
-swaps the whole tree atomically, and refreshes the symlinks.
+You can also re-run the one-liner directly. Unlike `/upgrade`, this is an explicit reinstall of
+whatever the flat LKG currently serves, so maintainers can still use it for an intentional recovery.
+It downloads the current build, swaps the whole tree atomically, and refreshes the symlinks.
 
 ```sh
 curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
 ```
 
 The release workflow publishes `versions.json` beside the installer and embeds a
-`phi-version.json` release identity into every archive. The identity includes the package version
-and git SHA, so phi notices a newer `main` build even when the npm-style package version remains
-unchanged.
+`phi-version.json` release identity into every archive. The identity includes the package version,
+git SHA, workflow run, and attempt. Phi orders the fork's versions as
+`X.Y.Z < X.Y.Z-exo.1 < X.Y.Z-exo.2`, then uses the workflow run and attempt to order builds of the
+same version. Contradictory signals fail closed.
 
 `phi update --self` remains disabled for these builds: that upstream package-manager path would
 fetch public pi rather than the internal compiled fork. Use `/upgrade` or the installer above.
@@ -87,8 +91,9 @@ rm -rf "$tmp_dir"
 
 Using `PHI_INSTALL_BASE_URL` is important: it makes the unchanged installer fetch all platform
 artifacts from the immutable candidate archive instead of the flat LKG directory. The candidate
-archive contains the tarballs, installer, and internally consistent `versions.json`; the normal
-installer and updater continue to consume only the flat LKG files.
+archive contains the tarballs, installer, and internally consistent `versions.json`. The curl
+one-liner consumes the flat LKG directly; `/upgrade` checks the flat `versions.json` and then
+installs the exact approved release from its immutable archive.
 
 ## Promoting or recovering LKG
 
