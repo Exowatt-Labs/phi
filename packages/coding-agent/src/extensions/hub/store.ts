@@ -43,7 +43,18 @@ export function hasLoadableBundleKinds(kinds: readonly string[]): boolean {
 
 export interface BundleFile {
 	path: string;
-	content: string;
+	/**
+	 * Raw file bytes. Bundles carry binary assets (logos, fonts, templates) as
+	 * well as text, so this stays a Buffer end to end — decoding to a string
+	 * anywhere in the publish/import path silently corrupts every byte that is
+	 * not valid UTF-8. Use {@link bundleFileText} when a check needs characters.
+	 */
+	content: Buffer;
+}
+
+/** Lossy UTF-8 view of a bundle file, for text-only checks (secret scans, parsing). */
+export function bundleFileText(file: BundleFile): string {
+	return file.content.toString("utf-8");
 }
 
 export interface BundleProvenance {
@@ -96,7 +107,7 @@ export function assertBundleWithinCaps(files: BundleFile[]): void {
 	}
 	let total = 0;
 	for (const file of files) {
-		const bytes = Buffer.byteLength(file.content, "utf-8");
+		const bytes = file.content.byteLength;
 		if (bytes > MAX_BUNDLE_FILE_BYTES) {
 			throw new Error(`${file.path} is ${bytes} bytes, over the ${MAX_BUNDLE_FILE_BYTES}-byte per-file limit.`);
 		}
@@ -124,7 +135,7 @@ export async function materializeBundle(versionDir: string, files: BundleFile[])
 	for (const file of files) {
 		const target = join(versionDir, file.path);
 		await mkdir(dirname(target), { recursive: true });
-		await writeFile(target, file.content, "utf-8");
+		await writeFile(target, file.content);
 	}
 }
 

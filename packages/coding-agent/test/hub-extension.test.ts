@@ -630,7 +630,7 @@ describe("HubClient.publishVersion response parsing", () => {
 		const client = new HubClient("https://hub.example", "phk_0123456789abcdef0123456789abcdef01234567");
 		return client.publishVersion(
 			{ owner: "farce", slug: "demo" },
-			{ files: [{ path: "skills/demo.md", content: "hi" }] },
+			{ files: [{ path: "skills/demo.md", content: Buffer.from("hi", "utf-8") }] },
 		);
 	}
 
