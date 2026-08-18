@@ -535,6 +535,33 @@ export function getShareViewerUrl(gistId: string): string {
 }
 
 // =============================================================================
+// Session Interactivity
+// =============================================================================
+
+/**
+ * Whether this process can put a prompt in front of a human.
+ *
+ * True only for the interactive TUI. `-p`, `--mode json` and rpc runs have
+ * nobody to answer, so anything that would block on a person — most concretely
+ * an OAuth login that has to complete in a browser — must degrade to a fast,
+ * explanatory failure rather than opening a window nobody sees and holding a
+ * socket until it times out.
+ *
+ * TTY detection is not a substitute: `phi -p` from a terminal has a TTY on both
+ * ends and still cannot wait for a login.
+ */
+let sessionInteractive = false;
+
+/** Set once by `main.ts` from the resolved app mode, before any session starts. */
+export function setSessionInteractive(interactive: boolean): void {
+	sessionInteractive = interactive;
+}
+
+export function isSessionInteractive(): boolean {
+	return sessionInteractive;
+}
+
+// =============================================================================
 // User Config Paths (~/.pi/agent/*)
 // =============================================================================
 

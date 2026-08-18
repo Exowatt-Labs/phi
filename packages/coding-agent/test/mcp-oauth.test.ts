@@ -709,7 +709,8 @@ describe("MCP OAuth configuration", () => {
 			stdio: { command: "echo", args: ["hi"] },
 		});
 		const byName = new Map(config.servers.map((entry) => [entry.name, entry.config]));
-		expect(byName.get("plain")).toMatchObject({ auth: { mode: "oauth", browser: true } });
+		// `browser` is deliberately left unset here; see the run-mode test below.
+		expect(byName.get("plain")).toMatchObject({ auth: { mode: "oauth" } });
 		expect(byName.get("static")).toMatchObject({ auth: { mode: "none" } });
 		expect(byName.get("stdio")?.type).toBe("stdio");
 		expect(config.warnings).toEqual([]);
@@ -734,7 +735,7 @@ describe("MCP OAuth configuration", () => {
 		});
 		const byName = new Map(config.servers.map((entry) => [entry.name, entry.config]));
 		expect(byName.get("off")).toMatchObject({ auth: { mode: "none" } });
-		expect(byName.get("on")).toMatchObject({ auth: { mode: "oauth", browser: true } });
+		expect(byName.get("on")).toMatchObject({ auth: { mode: "oauth" } });
 		expect(byName.get("detailed")).toMatchObject({
 			auth: {
 				mode: "oauth",
@@ -747,6 +748,31 @@ describe("MCP OAuth configuration", () => {
 		});
 		expect(byName.get("bogus")).toMatchObject({ auth: { mode: "oauth" } });
 		expect(config.warnings.join(" ")).toMatch(/"auth" is "magic"/);
+	});
+
+	it("leaves auth.browser unset unless configured, so the run mode decides", async () => {
+		const config = await parse({
+			plain: { type: "http", url: "https://plain.test/mcp" },
+			word: { type: "http", url: "https://word.test/mcp", auth: "oauth" },
+			flag: { type: "http", url: "https://flag.test/mcp", auth: true },
+			pinned: { type: "http", url: "https://pinned.test/mcp", auth: { browser: false } },
+			forced: { type: "http", url: "https://forced.test/mcp", auth: { interactive: true } },
+		});
+		const auth = (name: string) => {
+			const entry = config.servers.find((server) => server.name === name)?.config;
+			if (entry?.type !== "http" || entry.auth.mode !== "oauth")
+				throw new Error(`${name} is not an OAuth HTTP server`);
+			return entry.auth;
+		};
+		// Every spelling that means "OAuth, no further opinion" must leave `browser`
+		// unset: materialising `true` here is what made a headless run open a browser
+		// nobody could answer and then hold the callback port until it timed out.
+		expect(auth("plain").browser).toBeUndefined();
+		expect(auth("word").browser).toBeUndefined();
+		expect(auth("flag").browser).toBeUndefined();
+		// An explicit setting still wins outright, in either spelling and direction.
+		expect(auth("pinned").browser).toBe(false);
+		expect(auth("forced").browser).toBe(true);
 	});
 
 	it("keeps client secrets out of the cache fingerprint but keeps the client identity", () => {

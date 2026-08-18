@@ -196,9 +196,13 @@ class OAuthAuthorizer implements McpAuthorizer {
 		}
 
 		if (!allowInteractive) {
+			// The reason is either an explicit `auth.browser: false` or a headless run;
+			// both have the same remedy, so name that instead of guessing which it was.
 			this.failure =
 				this.failure ??
-				`${this.options.serverName} needs an OAuth login and this session cannot open a browser (auth.browser is false).`;
+				`${this.options.serverName} needs an OAuth login and this session cannot open a browser. ` +
+					`Start phi interactively once to sign in — the stored login then refreshes silently, ` +
+					`including in headless runs.`;
 			return false;
 		}
 		return this.login(store, metadata, options);

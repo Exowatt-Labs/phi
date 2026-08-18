@@ -58,8 +58,12 @@ export type HttpAuthConfig =
 			clientSecret?: string;
 			/** Skip discovery and use this authorization server (issuer or metadata URL). */
 			authorizationServer?: string;
-			/** False keeps the session silent: renew a stored login, never open a browser. */
-			browser: boolean;
+			/**
+			 * False keeps the session silent: renew a stored login, never open a browser.
+			 * Undefined defers to the run mode — a browser login needs a human, and a
+			 * headless run has none, so only an explicit setting here pins the behaviour.
+			 */
+			browser?: boolean;
 	  };
 
 export interface HttpServerConfig {
@@ -368,11 +372,11 @@ function parseHttpAuth(
 ): HttpAuthConfig {
 	const value = record.auth;
 	if (value === undefined) return defaultHttpAuth(headers);
-	if (typeof value === "boolean") return value ? { mode: "oauth", browser: true } : { mode: "none" };
+	if (typeof value === "boolean") return value ? { mode: "oauth" } : { mode: "none" };
 
 	if (typeof value === "string") {
 		const mode = readAuthMode(value);
-		if (mode) return mode === "none" ? { mode: "none" } : { mode: "oauth", browser: true };
+		if (mode) return mode === "none" ? { mode: "none" } : { mode: "oauth" };
 		warnings.push(`Server "${name}" "auth" is "${value}"; expected "oauth" or "none". Using the default.`);
 		return defaultHttpAuth(headers);
 	}
@@ -403,7 +407,7 @@ function parseHttpAuth(
 			authorizationServer === undefined
 				? undefined
 				: interpolate(authorizationServer, `${name}.auth.authorizationServer`),
-		browser: readBoolean(nested, "browser", "interactive") ?? true,
+		browser: readBoolean(nested, "browser", "interactive"),
 	};
 }
 
@@ -417,7 +421,7 @@ function readAuthMode(value: string): "oauth" | "none" | undefined {
 /** A hand-configured `Authorization` header wins: that path must behave exactly as before. */
 function defaultHttpAuth(headers: Record<string, string> | undefined): HttpAuthConfig {
 	const configured = Object.keys(headers ?? {}).some((key) => key.toLowerCase() === "authorization");
-	return configured ? { mode: "none" } : { mode: "oauth", browser: true };
+	return configured ? { mode: "none" } : { mode: "oauth" };
 }
 
 function interpolateMap(map: Record<string, string> | undefined, where: string): Record<string, string> | undefined {

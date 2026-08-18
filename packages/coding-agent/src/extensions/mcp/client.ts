@@ -6,6 +6,7 @@
  * client back knows the server is reachable and has already named its tools.
  */
 
+import { isSessionInteractive } from "../../config.ts";
 import type { HttpServerConfig, ServerConfig } from "./config.ts";
 import { createHttpTransport } from "./http-transport.ts";
 import { createOAuthAuthorizer, type McpAuthorizer } from "./oauth/provider.ts";
@@ -117,7 +118,9 @@ function createAuthorizer(
 		clientId: config.auth.clientId,
 		clientSecret: config.auth.clientSecret,
 		authorizationServer: config.auth.authorizationServer,
-		interactive: config.auth.browser,
+		// An explicit `auth.browser` wins; otherwise the run mode decides, because a
+		// headless session cannot complete a browser login and must not wait for one.
+		interactive: config.auth.browser ?? isSessionInteractive(),
 		notice: hooks?.notice,
 	});
 }

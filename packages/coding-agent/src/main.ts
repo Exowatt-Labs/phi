@@ -30,7 +30,15 @@ import {
 	showStartupSelector,
 	startStartupProgress,
 } from "./cli/startup-ui.ts";
-import { APP_NAME, expandTildePath, getAgentDir, getEnvSessionDir, getPackageDir, VERSION } from "./config.ts";
+import {
+	APP_NAME,
+	expandTildePath,
+	getAgentDir,
+	getEnvSessionDir,
+	getPackageDir,
+	setSessionInteractive,
+	VERSION,
+} from "./config.ts";
 import { type CreateAgentSessionRuntimeFactory, createAgentSessionRuntime } from "./core/agent-session-runtime.ts";
 import {
 	type AgentSessionRuntimeDiagnostic,
@@ -896,6 +904,10 @@ export async function main(args: string[], options?: MainOptions) {
 		}
 	}
 	time("readPipedStdin");
+
+	// Last point at which `appMode` can still change: piped stdin turns an
+	// interactive launch into a print run, and that run has no human either.
+	setSessionInteractive(appMode === "interactive");
 
 	const { initialMessage, initialImages } = await prepareInitialMessage(
 		parsed,
