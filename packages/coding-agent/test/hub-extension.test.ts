@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import { FileSettingsStorage } from "../src/core/settings-manager.ts";
-import { HubClient } from "../src/extensions/hub/client.ts";
+import { HubClient, HubError } from "../src/extensions/hub/client.ts";
 import { DEFAULT_HUB_URL, isHubToken, normalizeHubUrl, resolveHubUrl } from "../src/extensions/hub/hub-config.ts";
 import hubExtension from "../src/extensions/hub/index.ts";
 import { InstructionsProvider, renderInstructionsBlock } from "../src/extensions/hub/instructions.ts";
@@ -642,6 +642,86 @@ describe("HubClient.publishVersion response parsing", () => {
 
 	it("falls back to a flat version number", async () => {
 		await expect(publishAgainst({ ref: "farce/demo", version: 2 })).resolves.toBe(2);
+	});
+});
+
+describe("HubClient auth failures", () => {
+	// 401 and 403 are different problems with different fixes. Collapsing them into
+	// "the hub rejected your token, run /hub login" sent a user with a perfectly
+	// valid token off to re-authenticate, which cannot grant a missing org publish
+	// right, while the hub's own actionable `detail` was thrown away unread.
+	const originalFetch = globalThis.fetch;
+	const path = "/api/bundles/exowatt/branding/versions";
+
+	afterEach(() => {
+		globalThis.fetch = originalFetch;
+	});
+
+	async function publishFailure(status: number, body: string): Promise<HubError> {
+		globalThis.fetch = vi.fn(async () => new Response(body, { status })) as typeof fetch;
+		const client = new HubClient("https://hub.example", "phk_0123456789abcdef0123456789abcdef01234567");
+		const reason = await client
+			.publishVersion(
+				{ owner: "exowatt", slug: "branding" },
+				{ files: [{ path: "skills/branding/SKILL.md", content: Buffer.from("hi", "utf-8") }] },
+			)
+			.then<unknown, unknown>(
+				(value) => value,
+				(error) => error,
+			);
+		if (!(reason instanceof HubError)) throw new Error(`expected a HubError, got ${String(reason)}`);
+		return reason;
+	}
+
+	it("keeps the re-auth advice on 401 and appends what the hub said", async () => {
+		const withDetail = await publishFailure(401, JSON.stringify({ detail: "Invalid or revoked API token" }));
+		expect(withDetail.message).toBe(
+			`phi hub 401 on ${path}: Invalid or revoked API token. Run /hub login to sign in again.`,
+		);
+		expect(withDetail.status).toBe(401);
+
+		const bare = await publishFailure(401, "");
+		expect(bare.message).toBe(
+			`phi hub 401 on ${path}: the hub rejected your token. Run /hub login to sign in again.`,
+		);
+		expect(bare.status).toBe(401);
+	});
+
+	it("surfaces the hub's 403 detail and never sends the user to /hub login", async () => {
+		const error = await publishFailure(
+			403,
+			JSON.stringify({
+				detail: "You are not a publisher for 'exowatt'. An existing publisher can add you at /p/exowatt.",
+			}),
+		);
+		expect(error.message).toBe(
+			`phi hub 403 on ${path}: You are not a publisher for 'exowatt'. An existing publisher can add you at /p/exowatt.` +
+				" Your token is valid, so this is a permissions problem: signing in again will not fix it.",
+		);
+		expect(error.message).not.toContain("/hub login");
+		expect(error.status).toBe(403);
+	});
+
+	it("falls back to a permission message when a 403 body is empty or unparseable", async () => {
+		for (const body of ["", "<html><body>403 Forbidden</body></html>"]) {
+			const error = await publishFailure(403, body);
+			expect(error.message).toBe(
+				`phi hub 403 on ${path}: your account is not allowed to do this.` +
+					" Your token is valid, so this is a permissions problem: signing in again will not fix it.",
+			);
+			expect(error.message).not.toContain("/hub login");
+			expect(error.status).toBe(403);
+		}
+	});
+
+	it("leaves other failures on the generic status/detail shape", async () => {
+		const json = await publishFailure(422, JSON.stringify({ detail: "files: too large" }));
+		expect(json.message).toBe(`phi hub 422 on ${path}: files: too large`);
+		expect(json.status).toBe(422);
+
+		const raw = await publishFailure(500, "upstream exploded");
+		expect(raw.message).toBe(`phi hub 500 on ${path}: upstream exploded`);
+		expect(raw.status).toBe(500);
 	});
 });
 

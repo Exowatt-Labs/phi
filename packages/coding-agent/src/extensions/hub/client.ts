@@ -93,7 +93,10 @@ export interface CreateBundleInput {
 	owner?: string;
 }
 
-/** A hub response the caller can act on: 401 means "log in", 4xx means "fix the request". */
+/**
+ * A hub response the caller can act on: 401 means "log in", 403 means "get the
+ * permission" (the token is fine), other 4xx mean "fix the request".
+ */
 export class HubError extends Error {
 	status: number | undefined;
 
@@ -202,13 +205,32 @@ export class HubClient {
 			);
 		}
 
-		if (response.status === 401 || response.status === 403) {
-			throw new HubError("The phi hub rejected your token. Run /hub login to sign in again.", response.status);
-		}
 		if (!response.ok) {
+			// One read for every failure branch: the hub's own `detail` is the
+			// actionable half of an auth error ("You are not a publisher for
+			// 'exowatt'. An existing publisher can add you at /p/exowatt."), and a
+			// Response body can only be consumed once.
 			const text = await response.text().catch(() => "");
-			const detail = readString(asRecord(safeJsonParse(text)), "detail", "message") ?? text.slice(0, 300);
-			throw new HubError(`phi hub ${response.status} on ${path}${detail ? `: ${detail}` : ""}`, response.status);
+			const detail = readString(asRecord(safeJsonParse(text)), "detail", "message");
+			const prefix = `phi hub ${response.status} on ${path}`;
+			// 401 is genuinely a credential problem — absent, unknown, or revoked
+			// token — so re-authenticating is the fix.
+			if (response.status === 401) {
+				throw new HubError(
+					`${prefix}: ${asSentence(detail ?? "the hub rejected your token")} Run /hub login to sign in again.`,
+					response.status,
+				);
+			}
+			// 403 means the token is fine and the grant is missing, so never point at
+			// /hub login: signing in again cannot add a permission the account lacks.
+			if (response.status === 403) {
+				throw new HubError(
+					`${prefix}: ${asSentence(detail ?? "your account is not allowed to do this")} Your token is valid, so this is a permissions problem: signing in again will not fix it.`,
+					response.status,
+				);
+			}
+			const summary = detail ?? text.slice(0, 300);
+			throw new HubError(`${prefix}${summary ? `: ${summary}` : ""}`, response.status);
 		}
 		if (response.status === 204) return undefined;
 		const text = await response.text();
@@ -412,6 +434,12 @@ export class HubClient {
 		if (status === "denied" || status === "expired") return { status };
 		return { status: "pending" };
 	}
+}
+
+/** The hub's own wording as a sentence, so advice appended after it is punctuated once. */
+function asSentence(text: string): string {
+	const trimmed = text.trim();
+	return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
 }
 
 function safeJsonParse(text: string): unknown {
