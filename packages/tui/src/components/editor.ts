@@ -699,6 +699,7 @@ export class Editor implements Component, Focusable {
 				if (selected && this.autocompleteProvider) {
 					this.pushUndoSnapshot();
 					this.lastAction = null;
+					const submitSlashCompletion = this.isSlashCompletionAtMessageStart();
 					const result = this.autocompleteProvider.applyCompletion(
 						this.state.lines,
 						this.state.cursorLine,
@@ -710,14 +711,12 @@ export class Editor implements Component, Focusable {
 					this.state.cursorLine = result.cursorLine;
 					this.setCursorCol(result.cursorCol);
 
-					if (this.autocompletePrefix.startsWith("/")) {
-						this.cancelAutocomplete();
-						// Fall through to submit
-					} else {
-						this.cancelAutocomplete();
+					this.cancelAutocomplete();
+					if (!submitSlashCompletion) {
 						if (this.onChange) this.onChange(this.getText());
 						return;
 					}
+					// Start-of-message slash completions fall through to submit.
 				}
 			}
 		}
@@ -2103,6 +2102,18 @@ export class Editor implements Component, Focusable {
 		if (!this.isSlashMenuAllowed()) return false;
 		const token = textBeforeCursor.match(/\S+$/)?.[0];
 		return token?.startsWith("/") ?? false;
+	}
+
+	private isSlashCompletionAtMessageStart(): boolean {
+		if (!this.autocompletePrefix.startsWith("/")) return false;
+
+		const currentLine = this.state.lines[this.state.cursorLine] || "";
+		const tokenStart = this.state.cursorCol - this.autocompletePrefix.length;
+		if (tokenStart < 0) return false;
+
+		// The prefix starts at the active slash token. Leading whitespace is
+		// still considered the start of the message, as it was previously.
+		return currentLine.slice(0, tokenStart).trim() === "";
 	}
 
 	private isInSlashCommandContext(textBeforeCursor: string): boolean {

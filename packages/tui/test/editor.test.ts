@@ -2336,6 +2336,58 @@ describe("Editor component", () => {
 			assert.strictEqual(editor.isShowingAutocomplete(), true);
 		});
 
+		it("inserts inline slash completion on Enter without submitting", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const provider = new CombinedAutocompleteProvider(
+				[{ name: "skill:alpha", description: "Load a skill" }],
+				process.cwd(),
+			);
+			const changes: string[] = [];
+			let submitted: string | undefined;
+
+			editor.setAutocompleteProvider(provider);
+			editor.setText("existing prose /skill: then continue");
+			for (let i = 0; i < " then continue".length; i++) editor.handleInput("\x1b[D");
+			editor.onChange = (text) => changes.push(text);
+			editor.onSubmit = (text) => {
+				submitted = text;
+			};
+
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+			editor.handleInput("\r");
+
+			assert.strictEqual(editor.getText(), "existing prose /skill:alpha then continue");
+			assert.strictEqual(submitted, undefined);
+			assert.deepStrictEqual(changes, ["existing prose /skill:alpha then continue"]);
+		});
+
+		it("submits a start-of-message slash completion on Enter", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const provider = new CombinedAutocompleteProvider(
+				[{ name: "skill:alpha", description: "Load a skill" }],
+				process.cwd(),
+			);
+			let submitted: string | undefined;
+
+			editor.setAutocompleteProvider(provider);
+			editor.setText("  /skill:");
+			editor.onSubmit = (text) => {
+				submitted = text;
+			};
+
+			editor.handleInput("\t");
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+
+			editor.handleInput("\r");
+
+			assert.strictEqual(submitted, "/skill:alpha");
+			assert.strictEqual(editor.getText(), "");
+		});
+
 		it("debounces @ autocomplete while typing", async () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 			let suggestionCalls = 0;
