@@ -15,6 +15,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isSessionInteractive, setSessionInteractive } from "../src/config.ts";
 import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
 import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
 import { runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
@@ -311,6 +312,22 @@ function authorizerFor(fake: Fake, overrides: Partial<OAuthAuthorizerOptions> = 
 }
 
 describe("MCP native OAuth", () => {
+	it("refuses to open a browser when the session is not interactive", async () => {
+		const fake = await startFake({ accessToken: "unknown-to-us" });
+		const { authorizer, openBrowser } = authorizerFor(fake, { interactive: false });
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		// A headless run has nobody to complete a login, so the 401 must surface as a
+		// fast failure rather than a browser tab and a callback socket held open.
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow();
+		expect(openBrowser).not.toHaveBeenCalled();
+		expect(fake.authorizeUrls).toEqual([]);
+		// The remedy is the same whether the cause was `auth.browser: false` or the run
+		// mode, so the message names it instead of guessing which one applied.
+		expect(authorizer.describeFailure()).toMatch(/cannot open a browser/);
+		expect(authorizer.describeFailure()).toMatch(/interactively/);
+	});
+
 	it("turns a 401 into discovery, registration, a PKCE login, and one retry", async () => {
 		const fake = await startFake({ accessToken: "unknown-to-us" });
 		const { authorizer, openBrowser } = authorizerFor(fake);
@@ -748,6 +765,18 @@ describe("MCP OAuth configuration", () => {
 		});
 		expect(byName.get("bogus")).toMatchObject({ auth: { mode: "oauth" } });
 		expect(config.warnings.join(" ")).toMatch(/"auth" is "magic"/);
+	});
+
+	it("defaults session interactivity to false so a missed wire-up cannot open a browser", () => {
+		// `main.ts` sets this from the resolved app mode. If that call is ever lost,
+		// the safe direction is refusing the browser, not opening one in a headless run.
+		expect(isSessionInteractive()).toBe(false);
+		try {
+			setSessionInteractive(true);
+			expect(isSessionInteractive()).toBe(true);
+		} finally {
+			setSessionInteractive(false);
+		}
 	});
 
 	it("leaves auth.browser unset unless configured, so the run mode decides", async () => {
