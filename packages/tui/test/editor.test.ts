@@ -2253,6 +2253,89 @@ describe("Editor component", () => {
 			assert.strictEqual(editor.isShowingAutocomplete(), false);
 		});
 
+		it("triggers slash autocomplete after existing prose and updates it", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const requests: string[] = [];
+
+			const mockProvider: AutocompleteProvider = {
+				getSuggestions: async (lines, _cursorLine, cursorCol) => {
+					const before = (lines[0] || "").slice(0, cursorCol);
+					requests.push(before);
+					const match = before.match(/(?:^|\s)(\/\S*)$/);
+					if (!match) return null;
+					return {
+						items: [{ value: "/help", label: "/help" }],
+						prefix: match[1]!,
+					};
+				},
+				applyCompletion,
+			};
+
+			editor.setAutocompleteProvider(mockProvider);
+			for (const ch of "existing prose ") editor.handleInput(ch);
+
+			editor.handleInput("/");
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+			assert.deepStrictEqual(requests, ["existing prose /"]);
+
+			editor.handleInput("h");
+			await flushAutocomplete();
+			assert.strictEqual(editor.getText(), "existing prose /h");
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+			assert.deepStrictEqual(requests, ["existing prose /", "existing prose /h"]);
+		});
+
+		it("does not trigger slash autocomplete inside a word or path", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			let suggestionCalls = 0;
+
+			const mockProvider: AutocompleteProvider = {
+				getSuggestions: async () => {
+					suggestionCalls += 1;
+					return { items: [{ value: "/help", label: "/help" }], prefix: "/" };
+				},
+				applyCompletion,
+			};
+
+			editor.setAutocompleteProvider(mockProvider);
+			for (const ch of "word/path") editor.handleInput(ch);
+			await flushAutocomplete();
+
+			assert.strictEqual(suggestionCalls, 0);
+			assert.strictEqual(editor.isShowingAutocomplete(), false);
+		});
+
+		it("uses slash completion for Tab inside a slash token after prose", async () => {
+			const editor = new Editor(createTestTUI(), defaultEditorTheme);
+			const forceModes: boolean[] = [];
+			let requestCount = 0;
+
+			const mockProvider: AutocompleteProvider = {
+				getSuggestions: async (_lines, _cursorLine, _cursorCol, options) => {
+					forceModes.push(options.force === true);
+					requestCount += 1;
+					if (requestCount === 1) return null;
+					return {
+						items: [{ value: "/help", label: "/help" }],
+						prefix: "/",
+					};
+				},
+				applyCompletion,
+			};
+
+			editor.setAutocompleteProvider(mockProvider);
+			for (const ch of "existing prose /") editor.handleInput(ch);
+			await flushAutocomplete();
+			assert.strictEqual(editor.isShowingAutocomplete(), false);
+
+			editor.handleInput("\t");
+			await flushAutocomplete();
+
+			assert.deepStrictEqual(forceModes, [false, false]);
+			assert.strictEqual(editor.isShowingAutocomplete(), true);
+		});
+
 		it("debounces @ autocomplete while typing", async () => {
 			const editor = new Editor(createTestTUI(), defaultEditorTheme);
 			let suggestionCalls = 0;
