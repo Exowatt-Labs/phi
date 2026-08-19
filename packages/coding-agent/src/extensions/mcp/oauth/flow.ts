@@ -79,10 +79,14 @@ export async function refreshTokens(
 	metadata: AuthorizationServerMetadata,
 	client: OAuthClientInfo,
 	refreshToken: string,
+	resource: string | undefined,
 	options: RequestOptions,
 ): Promise<OAuthTokens> {
 	const form = new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken });
 	if (client.scope) form.set("scope", client.scope);
+	// The renewed token has to be scoped to the same resource as the original, or a
+	// server that issues audience-bound tokens hands back one this server refuses.
+	if (resource) form.set("resource", resource);
 	const tokens = await requestTokens(metadata, client, form, options);
 	// Non-rotating servers omit the refresh token; rotating ones replace it. Keep
 	// whichever we now hold rather than assuming either behaviour.
@@ -140,6 +144,8 @@ export interface BrowserFlowOptions {
 	/** A client from disk or from `mcp.json`; absent means register a new one. */
 	client?: OAuthClientInfo;
 	scope?: string;
+	/** RFC 8707 resource indicator, when the server published one to name. */
+	resource?: string;
 	serverName: string;
 	openBrowser: (url: string) => void;
 	notice?: (message: string, level: "info" | "warning") => void;
@@ -189,6 +195,9 @@ export async function runAuthorizationCodeFlow(options: BrowserFlowOptions): Pro
 		authorizeUrl.searchParams.set("state", state);
 		const effectiveScope = scope ?? client.scope;
 		if (effectiveScope) authorizeUrl.searchParams.set("scope", effectiveScope);
+		// Monday rejects an authorization request with no `resource` outright, so this
+		// is load-bearing rather than advisory wherever a resource document exists.
+		if (options.resource) authorizeUrl.searchParams.set("resource", options.resource);
 
 		const target = authorizeUrl.toString();
 		options.notice?.(
@@ -209,6 +218,7 @@ export async function runAuthorizationCodeFlow(options: BrowserFlowOptions): Pro
 				code,
 				redirect_uri: redirectUri,
 				code_verifier: verifier,
+				...(options.resource ? { resource: options.resource } : {}),
 			}),
 			requestOptions,
 		);

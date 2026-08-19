@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isSessionInteractive, setSessionInteractive } from "../src/config.ts";
 import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
 import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
+import { discoverAuthorizationServer } from "../src/extensions/mcp/oauth/discovery.ts";
 import { runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
 import { acquireLoginLock } from "../src/extensions/mcp/oauth/lock.ts";
 import { createOAuthAuthorizer, type OAuthAuthorizerOptions } from "../src/extensions/mcp/oauth/provider.ts";
@@ -64,6 +65,17 @@ interface FakeOptions {
 	/** Delay before the simulated browser hits the callback, to widen races. */
 	browserDelayMs?: number;
 	expiresIn?: number;
+	/**
+	 * Publish an RFC 9728 protected-resource document. Absent means 404 at both
+	 * well-known locations, which is what several of our live servers do.
+	 */
+	resourceMetadata?: (origin: string) => Record<string, unknown>;
+	/**
+	 * Serve authorization-server metadata at the RFC 8414 path-scoped location for
+	 * this issuer path as well, with its own registration endpoint — the shape a
+	 * multi-tenant authorization server has.
+	 */
+	scopedMetadataPath?: string;
 }
 
 interface Fake {
@@ -73,6 +85,8 @@ interface Fake {
 	requests: string[];
 	grants: string[];
 	authorizeUrls: string[];
+	/** The `resource` parameter each token request carried, in order. */
+	resourceParams: Array<string | null>;
 	registrations: number;
 	/** Follows the authorize URL like a browser would, completing the callback. */
 	browser(url: string): Promise<void>;
@@ -90,6 +104,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 	const requests: string[] = [];
 	const grants: string[] = [];
 	const authorizeUrls: string[] = [];
+	const resourceParams: Array<string | null> = [];
 	const browserErrors: string[] = [];
 	let registrations = 0;
 	let accessToken = options.accessToken ?? "seeded-access";
@@ -108,9 +123,27 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 		const body = await readBody(request);
 		const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-		if (url.pathname === "/.well-known/oauth-protected-resource") {
-			// The live servers 404 this. Discovery must survive it.
-			json(response, 404, { error: "not_found" });
+		if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
+			// Several live servers 404 this. Discovery must survive it, and must use it
+			// when it is there.
+			if (!options.resourceMetadata) {
+				json(response, 404, { error: "not_found" });
+				return;
+			}
+			json(response, 200, options.resourceMetadata(origin));
+			return;
+		}
+		if (
+			options.scopedMetadataPath &&
+			url.pathname === `/.well-known/oauth-authorization-server${options.scopedMetadataPath}`
+		) {
+			json(response, 200, {
+				issuer: `${origin}${options.scopedMetadataPath}`,
+				authorization_endpoint: `${origin}/authorize`,
+				token_endpoint: `${origin}/token`,
+				registration_endpoint: `${origin}${options.scopedMetadataPath}/register`,
+				code_challenge_methods_supported: ["S256"],
+			});
 			return;
 		}
 		if (url.pathname === "/.well-known/oauth-authorization-server") {
@@ -147,6 +180,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 			const form = new URLSearchParams(body);
 			const grant = form.get("grant_type") ?? "";
 			grants.push(grant);
+			resourceParams.push(form.get("resource"));
 			if (grant === "refresh_token") {
 				if (options.refreshRejected || form.get("refresh_token") !== refreshToken) {
 					json(response, 400, { error: "invalid_grant", error_description: "refresh token is not valid" });
@@ -225,6 +259,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 		requests,
 		grants,
 		authorizeUrls,
+		resourceParams,
 		get registrations() {
 			return registrations;
 		},
@@ -352,6 +387,11 @@ describe("MCP native OAuth", () => {
 		expect(authorize.searchParams.get("code_challenge")).toBeTruthy();
 		expect(authorize.searchParams.get("code_verifier")).toBeNull();
 		expect(authorize.searchParams.get("redirect_uri")).toMatch(/^http:\/\/localhost:\d+\/oauth\/callback$/);
+		// This server publishes no protected-resource document, so there is no resource
+		// indicator to name and the parameter is omitted rather than invented: a server
+		// predating RFC 8707 must see exactly what it saw before.
+		expect(authorize.searchParams.get("resource")).toBeNull();
+		expect(fake.resourceParams).toEqual([null]);
 
 		// Exactly one 401 and one retry, not a loop.
 		expect(fake.requests.filter((entry) => entry === "POST /mcp")).toHaveLength(2);
@@ -530,6 +570,111 @@ describe("MCP native OAuth", () => {
 		);
 		expect(openBrowser).not.toHaveBeenCalled();
 		await transport.close();
+	});
+
+	it("names the published resource on the authorization request and on every grant", async () => {
+		// Monday's authorization endpoint answers "resource parameter is required" and
+		// never issues a code without it, so a login for a server with a
+		// protected-resource document has to carry the RFC 8707 indicator throughout.
+		const fake = await startFake({
+			accessToken: "unknown-to-us",
+			resourceMetadata: (origin) => ({
+				resource: `${origin}/mcp`,
+				authorization_servers: [origin],
+				scopes_supported: ["boards:read", "boards:write"],
+			}),
+		});
+		const { authorizer } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		const authorize = new URL(fake.authorizeUrls[0] as string);
+		expect(authorize.searchParams.get("resource")).toBe(`${fake.origin}/mcp`);
+		// The resource's own scopes outrank the authorization server's list.
+		expect(authorize.searchParams.get("scope")).toBe("boards:read boards:write");
+		expect(fake.grants).toEqual(["authorization_code"]);
+		expect(fake.resourceParams).toEqual([`${fake.origin}/mcp`]);
+		await transport.close();
+	});
+
+	it("names the resource on a silent refresh too, so the renewed token keeps its audience", async () => {
+		const fake = await startFake({
+			accessToken: "stale-access",
+			refreshToken: "seeded-refresh",
+			resourceMetadata: (origin) => ({ resource: `${origin}/mcp`, authorization_servers: [origin] }),
+		});
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "seeded-refresh", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		expect(openBrowser).not.toHaveBeenCalled();
+		expect(fake.grants).toEqual(["refresh_token"]);
+		expect(fake.resourceParams).toEqual([`${fake.origin}/mcp`]);
+		await transport.close();
+	});
+
+	it("prefers the authorization server the protected-resource document names", async () => {
+		// Monday's shape: the MCP origin also serves an authorization-server document,
+		// but its token endpoint does not know the clients the real authorization server
+		// registers, so registering with one and exchanging at the other fails.
+		const authorizationServer = await startFake();
+		const resourceServer = await startFake({
+			// A resource published as the bare origin, as serval publishes it: it covers
+			// the `/mcp` endpoint, and it is the string the authorization server knows.
+			resourceMetadata: (origin) => ({ resource: origin, authorization_servers: [authorizationServer.origin] }),
+		});
+		const discovery = await discoverAuthorizationServer(
+			{
+				serverUrl: resourceServer.url,
+				challenge: {
+					scheme: "bearer",
+					params: { resource_metadata: `${resourceServer.origin}/.well-known/oauth-protected-resource` },
+				},
+			},
+			REQUEST_OPTIONS,
+		);
+
+		// The MCP origin publishes a perfectly parseable authorization-server document
+		// too, and it loses to the one the resource named.
+		expect(discovery.metadata.token_endpoint).toBe(`${authorizationServer.origin}/token`);
+		expect(discovery.metadata.assumed).toBeUndefined();
+		expect(discovery.resource).toBe(resourceServer.origin);
+	});
+
+	it("reads a path-bearing issuer's metadata at its RFC 8414 location, not the origin's", async () => {
+		// Atlassian's shape: the protected resource names an issuer with a tenant path,
+		// and only the path-scoped document carries its registration_endpoint. The
+		// origin-level one parses fine, so preferring it silently loses dynamic
+		// registration instead of failing visibly.
+		const tenant = "/tenant-abc";
+		const authorizationServer = await startFake({ scopedMetadataPath: tenant });
+		const resourceServer = await startFake({
+			resourceMetadata: () => ({ authorization_servers: [`${authorizationServer.origin}${tenant}`] }),
+		});
+
+		const discovery = await discoverAuthorizationServer({ serverUrl: resourceServer.url }, REQUEST_OPTIONS);
+
+		expect(discovery.metadata.issuer).toBe(`${authorizationServer.origin}${tenant}`);
+		expect(discovery.metadata.registration_endpoint).toBe(`${authorizationServer.origin}${tenant}/register`);
+	});
+
+	it("asks for the endpoint itself when the published resource covers something else", async () => {
+		// A resource document naming a different origin is a server-side mistake we
+		// cannot resolve. Sending its value would ask for a token for somebody else, so
+		// the endpoint we actually call is named and the server gets to judge it.
+		const fake = await startFake({
+			resourceMetadata: () => ({ resource: "https://not-this-server.example/mcp" }),
+		});
+		const discovery = await discoverAuthorizationServer({ serverUrl: fake.url }, REQUEST_OPTIONS);
+		expect(discovery.resource).toBe(fake.url);
+		expect(discovery.metadata.token_endpoint).toBe(`${fake.origin}/token`);
 	});
 
 	it("refuses a callback that carries the wrong state", async () => {

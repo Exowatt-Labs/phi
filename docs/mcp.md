@@ -94,10 +94,36 @@ How phi gets a token, in the order it tries:
    serialize: one opens a browser tab, the rest wait for its tokens and reuse
    them.
 
-Discovery uses `/.well-known/oauth-authorization-server` at the server's origin
-first, then the path-scoped and OpenID variants, and finally the endpoints the
-MCP spec assumes. `resource_metadata` from the challenge is consulted when
-present but never required — real deployments 404 it.
+### Discovery, and the `resource` indicator
+
+phi reads the protected-resource document (RFC 9728) first — from the challenge's
+own `resource_metadata` pointer, then `/.well-known/oauth-protected-resource`
+with and without the endpoint's path. Plenty of servers 404 all three, which is
+fine and costs one request; where it exists it decides two things:
+
+- **Which authorization server to use.** `authorization_servers[0]` wins over
+  anything derived from the MCP URL's own origin. Monday needs this: it serves an
+  authorization-server document on `mcp.monday.com` whose token endpoint does not
+  know the clients its real authorization server (`auth.monday.com`) registers.
+- **The RFC 8707 `resource` to name** in the authorization request and in every
+  grant, including silent refreshes. Monday's authorization endpoint refuses a
+  request without it outright ("resource parameter is required"), and audience-
+  bound tokens need it on refresh too. phi sends the published `resource` when it
+  covers the endpoint being called, otherwise the endpoint URL itself; with no
+  protected-resource document the parameter is **omitted entirely** rather than
+  guessed, so a server predating RFC 8707 sees exactly what it saw before.
+
+Authorization-server metadata is then read at `/.well-known/oauth-authorization-server`,
+then the OpenID variants, and finally the endpoints the MCP spec assumes. For an
+issuer somebody *declared* — from a protected-resource document or from
+`auth.authorizationServer` — the RFC 8414 path-scoped location is tried before the
+origin-level one, because an issuer with a path means the two are different
+documents: Atlassian's tenant-scoped document is the only one that names its
+`registration_endpoint`. For a URL merely derived from the MCP endpoint, origin
+first, since that is what most deployments serve.
+
+Scope precedence is `auth.scope`, then the protected resource's
+`scopes_supported`, then the authorization server's own list.
 
 `auth` accepts a shorthand or an object:
 
