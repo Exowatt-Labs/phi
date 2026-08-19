@@ -17,7 +17,7 @@
 import { openBrowser } from "../../../utils/open-browser.ts";
 import { errorMessage } from "../json.ts";
 import type { RequestOptions } from "../protocol.ts";
-import type { AuthorizationServerMetadata, WwwAuthenticateChallenge } from "./discovery.ts";
+import type { Discovery, WwwAuthenticateChallenge } from "./discovery.ts";
 import { discoverAuthorizationServer, parseWwwAuthenticate } from "./discovery.ts";
 import { refreshTokens, runAuthorizationCodeFlow } from "./flow.ts";
 import { isCredentialRejection, OAuthError } from "./http.ts";
@@ -82,7 +82,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 	private storePromise: Promise<CredentialStore> | undefined;
 	private tokensPromise: Promise<OAuthTokens | undefined> | undefined;
 	private tokens: OAuthTokens | undefined;
-	private metadata: AuthorizationServerMetadata | undefined;
+	private discovery: Discovery | undefined;
 	private client: OAuthClientInfo | undefined;
 	private recovery: Promise<boolean> | undefined;
 	private recoveryInteractive = false;
@@ -168,9 +168,9 @@ class OAuthAuthorizer implements McpAuthorizer {
 			return true;
 		}
 
-		let metadata: AuthorizationServerMetadata;
+		let discovery: Discovery;
 		try {
-			metadata = await this.ensureMetadata(challenge, options);
+			discovery = await this.ensureDiscovery(challenge, options);
 		} catch (error) {
 			this.failure = errorMessage(error);
 			return false;
@@ -182,7 +182,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 		const refreshToken = this.tokens?.refresh_token ?? (this.isUsable(stored) ? stored.refresh_token : undefined);
 		if (refreshToken && client) {
 			try {
-				const renewed = await refreshTokens(metadata, client, refreshToken, options);
+				const renewed = await refreshTokens(discovery.metadata, client, refreshToken, discovery.resource, options);
 				await this.persistTokens(store, renewed);
 				this.options.notice?.(`mcp: ${this.options.serverName} OAuth token renewed.`, "info");
 				return true;
@@ -205,7 +205,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 					`including in headless runs.`;
 			return false;
 		}
-		return this.login(store, metadata, options);
+		return this.login(store, discovery, options);
 	}
 
 	/**
@@ -213,11 +213,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 	 * else waits for the winner's tokens, which is what keeps fifteen concurrent
 	 * sessions down to one browser tab.
 	 */
-	private async login(
-		store: CredentialStore,
-		metadata: AuthorizationServerMetadata,
-		options: RequestOptions,
-	): Promise<boolean> {
+	private async login(store: CredentialStore, discovery: Discovery, options: RequestOptions): Promise<boolean> {
 		const acquisition = await acquireLoginLock(store.paths, {
 			hasTokens: async () => this.isUsable(await store.readTokens()),
 			signal: options.signal,
@@ -247,9 +243,12 @@ class OAuthAuthorizer implements McpAuthorizer {
 			if (this.adopt(await store.readTokens(), {})) return true;
 
 			const result = await runAuthorizationCodeFlow({
-				metadata,
+				metadata: discovery.metadata,
 				client: this.client,
-				scope: this.options.scope,
+				// An explicit scope wins, then what the protected resource advertises, then
+				// the authorization server's own list (applied inside the flow).
+				scope: this.options.scope ?? discovery.scopes?.join(" "),
+				resource: discovery.resource,
 				serverName: this.options.serverName,
 				openBrowser: this.options.openBrowser ?? openBrowser,
 				notice: this.options.notice,
@@ -270,12 +269,12 @@ class OAuthAuthorizer implements McpAuthorizer {
 		}
 	}
 
-	private async ensureMetadata(
+	private async ensureDiscovery(
 		challenge: WwwAuthenticateChallenge | undefined,
 		options: RequestOptions,
-	): Promise<AuthorizationServerMetadata> {
-		if (this.metadata) return this.metadata;
-		const metadata = await discoverAuthorizationServer(
+	): Promise<Discovery> {
+		if (this.discovery) return this.discovery;
+		const discovery = await discoverAuthorizationServer(
 			{
 				serverUrl: this.options.serverUrl,
 				challenge,
@@ -283,8 +282,8 @@ class OAuthAuthorizer implements McpAuthorizer {
 			},
 			options,
 		);
-		this.metadata = metadata;
-		return metadata;
+		this.discovery = discovery;
+		return discovery;
 	}
 
 	private async ensureClient(store: CredentialStore): Promise<OAuthClientInfo | undefined> {
