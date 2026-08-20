@@ -844,8 +844,13 @@ export function prepareCompaction(
 
 /** Fraction of the effective window at which tool-result pruning starts. */
 export const PRUNE_TRIGGER_FRACTION = 0.5;
-/** Minimum estimated savings that justify advancing the prune watermark (cache prefix is invalidated once per prune). */
-export const MIN_PRUNE_SAVINGS_TOKENS = 25_000;
+/**
+ * Minimum estimated savings that justify advancing the prune watermark. Each
+ * advance invalidates the prompt-cache prefix (one uncached re-read) and
+ * surfaces a status line, so prunes must be rare and chunky: at 25k this fired
+ * every ~10 minutes on heavy sessions (6 events in 70 minutes on 2026-08-20).
+ */
+export const MIN_PRUNE_SAVINGS_TOKENS = 80_000;
 
 export interface PrunePreparation {
 	/** Entry the new watermark points at: everything before it gets its tool results elided. */

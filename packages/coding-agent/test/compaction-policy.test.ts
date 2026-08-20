@@ -3,6 +3,7 @@ import {
 	DEFAULT_COMPACTION_SETTINGS,
 	DEFAULT_SOFT_CEILING_TOKENS,
 	effectiveContextWindow,
+	MIN_PRUNE_SAVINGS_TOKENS,
 	prepareCompaction,
 	preparePruning,
 	resolveKeepRecentTokens,
@@ -148,7 +149,7 @@ describe("prune preparation and context masking", () => {
 		const entries = manager.getBranch();
 		const prune = preparePruning(entries, SETTINGS, 1_000_000);
 		expect(prune).toBeDefined();
-		expect(prune!.estimatedSavingsTokens).toBeGreaterThan(25_000);
+		expect(prune!.estimatedSavingsTokens).toBeGreaterThan(MIN_PRUNE_SAVINGS_TOKENS);
 
 		manager.appendCompaction(
 			prune!.note,

@@ -34,7 +34,7 @@ before their hard limit — without the ceiling, a 1M-window model would only au
 
 | Tier | Trigger | What happens | Cost |
 |------|---------|--------------|------|
-| **Prune** | context > 50% of effective window | A `mode: "prune"` compaction entry advances a watermark; tool results older than it are **elided in context** (head kept, more for errors, images dropped). Conversation text stays verbatim; the session file keeps everything. Deterministic, so prompt-cache prefixes stay identical across restarts. | Free (no LLM call) |
+| **Prune** | context > 50% of effective window **and** ≥ 80k tokens reclaimable | A `mode: "prune"` compaction entry advances a watermark; tool results older than it are **elided in context** (head kept, more for errors, images dropped). Conversation text stays verbatim; the session file keeps everything. Deterministic, so prompt-cache prefixes stay identical across restarts. Batched deliberately — each advance invalidates the cache prefix once — and surfaced as a quiet status line, never a compaction card. | Free (no LLM call) |
 | **Background summarize** | context > 80% of the hard threshold | The structured summary is generated **concurrently** from a branch snapshot while the run continues; it is applied at the next turn boundary if still valid (no other summary compaction landed, cut point still on branch). | One summary call, zero blocked wall-clock |
 | **Hard threshold** | `contextTokens > effectiveWindow − reserveTokens` | If a background summary is in flight, await and apply it; otherwise run the blocking summarization exactly as before. | Rarely reached with the tiers above |
 

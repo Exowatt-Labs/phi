@@ -174,6 +174,8 @@ export type AgentSessionEvent =
 			aborted: boolean;
 			willRetry: boolean;
 			errorMessage?: string;
+			/** True for LLM-free tool-result pruning: nothing was summarized away — UIs should surface a status line, not a compaction card. */
+			prune?: boolean;
 	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
@@ -2671,7 +2673,8 @@ export class AgentSession {
 		const sessionContext = this.sessionManager.buildSessionContext();
 		this.agent.state.messages = sessionContext.messages;
 		const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
-		this._emit({ type: "compaction_start", reason: "threshold" });
+		// No compaction_start and prune: true — nothing was summarized away, so
+		// UIs surface a quiet status line instead of a compaction card.
 		this._emit({
 			type: "compaction_end",
 			reason: "threshold",
@@ -2683,6 +2686,7 @@ export class AgentSession {
 			},
 			aborted: false,
 			willRetry: false,
+			prune: true,
 		});
 	}
 

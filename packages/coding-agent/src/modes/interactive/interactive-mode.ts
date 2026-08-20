@@ -3322,6 +3322,16 @@ export class InteractiveMode {
 					} else {
 						this.showStatus("Auto-compaction cancelled");
 					}
+				} else if (event.prune && event.result) {
+					// Tool-result pruning: nothing was summarized away, so no card and
+					// no "compacted" language — one quiet line is the whole story.
+					const after = event.result.estimatedTokensAfter;
+					this.showStatus(
+						`Pruned old tool output from model context (${formatTokens(event.result.tokensBefore)}${
+							after !== undefined ? ` → ~${formatTokens(after)}` : ""
+						} tokens; transcript unchanged)`,
+					);
+					this.footer.invalidate();
 				} else if (event.result) {
 					// Compaction changes what the MODEL sees, not what the user saw
 					// happen: keep the transcript scrollback intact and append the
@@ -3779,9 +3789,10 @@ export class InteractiveMode {
 		});
 		this.renderProjectTrustWarningIfNeeded();
 
-		// Show compaction info if session was compacted
+		// Show compaction info if session was compacted (prune markers don't count —
+		// they summarize nothing away)
 		const allEntries = this.sessionManager.getEntries();
-		const compactionCount = allEntries.filter((e) => e.type === "compaction").length;
+		const compactionCount = allEntries.filter((e) => e.type === "compaction" && e.mode !== "prune").length;
 		if (compactionCount > 0) {
 			const times = compactionCount === 1 ? "1 time" : `${compactionCount} times`;
 			this.showStatus(`Session compacted ${times}`);
