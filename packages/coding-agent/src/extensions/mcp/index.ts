@@ -2,12 +2,26 @@ import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { type CachedCatalog, CatalogCache } from "./cache.ts";
 import { connectServer, type McpClient } from "./client.ts";
-import { type BridgeConfig, loadBridgeConfig, resolveConfigPath, type ServerEntry } from "./config.ts";
+import {
+	type BridgeConfig,
+	loadBridgeConfig,
+	resolveConfigPath,
+	type ServerEntry,
+	type ServerManifestEntry,
+} from "./config.ts";
+import { writeEnablement } from "./enablement.ts";
 import { FINDER_TOOL_NAME, registerToolFinder } from "./finder.ts";
 import { errorMessage } from "./json.ts";
 import { McpError, type McpServerIdentity, type McpToolInfo } from "./protocol.ts";
-import type { FinderCatalogEntry, McpFinderRuntime, McpServerRuntime, ServerConnectionStatus } from "./runtime.ts";
+import {
+	type FinderCatalogEntry,
+	type McpFinderRuntime,
+	type McpServerRuntime,
+	type ServerConnectionStatus,
+	safeMcpError,
+} from "./runtime.ts";
 import { type RegisteredTool, registerServerTools, ToolNameRegistry } from "./tools.ts";
+import { type McpDisplayStatus, type McpManagerController, type McpServerView, showMcpManager } from "./ui.ts";
 
 type Reporter = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error") => void;
 
@@ -41,7 +55,7 @@ class ServerState implements McpServerRuntime {
 	}
 }
 
-class McpManager implements McpFinderRuntime {
+export class McpManager implements McpFinderRuntime {
 	private readonly states = new Map<string, ServerState>();
 	private readonly registered = new Map<ServerState, RegisteredTool[]>();
 	private readonly refreshes = new Map<ServerState, Promise<void>>();
@@ -55,9 +69,75 @@ class McpManager implements McpFinderRuntime {
 	private report: Reporter = () => undefined;
 	private announcedReadyEpoch = -1;
 	private readonly pi: ExtensionAPI;
+	private readonly listeners = new Set<() => void>();
+	private manifest: readonly ServerManifestEntry[] = [];
+	private currentConfigPath = "";
+	private currentAgentDir = "";
+	private currentConfigPresent = false;
+	private currentDefaults: BridgeConfig["defaults"] | undefined;
+	private enablementChange: Promise<void> = Promise.resolve();
 
-	constructor(pi: ExtensionAPI) {
+	constructor(pi: ExtensionAPI, agentDir: string) {
 		this.pi = pi;
+		this.currentAgentDir = agentDir;
+	}
+
+	get configPath(): string {
+		return this.currentConfigPath;
+	}
+
+	getController(): McpManagerController {
+		const manager = this;
+		return {
+			get configPath() {
+				return manager.currentConfigPath;
+			},
+			getServers: () => manager.getServerViews(),
+			reconnect: (serverName) => manager.reconnect(serverName),
+			setEnabled: (serverName, enabled) => manager.setEnabled(serverName, enabled),
+			subscribe: (listener) => manager.subscribe(listener),
+		};
+	}
+
+	subscribe(listener: () => void): () => void {
+		this.listeners.add(listener);
+		return () => this.listeners.delete(listener);
+	}
+
+	getServerViews(): readonly McpServerView[] {
+		const active = new Map([...this.states.values()].map((state) => [state.serverName, state]));
+		const activeTools = new Set(this.pi.getActiveTools());
+		return this.manifest.map((manifest) => {
+			const state = active.get(manifest.name);
+			const tools = state?.catalog ?? [];
+			const registered = state ? (this.registered.get(state) ?? []) : [];
+			const loadedNames = new Set(
+				registered.filter((tool) => activeTools.has(tool.name)).map((tool) => tool.mcpName),
+			);
+			const status: McpDisplayStatus = manifest.error
+				? "invalid"
+				: !manifest.enabled
+					? "disabled"
+					: (state?.status ?? "idle");
+			return {
+				name: manifest.name,
+				enabled: manifest.enabled,
+				status,
+				transport: manifest.transport,
+				toolMode: manifest.toolMode,
+				injectInstructions: manifest.injectInstructions,
+				toolCount: tools.length,
+				loadedToolCount: loadedNames.size,
+				identity: state?.identity?.serverName,
+				protocolVersion: state?.identity?.protocolVersion,
+				error: manifest.error ?? (state?.error ? safeMcpError(state.error, state.entry.config) : undefined),
+				tools: tools.map((tool) => ({
+					name: tool.name,
+					description: tool.description ?? "",
+					loaded: loadedNames.has(tool.name),
+				})),
+			};
+		});
 	}
 
 	get currentEpoch(): number {
@@ -84,9 +164,63 @@ class McpManager implements McpFinderRuntime {
 		return parts.length > 0 ? parts.join(", ") : "nothing";
 	}
 
+	async reconnect(serverName: string): Promise<void> {
+		const manifest = this.findManifest(serverName);
+		if (!manifest) throw new Error(`No configured MCP server named "${serverName}".`);
+		if (manifest.error) throw new Error(`MCP server "${manifest.name}" is invalid: ${manifest.error}`);
+		if (!manifest.enabled) throw new Error(`MCP server "${manifest.name}" is disabled.`);
+		const state = this.states.get(manifest.name);
+		if (!state) throw new Error(`MCP server "${manifest.name}" is not active.`);
+		await this.refreshState(state);
+	}
+
+	setEnabled(serverName: string, enabled: boolean): Promise<void> {
+		const operation = this.enablementChange.then(async () => {
+			const manifest = this.findManifest(serverName);
+			if (!manifest) throw new Error(`No configured MCP server named "${serverName}".`);
+			if (!this.currentAgentDir || !this.currentConfigPath) throw new Error("MCP configuration is not loaded.");
+			const context = this.reportContext;
+			if (!context) throw new Error("MCP session is not active.");
+			await writeEnablement(
+				this.currentAgentDir,
+				this.currentConfigPath,
+				manifest.name,
+				manifest.fingerprint,
+				enabled,
+			);
+			const config = await loadBridgeConfig(this.currentAgentDir);
+			await this.beginSession(config, context);
+			const updated = this.findManifest(manifest.name);
+			if (enabled && (!updated?.enabled || updated.error)) {
+				throw new Error(updated?.error ?? `MCP server "${manifest.name}" could not be enabled.`);
+			}
+		});
+		this.enablementChange = operation.catch(() => undefined);
+		return operation;
+	}
+
+	private findManifest(serverName: string): ServerManifestEntry | undefined {
+		return this.manifest.find((entry) => entry.name.toLowerCase() === serverName.toLowerCase());
+	}
+
+	private emit(): void {
+		for (const listener of this.listeners) {
+			try {
+				listener();
+			} catch {
+				// A view subscriber must never interfere with the MCP runtime.
+			}
+		}
+	}
+
 	async beginSession(config: BridgeConfig, ctx: ExtensionContext): Promise<void> {
 		await this.stop();
 		this.epoch++;
+		this.currentConfigPath = config.path;
+		this.currentConfigPresent = config.present;
+		this.currentDefaults = config.defaults;
+		this.manifest = config.manifest;
+		this.emit();
 		this.closing = false;
 		this.reportContext = ctx;
 		this.report = report;
@@ -96,6 +230,7 @@ class McpManager implements McpFinderRuntime {
 		this.registered.clear();
 
 		for (const entry of config.servers) this.states.set(entry.name, new ServerState(entry, this));
+		this.emit();
 		this.names.setServerNames([...this.states.keys()]);
 		if (this.states.size === 0) return;
 
@@ -108,7 +243,7 @@ class McpManager implements McpFinderRuntime {
 		this.owned.add(FINDER_TOOL_NAME);
 		this.reconcile();
 
-		const cache = await CatalogCache.open(getAgentDir());
+		const cache = await CatalogCache.open(this.currentAgentDir);
 		if (!this.isLive(this.epoch)) return;
 		this.cache = cache;
 		for (const state of this.states.values()) {
@@ -151,7 +286,10 @@ class McpManager implements McpFinderRuntime {
 		this.cache = undefined;
 		this.reportContext = undefined;
 		this.report = () => undefined;
+		this.manifest = [];
+		this.currentDefaults = undefined;
 		this.reconcile();
+		this.emit();
 	}
 
 	async ensureServer(serverName: string): Promise<McpServerRuntime> {
@@ -199,7 +337,7 @@ class McpManager implements McpFinderRuntime {
 		const cache = this.cache;
 		if (cache) await cache.remove(state.serverName).catch(() => undefined);
 		if (oldClient) await oldClient.close().catch(() => undefined);
-		await this.startConnection(state).catch(() => undefined);
+		await this.startConnection(state);
 	}
 
 	private clearRefresh(state: ServerState, refresh: Promise<void>): void {
@@ -239,20 +377,30 @@ class McpManager implements McpFinderRuntime {
 	}
 
 	formatStatus(configPath: string, defaults: BridgeConfig["defaults"] | undefined): string {
-		const lines = [`config: ${configPath}`];
-		if (defaults)
-			lines.push(`defaults: toolMode ${defaults.toolMode}, injectInstructions ${defaults.injectInstructions}`);
-		if (this.states.size === 0) {
+		const lines = [`config: ${this.currentConfigPresent ? configPath : "not found"}`];
+		const effectiveDefaults = this.currentDefaults ?? defaults;
+		if (effectiveDefaults)
+			lines.push(
+				`defaults: toolMode ${effectiveDefaults.toolMode}, injectInstructions ${effectiveDefaults.injectInstructions}`,
+			);
+		if (this.manifest.length === 0) {
 			lines.push("no MCP servers configured");
 			return lines.join("\n");
 		}
 		const active = new Set(this.pi.getActiveTools());
-		for (const state of this.states.values()) {
+		for (const manifest of this.manifest) {
+			const state = this.states.get(manifest.name);
+			if (manifest.error) {
+				lines.push(`✗ ${manifest.name} — invalid — 0 tools — ${manifest.toolMode}, 0/0 loaded`);
+				lines.push(`    error: ${manifest.error}`);
+				continue;
+			}
+			if (!manifest.enabled || !state) {
+				lines.push(`– ${manifest.name} — disabled — 0 tools — ${manifest.toolMode}, 0/0 loaded`);
+				continue;
+			}
 			const tools = this.registered.get(state) ?? [];
-			const loaded =
-				state.entry.toolMode === "lazy"
-					? `${tools.filter((tool) => active.has(tool.name)).length}/${tools.length} loaded`
-					: "all loaded";
+			const loaded = `${tools.filter((tool) => active.has(tool.name)).length}/${tools.length} loaded`;
 			const identity = state.identity;
 			lines.push(
 				`${state.status === "ready" || state.status === "cached" ? "✓" : "✗"} ${state.serverName} — ${state.status} — ${tools.length} tools — ${state.entry.toolMode}, ${loaded}${
@@ -263,8 +411,8 @@ class McpManager implements McpFinderRuntime {
 			);
 			if (!state.entry.injectInstructions && identity?.instructions)
 				lines.push("    instructions withheld (injectInstructions: false)");
-			if (state.error) lines.push(`    error: ${state.error}`);
-			const listed = state.entry.toolMode === "lazy" ? tools.filter((tool) => active.has(tool.name)) : tools;
+			if (state.error) lines.push(`    error: ${safeMcpError(state.error, state.entry.config)}`);
+			const listed = tools.filter((tool) => active.has(tool.name));
 			lines.push(listed.length > 0 ? `    ${listed.map((tool) => tool.name).join(", ")}` : "    (none loaded yet)");
 		}
 		return lines.join("\n");
@@ -282,6 +430,7 @@ class McpManager implements McpFinderRuntime {
 		state.controller = controller;
 		state.status = "connecting";
 		state.error = undefined;
+		this.emit();
 		const promise = connectServer(state.serverName, state.entry.config, controller.signal, {
 			// An OAuth login has to be visible: the user is being sent to a browser.
 			notice: (message, level) => this.report(this.reportContext as ExtensionContext, message, level),
@@ -313,7 +462,7 @@ class McpManager implements McpFinderRuntime {
 			.catch((error: unknown) => {
 				if (this.isCurrent(state, epoch, operation)) {
 					state.status = "failed";
-					state.error = errorMessage(error);
+					state.error = safeMcpError(error, state.entry.config);
 					this.reconcile();
 				}
 				throw error;
@@ -335,7 +484,8 @@ class McpManager implements McpFinderRuntime {
 	}
 
 	private noteFailure(state: ServerState, error: unknown): void {
-		state.error = errorMessage(error);
+		state.error = safeMcpError(error, state.entry.config);
+		this.emit();
 		this.report(
 			this.reportContext as ExtensionContext,
 			`mcp: ${state.serverName} unavailable — ${state.error}`,
@@ -360,6 +510,7 @@ class McpManager implements McpFinderRuntime {
 			}
 			this.applyToolModes();
 			this.updateConnectionStatus();
+			this.emit();
 		} catch (error) {
 			// A stale extension runtime can reject registrations during teardown. It
 			// must not turn a late background handshake into an unhandled rejection.
@@ -439,16 +590,18 @@ class McpManager implements McpFinderRuntime {
 }
 
 export default function mcpExtension(pi: ExtensionAPI): void {
-	const manager = new McpManager(pi);
-	let configPath = resolveConfigPath(getAgentDir());
+	const agentDir = getAgentDir();
+	const manager = new McpManager(pi, agentDir);
+	let configPath = resolveConfigPath(agentDir);
 	let configDefaults: BridgeConfig["defaults"] | undefined;
 	let firstAgentStartEpoch = -1;
+	const controller = manager.getController();
 
 	pi.on("session_start", async (_event, ctx) => {
 		firstAgentStartEpoch = -1;
 		let config: BridgeConfig;
 		try {
-			config = await loadBridgeConfig(getAgentDir());
+			config = await loadBridgeConfig(agentDir);
 		} catch (error) {
 			report(ctx, `mcp: ${errorMessage(error)}`, "error");
 			await manager.stop();
@@ -456,10 +609,12 @@ export default function mcpExtension(pi: ExtensionAPI): void {
 		}
 		configPath = config.path;
 		configDefaults = config.defaults;
-		if (config.present && config.servers.length > 0) {
+		if (config.present && config.manifest.length > 0) {
 			for (const warning of config.warnings) report(ctx, `mcp: ${warning}`, "warning");
-			const serverLabel = config.servers.length === 1 ? "server" : "servers";
-			report(ctx, `mcp: connecting ${config.servers.length} ${serverLabel} in the background`, "info");
+			if (config.servers.length > 0) {
+				const serverLabel = config.servers.length === 1 ? "server" : "servers";
+				report(ctx, `mcp: connecting ${config.servers.length} ${serverLabel} in the background`, "info");
+			}
 		}
 		await manager.beginSession(config, ctx);
 	});
@@ -479,11 +634,91 @@ export default function mcpExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("mcp", {
-		description: "Show MCP servers and their tools",
-		handler: async (_args, ctx) => {
-			ctx.ui.notify(manager.formatStatus(configPath, configDefaults), "info");
+		description: "Manage native MCP servers",
+		getArgumentCompletions: (prefix) => completeMcpCommand(prefix, manager.getServerViews()),
+		handler: async (args, ctx) => {
+			const tokens = splitCommandArgs(args);
+			if (tokens.length === 0) {
+				if (ctx.mode === "tui") {
+					await showMcpManager(ctx, controller);
+					return;
+				}
+				ctx.ui.notify(manager.formatStatus(configPath, configDefaults), "info");
+				return;
+			}
+
+			const [rawVerb, target, ...extra] = tokens;
+			const verb = rawVerb?.toLowerCase();
+			if (verb === "status" && !target) {
+				ctx.ui.notify(manager.formatStatus(configPath, configDefaults), "info");
+				return;
+			}
+			if (verb !== "reconnect" && verb !== "enable" && verb !== "disable") {
+				ctx.ui.notify(MCP_USAGE, "warning");
+				return;
+			}
+			if (extra.length > 0 || target === "status") {
+				ctx.ui.notify(MCP_USAGE, "warning");
+				return;
+			}
+
+			const views = manager.getServerViews();
+			const targetName = target ?? "all";
+			const targets = targetName.toLowerCase() === "all" ? views.map((server) => server.name) : [targetName];
+			if (targets.length === 0) {
+				ctx.ui.notify("No MCP servers are configured.", "warning");
+				return;
+			}
+			const failures: string[] = [];
+			let succeeded = 0;
+			for (const name of targets) {
+				try {
+					if (verb === "reconnect") await controller.reconnect(name);
+					else await controller.setEnabled(name, verb === "enable");
+					succeeded++;
+				} catch (error) {
+					failures.push(`${name}: ${safeMcpError(error)}`);
+				}
+			}
+			const action = verb === "reconnect" ? "reconnected" : verb === "enable" ? "enabled" : "disabled";
+			const messages: string[] = [];
+			if (succeeded > 0) messages.push(`MCP ${action} ${succeeded} server${succeeded === 1 ? "" : "s"}.`);
+			if (failures.length > 0) messages.push(`MCP ${verb} failed:\n${failures.join("\n")}`);
+			ctx.ui.notify(messages.join("\n") || `MCP ${verb} made no changes.`, failures.length > 0 ? "warning" : "info");
 		},
 	});
+}
+
+const MCP_USAGE = [
+	"Usage: /mcp [status | reconnect [server|all] | enable [server|all] | disable [server|all]]",
+	"Omit the target to apply an action to all configured servers.",
+].join("\n");
+
+function splitCommandArgs(args: string): string[] {
+	return args
+		.trim()
+		.split(/\s+/)
+		.filter(Boolean)
+		.map((token) => (token.toLowerCase() === "all" ? "all" : token));
+}
+
+function completeMcpCommand(prefix: string, servers: readonly McpServerView[]) {
+	const normalized = prefix.trimStart();
+	const trailingSpace = /\s$/.test(prefix);
+	const tokens = normalized.trim().split(/\s+/).filter(Boolean);
+	if (tokens.length === 0 || (tokens.length === 1 && !trailingSpace)) {
+		const current = tokens[0] ?? "";
+		return ["status", "reconnect", "enable", "disable"]
+			.filter((value) => value.startsWith(current))
+			.map((value) => ({ value, label: value }));
+	}
+	const verb = tokens[0];
+	if (verb !== "reconnect" && verb !== "enable" && verb !== "disable") return null;
+	const current = trailingSpace ? "" : (tokens[1] ?? "");
+	return ["all", ...servers.map((server) => server.name)]
+		.filter((value, index, values) => values.indexOf(value) === index)
+		.filter((value) => value.toLowerCase().startsWith(current.toLowerCase()))
+		.map((value) => ({ value: `${verb} ${value}`, label: value }));
 }
 
 function awaitSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {

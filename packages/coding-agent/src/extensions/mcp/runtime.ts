@@ -1,5 +1,6 @@
 import type { McpClient } from "./client.ts";
-import type { ServerEntry } from "./config.ts";
+import type { ServerConfig, ServerEntry } from "./config.ts";
+import { errorMessage } from "./json.ts";
 import type { McpServerIdentity, McpToolInfo } from "./protocol.ts";
 
 export type ServerConnectionStatus = "idle" | "cached" | "connecting" | "ready" | "failed" | "closed";
@@ -27,4 +28,43 @@ export interface FinderCatalogEntry {
 	name: string;
 	serverName: string;
 	description: string;
+}
+
+/** Keep transport/server failures useful without exposing transport details. */
+export function safeMcpError(error: unknown, config?: ServerConfig): string {
+	let message = errorMessage(error);
+	if (config?.type === "http") {
+		message = message.split(config.url).join("[endpoint]");
+		const authValues =
+			config.auth.mode === "oauth"
+				? [
+						config.auth.mode,
+						config.auth.scope,
+						config.auth.clientId,
+						config.auth.clientSecret,
+						config.auth.authorizationServer,
+					]
+				: [config.auth.mode];
+		for (const value of [...(config.headers ? Object.values(config.headers) : []), ...authValues].filter(
+			(value): value is string => !!value,
+		)) {
+			message = message.split(value).join("[redacted]");
+		}
+	} else if (config?.type === "stdio") {
+		for (const value of [
+			config.command,
+			...(config.args ?? []),
+			config.cwd,
+			...(config.env ? Object.values(config.env) : []),
+		].filter((value): value is string => !!value)) {
+			message = message.split(value).join("[stdio transport]");
+		}
+		message = message.replace(/\nstderr:\s*[\s\S]*/i, "");
+	}
+	return message
+		.replace(/https?:\/\/[^\s'"]+/gi, "[endpoint]")
+		.replace(/(Bearer|Basic)\s+[^\s]+/gi, "$1 [redacted]")
+		.replace(/([?&](?:token|secret|password|key|authorization)=)[^&\s]+/gi, "$1[redacted]")
+		.replace(/(?:^|\s)(?:\/[^\s]+|[A-Za-z]:\\[^\s]+)/g, " [path]")
+		.slice(0, 500);
 }

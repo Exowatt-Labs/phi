@@ -4,16 +4,21 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
-import type { ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
+import type {
+	ExtensionAPI,
+	ExtensionCommandContext,
+	ExtensionContext,
+	ToolDefinition,
+} from "../src/core/extensions/types.ts";
 import {
 	CatalogCache,
 	catalogCachePath,
 	DEFAULT_CATALOG_CACHE_TTL_MS,
 	loadCatalogCache,
 } from "../src/extensions/mcp/cache.ts";
-import { serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
+import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
 import { FINDER_TOOL_NAME } from "../src/extensions/mcp/finder.ts";
-import mcpExtension from "../src/extensions/mcp/index.ts";
+import mcpExtension, { McpManager } from "../src/extensions/mcp/index.ts";
 import type { McpToolInfo } from "../src/extensions/mcp/protocol.ts";
 
 type Loaded = Awaited<ReturnType<typeof loadExtensionFromFactory>>;
@@ -40,10 +45,11 @@ const notify = vi.fn();
 const setStatus = vi.fn();
 const context = {
 	cwd: "/tmp/mcp-native-test",
+	mode: "print",
 	hasUI: true,
-	ui: { notify, setStatus },
+	ui: { notify, setStatus, custom: vi.fn() },
 	sessionManager: { getSessionId: () => "mcp-test-session" },
-} as unknown as ExtensionContext;
+} as unknown as ExtensionCommandContext;
 
 beforeEach(() => {
 	vi.clearAllMocks();
@@ -197,6 +203,54 @@ function installFakeServer(options: FakeServerOptions = {}): { release: () => vo
 }
 
 describe("native MCP extension", () => {
+	it("publishes safe controller snapshots for live, disabled, and invalid servers", async () => {
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				mcpServers: {
+					demo: { type: "http", url: "http://mcp.test/mcp" },
+					disabled: { type: "http", url: "http://disabled.test/mcp", disabled: true },
+					invalid: { type: "stdio", command: "$MCP_MISSING" },
+				},
+			}),
+			"utf8",
+		);
+		installFakeServer();
+		const tools = new Map<string, ToolDefinition>();
+		let active: string[] = [];
+		const pi = {
+			registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+			getActiveTools: () => active,
+			setActiveTools: (names: string[]) => {
+				active = [...names];
+			},
+			getAllTools: () => [],
+		} as unknown as ExtensionAPI;
+		const manager = new McpManager(pi, agentDir);
+		const changes = vi.fn();
+		const controller = manager.getController();
+		const unsubscribe = controller.subscribe(changes);
+		await manager.beginSession(await loadBridgeConfig(agentDir), context);
+
+		expect(controller.getServers()).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ name: "disabled", status: "disabled", enabled: false }),
+				expect.objectContaining({ name: "invalid", status: "invalid", enabled: true }),
+			]),
+		);
+		await vi.waitFor(() =>
+			expect(controller.getServers().find((server) => server.name === "demo")?.status).toBe("ready"),
+		);
+		expect(controller.getServers().find((server) => server.name === "demo")).toMatchObject({
+			status: "ready",
+			toolCount: 1,
+			loadedToolCount: 0,
+		});
+		expect(changes).toHaveBeenCalled();
+		unsubscribe();
+		await manager.stop();
+	});
+
 	it("returns from session_start while a handshake is delayed", async () => {
 		writeConfig();
 		const { release } = installFakeServer({ gate: new Promise<void>(() => undefined) });
@@ -433,5 +487,40 @@ describe("native MCP extension", () => {
 		} finally {
 			process.off("unhandledRejection", onUnhandled);
 		}
+	});
+
+	it("reconnects one live server through the direct command without changing enablement", async () => {
+		writeConfig();
+		installFakeServer();
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(notify).toHaveBeenCalledWith("✓ MCP connected — 1 server, 1 tool ready", "info"));
+		const before = fetchMock.mock.calls.length;
+		const command = extension.commands.get("mcp");
+		if (!command) throw new Error("MCP command was not registered");
+		await command.handler("reconnect demo", context);
+		expect(notify).toHaveBeenLastCalledWith("MCP reconnected 1 server.", "info");
+		expect(fetchMock.mock.calls.length).toBeGreaterThan(before);
+	});
+
+	it("persists direct enablement actions and keeps raw config unchanged", async () => {
+		const raw = `${JSON.stringify({ mcpServers: { demo: { type: "http", url: "http://mcp.test/mcp" } } })}`;
+		writeFileSync(configPath, raw, "utf8");
+		installFakeServer();
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(notify).toHaveBeenCalledWith("✓ MCP connected — 1 server, 1 tool ready", "info"));
+		const command = extension.commands.get("mcp");
+		if (!command) throw new Error("MCP command was not registered");
+
+		await command.handler("disable demo", context);
+		expect(notify).toHaveBeenLastCalledWith("MCP disabled 1 server.", "info");
+		await command.handler("status", context);
+		expect(notify.mock.lastCall?.[0]).toContain("demo — disabled");
+		expect(readFileSync(configPath, "utf8")).toBe(raw);
+
+		await command.handler("enable demo", context);
+		expect(notify).toHaveBeenLastCalledWith("MCP enabled 1 server.", "info");
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
 	});
 });

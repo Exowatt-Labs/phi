@@ -21,6 +21,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { enablementConfigKey, loadEnablementRecords } from "./enablement.ts";
 import {
 	asArray,
 	asRecord,
@@ -113,11 +114,32 @@ export interface ServerEntry {
 	injectInstructions: boolean;
 }
 
+export type ManifestTransport = "http" | "stdio" | "unknown";
+
+/** Safe, non-runnable projection of every configured server name. */
+export interface ServerManifestEntry {
+	name: string;
+	/** Effective enablement after the raw config and matching sidecar override. */
+	enabled: boolean;
+	rawDisabled: boolean;
+	fingerprint: string;
+	transport: ManifestTransport;
+	toolMode: ToolMode;
+	injectInstructions: boolean;
+	/** Present only when the entry parsed successfully and is enabled. */
+	entry?: ServerEntry;
+	/** Sanitized parser/interpolation failure; never resolved secret material. */
+	error?: string;
+}
+
 export interface BridgeConfig {
 	path: string;
 	/** False when no config file exists, which is the normal state for someone not using MCP. */
 	present: boolean;
+	/** Effective enabled runnable entries only. */
 	servers: ServerEntry[];
+	/** All configured names, including disabled and invalid entries. */
+	manifest: ServerManifestEntry[];
 	/** Top-level defaults, after applying the built-in ones. */
 	defaults: { toolMode: ToolMode; injectInstructions: boolean };
 	/** Non-fatal problems: a malformed entry, or a file readable by other users. */
@@ -138,7 +160,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 	try {
 		raw = await readFile(path, "utf-8");
 	} catch {
-		return { path, present: false, servers: [], defaults: builtInDefaults, warnings };
+		return { path, present: false, servers: [], manifest: [], defaults: builtInDefaults, warnings };
 	}
 
 	await checkPermissions(path, warnings);
@@ -159,33 +181,122 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 			path,
 			present: true,
 			servers: [],
+			manifest: [],
 			defaults,
 			warnings: [...warnings, `${path} has no "mcpServers" object.`],
 		};
 	}
 
 	const entries: ServerEntry[] = [];
+	const manifest: ServerManifestEntry[] = [];
+	const overrides = await loadEnablementRecords(agentDir);
 	for (const [name, value] of Object.entries(servers)) {
 		const record = asRecord(value);
+		const fingerprint = serverConfigFingerprint(name, record ?? {});
+		const rawDisabled = record?.disabled === true;
+		const toolMode = parseToolMode(record ?? {}, `Server "${name}"`, defaults.toolMode, warnings);
+		const injectInstructions = readBoolean(record, "injectInstructions") ?? defaults.injectInstructions;
+		const transport = record ? manifestTransport(record) : "unknown";
+		const override = overrides.find(
+			(entry) =>
+				entry.configKey === enablementConfigKey(path, name, fingerprint) &&
+				entry.serverName === name &&
+				entry.fingerprint === fingerprint,
+		);
+		const enabled = override?.enabled ?? !rawDisabled;
+
 		if (!record) {
-			warnings.push(`Server "${name}" is not an object; skipped.`);
+			if (!enabled) {
+				manifest.push({
+					name,
+					enabled: false,
+					rawDisabled,
+					fingerprint,
+					transport,
+					toolMode,
+					injectInstructions,
+				});
+				continue;
+			}
+			const error = `Server "${name}" is not an object.`;
+			warnings.push(error);
+			manifest.push({
+				name,
+				enabled: true,
+				rawDisabled,
+				fingerprint,
+				transport,
+				toolMode,
+				injectInstructions,
+				error,
+			});
 			continue;
 		}
-		if (record.disabled === true) continue;
+
+		if (!enabled) {
+			manifest.push({
+				name,
+				enabled: false,
+				rawDisabled,
+				fingerprint,
+				transport,
+				toolMode,
+				injectInstructions,
+			});
+			continue;
+		}
+
 		try {
-			entries.push({
+			const entry: ServerEntry = {
 				name,
 				config: parseServer(name, record, warnings),
-				fingerprint: serverConfigFingerprint(name, record),
-				toolMode: parseToolMode(record, `Server "${name}"`, defaults.toolMode, warnings),
-				injectInstructions: readBoolean(record, "injectInstructions") ?? defaults.injectInstructions,
+				fingerprint,
+				toolMode,
+				injectInstructions,
+			};
+			entries.push(entry);
+			manifest.push({
+				name,
+				enabled: true,
+				rawDisabled,
+				fingerprint,
+				transport,
+				toolMode,
+				injectInstructions,
+				entry,
 			});
 		} catch (error) {
-			warnings.push(errorMessage(error));
+			const sanitized = sanitizeConfigError(error);
+			warnings.push(sanitized);
+			manifest.push({
+				name,
+				enabled: true,
+				rawDisabled,
+				fingerprint,
+				transport,
+				toolMode,
+				injectInstructions,
+				error: sanitized,
+			});
 		}
 	}
 
-	return { path, present: true, servers: entries, defaults, warnings };
+	return { path, present: true, servers: entries, manifest, defaults, warnings };
+}
+
+function manifestTransport(record: Record<string, unknown>): ManifestTransport {
+	const declared = readString(record, "type", "transport");
+	const kind = declared ?? (readString(record, "command") ? "stdio" : readString(record, "url") ? "http" : undefined);
+	if (kind === "stdio") return "stdio";
+	if (kind === "http" || kind === "streamable-http" || kind === "sse") return "http";
+	return "unknown";
+}
+
+function sanitizeConfigError(error: unknown): string {
+	return errorMessage(error)
+		.replace(/https?:\/\/[^\s'"]+/gi, "[endpoint]")
+		.replace(/(Bearer|Basic)\s+[^\s]+/gi, "$1 [redacted]")
+		.slice(0, 300);
 }
 
 /** An unrecognised mode is a typo, not a reason to refuse the whole config; warn and fall back. */

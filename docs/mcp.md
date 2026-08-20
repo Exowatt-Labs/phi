@@ -238,15 +238,95 @@ pending/failed. It never makes whole-session startup wait. An MCP tool call
 also waits for its server connection when startup is still in progress. This
 keeps startup nonblocking without making a first use race the connection.
 
-## `/mcp` diagnostics
+## `/mcp` management
 
-Run `/mcp` to inspect the native runtime. It reports the resolved config path,
-top-level defaults, each configured server's connection/cache state, server
-identity and protocol when known, total tools, lazy-loaded tools, and any
-background error. A server with no tools is different from a server that has
-not connected; the diagnostic output keeps those cases visible.
+In the interactive TUI, run `/mcp` to open the native MCP manager. It is an
+operations surface, not a second configuration editor:
 
-Use `/mcp` after editing configuration, when a server is offline, or when
-`mcp_find_tools` returns no match. Use `/reload` to apply configuration changes;
-MCP does not silently load a legacy bridge copy or merge credentials from the
-cache.
+- The main list shows the safe config path, connected/total and tool totals,
+  then one compact row per configured server. Each row includes a status glyph
+  **and** its plain-text state, total and loaded tool counts, and `lazy` or
+  `eager` mode.
+- Enter opens a server detail/action view. The detail projection contains only
+  enablement, runtime state, transport kind, tool mode, instructions yes/no,
+  identity and protocol when known, tool totals, and a sanitized issue. It
+  deliberately does **not** display endpoint URLs, stdio commands or args,
+  headers, environment variables, OAuth data, resolved values, or raw config
+  records.
+- `View tools` opens an on-demand, searchable and scrollable browser. It shows
+  tool names, loaded/not-loaded state, and descriptions. Entering a tool shows
+  only its full safe name, load state, and wrapped description; schemas are not
+  dumped into the terminal.
+- `Reconnect` refreshes one server connection and catalog. `Enable` and
+  `Disable` persist session enablement in the sidecar described below. An
+  operation shows an in-view working state, suppresses duplicate input, and
+  reports success or failure without closing the manager.
+- Escape backs from tool detail to the tool list, then server detail, then the
+  server list, and finally closes the manager. A missing or empty configuration
+  has an explicit empty state with the config path and the close key.
+
+### Status meanings
+
+- `ready` means the live MCP handshake and catalog are available.
+- `cached` means a usable catalog was restored before the live connection is
+  ready; it is not a claim that the server is currently connected.
+- `connecting` means the background handshake is in progress.
+- `failed` means the latest connection or catalog attempt failed; the sanitized
+  issue is shown in detail.
+- `idle` is configured and waiting to start work; `closed` is a stopped runtime.
+- `disabled` means the server remains configured but is excluded from this
+  session. `invalid` means its entry could not be parsed or interpolated safely.
+
+### Enablement and the sidecar
+
+Enable/Disable never edits `mcp.json`. The effective state is persisted in
+`~/.pi/agent/mcp-enablement-v1.json`, a separate mode-`600` sidecar inside the
+private agent directory. It stores only a versioned record containing a
+server name, a configuration key, a redacted configuration fingerprint, and
+`enabled: true|false`; it stores no endpoint, command, arguments, headers,
+environment values, OAuth material, or resolved secrets. The sidecar is
+atomically replaced under a cross-process lock, so concurrent phi sessions do
+not silently overwrite each other's changes.
+
+The configuration key is a SHA-256 digest of the resolved config path, server
+name, and redacted fingerprint. The fingerprint preserves transport shape and
+non-secret structure while replacing header/env values, auth secrets, URL
+credentials/query data, and command-argument values with redactions. Changing
+a token does not create a new enablement identity; changing the server's
+transport shape or config location does. If the sidecar is absent, malformed,
+old-versioned, or unreadable, phi ignores its overrides and uses `mcp.json`
+defaults. To change a server's wiring, edit `mcp.json`; an enablement override
+is intentionally not a substitute for configuration.
+
+### Direct command grammar
+
+The same controls are available without the TUI:
+
+```text
+/mcp status
+/mcp reconnect [server|all]
+/mcp enable [server|all]
+/mcp disable [server|all]
+```
+
+Omitting the target applies the action to all configured servers. In a TUI,
+`/mcp` with no arguments opens the manager. In non-TUI modes, `/mcp` remains a
+text diagnostic notification and the action forms run through the controller;
+there is no attempt to render the interactive browser. Invalid grammar is
+reported with the usage line rather than being treated as a server name.
+
+`Reconnect` is narrower than `/reload`: it closes and refreshes the selected
+live runtime and catalog while leaving the loaded `mcp.json`, sidecar state,
+other server sessions, and process untouched. `/reload` closes the MCP runtime,
+re-reads `mcp.json` and the enablement sidecar, and starts a new session-wide
+runtime. Use `/reload` after changing transport, credentials, tool mode,
+instruction injection, or any other configuration field. MCP does not silently
+load a legacy bridge copy or merge credentials from the catalog cache.
+
+### Deliberate current limits
+
+The manager is intentionally limited to server diagnostics, enablement,
+reconnect, and the tool catalogue. It has no resource browser, prompt browser,
+resource subscription controls, or schema editor. Configuration is still
+edited in the machine-local `mcp.json`; credentials remain in their existing
+private stores and are never made visible by the manager.
