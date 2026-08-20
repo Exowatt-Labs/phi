@@ -1,0 +1,292 @@
+import { describe, expect, it } from "vitest";
+import {
+	DEFAULT_COMPACTION_SETTINGS,
+	DEFAULT_SOFT_CEILING_TOKENS,
+	effectiveContextWindow,
+	prepareCompaction,
+	preparePruning,
+	resolveKeepRecentTokens,
+	shouldCompact,
+} from "../src/core/compaction/index.ts";
+import {
+	buildContextEntries,
+	elideToolResultContent,
+	isPruneCompaction,
+	SessionManager,
+} from "../src/core/session-manager.ts";
+import { detectStall, textClaimsWorkInProgress } from "../src/extensions/stall-guard/index.ts";
+
+const SETTINGS = { ...DEFAULT_COMPACTION_SETTINGS };
+
+describe("compaction soft ceiling", () => {
+	it("caps huge advertised windows at the default 300k ceiling", () => {
+		expect(effectiveContextWindow(1_000_000, SETTINGS)).toBe(DEFAULT_SOFT_CEILING_TOKENS);
+	});
+
+	it("leaves windows below the ceiling untouched", () => {
+		expect(effectiveContextWindow(200_000, SETTINGS)).toBe(200_000);
+	});
+
+	it("is disabled by softCeilingTokens: 0", () => {
+		expect(effectiveContextWindow(1_000_000, { ...SETTINGS, softCeilingTokens: 0 })).toBe(1_000_000);
+	});
+
+	it("honors an explicit ceiling", () => {
+		expect(effectiveContextWindow(1_000_000, { ...SETTINGS, softCeilingTokens: 150_000 })).toBe(150_000);
+	});
+
+	it("triggers compaction at 350k on a 1M-window model (the sol stall scenario)", () => {
+		// Before the ceiling existed the threshold was ~983k and sessions
+		// degraded for hundreds of thousands of tokens without ever compacting.
+		const effective = effectiveContextWindow(1_000_000, SETTINGS);
+		expect(shouldCompact(350_000, effective, SETTINGS)).toBe(true);
+		expect(shouldCompact(250_000, effective, SETTINGS)).toBe(false);
+	});
+});
+
+describe("adaptive keep-recent budget", () => {
+	it("uses 10% of the effective window when unset", () => {
+		const settings = { ...SETTINGS, keepRecentTokens: undefined };
+		expect(resolveKeepRecentTokens(settings, 1_000_000)).toBe(30_000); // 10% of the 300k ceiling
+	});
+
+	it("never drops below the 20k floor", () => {
+		const settings = { ...SETTINGS, keepRecentTokens: undefined };
+		expect(resolveKeepRecentTokens(settings, 150_000)).toBe(20_000);
+	});
+
+	it("respects an explicit override", () => {
+		expect(resolveKeepRecentTokens({ ...SETTINGS, keepRecentTokens: 42_000 }, 1_000_000)).toBe(42_000);
+	});
+});
+
+describe("tool-result elision", () => {
+	function toolResult(text: string, isError = false) {
+		return {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "bash",
+			content: [{ type: "text" as const, text }],
+			isError,
+			timestamp: 0,
+		};
+	}
+
+	it("keeps short results unchanged (identity, for cache stability)", () => {
+		const message = toolResult("short output");
+		expect(elideToolResultContent(message)).toBe(message);
+	});
+
+	it("elides long results to a head plus note", () => {
+		const message = toolResult("x".repeat(50_000));
+		const elided = elideToolResultContent(message);
+		expect(elided).not.toBe(message);
+		const text = (elided.content[0] as { text: string }).text;
+		expect(text.length).toBeLessThan(1500);
+		expect(text).toContain("[elided by context pruning");
+		expect(text).toContain("full output preserved in the session file");
+	});
+
+	it("keeps a larger head for error results", () => {
+		const message = toolResult("e".repeat(50_000), true);
+		const text = (elideToolResultContent(message).content[0] as { text: string }).text;
+		expect(text.length).toBeGreaterThan(4000);
+	});
+
+	it("drops images and notes them", () => {
+		const message = {
+			...toolResult("screenshot follows"),
+			content: [
+				{ type: "text" as const, text: "screenshot follows" },
+				{ type: "image" as const, data: "abc", mimeType: "image/png" },
+			],
+		};
+		const elided = elideToolResultContent(message);
+		const text = (elided.content[0] as { text: string }).text;
+		expect(elided.content).toHaveLength(1);
+		expect(text).toContain("1 image");
+	});
+
+	it("is deterministic", () => {
+		const message = toolResult("y".repeat(30_000));
+		const first = JSON.stringify(elideToolResultContent(message));
+		const second = JSON.stringify(elideToolResultContent(message));
+		expect(first).toBe(second);
+	});
+});
+
+describe("prune preparation and context masking", () => {
+	function buildBigSession(): SessionManager {
+		const manager = SessionManager.inMemory("/tmp");
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "do the big task" }],
+			timestamp: 1,
+		});
+		// 30 turns of assistant toolCall + fat toolResult (~10k tokens each).
+		for (let i = 0; i < 30; i++) {
+			manager.appendMessage({
+				role: "assistant",
+				content: [{ type: "toolCall", id: `call-${i}`, name: "bash", arguments: { command: `step ${i}` } }],
+				timestamp: 2 + i * 2,
+				stopReason: "toolUse",
+			} as never);
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId: `call-${i}`,
+				toolName: "bash",
+				content: [{ type: "text", text: `output ${i}\n${"z".repeat(40_000)}` }],
+				isError: false,
+				timestamp: 3 + i * 2,
+			});
+		}
+		return manager;
+	}
+
+	it("proposes a watermark on an oversized session and masks only old tool results", () => {
+		const manager = buildBigSession();
+		const entries = manager.getBranch();
+		const prune = preparePruning(entries, SETTINGS, 1_000_000);
+		expect(prune).toBeDefined();
+		expect(prune!.estimatedSavingsTokens).toBeGreaterThan(25_000);
+
+		manager.appendCompaction(
+			prune!.note,
+			prune!.firstKeptEntryId,
+			prune!.tokensBefore,
+			undefined,
+			false,
+			undefined,
+			"prune",
+		);
+		const context = buildContextEntries(manager.getBranch());
+
+		const watermarkIdx = context.findIndex((entry) => entry.id === prune!.firstKeptEntryId);
+		expect(watermarkIdx).toBeGreaterThan(0);
+		const isElided = (entry: (typeof context)[number]) =>
+			entry.type === "message" &&
+			entry.message.role === "toolResult" &&
+			JSON.stringify(entry.message.content).includes("[elided by context pruning");
+		const before = context
+			.slice(0, watermarkIdx)
+			.filter((e) => e.type === "message" && e.message.role === "toolResult");
+		const after = context.slice(watermarkIdx).filter((e) => e.type === "message" && e.message.role === "toolResult");
+		expect(before.length).toBeGreaterThan(0);
+		expect(before.every(isElided)).toBe(true);
+		expect(after.length).toBeGreaterThan(0);
+		expect(after.some(isElided)).toBe(false);
+
+		// The user message and assistant tool calls survive verbatim.
+		const user = context.find((e) => e.type === "message" && e.message.role === "user");
+		expect(JSON.stringify(user)).toContain("do the big task");
+	});
+
+	it("does not re-propose immediately after pruning", () => {
+		const manager = buildBigSession();
+		const prune = preparePruning(manager.getBranch(), SETTINGS, 1_000_000);
+		manager.appendCompaction(
+			prune!.note,
+			prune!.firstKeptEntryId,
+			prune!.tokensBefore,
+			undefined,
+			false,
+			undefined,
+			"prune",
+		);
+		expect(preparePruning(manager.getBranch(), SETTINGS, 1_000_000)).toBeUndefined();
+	});
+
+	it("stays quiet on small sessions", () => {
+		const manager = SessionManager.inMemory("/tmp");
+		manager.appendMessage({ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 });
+		expect(preparePruning(manager.getBranch(), SETTINGS, 1_000_000)).toBeUndefined();
+	});
+
+	it("a trailing prune entry neither blocks summary compaction nor leaks into its boundary", () => {
+		const manager = buildBigSession();
+		const prune = preparePruning(manager.getBranch(), SETTINGS, 1_000_000);
+		manager.appendCompaction(
+			prune!.note,
+			prune!.firstKeptEntryId,
+			prune!.tokensBefore,
+			undefined,
+			false,
+			undefined,
+			"prune",
+		);
+		const entries = manager.getBranch();
+		expect(isPruneCompaction(entries[entries.length - 1])).toBe(true);
+		const preparation = prepareCompaction(entries, SETTINGS, 1_000_000);
+		expect(preparation).toBeDefined();
+		// A prune's note must never masquerade as the previous summary.
+		expect(preparation!.previousSummary).toBeUndefined();
+	});
+});
+
+describe("stall guard detector", () => {
+	function assistantStop(text: string, reasoning: number | undefined, toolCall = false) {
+		const content: unknown[] = [{ type: "text", text }];
+		if (toolCall) content.push({ type: "toolCall", id: "c1", name: "bash", arguments: {} });
+		return {
+			role: "assistant",
+			content,
+			stopReason: "stop",
+			timestamp: 0,
+			usage: {
+				input: 1000,
+				output: 32,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 363_707,
+				...(reasoning !== undefined ? { reasoning } : {}),
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		} as never;
+	}
+
+	it("flags the observed sol stall turns", () => {
+		// Verbatim shapes from sessions 01a01f8d / 01a01f79 (2026-08-20).
+		expect(
+			detectStall(
+				assistantStop(
+					"Local implementation and validation are complete. I’m at the final shipping stage now: commit, PR/merge, deployment, and production verification.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+		expect(
+			detectStall(
+				assistantStop("Continuing. All 451 backend tests are green. I’m moving directly through manifest.", 0),
+			).stalled,
+		).toBe(true);
+		expect(
+			detectStall(assistantStop("T-002 is accepted and closed. T-003 is now implementing the typed registry.", 0))
+				.stalled,
+		).toBe(true);
+	});
+
+	it("ignores healthy final answers that spent reasoning tokens", () => {
+		expect(detectStall(assistantStop("I’m now implementing the registry.", 250)).stalled).toBe(false);
+	});
+
+	it("ignores turns with tool calls", () => {
+		expect(detectStall(assistantStop("I’m now implementing the registry.", 0, true)).stalled).toBe(false);
+	});
+
+	it("ignores providers that do not report reasoning tokens", () => {
+		expect(detectStall(assistantStop("I’m now implementing the registry.", undefined)).stalled).toBe(false);
+	});
+
+	it("ignores completed-work answers", () => {
+		expect(
+			detectStall(assistantStop("Done. Shipped the fix as 0.83.0-exo.5 and verified the feed.", 0)).stalled,
+		).toBe(false);
+	});
+
+	it("claim matcher stays narrow", () => {
+		expect(textClaimsWorkInProgress("I implemented the fix and all tests pass.")).toBe(false);
+		expect(textClaimsWorkInProgress("The deploy completed successfully.")).toBe(false);
+		expect(textClaimsWorkInProgress("Continuing. The repair is still running.")).toBe(true);
+		expect(textClaimsWorkInProgress("My next message will be the completed fix.")).toBe(true);
+	});
+});

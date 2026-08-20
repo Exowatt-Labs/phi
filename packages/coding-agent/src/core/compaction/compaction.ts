@@ -13,6 +13,8 @@ import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionContext,
 	type CompactionEntry,
+	elideToolResultContent,
+	isPruneCompaction,
 	type SessionEntry,
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
@@ -126,14 +128,51 @@ function combineUsage(first: Usage, second: Usage): Usage {
 export interface CompactionSettings {
 	enabled: boolean;
 	reserveTokens: number;
-	keepRecentTokens: number;
+	/**
+	 * Tokens of recent conversation kept verbatim through a compaction.
+	 * Unset = adaptive: max(20000, 10% of the effective context window).
+	 */
+	keepRecentTokens?: number;
+	/**
+	 * Soft ceiling on usable context. Compaction thresholds are computed against
+	 * min(contextWindow, softCeilingTokens) instead of the raw window: models with
+	 * huge advertised windows (1M-class) degrade behaviorally long before the hard
+	 * limit, so waiting for window − reserve means never compacting in practice.
+	 * 0 disables the ceiling. Unset = 300k.
+	 */
+	softCeilingTokens?: number;
+	/**
+	 * Model to run summarization on, as "provider/modelId[:thinkingLevel]".
+	 * Unset = the session model.
+	 */
+	model?: string;
 }
+
+export const DEFAULT_SOFT_CEILING_TOKENS = 300_000;
+export const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
+const KEEP_RECENT_WINDOW_FRACTION = 0.1;
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	enabled: true,
 	reserveTokens: 16384,
-	keepRecentTokens: 20000,
+	keepRecentTokens: DEFAULT_KEEP_RECENT_TOKENS,
+	softCeilingTokens: DEFAULT_SOFT_CEILING_TOKENS,
 };
+
+/** The window compaction policy operates against: the model window capped by the soft ceiling. */
+export function effectiveContextWindow(contextWindow: number, settings: CompactionSettings): number {
+	const ceiling = settings.softCeilingTokens ?? DEFAULT_SOFT_CEILING_TOKENS;
+	if (!ceiling || ceiling <= 0) return contextWindow;
+	if (contextWindow <= 0) return ceiling;
+	return Math.min(contextWindow, ceiling);
+}
+
+/** Recent-tail budget: explicit setting, else 10% of the effective window (min 20k). */
+export function resolveKeepRecentTokens(settings: CompactionSettings, contextWindow: number): number {
+	if (settings.keepRecentTokens !== undefined) return settings.keepRecentTokens;
+	const effective = effectiveContextWindow(contextWindow, settings);
+	return Math.max(DEFAULT_KEEP_RECENT_TOKENS, Math.floor(effective * KEEP_RECENT_WINDOW_FRACTION));
+}
 
 // ============================================================================
 // Token calculation
@@ -710,14 +749,20 @@ export interface CompactionPreparation {
 export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
+	contextWindow = 0,
 ): CompactionPreparation | undefined {
-	if (pathEntries.length > 0 && pathEntries[pathEntries.length - 1].type === "compaction") {
+	const lastEntry = pathEntries[pathEntries.length - 1];
+	// A trailing prune marker does not block a real (summary) compaction.
+	if (lastEntry?.type === "compaction" && !isPruneCompaction(lastEntry)) {
 		return undefined;
 	}
 
+	// Only summary compactions carry a previous summary and a drop boundary;
+	// prune markers merely elide tool results in place.
 	let prevCompactionIndex = -1;
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
-		if (pathEntries[i].type === "compaction") {
+		const entry = pathEntries[i];
+		if (entry.type === "compaction" && !isPruneCompaction(entry)) {
 			prevCompactionIndex = i;
 			break;
 		}
@@ -735,7 +780,12 @@ export function prepareCompaction(
 
 	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
 
-	const cutPoint = findCutPoint(pathEntries, boundaryStart, boundaryEnd, settings.keepRecentTokens);
+	const cutPoint = findCutPoint(
+		pathEntries,
+		boundaryStart,
+		boundaryEnd,
+		resolveKeepRecentTokens(settings, contextWindow),
+	);
 
 	// Get UUID of first kept entry
 	const firstKeptEntry = pathEntries[cutPoint.firstKeptEntryIndex];
@@ -785,6 +835,89 @@ export function prepareCompaction(
 		previousSummary,
 		fileOps,
 		settings,
+	};
+}
+
+// ============================================================================
+// Tool-result pruning (LLM-free compaction tier)
+// ============================================================================
+
+/** Fraction of the effective window at which tool-result pruning starts. */
+export const PRUNE_TRIGGER_FRACTION = 0.5;
+/** Minimum estimated savings that justify advancing the prune watermark (cache prefix is invalidated once per prune). */
+export const MIN_PRUNE_SAVINGS_TOKENS = 25_000;
+
+export interface PrunePreparation {
+	/** Entry the new watermark points at: everything before it gets its tool results elided. */
+	firstKeptEntryId: string;
+	tokensBefore: number;
+	estimatedSavingsTokens: number;
+	/** Human-readable note stored as the prune entry's summary. */
+	note: string;
+}
+
+/**
+ * Decide whether eliding old tool results would meaningfully shrink the
+ * context, before any LLM summarization is considered. Pure and LLM-free:
+ * the caller appends a prune-mode compaction entry with the returned
+ * watermark and rebuilds the context.
+ */
+export function preparePruning(
+	pathEntries: SessionEntry[],
+	settings: CompactionSettings,
+	contextWindow: number,
+	currentContextTokens?: number,
+): PrunePreparation | undefined {
+	if (!settings.enabled || pathEntries.length === 0) return undefined;
+	const effectiveWindow = effectiveContextWindow(contextWindow, settings);
+	const tokens = currentContextTokens ?? estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
+	if (tokens <= PRUNE_TRIGGER_FRACTION * effectiveWindow) return undefined;
+
+	// Same drop boundary as summary compaction: nothing before the last summary
+	// cut is in context, so there is nothing there to elide.
+	let boundaryStart = 0;
+	for (let i = pathEntries.length - 1; i >= 0; i--) {
+		const entry = pathEntries[i];
+		if (entry.type === "compaction" && !isPruneCompaction(entry)) {
+			const keptIdx = pathEntries.findIndex((e) => e.id === (entry as CompactionEntry).firstKeptEntryId);
+			boundaryStart = keptIdx >= 0 ? keptIdx : i + 1;
+			break;
+		}
+	}
+
+	// Advance from the previous watermark; everything before it is already elided.
+	let prevWatermarkIdx = boundaryStart;
+	for (let i = pathEntries.length - 1; i >= 0; i--) {
+		const entry = pathEntries[i];
+		if (isPruneCompaction(entry)) {
+			const keptIdx = pathEntries.findIndex((e) => e.id === entry.firstKeptEntryId);
+			if (keptIdx >= 0) prevWatermarkIdx = Math.max(prevWatermarkIdx, keptIdx);
+			break;
+		}
+	}
+
+	const keepRecent = resolveKeepRecentTokens(settings, contextWindow);
+	const cutPoint = findCutPoint(pathEntries, boundaryStart, pathEntries.length, keepRecent);
+	const watermarkIdx = cutPoint.firstKeptEntryIndex;
+	if (watermarkIdx <= prevWatermarkIdx) return undefined;
+	const firstKept = pathEntries[watermarkIdx];
+	if (!firstKept?.id) return undefined;
+
+	let savings = 0;
+	for (let i = prevWatermarkIdx; i < watermarkIdx; i++) {
+		const entry = pathEntries[i];
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const full = estimateTokens(entry.message);
+		const elided = estimateTokens(elideToolResultContent(entry.message));
+		savings += Math.max(0, full - elided);
+	}
+	if (savings < MIN_PRUNE_SAVINGS_TOKENS) return undefined;
+
+	return {
+		firstKeptEntryId: firstKept.id,
+		tokensBefore: tokens,
+		estimatedSavingsTokens: savings,
+		note: `Elided older tool outputs (~${Math.round(savings / 1000)}k tokens); conversation and recent results kept verbatim.`,
 	};
 }
 

@@ -12,7 +12,9 @@ import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dis
 export interface CompactionSettings {
 	enabled?: boolean; // default: true
 	reserveTokens?: number; // default: 16384
-	keepRecentTokens?: number; // default: 20000
+	keepRecentTokens?: number; // default: adaptive — max(20000, 10% of the effective context window)
+	softCeilingTokens?: number; // default: 300000; caps the window compaction thresholds use (0 = raw window)
+	model?: string; // default: session model; "provider/modelId[:thinkingLevel]" to summarize on
 }
 
 export interface BranchSummarySettings {
@@ -890,15 +892,34 @@ export class SettingsManager {
 		return this.settings.compaction?.reserveTokens ?? 16384;
 	}
 
-	getCompactionKeepRecentTokens(): number {
-		return this.settings.compaction?.keepRecentTokens ?? 20000;
+	/** Explicit keep-recent override; undefined = adaptive (10% of the effective window, min 20k). */
+	getCompactionKeepRecentTokens(): number | undefined {
+		return this.settings.compaction?.keepRecentTokens;
 	}
 
-	getCompactionSettings(): { enabled: boolean; reserveTokens: number; keepRecentTokens: number } {
+	/** Soft ceiling for compaction thresholds; 0 disables. Default 300k. */
+	getCompactionSoftCeilingTokens(): number {
+		return this.settings.compaction?.softCeilingTokens ?? 300_000;
+	}
+
+	/** Model override for summarization requests, as "provider/modelId[:thinkingLevel]". */
+	getCompactionModel(): string | undefined {
+		return this.settings.compaction?.model;
+	}
+
+	getCompactionSettings(): {
+		enabled: boolean;
+		reserveTokens: number;
+		keepRecentTokens?: number;
+		softCeilingTokens: number;
+		model?: string;
+	} {
 		return {
 			enabled: this.getCompactionEnabled(),
 			reserveTokens: this.getCompactionReserveTokens(),
 			keepRecentTokens: this.getCompactionKeepRecentTokens(),
+			softCeilingTokens: this.getCompactionSoftCeilingTokens(),
+			model: this.getCompactionModel(),
 		};
 	}
 

@@ -2035,7 +2035,11 @@ export class InteractiveMode {
 			compact: (options) => {
 				void (async () => {
 					try {
-						const result = await this.session.compact(options?.customInstructions);
+						const result = await this.session.requestCompaction(options?.customInstructions);
+						if (result === "queued") {
+							this.showStatus("Compaction queued — runs at the next step boundary without interrupting work");
+							return;
+						}
 						options?.onComplete?.(result);
 					} catch (error) {
 						const err = error instanceof Error ? error : new Error(String(error));
@@ -3319,14 +3323,21 @@ export class InteractiveMode {
 						this.showStatus("Auto-compaction cancelled");
 					}
 				} else if (event.result) {
-					this.chatContainer.clear();
-					this.rebuildChatFromMessages();
+					// Compaction changes what the MODEL sees, not what the user saw
+					// happen: keep the transcript scrollback intact and append the
+					// summary card where the compaction occurred.
 					this.addMessageToChat(
 						createCompactionSummaryMessage(
 							event.result.summary,
 							event.result.tokensBefore,
 							new Date().toISOString(),
 						),
+					);
+					const after = event.result.estimatedTokensAfter;
+					this.showStatus(
+						after !== undefined
+							? `Context compacted: ${formatTokens(event.result.tokensBefore)} → ~${formatTokens(after)} tokens (transcript view unchanged)`
+							: `Context compacted: ${formatTokens(event.result.tokensBefore)} tokens before (transcript view unchanged)`,
 					);
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
@@ -3749,8 +3760,20 @@ export class InteractiveMode {
 	}
 
 	renderInitialMessages(): void {
-		const entries = this.sessionManager.buildContextEntries();
-		this.renderSessionEntries(entries, {
+		// Render the session as it happened, not the model's compacted view:
+		// compaction rewrites LLM context, never the visible history. Compaction
+		// entries render inline as summary cards at the position they occurred.
+		// Cap the tail for startup performance on very large sessions.
+		const MAX_INITIAL_RENDER_ENTRIES = 500;
+		const branch = this.sessionManager.getBranch();
+		const start = Math.max(0, branch.length - MAX_INITIAL_RENDER_ENTRIES);
+		if (start > 0) {
+			this.chatContainer.addChild(
+				new Text(theme.fg("muted", `… ${start} older entries not shown (full history in the session file)`), 1, 0),
+			);
+			this.chatContainer.addChild(new Spacer(1));
+		}
+		this.renderSessionEntries(branch.slice(start), {
 			updateFooter: true,
 			populateHistory: true,
 		});
@@ -6627,7 +6650,12 @@ export class InteractiveMode {
 		this.clearStatusIndicator();
 
 		try {
-			await this.session.compact(customInstructions);
+			// Never aborts running work: mid-run the request queues and executes at
+			// the next step boundary; idle it compacts immediately.
+			const result = await this.session.requestCompaction(customInstructions);
+			if (result === "queued") {
+				this.showStatus("Compaction queued — runs at the next step boundary without interrupting work");
+			}
 		} catch {
 			// Ignore, will be emitted as an event
 		}

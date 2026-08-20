@@ -5,6 +5,7 @@ import llamaExtension from "./llama/index.ts";
 import loopExtension from "./loop/index.ts";
 import mcpExtension from "./mcp/index.ts";
 import memoryExtension from "./memory/index.ts";
+import stallGuardExtension from "./stall-guard/index.ts";
 import subagentsExtension from "./subagents/index.ts";
 import superviewFeedExtension from "./superview-feed.ts";
 import updaterExtension from "./updater/index.ts";
@@ -15,6 +16,7 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "mcp", factory: mcpExtension, hidden: true },
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
+	{ name: "stall-guard", factory: stallGuardExtension, hidden: true },
 	{ name: "superview-feed", factory: superviewFeedExtension, hidden: true },
 	{ name: "loop", factory: loopExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },

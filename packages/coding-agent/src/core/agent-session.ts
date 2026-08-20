@@ -60,10 +60,12 @@ import {
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
+	effectiveContextWindow,
 	estimateContextTokens,
 	estimateTokens,
 	generateBranchSummary,
 	prepareCompaction,
+	preparePruning,
 	shouldCompact,
 } from "./compaction/index.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
@@ -104,7 +106,12 @@ import type { ModelRuntime } from "./model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
-import { CURRENT_SESSION_VERSION, getLatestCompactionEntry, type SessionHeader } from "./session-manager.ts";
+import {
+	CURRENT_SESSION_VERSION,
+	getLatestCompactionEntry,
+	isPruneCompaction,
+	type SessionHeader,
+} from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { runSideQuestion } from "./side-question.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
@@ -361,6 +368,13 @@ function estimateMessagesTokens(messages: AgentMessage[]): number {
 /** Standard thinking levels */
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
 
+/**
+ * Fraction of the hard compaction threshold at which background summarization
+ * starts, so crossing the threshold usually swaps in a ready summary instead
+ * of blocking the agent loop on a summarization call.
+ */
+const BACKGROUND_COMPACTION_FRACTION = 0.8;
+
 // ============================================================================
 // AgentSession Class
 // ============================================================================
@@ -393,6 +407,23 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	/** Manual /compact issued while a run was active; consumed at the next safe boundary. */
+	private _pendingManualCompaction: { customInstructions?: string } | undefined = undefined;
+	/** In-flight background summarization. Never locks the session — see _startBackgroundCompaction. */
+	private _backgroundCompaction: { controller: AbortController; promise: Promise<void> } | undefined = undefined;
+	/** Finished background summary awaiting application at the next safe boundary. */
+	private _backgroundCompactionReady:
+		| {
+				summary: string;
+				firstKeptEntryId: string;
+				tokensBefore: number;
+				usage?: Usage;
+				details?: unknown;
+				fromExtension: boolean;
+				/** Latest summary-compaction id when the snapshot was taken; a mismatch at apply time discards the result. */
+				baselineCompactionId: string | null;
+		  }
+		| undefined = undefined;
 
 	// Branch summarization state
 	private _branchSummaryAbortController: AbortController | undefined = undefined;
@@ -632,23 +663,65 @@ export class AgentSession {
 			// trailing estimate a turn that just read huge files still looks "under"
 			// the threshold and the next LLM call overflows instead of compacting here.
 			const contextEstimate = runContinues ? estimateContextTokens(turn.context.messages) : undefined;
-			const shouldCompactMidRun =
+			const effectiveWindow = effectiveContextWindow(contextWindow, settings);
+			const canManageContext =
 				settings.enabled &&
 				runContinues &&
 				contextWindow > 0 &&
 				this._autoCompactionAbortController === undefined &&
 				this._compactionAbortController === undefined &&
 				contextEstimate !== undefined &&
-				contextEstimate.usageTokens > 0 &&
-				shouldCompact(contextEstimate.tokens, contextWindow, settings);
+				contextEstimate.usageTokens > 0;
 
-			if (shouldCompactMidRun) {
+			if (canManageContext) {
 				const messagesBeforeCompaction = this.agent.state.messages;
 				const latestCompactionBefore = getLatestCompactionEntry(this.sessionManager.getBranch());
-				const compacted = await this._runAutoCompaction("threshold", false);
+				let contextTokens = contextEstimate.tokens;
+
+				const manualRequest = this._pendingManualCompaction;
+				if (manualRequest) {
+					// A /compact issued mid-run executes here, at a step boundary,
+					// instead of aborting the run it was issued during.
+					this._pendingManualCompaction = undefined;
+					await this._runAutoCompaction("manual", false, manualRequest.customInstructions);
+				} else {
+					// Tier 1 (LLM-free): elide old tool results once past half the window.
+					const prune = preparePruning(this.sessionManager.getBranch(), settings, contextWindow, contextTokens);
+					if (prune) {
+						this._applyPruning(prune);
+						contextTokens = Math.max(0, contextTokens - prune.estimatedSavingsTokens);
+					}
+
+					// Tier 2: kick off summarization in the background well before the
+					// hard threshold, so crossing it usually swaps in a ready summary
+					// instead of blocking the loop for a full summarization call.
+					const hardThreshold = effectiveWindow - settings.reserveTokens;
+					if (
+						!this._backgroundCompaction &&
+						!this._backgroundCompactionReady &&
+						contextTokens > BACKGROUND_COMPACTION_FRACTION * hardThreshold &&
+						contextTokens <= hardThreshold
+					) {
+						this._startBackgroundCompaction(settings, contextWindow);
+					}
+
+					if (this._backgroundCompactionReady) {
+						await this._applyBackgroundCompaction();
+					} else if (shouldCompact(contextTokens, effectiveWindow, settings)) {
+						// Tier 3 (hard threshold): prefer the in-flight background job;
+						// fall back to the blocking path only when there is none.
+						if (this._backgroundCompaction) {
+							await this._backgroundCompaction.promise;
+						}
+						const applied = this._backgroundCompactionReady ? await this._applyBackgroundCompaction() : false;
+						if (!applied) {
+							await this._runAutoCompaction("threshold", false);
+						}
+					}
+				}
+
 				const latestCompactionAfter = getLatestCompactionEntry(this.sessionManager.getBranch());
 				if (
-					compacted ||
 					this.agent.state.messages !== messagesBeforeCompaction ||
 					latestCompactionAfter !== latestCompactionBefore
 				) {
@@ -2067,12 +2140,13 @@ export class AgentSession {
 				throw new Error(formatNoModelSelectedMessage());
 			}
 
-			const { apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model);
+			const summarizer = this._resolveSummarizationModel();
+			const { apiKey, headers, env } = await this._getSummarizationRequestAuth(summarizer.model);
 
 			const pathEntries = this.sessionManager.getBranch();
 			const settings = this.settingsManager.getCompactionSettings();
 
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(pathEntries, settings, this.model.contextWindow);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -2123,12 +2197,12 @@ export class AgentSession {
 				// Generate compaction result
 				const result = await compact(
 					preparation,
-					this.model,
+					summarizer.model,
 					apiKey,
 					headers,
 					customInstructions,
 					this._compactionAbortController.signal,
-					this.thinkingLevel,
+					summarizer.thinkingLevel,
 					this.agent.streamFunction,
 					env,
 					this.settingsManager.getRetrySettings(),
@@ -2205,11 +2279,15 @@ export class AgentSession {
 	}
 
 	/**
-	 * Cancel in-progress compaction (manual or auto).
+	 * Cancel in-progress compaction (manual, auto, or background) and drop any
+	 * queued manual request or finished-but-unapplied background summary.
 	 */
 	abortCompaction(): void {
 		this._compactionAbortController?.abort();
 		this._autoCompactionAbortController?.abort();
+		this._backgroundCompaction?.controller.abort();
+		this._backgroundCompactionReady = undefined;
+		this._pendingManualCompaction = undefined;
 	}
 
 	/**
@@ -2233,6 +2311,26 @@ export class AgentSession {
 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 		// Never stack compactions: a second one would snapshot the branch mid-rewrite.
 		if (this.isCompacting) return false;
+
+		// A /compact queued during the run executes now that the session is idle.
+		if (this._pendingManualCompaction) {
+			const request = this._pendingManualCompaction;
+			this._pendingManualCompaction = undefined;
+			try {
+				await this.compact(request.customInstructions);
+			} catch {
+				// "Nothing to compact" and friends must never block the turn flow.
+			}
+			return this.agent.hasQueuedMessages();
+		}
+
+		// A background summary that finished after the run ended applies here.
+		if (this._backgroundCompactionReady) {
+			if (await this._applyBackgroundCompaction()) {
+				return this.agent.hasQueuedMessages();
+			}
+		}
+
 		const settings = this.settingsManager.getCompactionSettings();
 		if (!settings.enabled) return false;
 
@@ -2317,7 +2415,7 @@ export class AgentSession {
 		} else {
 			contextTokens = directContextTokens;
 		}
-		if (shouldCompact(contextTokens, contextWindow, settings)) {
+		if (shouldCompact(contextTokens, effectiveContextWindow(contextWindow, settings), settings)) {
 			return await this._runAutoCompaction("threshold", false);
 		}
 		return false;
@@ -2326,7 +2424,11 @@ export class AgentSession {
 	/**
 	 * Internal: Run auto-compaction with events.
 	 */
-	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+	private async _runAutoCompaction(
+		reason: "overflow" | "threshold" | "manual",
+		willRetry: boolean,
+		customInstructions?: string,
+	): Promise<boolean> {
 		// Never stack compactions: a second one would snapshot the branch mid-rewrite
 		// and both would append conflicting compaction entries.
 		if (this.isCompacting) return false;
@@ -2338,18 +2440,19 @@ export class AgentSession {
 				return false;
 			}
 
+			const summarizer = this._resolveSummarizationModel();
 			let apiKey: string | undefined;
 			let headers: Record<string, string> | undefined;
 			let env: Record<string, string> | undefined;
 			if (this.agent.streamFunction === streamSimple) {
-				({ apiKey, headers, env } = await this._getRequiredRequestAuth(this.model));
+				({ apiKey, headers, env } = await this._getRequiredRequestAuth(summarizer.model));
 			} else {
-				({ apiKey, headers, env } = await this._getSummarizationRequestAuth(this.model));
+				({ apiKey, headers, env } = await this._getSummarizationRequestAuth(summarizer.model));
 			}
 
 			const pathEntries = this.sessionManager.getBranch();
 
-			const preparation = prepareCompaction(pathEntries, settings);
+			const preparation = prepareCompaction(pathEntries, settings, this.model.contextWindow);
 			if (!preparation) {
 				return false;
 			}
@@ -2366,7 +2469,7 @@ export class AgentSession {
 					type: "session_before_compact",
 					preparation,
 					branchEntries: pathEntries,
-					customInstructions: undefined,
+					customInstructions,
 					reason,
 					willRetry,
 					signal: this._autoCompactionAbortController.signal,
@@ -2406,12 +2509,12 @@ export class AgentSession {
 				// Generate compaction result
 				const compactResult = await compact(
 					preparation,
-					this.model,
+					summarizer.model,
 					apiKey,
 					headers,
-					undefined,
+					customInstructions,
 					this._autoCompactionAbortController.signal,
-					this.thinkingLevel,
+					summarizer.thinkingLevel,
 					this.agent.streamFunction,
 					env,
 					this.settingsManager.getRetrySettings(),
@@ -2497,6 +2600,231 @@ export class AgentSession {
 		} finally {
 			this._autoCompactionAbortController = undefined;
 		}
+	}
+
+	/**
+	 * Compact without disrupting work: while a run is active the request is
+	 * queued and executes at the next step boundary (or right after the run
+	 * settles); when idle it compacts immediately. Never aborts running tools.
+	 */
+	async requestCompaction(customInstructions?: string): Promise<CompactionResult | "queued"> {
+		if (this.isStreaming) {
+			this._pendingManualCompaction = { customInstructions: customInstructions || undefined };
+			return "queued";
+		}
+		return await this.compact(customInstructions);
+	}
+
+	/** Latest summary-mode compaction id on the current branch (prune markers don't count). */
+	private _latestSummaryCompactionId(): string | null {
+		const branch = this.sessionManager.getBranch();
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type === "compaction" && !isPruneCompaction(entry)) {
+				return entry.id;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * Model to run summarization on: the `compaction.model` setting when it
+	 * resolves, else the session model. An explicit summarizer defaults to low
+	 * thinking — checkpoint summaries don't need frontier reasoning budgets.
+	 */
+	private _resolveSummarizationModel(): { model: Model<any>; thinkingLevel: ThinkingLevel | undefined } {
+		const fallback = { model: this.model as Model<any>, thinkingLevel: this.thinkingLevel };
+		const spec = this.settingsManager.getCompactionModel();
+		if (!spec) return fallback;
+		const slash = spec.indexOf("/");
+		if (slash <= 0) return fallback;
+		const colon = spec.lastIndexOf(":");
+		const hasThinkingSuffix = colon > slash;
+		const reference = hasThinkingSuffix ? spec.slice(0, colon) : spec;
+		const suffix = hasThinkingSuffix ? spec.slice(colon + 1) : undefined;
+		const provider = reference.slice(0, slash);
+		const modelId = reference.slice(slash + 1);
+		const resolved = this._modelRuntime.getModel(provider, modelId);
+		if (!resolved) return fallback;
+		const level =
+			suffix && (THINKING_LEVELS as string[]).concat(["xhigh", "max"]).includes(suffix)
+				? (suffix as ThinkingLevel)
+				: "low";
+		return { model: resolved, thinkingLevel: level };
+	}
+
+	/**
+	 * Apply an LLM-free prune: persist the watermark, rebuild the context with
+	 * old tool results elided, and surface it as a lightweight compaction card.
+	 * The start/end pair is emitted in the same tick, so the UI never locks.
+	 */
+	private _applyPruning(prune: { note: string; firstKeptEntryId: string; tokensBefore: number }): void {
+		this.sessionManager.appendCompaction(
+			prune.note,
+			prune.firstKeptEntryId,
+			prune.tokensBefore,
+			undefined,
+			false,
+			undefined,
+			"prune",
+		);
+		const sessionContext = this.sessionManager.buildSessionContext();
+		this.agent.state.messages = sessionContext.messages;
+		const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
+		this._emit({ type: "compaction_start", reason: "threshold" });
+		this._emit({
+			type: "compaction_end",
+			reason: "threshold",
+			result: {
+				summary: prune.note,
+				firstKeptEntryId: prune.firstKeptEntryId,
+				tokensBefore: prune.tokensBefore,
+				estimatedTokensAfter,
+			},
+			aborted: false,
+			willRetry: false,
+		});
+	}
+
+	/**
+	 * Start summarizing the current branch in the background. Unlike the
+	 * blocking paths this never sets a compaction abort controller, so
+	 * isCompacting stays false and the session keeps accepting input; the
+	 * finished summary is applied at the next safe boundary.
+	 */
+	private _startBackgroundCompaction(
+		settings: ReturnType<SettingsManager["getCompactionSettings"]>,
+		contextWindow: number,
+	): void {
+		if (!this.model) return;
+		const pathEntries = this.sessionManager.getBranch();
+		const preparation = prepareCompaction(pathEntries, settings, contextWindow);
+		if (!preparation) return;
+		const baselineCompactionId = this._latestSummaryCompactionId();
+		const controller = new AbortController();
+		const promise = (async () => {
+			try {
+				let extensionCompaction: CompactionResult | undefined;
+				let fromExtension = false;
+				if (this._extensionRunner.hasHandlers("session_before_compact")) {
+					const result = (await this._extensionRunner.emit({
+						type: "session_before_compact",
+						preparation,
+						branchEntries: pathEntries,
+						customInstructions: undefined,
+						reason: "threshold",
+						willRetry: false,
+						signal: controller.signal,
+					})) as SessionBeforeCompactResult | undefined;
+					if (result?.cancel) return;
+					if (result?.compaction) {
+						extensionCompaction = result.compaction;
+						fromExtension = true;
+					}
+				}
+
+				let summary: string;
+				let firstKeptEntryId: string;
+				let tokensBefore: number;
+				let usage: Usage | undefined;
+				let details: unknown;
+				if (extensionCompaction) {
+					({ summary, firstKeptEntryId, tokensBefore, usage, details } = extensionCompaction);
+				} else {
+					const summarizer = this._resolveSummarizationModel();
+					const { apiKey, headers, env } =
+						this.agent.streamFunction === streamSimple
+							? await this._getRequiredRequestAuth(summarizer.model)
+							: await this._getSummarizationRequestAuth(summarizer.model);
+					const compactResult = await compact(
+						preparation,
+						summarizer.model,
+						apiKey,
+						headers,
+						undefined,
+						controller.signal,
+						summarizer.thinkingLevel,
+						this.agent.streamFunction,
+						env,
+						this.settingsManager.getRetrySettings(),
+						this._summarizationRetryCallbacks({ source: "compaction", reason: "threshold" }),
+					);
+					({ summary, firstKeptEntryId, tokensBefore, usage, details } = compactResult);
+				}
+				if (controller.signal.aborted) return;
+				this._backgroundCompactionReady = {
+					summary,
+					firstKeptEntryId,
+					tokensBefore,
+					usage,
+					details,
+					fromExtension,
+					baselineCompactionId,
+				};
+			} catch {
+				// Best-effort: on background failure the blocking hard-threshold
+				// path still runs exactly as before.
+			} finally {
+				this._backgroundCompaction = undefined;
+			}
+		})();
+		this._backgroundCompaction = { controller, promise };
+	}
+
+	/**
+	 * Apply a finished background summary if it is still valid: no other
+	 * summary compaction landed since its snapshot and its cut point is still
+	 * on the branch. Prunes and messages appended after the snapshot are kept
+	 * by construction (they sit after firstKeptEntryId).
+	 */
+	private async _applyBackgroundCompaction(): Promise<boolean> {
+		const ready = this._backgroundCompactionReady;
+		this._backgroundCompactionReady = undefined;
+		if (!ready) return false;
+		if (this._latestSummaryCompactionId() !== ready.baselineCompactionId) return false;
+		const branch = this.sessionManager.getBranch();
+		if (!branch.some((entry) => entry.id === ready.firstKeptEntryId)) return false;
+
+		this._emit({ type: "compaction_start", reason: "threshold" });
+		this.sessionManager.appendCompaction(
+			ready.summary,
+			ready.firstKeptEntryId,
+			ready.tokensBefore,
+			ready.details,
+			ready.fromExtension,
+			ready.usage,
+		);
+		const newEntries = this.sessionManager.getEntries();
+		const sessionContext = this.sessionManager.buildSessionContext();
+		this.agent.state.messages = sessionContext.messages;
+		const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
+		const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === ready.summary) as
+			| CompactionEntry
+			| undefined;
+		if (this._extensionRunner && savedCompactionEntry) {
+			await this._extensionRunner.emit({
+				type: "session_compact",
+				compactionEntry: savedCompactionEntry,
+				fromExtension: ready.fromExtension,
+				reason: "threshold",
+				willRetry: false,
+			});
+		}
+		this._emit({
+			type: "compaction_end",
+			reason: "threshold",
+			result: {
+				summary: ready.summary,
+				firstKeptEntryId: ready.firstKeptEntryId,
+				tokensBefore: ready.tokensBefore,
+				estimatedTokensAfter,
+				usage: ready.usage,
+				details: ready.details,
+			},
+			aborted: false,
+			willRetry: false,
+		});
+		return true;
 	}
 
 	/**
