@@ -50,6 +50,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
+import { collectImageAttachmentsFromText, hasImagePathCandidates } from "../utils/image-path-attach.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
@@ -1346,6 +1347,14 @@ export class AgentSession {
 				expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 			}
 
+			// Attach images referenced by path in the message text. Pasted
+			// screenshots arrive as temp-file paths; without this the model only
+			// sees them if it volunteers a read-tool call on the path. Guarded by
+			// a sync pre-check so pathless prompts keep their original timing.
+			if (hasImagePathCandidates(expandedText)) {
+				currentImages = await this._attachImagePathsFromText(expandedText, currentImages);
+			}
+
 			// If streaming, queue via steer() or followUp() based on option
 			if (this.isStreaming) {
 				if (!options?.streamingBehavior) {
@@ -1551,6 +1560,10 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
+		// Sync pre-check: steering must enqueue synchronously when no images are involved.
+		if (hasImagePathCandidates(expandedText)) {
+			images = await this._attachImagePathsFromText(expandedText, images);
+		}
 		await this._queueSteer(expandedText, images);
 	}
 
@@ -1571,6 +1584,10 @@ export class AgentSession {
 		let expandedText = this._expandSkillCommand(text);
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
+		// Sync pre-check: follow-ups must enqueue synchronously when no images are involved.
+		if (hasImagePathCandidates(expandedText)) {
+			images = await this._attachImagePathsFromText(expandedText, images);
+		}
 		await this._queueFollowUp(expandedText, images);
 	}
 
@@ -1606,6 +1623,24 @@ export class AgentSession {
 			content,
 			timestamp: Date.now(),
 		});
+	}
+
+	/**
+	 * Best-effort auto-attach of images referenced by file path in the message
+	 * text (e.g. terminal-pasted screenshots). Returns the combined attachments;
+	 * failures never block the prompt.
+	 */
+	private async _attachImagePathsFromText(
+		text: string,
+		images: ImageContent[] | undefined,
+	): Promise<ImageContent[] | undefined> {
+		try {
+			const { images: detected } = await collectImageAttachmentsFromText(text, this._cwd);
+			if (detected.length === 0) return images;
+			return [...(images ?? []), ...detected];
+		} catch {
+			return images;
+		}
 	}
 
 	/**
