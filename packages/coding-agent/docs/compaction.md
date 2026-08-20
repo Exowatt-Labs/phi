@@ -24,15 +24,21 @@ Both use the same structured summary format and track file operations cumulative
 
 ## Compaction
 
-### When It Triggers
+### The Context-Management Ladder (Exowatt fork)
 
-Auto-compaction triggers when:
+Compaction is the last rung of a three-tier ladder. All thresholds are computed against the
+**effective window**: `min(contextWindow, softCeilingTokens)` (default ceiling 300k, `0`
+disables). Models with huge advertised windows (1M-class GPT-5.6) degrade behaviorally long
+before their hard limit — without the ceiling, a 1M-window model would only auto-compact at
+~983k and spend hundreds of thousands of tokens in the degraded zone.
 
-```
-contextTokens > contextWindow - reserveTokens
-```
+| Tier | Trigger | What happens | Cost |
+|------|---------|--------------|------|
+| **Prune** | context > 50% of effective window | A `mode: "prune"` compaction entry advances a watermark; tool results older than it are **elided in context** (head kept, more for errors, images dropped). Conversation text stays verbatim; the session file keeps everything. Deterministic, so prompt-cache prefixes stay identical across restarts. | Free (no LLM call) |
+| **Background summarize** | context > 80% of the hard threshold | The structured summary is generated **concurrently** from a branch snapshot while the run continues; it is applied at the next turn boundary if still valid (no other summary compaction landed, cut point still on branch). | One summary call, zero blocked wall-clock |
+| **Hard threshold** | `contextTokens > effectiveWindow − reserveTokens` | If a background summary is in flight, await and apply it; otherwise run the blocking summarization exactly as before. | Rarely reached with the tiers above |
 
-By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response.
+`reserveTokens` defaults to 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response.
 
 The threshold is checked at three points:
 
@@ -51,7 +57,18 @@ As a backstop, a **context-overflow error** from the provider (the input already
 window) triggers compact-and-retry: the error message is dropped from context, compaction
 runs, and the request is retried once automatically.
 
-You can also trigger manually with `/compact [instructions]`, where optional instructions focus the summary.
+You can also trigger manually with `/compact [instructions]`, where optional instructions
+focus the summary. **Manual compaction never aborts running work**: while a run is active the
+request is queued (`AgentSession.requestCompaction()`) and executes at the next step boundary
+or right after the run settles; only an idle session compacts immediately.
+
+### Display Behavior
+
+Compaction rewrites what the *model* sees, never what the user saw happen. The TUI keeps the
+transcript scrollback intact and appends the compaction summary card in place, plus a status
+line with the before/after token counts. Resuming a compacted session renders the session as
+it happened (a capped tail of the full branch), not the model's compacted view. Elided tool
+results likewise render in full in the transcript — the elision exists only in LLM context.
 
 ### Compaction Never Loses Concurrent Input
 
@@ -161,6 +178,7 @@ interface CompactionEntry<T = unknown> {
   usage?: Usage;       // LLM usage that generated the summary
   fromHook?: boolean;  // true if provided by extension (legacy field name)
   details?: T;         // implementation-specific data
+  mode?: "summary" | "prune";  // "prune" = elision watermark, drops nothing (Exowatt fork)
 }
 
 // Default compaction uses this for details (from compaction.ts):
@@ -416,7 +434,9 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
-    "keepRecentTokens": 20000
+    "keepRecentTokens": 30000,
+    "softCeilingTokens": 300000,
+    "model": "exowatt/haiku:low"
   }
 }
 ```
@@ -425,6 +445,19 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 |---------|---------|-------------|
 | `enabled` | `true` | Enable auto-compaction |
 | `reserveTokens` | `16384` | Tokens to reserve for LLM response |
-| `keepRecentTokens` | `20000` | Recent tokens to keep (not summarized) |
+| `keepRecentTokens` | adaptive | Recent tokens kept verbatim. Unset = `max(20000, 10% of the effective window)` |
+| `softCeilingTokens` | `300000` | Caps the window all compaction thresholds use: `min(contextWindow, softCeilingTokens)`. `0` = raw window |
+| `model` | session model | Summarizer override as `"provider/modelId[:thinkingLevel]"`; unresolvable specs fall back to the session model. An explicit summarizer defaults to `low` thinking |
 
 Disable auto-compaction with `"enabled": false`. You can still compact manually with `/compact`.
+
+## Stall Guard
+
+A companion built-in extension (`extensions/stall-guard/`) composes with compaction. Long
+reasoning-model sessions can end a turn on a short "I'm doing that now" message with **zero
+tool calls and zero reasoning tokens** — a false claim, since nothing runs between turns. When
+a run ends on that exact fingerprint (and no background subagents are actually delivering
+results), the guard steers one continuation nudge that triggers a follow-up turn. The nudge
+goes through the normal pre-send compaction check, so an oversized session compacts first and
+then continues — compact-on-stall by composition. A second consecutive stall surfaces a
+visible warning instead of another nudge. Disable with `PI_STALL_GUARD=off`.
