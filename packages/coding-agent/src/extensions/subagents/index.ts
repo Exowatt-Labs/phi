@@ -13,6 +13,12 @@
  * the results arrive later as a `subagent-results` message that triggers a
  * follow-up turn. Non-interactive modes (json/print) block as before.
  *
+ * Background runs live and die with this process. At session start the
+ * extension reconciles the transcript: a launch receipt whose results never
+ * arrived means those runs died with a previous process (restart, crash,
+ * reboot), and a `subagent-lost` message is appended so the model re-launches
+ * instead of waiting forever on the receipt's "results will be delivered".
+ *
  * Tasks can name a discovered agent (`~/.pi/agent/agents/*.md` or
  * `.pi/agents/*.md`), name a model directly (`exowatt/luna:max`), or inherit
  * the parent session's model.
@@ -23,6 +29,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { parseModelPattern } from "../../core/model-resolver.ts";
+import type { SessionEntry } from "../../core/session-manager.ts";
 import { type AgentConfig, discoverAgents } from "./agents.ts";
 import { SubagentDashboard } from "./dashboard.ts";
 import { aggregateUsage, formatUsageSummary, shortModelLabel, truncateText } from "./format.ts";
@@ -41,7 +48,9 @@ import {
 	isRunFailed,
 	newUsageTotals,
 	SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE,
+	SUBAGENT_LOST_MESSAGE_TYPE,
 	SUBAGENT_RESULTS_MESSAGE_TYPE,
+	type SubagentLostMessageDetails,
 	type SubagentMode,
 	type SubagentResultsMessageDetails,
 	type SubagentRunSnapshot,
@@ -315,6 +324,67 @@ export function compactionNoteText(names: string[]): string | undefined {
 	);
 }
 
+/**
+ * Text of the recovery note appended at session start for background runs
+ * whose results can never arrive. It must outweigh the launch receipt's
+ * "results will be delivered automatically — do not poll or wait for them",
+ * or the model keeps promising the user that dead work is still running.
+ * Undefined when nothing was lost.
+ */
+export function lostSubagentsNoteText(names: string[]): string | undefined {
+	if (names.length === 0) return undefined;
+	return (
+		`[subagent recovery] ${names.length} background subagent${names.length === 1 ? "" : "s"} did NOT survive a phi restart and ${names.length === 1 ? "is" : "are"} no longer running: ${names.join(", ")}. ` +
+		"The phi process that launched them exited (restart, crash, or reboot) before their results were delivered, so their results will never arrive — any earlier claim that they are still running is stale. " +
+		"If their work is still needed, start it again now: re-launch the subagent or do the work directly. Do not wait for them."
+	);
+}
+
+/**
+ * Scan a session branch for background subagent launches whose results never
+ * came back. Background runs are child processes of the phi that launched
+ * them, and every path out of that process — clean shutdown, session switch,
+ * crash, machine reboot — either kills them or orphans their delivery, so a
+ * launch receipt without a matching `subagent-results` message means those
+ * runs are dead. Runs already reported lost by a previous reconciliation
+ * (`subagent-lost` message) are not reported again.
+ */
+export function findOrphanedBackgroundRuns(entries: SessionEntry[]): SubagentLostMessageDetails {
+	const launched = new Map<string, string>();
+	const settled = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type === "message") {
+			const message = entry.message;
+			if (message.role !== "toolResult" || message.toolName !== "subagent") continue;
+			const details = message.details as SubagentToolDetails | undefined;
+			if (details?.background !== true || !Array.isArray(details.runs)) continue;
+			for (const run of details.runs) {
+				const key = run.runId ?? run.id;
+				if (key) launched.set(key, run.name ?? key);
+			}
+		} else if (entry.type === "custom_message") {
+			if (entry.customType === SUBAGENT_RESULTS_MESSAGE_TYPE) {
+				const details = entry.details as SubagentResultsMessageDetails | undefined;
+				for (const run of details?.runs ?? []) {
+					const key = run.runId ?? run.id;
+					if (key) settled.add(key);
+				}
+			} else if (entry.customType === SUBAGENT_LOST_MESSAGE_TYPE) {
+				const details = entry.details as SubagentLostMessageDetails | undefined;
+				for (const runId of details?.runIds ?? []) settled.add(runId);
+			}
+		}
+	}
+	const runIds: string[] = [];
+	const names: string[] = [];
+	for (const [runId, name] of launched) {
+		if (settled.has(runId)) continue;
+		runIds.push(runId);
+		names.push(name);
+	}
+	return { runIds, names };
+}
+
 export default function subagentsExtension(pi: ExtensionAPI): void {
 	// A subagent is already an isolated child process. Letting it register this
 	// tool again permits unbounded recursive spawning: each descendant also
@@ -369,6 +439,21 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			model: ctx.model?.id,
 		});
 		dashboard.setOnChange((runs) => publisher?.update(runs));
+
+		// Session start means no background run from a previous process can be
+		// alive (session_shutdown aborts them; a crash or reboot never even got
+		// that far), yet the transcript still ends with a launch receipt telling
+		// the model results are on their way. Left alone, a resumed session
+		// answers every "keep going" with "still running" forever. Say what died.
+		const lost = findOrphanedBackgroundRuns(ctx.sessionManager.getBranch());
+		const content = lostSubagentsNoteText(lost.names);
+		if (!content) return;
+		pi.sendMessage<SubagentLostMessageDetails>({
+			customType: SUBAGENT_LOST_MESSAGE_TYPE,
+			content,
+			display: true,
+			details: lost,
+		});
 	});
 
 	pi.on("session_shutdown", () => {
@@ -678,6 +763,17 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			return new Text(theme.fg("muted", truncateText(text, 200)), 0, 0);
 		},
 	);
+
+	// Lost-run recovery notes render as a single warning line.
+	pi.registerMessageRenderer<SubagentLostMessageDetails>(SUBAGENT_LOST_MESSAGE_TYPE, (message, _options, theme) => {
+		const names = message.details?.names?.join(", ");
+		const text = names
+			? `background subagents lost to a phi restart (not running, will be re-launched if needed): ${names}`
+			: typeof message.content === "string"
+				? message.content
+				: "background subagents lost to a phi restart";
+		return new Text(theme.fg("warning", truncateText(text, 200)), 0, 0);
+	});
 
 	// Background results arrive as a custom message; render them like a settled
 	// tool result (board + totals collapsed, full per-run sections expanded).

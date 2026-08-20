@@ -16,6 +16,14 @@ export const SUBAGENT_RESULTS_MESSAGE_TYPE = "subagent-results";
 /** Custom message reminding the model, after a compaction, that background runs are still in flight. */
 export const SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE = "subagent-compaction-note";
 
+/**
+ * Custom message recording that background runs died with a previous phi
+ * process before their results were delivered. Appended at session start when
+ * a background launch receipt on the branch has no matching results message,
+ * so the model re-launches instead of waiting for results that can never come.
+ */
+export const SUBAGENT_LOST_MESSAGE_TYPE = "subagent-lost";
+
 export type AgentScope = "user" | "project" | "both";
 
 export type SubagentStatus = "pending" | "running" | "done" | "failed" | "aborted";
@@ -99,6 +107,12 @@ export interface SubagentToolDetails {
 export interface SubagentResultsMessageDetails {
 	mode: SubagentMode;
 	runs: SubagentRunSnapshot[];
+}
+
+/** Details persisted on the lost-subagents recovery message. */
+export interface SubagentLostMessageDetails {
+	runIds: string[];
+	names: string[];
 }
 
 export function newUsageTotals(): SubagentUsageTotals {

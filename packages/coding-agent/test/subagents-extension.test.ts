@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { SessionEntry } from "../src/core/session-manager.ts";
 import {
 	aggregateUsage,
 	contextPercent,
@@ -11,7 +12,12 @@ import {
 	statusGlyph,
 	truncateText,
 } from "../src/extensions/subagents/format.ts";
-import { compactionNoteText, isNestedSubagent } from "../src/extensions/subagents/index.ts";
+import {
+	compactionNoteText,
+	findOrphanedBackgroundRuns,
+	isNestedSubagent,
+	lostSubagentsNoteText,
+} from "../src/extensions/subagents/index.ts";
 import { buildBoardLines, fitSubagentLines } from "../src/extensions/subagents/render.ts";
 import {
 	accumulateUsage,
@@ -23,7 +29,10 @@ import {
 	isRunActive,
 	isRunFailed,
 	newUsageTotals,
+	SUBAGENT_LOST_MESSAGE_TYPE,
+	SUBAGENT_RESULTS_MESSAGE_TYPE,
 	type SubagentRunSnapshot,
+	type SubagentToolDetails,
 } from "../src/extensions/subagents/types.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -151,6 +160,112 @@ describe("subagents compaction continuity note", () => {
 		const multiple = compactionNoteText(["ws-a", "ws-b"]);
 		expect(multiple).toContain("2 background subagents are still running: ws-a, ws-b");
 		expect(multiple).toContain("delivered automatically as a follow-up message");
+	});
+});
+
+describe("subagents orphaned background run reconciliation", () => {
+	let nextEntryId = 0;
+	function entryBase(): { id: string; parentId: null; timestamp: string } {
+		return { id: `entry-${nextEntryId++}`, parentId: null, timestamp: "2026-08-19T00:00:00.000Z" };
+	}
+
+	function launchReceipt(runs: SubagentRunSnapshot[], background: boolean | "omitted" = true): SessionEntry {
+		const details: SubagentToolDetails = {
+			mode: "single",
+			agentScope: "user",
+			projectAgentsDir: null,
+			runs,
+		};
+		if (background !== "omitted") details.background = background;
+		return {
+			type: "message",
+			...entryBase(),
+			message: {
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "subagent",
+				content: [{ type: "text", text: "Launched 1 subagent in the background" }],
+				isError: false,
+				timestamp: 0,
+				details,
+			},
+		};
+	}
+
+	function resultsMessage(runs: SubagentRunSnapshot[]): SessionEntry {
+		return {
+			type: "custom_message",
+			...entryBase(),
+			customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
+			content: "[subagent results]",
+			display: true,
+			details: { mode: "single", runs },
+		};
+	}
+
+	function lostMessage(runIds: string[], names: string[]): SessionEntry {
+		return {
+			type: "custom_message",
+			...entryBase(),
+			customType: SUBAGENT_LOST_MESSAGE_TYPE,
+			content: "[subagent recovery]",
+			display: true,
+			details: { runIds, names },
+		};
+	}
+
+	it("flags a background launch whose results never arrived", () => {
+		const run = makeRun({ runId: "run-1", name: "fix-db" });
+		const lost = findOrphanedBackgroundRuns([launchReceipt([run])]);
+		expect(lost.runIds).toEqual(["run-1"]);
+		expect(lost.names).toEqual(["fix-db"]);
+	});
+
+	it("is silent when the results message arrived", () => {
+		const run = makeRun({ runId: "run-1", name: "fix-db" });
+		const lost = findOrphanedBackgroundRuns([launchReceipt([run]), resultsMessage([run])]);
+		expect(lost.runIds).toEqual([]);
+	});
+
+	it("does not re-report runs a previous reconciliation already marked lost", () => {
+		const run = makeRun({ runId: "run-1", name: "fix-db" });
+		const lost = findOrphanedBackgroundRuns([launchReceipt([run]), lostMessage(["run-1"], ["fix-db"])]);
+		expect(lost.runIds).toEqual([]);
+	});
+
+	it("ignores blocking-mode tool results (no background flag)", () => {
+		const run = makeRun({ runId: "run-1", name: "fix-db" });
+		expect(findOrphanedBackgroundRuns([launchReceipt([run], "omitted")]).runIds).toEqual([]);
+		expect(findOrphanedBackgroundRuns([launchReceipt([run], false)]).runIds).toEqual([]);
+	});
+
+	it("reports only the unsettled runs of a partially delivered group", () => {
+		const delivered = makeRun({ runId: "run-1", name: "ws-a" });
+		const orphaned = makeRun({ runId: "run-2", name: "ws-b" });
+		const lost = findOrphanedBackgroundRuns([launchReceipt([delivered, orphaned]), resultsMessage([delivered])]);
+		expect(lost.runIds).toEqual(["run-2"]);
+		expect(lost.names).toEqual(["ws-b"]);
+	});
+
+	it("matches legacy runs by their id alias when runId is missing", () => {
+		const launched = makeRun({ id: "legacy-1", name: "old-run" });
+		const settled = makeRun({ id: "legacy-1", name: "old-run" });
+		expect(findOrphanedBackgroundRuns([launchReceipt([launched])]).runIds).toEqual(["legacy-1"]);
+		expect(findOrphanedBackgroundRuns([launchReceipt([launched]), resultsMessage([settled])]).runIds).toEqual([]);
+	});
+
+	it("writes a recovery note that overrides the launch receipt's wait instruction", () => {
+		expect(lostSubagentsNoteText([])).toBeUndefined();
+
+		const single = lostSubagentsNoteText(["fix-db"]);
+		expect(single).toContain("1 background subagent did NOT survive a phi restart and is no longer running: fix-db");
+		expect(single).toContain("results will never arrive");
+		expect(single).toContain("Do not wait");
+
+		const multiple = lostSubagentsNoteText(["ws-a", "ws-b"]);
+		expect(multiple).toContain(
+			"2 background subagents did NOT survive a phi restart and are no longer running: ws-a, ws-b",
+		);
 	});
 });
 
