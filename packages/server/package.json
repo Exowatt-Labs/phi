@@ -1,6 +1,6 @@
 {
 	"name": "@earendil-works/pi-server",
-	"version": "0.83.0-exo.4",
+	"version": "0.83.0-exo.5",
 	"description": "experimental server package for pi",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -54,9 +54,9 @@
 		"node": ">=22.19.0"
 	},
 	"dependencies": {
-		"@earendil-works/pi-ai": "^0.83.0-exo.4",
-		"@earendil-works/pi-coding-agent": "^0.83.0-exo.4",
-		"@earendil-works/pi-protocol": "^0.83.0-exo.4"
+		"@earendil-works/pi-ai": "^0.83.0-exo.5",
+		"@earendil-works/pi-coding-agent": "^0.83.0-exo.5",
+		"@earendil-works/pi-protocol": "^0.83.0-exo.5"
 	},
 	"devDependencies": {
 		"shx": "0.4.0",
