@@ -2,7 +2,7 @@ import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SuperviewTransport } from "../src/extensions/superview-transport.ts";
 
 const pause = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -38,6 +38,25 @@ describe("SuperviewTransport", () => {
 		transports.push(transport);
 		await expect(Promise.resolve(transport.publish({ event: "ignored" }))).resolves.toBeUndefined();
 		await pause();
+	});
+
+	it("tees after accepting local publication and isolates Feads failures", async () => {
+		const dir = await temp();
+		const spool = join(dir, "feed.jsonl");
+		const publish = vi.fn(() => {
+			throw new Error("remote unavailable");
+		});
+		const transport = new SuperviewTransport({
+			socketPath: join(dir, "missing.sock"),
+			spoolPath: spool,
+			feadsPublisher: { publish, dispose: vi.fn() },
+		});
+		transports.push(transport);
+		const event = { v: 1, event: "agent_register", agent: { activity: { argsPreview: "secret" } } };
+		transport.publish(event);
+		await pause();
+		expect(publish).toHaveBeenCalledWith(event);
+		expect(JSON.parse((await readFile(spool, "utf8")).trim())).toEqual(event);
 	});
 
 	it("delivers valid NDJSON to a listening unix socket", async () => {

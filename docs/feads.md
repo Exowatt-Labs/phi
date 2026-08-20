@@ -56,3 +56,38 @@ started without awaiting network settlement, so it cannot block subagent launch 
 response is not required for the child process. Errors are ignored after a concise
 diagnostic. Heartbeats begin only after the subagent actually touches a Feads issue, so
 idle subagents generate no heartbeat traffic.
+
+## Runtime presence in Agentwatch
+
+phi optionally publishes a sanitized projection of its local Superview feed to
+`PUT /api/runtime-presence` using `FEADS_AGENT_TOKEN`. `FEADS_URL` selects the Feads
+service and defaults to `https://feads.apps.exowatt.com`. A runtime incarnation gets one
+fresh UUIDv7 on each real `session_start`; the main row uses that UUID as `run_id`, and
+parent-authoritative child rows use their stable `runId` with the runtime UUID as
+`parent_run_id`. Resuming the same durable transcript therefore creates a distinct
+runtime without changing the durable session id.
+
+Presence is advisory and fail-open. Updates are debounced for 250 ms, retain the latest
+row per run, batch at 64 rows, allow one request in flight per transport, and heartbeat
+active rows every 30 seconds. Terminal rows are sent once and then stop heartbeating;
+normal disposal best-effort deletes only remaining active rows. Server expiry remains the
+fallback after crashes, sleep, network loss, or forced termination.
+
+Only the allowlisted status, model, context percentage, safe activity category, start
+time, handle, and short display name are projected. Prompts, tasks, output, errors,
+working directories, process ids, token/cost totals, turns, timeline entries, raw tool
+arguments, and raw activity detail never leave phi. A local Superview envelope retains
+its existing `activity` fields for Forca compatibility and may add `safeActivity`: either
+a narrow phase (`starting`, `thinking`, `done`, `failed`, or `aborted`) or a structured
+current tool name whose timeline association is proven.
+
+Missing tokens create no presence timers or requests. Timeouts, authentication errors,
+old-server 404s, conflicts, throttling, server errors, and network failures never block
+local socket/spool delivery or subagent execution. Diagnostics are category-only and
+rate-limited.
+
+The initial `PI_NO_FEADS=1`, `/no-feads`, and `/skill:no-feads` paths disable presence as
+well as delegation, flares, and explicit Feads tools. The shared guard cancels pending
+presence work and clears active maps without sending cleanup traffic; local Superview
+publication and subagent launch continue normally. A new real session start resets the
+guard and runtime generation.

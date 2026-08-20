@@ -31,7 +31,7 @@ describe("SubagentStatusPublisher", () => {
 			cwd: "/work",
 			startedAt: 100,
 			usage: { ...newUsageTotals(), input: 10, output: 20, contextTokens: 50, turns: 2, cost: 0.3 },
-			timeline: [],
+			timeline: [{ kind: "tool", name: "bash", detail: "bash" }],
 			timelineDropped: 0,
 			finalText: "",
 			contextWindow: 200,
@@ -52,7 +52,9 @@ describe("SubagentStatusPublisher", () => {
 			tokens: { input: 10, output: 20 },
 			costUsd: 0.3,
 			ctxPct: 25,
+			safeActivity: { kind: "tool", name: "bash" },
 		});
+		expect(update.agent.activity).toEqual({ tool: "bash" });
 		expect(events[1] as { event: string; agents: string[] }).toEqual(
 			expect.objectContaining({ event: "heartbeat", agents: ["run-1"] }),
 		);

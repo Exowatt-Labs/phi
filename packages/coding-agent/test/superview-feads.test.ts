@@ -1,0 +1,428 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+	FEADS_PRESENCE_DEBOUNCE_MS,
+	FEADS_PRESENCE_HEARTBEAT_MS,
+	FEADS_PRESENCE_MAX_ROWS,
+	FeadsPresencePublisher,
+} from "../src/extensions/feads-agent/presence-publisher.ts";
+import { feadsSessionState } from "../src/extensions/feads-agent/session-state.ts";
+
+const mainEvent = (overrides: Record<string, unknown> = {}, event = "subagent_update") => ({
+	v: 1,
+	event,
+	ts: 1_000,
+	agent: {
+		agentKey: "session-key",
+		handle: "main",
+		displayName: "Review dashboard",
+		kind: "main",
+		model: "exowatt/sol",
+		status: "working",
+		safeActivity: { kind: "tool", name: "bash" },
+		activity: { tool: "bash", argsPreview: "cat SECRET_PROMPT" },
+		ctxPct: 37.5,
+		cwd: "/private/worktree",
+		pid: 42,
+		startedAt: 900,
+		tokens: { input: 100, output: 20 },
+		costUsd: 0.3,
+		...overrides,
+	},
+});
+
+const childEvent = (overrides: Record<string, unknown> = {}) => ({
+	v: 1,
+	event: "subagent_update",
+	ts: 1_001,
+	agent: {
+		agentKey: "child-agent-key",
+		runId: "child-run-7",
+		handle: "report-ui-x7k2",
+		displayName: "report-ui",
+		kind: "subagent",
+		model: "exowatt/luna",
+		status: "working",
+		safeActivity: { kind: "tool", name: "read" },
+		activity: { tool: "read /private/secret" },
+		ctxPct: 11,
+		cwd: "/private/worktree",
+		pid: 43,
+		startedAt: 901,
+		task: "Prompt and task must not be sent",
+		...overrides,
+	},
+});
+
+function bodyOf(call: unknown[]): Record<string, unknown> {
+	return JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>;
+}
+
+async function settle(): Promise<void> {
+	await Promise.resolve();
+	await Promise.resolve();
+}
+
+describe("FeadsPresencePublisher", () => {
+	const publishers: FeadsPresencePublisher[] = [];
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.stubEnv("FEADS_AGENT_TOKEN", "test-token");
+		vi.stubEnv("FEADS_URL", "http://feads.test");
+		feadsSessionState.startSession(`session-${Math.random()}`);
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+	});
+
+	afterEach(() => {
+		for (const publisher of publishers.splice(0)) publisher.dispose();
+		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
+		vi.useRealTimers();
+	});
+
+	it("projects separate main and child rows with frozen lineage and no private detail", async () => {
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		publisher.publish(childEvent());
+
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const fetchMock = vi.mocked(fetch);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		const body = bodyOf(fetchMock.mock.calls[0]);
+		expect(body).toEqual({
+			version: 1,
+			rows: [
+				expect.objectContaining({
+					session_id: expect.any(String),
+					runtime_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+					run_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+					parent_run_id: "",
+					kind: "main",
+					handle: "main",
+					display_name: "Review dashboard",
+					status: "working",
+					model: "exowatt/sol",
+					activity: "bash",
+					context_percent: 37.5,
+					started_at: 900,
+				}),
+				expect.objectContaining({
+					run_id: "child-run-7",
+					parent_run_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+					kind: "subagent",
+					handle: "report-ui-x7k2",
+					display_name: "report-ui",
+					activity: "read",
+				}),
+			],
+		});
+		const serialized = JSON.stringify(body);
+		expect(serialized).not.toContain("SECRET_PROMPT");
+		expect(serialized).not.toContain("private/secret");
+		expect(serialized).not.toContain("Prompt and task");
+		expect((body.rows as Array<Record<string, unknown>>)[0].runtime_id).toBe(
+			(body.rows as Array<Record<string, unknown>>)[1].parent_run_id,
+		);
+	});
+
+	it("uses an empty Feads display name for an unnamed main while preserving named rows", async () => {
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ displayName: "main" }));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		expect(bodyOf(vi.mocked(fetch).mock.calls[0]).rows).toEqual([expect.objectContaining({ display_name: "" })]);
+	});
+
+	it("skips legacy children without a stable runId and only maps allowlisted phases", async () => {
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(
+			childEvent({ runId: undefined, safeActivity: "raw private detail", activity: { tool: "raw private detail" } }),
+		);
+		publisher.publish(mainEvent({ safeActivity: "raw private detail", status: "idle" }));
+
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const body = bodyOf(vi.mocked(fetch).mock.calls[0]);
+		expect(body.rows).toEqual([expect.objectContaining({ kind: "main", status: "idle", activity: "" })]);
+		expect(JSON.stringify(body)).not.toContain("raw private detail");
+	});
+
+	it("coalesces bursts, keeps one request in flight, and refreshes active rows", async () => {
+		let resolveFirst: ((value: Response) => void) | undefined;
+		const first = new Promise<Response>((resolve) => {
+			resolveFirst = resolve;
+		});
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockReturnValueOnce(first)
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ ctxPct: 1 }));
+		publisher.publish(mainEvent({ ctxPct: 2 }));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		publisher.publish(mainEvent({ ctxPct: 3 }));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		resolveFirst?.(new Response("{}", { status: 200 }));
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(bodyOf(fetchMock.mock.calls[1]).rows).toEqual([expect.objectContaining({ context_percent: 3 })]);
+
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+	});
+
+	it("sends terminal rows once, then deletes only active rows on normal dispose", async () => {
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		publisher.publish(childEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		publisher.publish(mainEvent({ status: "done", safeActivity: "done" }, "agent_end"));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(vi.mocked(fetch)).toHaveBeenCalledTimes(3);
+
+		publisher.dispose();
+		await settle();
+		const fetchMock = vi.mocked(fetch);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect(fetchMock.mock.calls[3][0]).toBe("http://feads.test/api/runtime-presence");
+		expect((fetchMock.mock.calls[3][1] as RequestInit).method).toBe("DELETE");
+		expect(bodyOf(fetchMock.mock.calls[3]).run_ids).toEqual(["child-run-7"]);
+	});
+
+	it("honors the initial environment guard without creating presence timers", async () => {
+		for (const publisher of publishers.splice(0)) publisher.dispose();
+		vi.stubEnv("PI_NO_FEADS", "1");
+		feadsSessionState.startSession("initially-disabled");
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		expect(vi.getTimerCount()).toBe(0);
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS + FEADS_PRESENCE_HEARTBEAT_MS);
+		expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+	});
+
+	it("cancels debounce and heartbeat timers, aborts in-flight work, and restarts on a new session", async () => {
+		const publisher = new FeadsPresencePublisher({ debounceMs: 50, heartbeatMs: 1000 });
+		publishers.push(publisher);
+		const fetchMock = vi.mocked(fetch).mockImplementation((_input, init) => {
+			return new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+					once: true,
+				});
+			});
+		});
+		publisher.publish(mainEvent());
+		expect(vi.getTimerCount()).toBe(2);
+		await vi.advanceTimersByTimeAsync(50);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		feadsSessionState.disable();
+		await settle();
+		expect(vi.getTimerCount()).toBe(0);
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		feadsSessionState.startSession("restarted-session");
+		publisher.publish(mainEvent({ displayName: "restarted" }));
+		expect(vi.getTimerCount()).toBe(2);
+		fetchMock.mockResolvedValue(new Response("{}", { status: 200 }));
+		await vi.advanceTimersByTimeAsync(50);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("cancels pending work on the shared guard without cleanup traffic", async () => {
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		feadsSessionState.disable();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS + FEADS_PRESENCE_HEARTBEAT_MS);
+		expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+	});
+
+	it("is inert without a token and tolerates server failures", async () => {
+		for (const publisher of publishers.splice(0)) publisher.dispose();
+		vi.stubEnv("FEADS_AGENT_TOKEN", undefined);
+		const noToken = new FeadsPresencePublisher();
+		noToken.publish(mainEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS + FEADS_PRESENCE_HEARTBEAT_MS);
+		expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+
+		vi.stubEnv("FEADS_AGENT_TOKEN", "test-token");
+		const failures = [401, 404, 409, 429, 500];
+		for (const status of failures) {
+			vi.mocked(fetch).mockResolvedValueOnce(new Response("secret error body", { status }));
+			feadsSessionState.startSession(`failure-${status}`);
+			const publisher = new FeadsPresencePublisher({ debounceMs: 1 });
+			publishers.push(publisher);
+			publisher.publish(mainEvent());
+			await vi.advanceTimersByTimeAsync(1);
+			await settle();
+		}
+		expect(vi.mocked(fetch).mock.calls.length).toBe(failures.length);
+	});
+
+	it("creates a new runtime UUID for a resumed durable session", () => {
+		const first = feadsSessionState.startSession("same-session").runtimeId;
+		const second = feadsSessionState.startSession("same-session").runtimeId;
+		expect(first).toMatch(/^[0-9a-f-]{36}$/);
+		expect(second).toMatch(/^[0-9a-f-]{36}$/);
+		expect(second).not.toBe(first);
+	});
+
+	it("uses 64-row batches without dropping older active rows or stopping heartbeats", async () => {
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		const rowCount = FEADS_PRESENCE_MAX_ROWS + 5;
+		for (let index = 0; index < rowCount; index++) {
+			publisher.publish(childEvent({ runId: `child-${index}`, handle: `child-${index}` }));
+		}
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const fetchMock = vi.mocked(fetch);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect((bodyOf(fetchMock.mock.calls[0]).rows as unknown[]).length).toBe(FEADS_PRESENCE_MAX_ROWS);
+		expect((bodyOf(fetchMock.mock.calls[1]).rows as unknown[]).length).toBe(5);
+		expect(bodyOf(fetchMock.mock.calls[0]).rows).toEqual(
+			expect.arrayContaining([expect.objectContaining({ run_id: "child-0" })]),
+		);
+		expect(
+			[...fetchMock.mock.calls]
+				.flatMap((call) => bodyOf(call).rows as Array<Record<string, unknown>>)
+				.map((row) => row.run_id),
+		).toEqual(Array.from({ length: rowCount }, (_value, index) => `child-${index}`));
+
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		expect((bodyOf(fetchMock.mock.calls[2]).rows as unknown[]).length).toBe(FEADS_PRESENCE_MAX_ROWS);
+		expect((bodyOf(fetchMock.mock.calls[3]).rows as unknown[]).length).toBe(5);
+	});
+
+	it("retains terminal updates for every active row across the same batch boundary", async () => {
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		const rowCount = FEADS_PRESENCE_MAX_ROWS + 5;
+		for (let index = 0; index < rowCount; index++) {
+			publisher.publish(childEvent({ runId: `child-${index}`, handle: `child-${index}` }));
+		}
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		for (let index = 0; index < rowCount; index++) {
+			publisher.publish(
+				childEvent({ runId: `child-${index}`, handle: `child-${index}`, status: "done", safeActivity: "done" }),
+			);
+		}
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const fetchMock = vi.mocked(fetch);
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+		for (const call of fetchMock.mock.calls.slice(2)) {
+			expect((bodyOf(call).rows as Array<Record<string, unknown>>).every((row) => row.status === "done")).toBe(true);
+		}
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(4);
+	});
+
+	it("deletes active rows in 64-ID chunks using the captured runtime after a new session starts", async () => {
+		let resolvePut: ((value: Response) => void) | undefined;
+		const put = new Promise<Response>((resolve) => {
+			resolvePut = resolve;
+		});
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockReturnValueOnce(put)
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		for (let index = 0; index < FEADS_PRESENCE_MAX_ROWS + 1; index++) {
+			publisher.publish(childEvent({ runId: `child-${index}`, handle: `child-${index}` }));
+		}
+		const oldRuntimeId = feadsSessionState.current.runtimeId;
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		publisher.dispose();
+		feadsSessionState.startSession("new-session-after-dispose");
+		resolvePut?.(new Response("{}", { status: 200 }));
+		await settle();
+		await settle();
+		await settle();
+		await vi.advanceTimersByTimeAsync(0);
+
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		for (const call of fetchMock.mock.calls.slice(1)) {
+			expect((call[1] as RequestInit).method).toBe("DELETE");
+			expect(bodyOf(call).runtime_id).toBe(oldRuntimeId);
+		}
+		expect((bodyOf(fetchMock.mock.calls[1]).run_ids as string[]).length).toBe(FEADS_PRESENCE_MAX_ROWS);
+		expect((bodyOf(fetchMock.mock.calls[2]).run_ids as string[]).length).toBe(1);
+	});
+
+	it("retries a failed terminal delivery once on the next heartbeat and never heartbeats it after success", async () => {
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockResolvedValueOnce(new Response("{}", { status: 503 }))
+			.mockResolvedValueOnce(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ status: "done", safeActivity: "done" }, "agent_end"));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("bounds a failed terminal retry to one attempt", async () => {
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockResolvedValue(new Response("{}", { status: 503 }));
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ status: "failed", safeActivity: "failed" }, "agent_end"));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+});

@@ -1,0 +1,426 @@
+import { type FeadsSessionSnapshot, feadsSessionState } from "./session-state.ts";
+
+const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
+export const FEADS_PRESENCE_DEBOUNCE_MS = 250;
+export const FEADS_PRESENCE_HEARTBEAT_MS = 30_000;
+export const FEADS_PRESENCE_TIMEOUT_MS = 2_500;
+export const FEADS_PRESENCE_MAX_ROWS = 64;
+const DIAGNOSTIC_INTERVAL_MS = 30_000;
+
+export type SafeActivityPhase = "starting" | "thinking" | "done" | "failed" | "aborted";
+export type SafeActivity = SafeActivityPhase | { kind: "tool"; name: string };
+
+export interface FeadsPresenceRow {
+	session_id: string;
+	runtime_id: string;
+	run_id: string;
+	parent_run_id: string;
+	kind: "main" | "subagent";
+	handle: string;
+	display_name: string;
+	status: "working" | "idle" | "done" | "failed" | "aborted" | "unknown";
+	model: string;
+	activity: string;
+	context_percent: number;
+	started_at: number;
+}
+
+export interface FeadsPresencePublisherOptions {
+	token?: string;
+	url?: string;
+	debounceMs?: number;
+	heartbeatMs?: number;
+	timeoutMs?: number;
+}
+
+export interface PresencePublisher {
+	publish(event: unknown): void;
+	dispose(): void;
+}
+
+type AgentRecord = Record<string, unknown>;
+type PresenceStatus = FeadsPresenceRow["status"];
+type PendingRequest = { controller: AbortController; suppressDiagnostic: boolean };
+
+const SAFE_PHASES = new Set<SafeActivityPhase>(["starting", "thinking", "done", "failed", "aborted"]);
+const TOOL_NAME = /^[A-Za-z0-9_.:-]{1,128}$/u;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
+
+function asRecord(value: unknown): AgentRecord | undefined {
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as AgentRecord) : undefined;
+}
+
+function boundedText(value: unknown, fallback: string, maxBytes: number): string {
+	if (typeof value !== "string" || value.length === 0 || CONTROL_CHARACTERS.test(value)) return fallback;
+	if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+	let result = value;
+	while (result.length > 0 && Buffer.byteLength(result, "utf8") > maxBytes) result = result.slice(0, -1);
+	return result;
+}
+
+function statusOf(value: unknown): PresenceStatus {
+	return value === "working" ||
+		value === "idle" ||
+		value === "done" ||
+		value === "failed" ||
+		value === "aborted" ||
+		value === "unknown"
+		? value
+		: "unknown";
+}
+
+function statusIsTerminal(status: PresenceStatus): boolean {
+	return status === "done" || status === "failed" || status === "aborted";
+}
+
+function rowKey(row: Pick<FeadsPresenceRow, "runtime_id" | "run_id">): string {
+	return `${row.runtime_id}:${row.run_id}`;
+}
+
+function numberOr(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function safeToolName(value: unknown): SafeActivity | undefined {
+	if (typeof value !== "string" || !TOOL_NAME.test(value)) return undefined;
+	return { kind: "tool", name: value };
+}
+
+export function sanitizeSafeActivity(value: unknown): SafeActivity | undefined {
+	if (typeof value === "string" && SAFE_PHASES.has(value as SafeActivityPhase)) {
+		return value as SafeActivityPhase;
+	}
+	const record = asRecord(value);
+	if (!record || Object.keys(record).length !== 2 || record.kind !== "tool") return undefined;
+	return safeToolName(record.name);
+}
+
+export function phaseForStatus(status: PresenceStatus): SafeActivityPhase | undefined {
+	if (status === "working") return "thinking";
+	if (status === "done") return "done";
+	if (status === "failed") return "failed";
+	if (status === "aborted") return "aborted";
+	return undefined;
+}
+
+function activityForAgent(agent: AgentRecord, status: PresenceStatus): string {
+	const safe = sanitizeSafeActivity(agent.safeActivity);
+	if (safe) return typeof safe === "string" ? safe : safe.name;
+	return phaseForStatus(status) ?? "";
+}
+
+function runtimeEvent(event: unknown): { agent: AgentRecord; terminal: boolean } | undefined {
+	const envelope = asRecord(event);
+	const agent = asRecord(envelope?.agent);
+	if (!envelope || !agent) return undefined;
+	return {
+		agent,
+		terminal: envelope.event === "agent_end" || envelope.event === "subagent_end",
+	};
+}
+
+function projectEvent(
+	event: unknown,
+	snapshot: FeadsSessionSnapshot,
+): { row: FeadsPresenceRow; terminal: boolean } | undefined {
+	if (snapshot.disabled || !snapshot.sessionId || !snapshot.runtimeId) return undefined;
+	const parsed = runtimeEvent(event);
+	if (!parsed) return undefined;
+	const { agent } = parsed;
+	const kind = agent.kind === "main" || agent.kind === "subagent" ? agent.kind : undefined;
+	if (!kind) return undefined;
+
+	const runId = kind === "main" ? snapshot.runtimeId : boundedText(agent.runId, "", 128);
+	if (!runId) return undefined;
+
+	const status = statusOf(agent.status);
+	const contextPercent = Math.min(100, Math.max(0, numberOr(agent.ctxPct, 0)));
+	const startedAt = Math.max(0, Math.floor(numberOr(agent.startedAt, 0)));
+	const terminal = parsed.terminal || statusIsTerminal(status);
+	return {
+		row: {
+			session_id: snapshot.sessionId,
+			runtime_id: snapshot.runtimeId,
+			run_id: runId,
+			parent_run_id: kind === "main" ? "" : snapshot.runtimeId,
+			kind,
+			handle: boundedText(agent.handle, kind === "main" ? "main" : "", 80),
+			display_name: kind === "main" && agent.displayName === "main" ? "" : boundedText(agent.displayName, "", 80),
+			status,
+			model: boundedText(agent.model, "", 128),
+			activity: activityForAgent(agent, status),
+			context_percent: contextPercent,
+			started_at: startedAt,
+		},
+		terminal,
+	};
+}
+
+function urlFor(value: string | undefined): string {
+	return (value ?? DEFAULT_FEADS_URL).replace(/\/$/u, "");
+}
+
+function diagnosticCategory(error: unknown): string {
+	if (error instanceof Response) {
+		if (error.status === 401 || error.status === 403) return "auth";
+		if (error.status === 404) return "not_found";
+		if (error.status === 409) return "conflict";
+		if (error.status === 429) return "throttled";
+		if (error.status >= 500) return "server";
+		return "http";
+	}
+	if (error instanceof Error && error.name === "TimeoutError") return "timeout";
+	if (error instanceof Error && error.name === "AbortError") return "aborted";
+	return "network";
+}
+
+/** Sanitized, owner-authenticated runtime-presence projection for Feads. */
+export class FeadsPresencePublisher implements PresencePublisher {
+	private readonly token: string | undefined;
+	private readonly url: string;
+	private readonly debounceMs: number;
+	private readonly heartbeatMs: number;
+	private readonly timeoutMs: number;
+	private readonly active = new Map<string, FeadsPresenceRow>();
+	private readonly pending = new Map<string, FeadsPresenceRow>();
+	private readonly terminalRuns = new Set<string>();
+	private readonly terminalRetries = new Map<string, FeadsPresenceRow>();
+	private readonly diagnostics = new Map<string, number>();
+	private readonly unsubscribe: (() => void) | undefined;
+	private debounceTimer: ReturnType<typeof setTimeout> | undefined;
+	private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+	private inFlight: Promise<boolean> | undefined;
+	private request: PendingRequest | undefined;
+	private disposed = false;
+	private generation: string | undefined;
+
+	constructor(options: FeadsPresencePublisherOptions = {}) {
+		this.token = options.token ?? process.env.FEADS_AGENT_TOKEN;
+		this.url = urlFor(options.url ?? process.env.FEADS_URL);
+		this.debounceMs = options.debounceMs ?? FEADS_PRESENCE_DEBOUNCE_MS;
+		this.heartbeatMs = options.heartbeatMs ?? FEADS_PRESENCE_HEARTBEAT_MS;
+		this.timeoutMs = options.timeoutMs ?? FEADS_PRESENCE_TIMEOUT_MS;
+		if (process.env.PI_NO_FEADS === "1") feadsSessionState.disable();
+		if (!this.token) return;
+
+		this.unsubscribe = feadsSessionState.subscribe((snapshot) => this.onSessionState(snapshot));
+		const snapshot = feadsSessionState.current;
+		this.generation = snapshot.runtimeId;
+		if (!snapshot.disabled) this.startHeartbeat();
+	}
+
+	publish(event: unknown): void {
+		if (this.disposed || !this.token) return;
+		const snapshot = feadsSessionState.current;
+		const projected = projectEvent(event, snapshot);
+		if (!projected) return;
+		const key = rowKey(projected.row);
+		if (this.terminalRuns.has(key)) return;
+
+		if (projected.terminal) {
+			this.terminalRuns.add(key);
+			this.active.delete(key);
+		} else {
+			this.rememberActive(projected.row);
+		}
+		this.pending.delete(key);
+		this.pending.set(key, projected.row);
+		this.scheduleFlush(this.debounceMs);
+	}
+
+	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		if (this.debounceTimer) clearTimeout(this.debounceTimer);
+		if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+		this.debounceTimer = undefined;
+		this.heartbeatTimer = undefined;
+		this.unsubscribe?.();
+
+		const terminalRows = [...this.pending.entries()]
+			.filter(([key]) => this.terminalRuns.has(key))
+			.map(([, row]) => row);
+		const activeByRuntime = new Map<string, string[]>();
+		for (const row of this.active.values()) {
+			const runIds = activeByRuntime.get(row.runtime_id) ?? [];
+			runIds.push(row.run_id);
+			activeByRuntime.set(row.runtime_id, runIds);
+		}
+		this.pending.clear();
+		this.active.clear();
+		this.terminalRuns.clear();
+		this.terminalRetries.clear();
+		void this.finishDispose(terminalRows, activeByRuntime);
+	}
+
+	private onSessionState(snapshot: FeadsSessionSnapshot): void {
+		if (snapshot.runtimeId !== this.generation) {
+			this.cancelPending(true);
+			this.generation = snapshot.runtimeId;
+		}
+		if (snapshot.disabled) {
+			this.cancelPending(true);
+			return;
+		}
+		if (!this.disposed) this.startHeartbeat();
+	}
+
+	private startHeartbeat(): void {
+		if (!this.token || this.disposed || this.heartbeatTimer) return;
+		this.heartbeatTimer = setInterval(() => {
+			if (this.disposed || feadsSessionState.current.disabled) return;
+			for (const [key, row] of this.active) this.pending.set(key, row);
+			for (const [key, row] of this.terminalRetries) this.pending.set(key, row);
+			if (this.pending.size > 0) this.scheduleFlush(0);
+		}, this.heartbeatMs);
+	}
+
+	private rememberActive(row: FeadsPresenceRow): void {
+		const key = rowKey(row);
+		this.active.delete(key);
+		this.active.set(key, row);
+	}
+
+	private scheduleFlush(delayMs: number): void {
+		if (this.disposed || feadsSessionState.current.disabled || this.pending.size === 0) return;
+		if (this.debounceTimer) clearTimeout(this.debounceTimer);
+		this.debounceTimer = setTimeout(() => {
+			this.debounceTimer = undefined;
+			this.flush();
+		}, delayMs);
+	}
+
+	private flush(): void {
+		if (this.disposed || feadsSessionState.current.disabled || this.inFlight || this.pending.size === 0) return;
+		const rows: FeadsPresenceRow[] = [];
+		for (const [key, row] of this.pending) {
+			rows.push(row);
+			this.pending.delete(key);
+			if (rows.length >= FEADS_PRESENCE_MAX_ROWS) break;
+		}
+		void this.runPut(rows).then((accepted) => {
+			this.reconcilePut(rows, accepted);
+			if (accepted && !this.disposed && !feadsSessionState.current.disabled && this.pending.size > 0) {
+				this.scheduleFlush(this.debounceMs);
+			}
+		});
+	}
+
+	private reconcilePut(rows: FeadsPresenceRow[], accepted: boolean): void {
+		for (const row of rows) {
+			const key = rowKey(row);
+			if (accepted) {
+				if (this.terminalRuns.has(key)) this.terminalRetries.delete(key);
+				continue;
+			}
+			if (this.terminalRuns.has(key)) {
+				if (this.terminalRetries.has(key)) this.terminalRetries.delete(key);
+				else this.terminalRetries.set(key, row);
+				continue;
+			}
+			const current = this.active.get(key);
+			if (current && !this.pending.has(key)) this.pending.set(key, current);
+		}
+	}
+
+	private async runPut(rows: FeadsPresenceRow[]): Promise<boolean> {
+		if (!this.token || rows.length === 0 || feadsSessionState.current.disabled) return false;
+		return this.runRequest(async (signal) => {
+			const response = await fetch(`${this.url}/api/runtime-presence`, {
+				method: "PUT",
+				headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+				body: JSON.stringify({ version: 1, rows }),
+				signal,
+			});
+			if (!response.ok) {
+				this.noteFailure(response);
+				return false;
+			}
+			return true;
+		});
+	}
+
+	private async runDelete(runtimeId: string, runIds: string[]): Promise<boolean> {
+		if (!this.token || runIds.length === 0 || feadsSessionState.current.disabled) return false;
+		return this.runRequest(async (signal) => {
+			const response = await fetch(`${this.url}/api/runtime-presence`, {
+				method: "DELETE",
+				headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+				body: JSON.stringify({ runtime_id: runtimeId, run_ids: runIds }),
+				signal,
+			});
+			if (!response.ok) {
+				this.noteFailure(response);
+				return false;
+			}
+			return true;
+		});
+	}
+
+	private async runRequest(operation: (signal: AbortSignal) => Promise<boolean>): Promise<boolean> {
+		if (this.inFlight || !this.token) return false;
+		const controller = new AbortController();
+		const request: PendingRequest = { controller, suppressDiagnostic: false };
+		this.request = request;
+		const timeout = AbortSignal.timeout(this.timeoutMs);
+		const signal = AbortSignal.any([controller.signal, timeout]);
+		const promise = (async () => {
+			try {
+				return await operation(signal);
+			} catch (error) {
+				if (!request.suppressDiagnostic) this.noteFailure(error);
+				return false;
+			}
+		})();
+		this.inFlight = promise;
+		try {
+			return await promise;
+		} finally {
+			if (this.inFlight === promise) this.inFlight = undefined;
+			if (this.request === request) this.request = undefined;
+		}
+	}
+
+	private async finishDispose(
+		terminalRows: FeadsPresenceRow[],
+		activeByRuntime: Map<string, string[]>,
+	): Promise<void> {
+		if (!this.token || feadsSessionState.current.disabled) return;
+		if (this.inFlight) await this.inFlight;
+		for (let offset = 0; offset < terminalRows.length; offset += FEADS_PRESENCE_MAX_ROWS) {
+			if (feadsSessionState.current.disabled) return;
+			await this.runPut(terminalRows.slice(offset, offset + FEADS_PRESENCE_MAX_ROWS));
+		}
+		for (const [runtimeId, runIds] of activeByRuntime) {
+			for (let offset = 0; offset < runIds.length; offset += FEADS_PRESENCE_MAX_ROWS) {
+				if (feadsSessionState.current.disabled) return;
+				await this.runDelete(runtimeId, runIds.slice(offset, offset + FEADS_PRESENCE_MAX_ROWS));
+			}
+		}
+	}
+
+	private cancelPending(suppressDiagnostic: boolean): void {
+		if (this.debounceTimer) clearTimeout(this.debounceTimer);
+		if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+		this.debounceTimer = undefined;
+		this.heartbeatTimer = undefined;
+		this.pending.clear();
+		this.active.clear();
+		this.terminalRuns.clear();
+		this.terminalRetries.clear();
+		if (this.request) {
+			this.request.suppressDiagnostic = suppressDiagnostic;
+			this.request.controller.abort();
+		}
+	}
+
+	private noteFailure(error: unknown): void {
+		const category = diagnosticCategory(error);
+		const now = Date.now();
+		if (now - (this.diagnostics.get(category) ?? 0) < DIAGNOSTIC_INTERVAL_MS) return;
+		this.diagnostics.set(category, now);
+		console.warn(`[feads-presence] ${category}`);
+	}
+}
+
+export const __testing = { projectEvent, sanitizeSafeActivity, safeToolName };

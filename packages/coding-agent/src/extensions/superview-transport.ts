@@ -2,6 +2,7 @@ import { appendFile, mkdir, rename, stat } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { FeadsPresencePublisher, type PresencePublisher } from "./feads-agent/presence-publisher.ts";
 
 export const SUPERVIEW_SOCKET_PATH = join(homedir(), ".pi", "agent", "superview.sock");
 export const SUPERVIEW_SPOOL_PATH = join(homedir(), ".pi", "agent", "superview-feed.jsonl");
@@ -11,16 +12,21 @@ const MAX_SPOOL_BYTES = 5 * 1024 * 1024;
 export interface SuperviewTransportOptions {
 	socketPath?: string;
 	spoolPath?: string;
+	/** Set to null to disable the optional Feads tee for local-only tests or callers. */
+	feadsPublisher?: PresencePublisher | null;
 }
 
 export class SuperviewTransport {
 	private readonly socketPath: string;
 	private readonly spoolPath: string;
+	private readonly feadsPublisher: PresencePublisher | undefined;
 	private socket: Socket | undefined;
 
 	constructor(options: SuperviewTransportOptions = {}) {
 		this.socketPath = options.socketPath ?? process.env.PI_SUPERVIEW_SOCKET_PATH ?? SUPERVIEW_SOCKET_PATH;
 		this.spoolPath = options.spoolPath ?? process.env.PI_SUPERVIEW_SPOOL_PATH ?? SUPERVIEW_SPOOL_PATH;
+		this.feadsPublisher =
+			options.feadsPublisher === null ? undefined : (options.feadsPublisher ?? new FeadsPresencePublisher());
 	}
 	private queue: string[] = [];
 	private flushing = false;
@@ -31,7 +37,14 @@ export class SuperviewTransport {
 			this.queue.push(`${JSON.stringify(event)}\n`);
 			this.flush();
 		} catch {
-			// Telemetry must never affect the agent.
+			// Local telemetry must never affect the agent.
+		}
+		try {
+			// Feads is an optional tee. It receives the original event only after the
+			// local socket/spool path has accepted it, and it must never affect that path.
+			this.feadsPublisher?.publish(event);
+		} catch {
+			// Remote presence is advisory and fail-open.
 		}
 	}
 
@@ -39,6 +52,11 @@ export class SuperviewTransport {
 		this.socket?.destroy();
 		this.socket = undefined;
 		this.queue = [];
+		try {
+			this.feadsPublisher?.dispose();
+		} catch {
+			// Remote cleanup is best effort.
+		}
 	}
 
 	private flush(): void {

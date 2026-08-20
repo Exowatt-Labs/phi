@@ -1,4 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "../core/extensions/types.ts";
+import { type SafeActivity, sanitizeSafeActivity } from "./feads-agent/presence-publisher.ts";
+import { feadsSessionState } from "./feads-agent/session-state.ts";
 import { isNestedSubagent } from "./subagents/index.ts";
 import { SuperviewTransport } from "./superview-transport.ts";
 
@@ -29,7 +31,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let model: string | undefined;
 
-	const agent = (ctx: ExtensionContext, status: AgentStatus) => ({
+	const agent = (ctx: ExtensionContext, status: AgentStatus, safeActivity?: SafeActivity) => ({
 		agentKey: sessionId,
 		runId: process.env.PI_SUBAGENT_ID,
 		handle: process.env.PI_SUBAGENT_HANDLE,
@@ -41,6 +43,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 		model,
 		status,
 		activity,
+		...(safeActivity ? { safeActivity } : {}),
 		turns,
 		tokens: { input, output },
 		costUsd,
@@ -53,31 +56,37 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 		lastSeenAt: Date.now(),
 		source: "socket",
 	});
-	const publish = (ctx: ExtensionContext, event: string, status: AgentStatus) => {
+	const publish = (ctx: ExtensionContext, event: string, status: AgentStatus, safeActivity?: SafeActivity) => {
 		lastStatus = status;
-		transport?.publish({ v: 1, event, ts: Date.now(), agent: agent(ctx, status) });
+		transport?.publish({ v: 1, event, ts: Date.now(), agent: agent(ctx, status, safeActivity) });
 	};
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", (event, ctx) => {
 		sessionId = ctx.sessionManager.getSessionId();
+		feadsSessionState.ensureSession(sessionId, event);
 		startedAt = Date.now();
 		model = ctx.model?.id;
 		transport = new SuperviewTransport();
-		publish(ctx, "agent_register", "idle");
+		publish(ctx, "agent_register", "idle", "starting");
 		heartbeat = setInterval(
 			() => transport?.publish({ v: 1, event: "heartbeat", ts: Date.now(), agents: [sessionId] }),
 			30_000,
 		);
 	});
-	pi.on("agent_start", (_event, ctx) => publish(ctx, "subagent_update", "working"));
+	pi.on("agent_start", (_event, ctx) => publish(ctx, "subagent_update", "working", "thinking"));
 	pi.on("agent_settled", (_event, ctx) => publish(ctx, "subagent_update", "idle"));
 	pi.on("tool_execution_start", (event, ctx) => {
 		activity = { tool: event.toolName, argsPreview: preview(event.args) };
-		publish(ctx, "subagent_update", "working");
+		publish(
+			ctx,
+			"subagent_update",
+			"working",
+			sanitizeSafeActivity({ kind: "tool", name: event.toolName }) ?? "thinking",
+		);
 	});
 	pi.on("tool_execution_end", (_event, ctx) => {
 		activity = {};
-		publish(ctx, "subagent_update", "working");
+		publish(ctx, "subagent_update", "working", "thinking");
 	});
 	pi.on("message_end", (event, ctx) => {
 		if (event.message.role === "assistant") {
@@ -85,7 +94,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 			input += event.message.usage.input;
 			output += event.message.usage.output;
 			costUsd += event.message.usage.cost.total;
-			publish(ctx, "subagent_update", "working");
+			publish(ctx, "subagent_update", "working", "thinking");
 		}
 	});
 	pi.on("model_select", (event, ctx) => {
@@ -96,7 +105,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	pi.on("session_info_changed", (_event, ctx) => publish(ctx, "subagent_update", lastStatus));
 	pi.on("session_shutdown", (_event, ctx) => {
 		if (heartbeat) clearInterval(heartbeat);
-		publish(ctx, "agent_end", "done");
+		publish(ctx, "agent_end", "done", "done");
 		transport?.dispose();
 		transport = undefined;
 	});

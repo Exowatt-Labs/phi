@@ -1,3 +1,5 @@
+import { phaseForStatus, type SafeActivity, sanitizeSafeActivity } from "../feads-agent/presence-publisher.ts";
+import { feadsSessionState } from "../feads-agent/session-state.ts";
 import { SuperviewTransport } from "../superview-transport.ts";
 import type { SubagentRunSnapshot } from "./types.ts";
 
@@ -8,6 +10,17 @@ export interface SubagentPublisherOptions {
 	cwd: string;
 }
 
+function safeActivityForRun(
+	run: SubagentRunSnapshot,
+	status: "working" | "idle" | "done" | "failed" | "aborted" | "unknown",
+): SafeActivity | undefined {
+	const latest = run.timeline.at(-1);
+	if (latest?.kind === "tool" && run.activity === latest.detail) {
+		return sanitizeSafeActivity({ kind: "tool", name: latest.name });
+	}
+	return sanitizeSafeActivity(run.activity) ?? phaseForStatus(status);
+}
+
 export class SubagentStatusPublisher {
 	private readonly transport: SuperviewTransport;
 	private readonly options: SubagentPublisherOptions;
@@ -16,6 +29,7 @@ export class SubagentStatusPublisher {
 
 	constructor(options: SubagentPublisherOptions, transport = new SuperviewTransport()) {
 		this.options = options;
+		feadsSessionState.ensureSession(options.parentSessionId ?? "unknown");
 		this.transport = transport;
 		this.heartbeat = setInterval(() => this.publishHeartbeat(), 30_000);
 	}
@@ -59,6 +73,7 @@ export class SubagentStatusPublisher {
 								? "aborted"
 								: "unknown";
 		const usage = run.usage;
+		const safeActivity = safeActivityForRun(run, status);
 		this.transport.publish({
 			v: 1,
 			event,
@@ -77,6 +92,7 @@ export class SubagentStatusPublisher {
 				model: run.model ?? this.options.model,
 				status,
 				activity: { tool: run.activity },
+				...(safeActivity ? { safeActivity } : {}),
 				turns: usage.turns,
 				tokens: { input: usage.input, output: usage.output },
 				costUsd: usage.cost,

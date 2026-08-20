@@ -1,14 +1,12 @@
 import type { ExtensionAPI, SubagentSpawnEvent } from "../../core/extensions/types.ts";
+import { feadsSessionState, __testing as sessionStateTesting } from "./session-state.ts";
 
 const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
 const HEARTBEAT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2_500;
-const NO_FEADS_ENV = "PI_NO_FEADS";
 const NO_FEADS_INPUT = /^\/(?:skill:)?no-feads(?:\s|$)/;
 
 type Flare = { board_id: string; issue_id: string };
-
-type SessionState = { disabled: boolean; generation: string | undefined };
 
 function feadsUrl(): string {
 	return (process.env.FEADS_URL ?? DEFAULT_FEADS_URL).replace(/\/$/, "");
@@ -82,20 +80,19 @@ function delegate(event: SubagentSpawnEvent, token: string): void {
 
 export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	const parentToken = process.env.FEADS_AGENT_TOKEN;
-	const state: SessionState = { disabled: process.env[NO_FEADS_ENV] === "1", generation: undefined };
 	const flares = new Map<string, Flare>();
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 
 	const clear = (dropFlares: boolean) => {
 		if (heartbeat) clearInterval(heartbeat);
 		heartbeat = undefined;
-		if (dropFlares && parentToken && !state.disabled) {
+		if (dropFlares && parentToken && !feadsSessionState.current.disabled) {
 			for (const flare of flares.values()) drop(parentToken, flare);
 		}
 		flares.clear();
 	};
 	const disable = () => {
-		state.disabled = true;
+		feadsSessionState.disable();
 		clear(false);
 	};
 
@@ -117,7 +114,10 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_call", (event) => {
-		if (!state.disabled || (!event.toolName.startsWith("mcp_feads_") && !event.toolName.startsWith("feads_"))) {
+		if (
+			!feadsSessionState.current.disabled ||
+			(!event.toolName.startsWith("mcp_feads_") && !event.toolName.startsWith("feads_"))
+		) {
 			return;
 		}
 		return { block: true, reason: "Feads is disabled for this session by /no-feads." };
@@ -125,7 +125,7 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 
 	if (parentToken) {
 		pi.onSubagentSpawn((event) => {
-			if (state.disabled) return {};
+			if (feadsSessionState.current.disabled) return {};
 			// Fire the request and return before its first network settlement. A lease
 			// cannot be injected without making process launch wait, so the child keeps
 			// inherited identity if it uses Feads at all.
@@ -134,21 +134,16 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 		});
 	}
 
-	pi.on("session_start", (_event, ctx) => {
-		const generation = ctx.sessionManager.getSessionId();
-		if (state.generation !== generation) {
-			clear(false);
-			state.generation = generation;
-			state.disabled = process.env[NO_FEADS_ENV] === "1";
-			delete process.env[NO_FEADS_ENV];
-		}
+	pi.on("session_start", (event, ctx) => {
+		feadsSessionState.startSession(ctx.sessionManager.getSessionId(), event);
+		clear(false);
 	});
 	pi.on("session_shutdown", () => clear(true));
 
 	if (!process.env.PI_SUBAGENT_ID || !parentToken) return;
 
 	const touch = (args: unknown) => {
-		if (state.disabled) return;
+		if (feadsSessionState.current.disabled) return;
 		const issues = new Set<string>();
 		issueValues(args, issues);
 		for (const issueId of issues) {
@@ -158,7 +153,7 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 		}
 		if (flares.size > 0 && !heartbeat) {
 			heartbeat = setInterval(() => {
-				if (state.disabled) return;
+				if (feadsSessionState.current.disabled) return;
 				for (const flare of flares.values()) raise(parentToken, flare);
 			}, HEARTBEAT_MS);
 		}
@@ -169,4 +164,10 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	});
 }
 
-export const __testing = { delegate, issueValues, flareFor, NO_FEADS_ENV, NO_FEADS_INPUT };
+export const __testing = {
+	delegate,
+	issueValues,
+	flareFor,
+	NO_FEADS_ENV: sessionStateTesting.NO_FEADS_ENV,
+	NO_FEADS_INPUT,
+};

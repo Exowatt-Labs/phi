@@ -22,6 +22,8 @@ describe("superview feed extension", () => {
 
 	it("registers main and lifecycle/activity handlers", async () => {
 		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv("PI_SUBAGENT_NAME", undefined);
+		vi.stubEnv("PI_SUBAGENT_HANDLE", undefined);
 		const extension = await loadExtensionFromFactory(
 			superviewFeedExtension,
 			process.cwd(),
@@ -61,6 +63,8 @@ describe("superview feed extension", () => {
 
 	it("publishes register, tool activity, and end through the transport seam for the main session", async () => {
 		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv("PI_SUBAGENT_NAME", undefined);
+		vi.stubEnv("PI_SUBAGENT_HANDLE", undefined);
 		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
 		const extension = await loadExtensionFromFactory(
 			superviewFeedExtension,
@@ -77,6 +81,15 @@ describe("superview feed extension", () => {
 		};
 		expect(() => invoke("session_start", {})).not.toThrow();
 		expect(() => invoke("tool_execution_start", { toolName: "bash", args: { command: "pwd" } })).not.toThrow();
+		expect(publish).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "subagent_update",
+				agent: expect.objectContaining({
+					safeActivity: { kind: "tool", name: "bash" },
+					activity: { tool: "bash", argsPreview: JSON.stringify({ command: "pwd" }) },
+				}),
+			}),
+		);
 		expect(() => invoke("tool_execution_end", {})).not.toThrow();
 		expect(() => invoke("session_shutdown", {})).not.toThrow();
 		expect(publish).toHaveBeenCalledWith(expect.objectContaining({ event: "agent_register" }));
@@ -84,6 +97,8 @@ describe("superview feed extension", () => {
 
 	it("names the main row after the friendly session name and falls back to main without one", async () => {
 		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv("PI_SUBAGENT_NAME", undefined);
+		vi.stubEnv("PI_SUBAGENT_HANDLE", undefined);
 		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
 		const extension = await loadExtensionFromFactory(
 			superviewFeedExtension,
@@ -109,13 +124,17 @@ describe("superview feed extension", () => {
 		sessionName = undefined;
 		invoke("message_end", { message: { role: "assistant", usage: { input: 1, output: 2, cost: { total: 0 } } } });
 		expect(publish).toHaveBeenLastCalledWith(
-			expect.objectContaining({ agent: expect.objectContaining({ displayName: "main" }) }),
+			expect.objectContaining({
+				agent: expect.objectContaining({ displayName: "main" }),
+			}),
 		);
 		invoke("session_shutdown", {});
 	});
 
 	it("republishes the row when the session is renamed", async () => {
 		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv("PI_SUBAGENT_NAME", undefined);
+		vi.stubEnv("PI_SUBAGENT_HANDLE", undefined);
 		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
 		const extension = await loadExtensionFromFactory(
 			superviewFeedExtension,
