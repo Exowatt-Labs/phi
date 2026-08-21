@@ -153,6 +153,33 @@ describe("FeadsPresencePublisher", () => {
 		expect(JSON.stringify(body)).not.toContain("raw private detail");
 	});
 
+	it("keeps timeout failures fail-open and quiet", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const fetchMock = vi.mocked(fetch).mockReset();
+		fetchMock
+			.mockImplementationOnce(
+				(_input, init) =>
+					new Promise<Response>((_resolve, reject) => {
+						init?.signal?.addEventListener("abort", () => reject(new DOMException("timed out", "TimeoutError")), {
+							once: true,
+						});
+					}),
+			)
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher({ timeoutMs: 10 });
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await vi.advanceTimersByTimeAsync(10);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(warn).not.toHaveBeenCalled();
+		warn.mockRestore();
+		feadsSessionState.disable();
+		publisher.dispose();
+		await settle();
+	});
+
 	it("coalesces bursts, keeps one request in flight, and refreshes active rows", async () => {
 		let resolveFirst: ((value: Response) => void) | undefined;
 		const first = new Promise<Response>((resolve) => {
@@ -183,6 +210,39 @@ describe("FeadsPresencePublisher", () => {
 		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
 		await settle();
 		expect(fetchMock).toHaveBeenCalledTimes(3);
+	});
+
+	it("keeps a pending terminal row when its older active PUT fails", async () => {
+		let resolveFirst: ((value: Response) => void) | undefined;
+		const first = new Promise<Response>((resolve) => {
+			resolveFirst = resolve;
+		});
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockReturnValueOnce(first)
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ ctxPct: 1 }));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		publisher.publish(mainEvent({ status: "done", safeActivity: "done", ctxPct: 2 }, "agent_end"));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		resolveFirst?.(new Response("{}", { status: 503 }));
+		await settle();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(bodyOf(fetchMock.mock.calls[0]).rows).toEqual([expect.objectContaining({ status: "working" })]);
+		expect(bodyOf(fetchMock.mock.calls[1]).rows).toEqual([expect.objectContaining({ status: "done" })]);
+
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
 	});
 
 	it("sends terminal rows once, then deletes only active rows on normal dispose", async () => {
@@ -407,6 +467,29 @@ describe("FeadsPresencePublisher", () => {
 		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
 		await settle();
 		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("includes a failed terminal retry in dispose cleanup without duplicate rows", async () => {
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockResolvedValueOnce(new Response("{}", { status: 503 }))
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ status: "failed", safeActivity: "failed" }, "agent_end"));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		publisher.dispose();
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		const initialRows = bodyOf(fetchMock.mock.calls[0]).rows as Array<Record<string, unknown>>;
+		const cleanupRows = bodyOf(fetchMock.mock.calls[1]).rows as Array<Record<string, unknown>>;
+		expect(cleanupRows).toHaveLength(1);
+		expect(cleanupRows[0]).toEqual(expect.objectContaining({ status: "failed" }));
+		expect(cleanupRows[0].run_id).toBe(initialRows[0].run_id);
 	});
 
 	it("bounds a failed terminal retry to one attempt", async () => {

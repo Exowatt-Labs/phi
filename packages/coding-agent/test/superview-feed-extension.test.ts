@@ -15,6 +15,7 @@ const context = {
 
 describe("superview feed extension", () => {
 	afterEach(() => {
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		sessionName = undefined;
@@ -93,6 +94,43 @@ describe("superview feed extension", () => {
 		expect(() => invoke("tool_execution_end", {})).not.toThrow();
 		expect(() => invoke("session_shutdown", {})).not.toThrow();
 		expect(publish).toHaveBeenCalledWith(expect.objectContaining({ event: "agent_register" }));
+	});
+
+	it("cleans up the previous transport and heartbeat on a repeated session start", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv("PI_SUBAGENT_NAME", undefined);
+		vi.stubEnv("PI_SUBAGENT_HANDLE", undefined);
+		vi.stubEnv("FEADS_AGENT_TOKEN", undefined);
+		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
+		const dispose = vi.spyOn(SuperviewTransport.prototype, "dispose");
+		const clearInterval = vi.spyOn(globalThis, "clearInterval");
+		const extension = await loadExtensionFromFactory(
+			superviewFeedExtension,
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:superview-feed>",
+		);
+		const handlers = extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
+		const invoke = (name: string, event: unknown): void => {
+			for (const handler of handlers.get(name) ?? []) handler(event, context);
+		};
+
+		invoke("session_start", {});
+		invoke("session_start", {});
+		expect(dispose).toHaveBeenCalledOnce();
+		expect(clearInterval).toHaveBeenCalledOnce();
+
+		publish.mockClear();
+		vi.advanceTimersByTime(30_000);
+		expect(publish).toHaveBeenCalledTimes(1);
+		expect(publish).toHaveBeenCalledWith(expect.objectContaining({ event: "heartbeat", agents: ["session-main"] }));
+
+		invoke("session_shutdown", {});
+		invoke("session_shutdown", {});
+		expect(dispose).toHaveBeenCalledTimes(2);
+		expect(clearInterval).toHaveBeenCalledTimes(2);
 	});
 
 	it("names the main row after the friendly session name and falls back to main without one", async () => {

@@ -160,7 +160,19 @@ function urlFor(value: string | undefined): string {
 	return (value ?? DEFAULT_FEADS_URL).replace(/\/$/u, "");
 }
 
-function diagnosticCategory(error: unknown): string {
+type DiagnosticCategory =
+	| "auth"
+	| "not_found"
+	| "conflict"
+	| "throttled"
+	| "server"
+	| "http"
+	| "config"
+	| "timeout"
+	| "aborted"
+	| "network";
+
+function diagnosticCategory(error: unknown): DiagnosticCategory {
 	if (error instanceof Response) {
 		if (error.status === 401 || error.status === 403) return "auth";
 		if (error.status === 404) return "not_found";
@@ -171,6 +183,12 @@ function diagnosticCategory(error: unknown): string {
 	}
 	if (error instanceof Error && error.name === "TimeoutError") return "timeout";
 	if (error instanceof Error && error.name === "AbortError") return "aborted";
+	if (
+		error instanceof TypeError &&
+		(/invalid url/iu.test(error.message) || /failed to parse url/iu.test(error.message))
+	) {
+		return "config";
+	}
 	return "network";
 }
 
@@ -184,7 +202,9 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	private readonly active = new Map<string, FeadsPresenceRow>();
 	private readonly pending = new Map<string, FeadsPresenceRow>();
 	private readonly terminalRuns = new Set<string>();
+	private readonly terminalRows = new Map<string, FeadsPresenceRow>();
 	private readonly terminalRetries = new Map<string, FeadsPresenceRow>();
+	private readonly terminalRetryAttempted = new Set<string>();
 	private readonly diagnostics = new Map<string, number>();
 	private readonly unsubscribe: (() => void) | undefined;
 	private debounceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -219,6 +239,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 
 		if (projected.terminal) {
 			this.terminalRuns.add(key);
+			this.terminalRows.set(key, projected.row);
 			this.active.delete(key);
 		} else {
 			this.rememberActive(projected.row);
@@ -237,20 +258,14 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		this.heartbeatTimer = undefined;
 		this.unsubscribe?.();
 
-		const terminalRows = [...this.pending.entries()]
-			.filter(([key]) => this.terminalRuns.has(key))
-			.map(([, row]) => row);
 		const activeByRuntime = new Map<string, string[]>();
 		for (const row of this.active.values()) {
 			const runIds = activeByRuntime.get(row.runtime_id) ?? [];
 			runIds.push(row.run_id);
 			activeByRuntime.set(row.runtime_id, runIds);
 		}
-		this.pending.clear();
 		this.active.clear();
-		this.terminalRuns.clear();
-		this.terminalRetries.clear();
-		void this.finishDispose(terminalRows, activeByRuntime);
+		void this.finishDispose(activeByRuntime);
 	}
 
 	private onSessionState(snapshot: FeadsSessionSnapshot): void {
@@ -270,7 +285,9 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		this.heartbeatTimer = setInterval(() => {
 			if (this.disposed || feadsSessionState.current.disabled) return;
 			for (const [key, row] of this.active) this.pending.set(key, row);
-			for (const [key, row] of this.terminalRetries) this.pending.set(key, row);
+			for (const [key, row] of this.terminalRetries) {
+				if (!this.terminalRetryAttempted.has(key)) this.pending.set(key, row);
+			}
 			if (this.pending.size > 0) this.scheduleFlush(0);
 		}, this.heartbeatMs);
 	}
@@ -299,8 +316,14 @@ export class FeadsPresencePublisher implements PresencePublisher {
 			if (rows.length >= FEADS_PRESENCE_MAX_ROWS) break;
 		}
 		void this.runPut(rows).then((accepted) => {
+			const hadPending = this.pending.size > 0;
 			this.reconcilePut(rows, accepted);
-			if (accepted && !this.disposed && !feadsSessionState.current.disabled && this.pending.size > 0) {
+			if (
+				!this.disposed &&
+				!feadsSessionState.current.disabled &&
+				this.pending.size > 0 &&
+				(accepted || hadPending)
+			) {
 				this.scheduleFlush(this.debounceMs);
 			}
 		});
@@ -309,15 +332,24 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	private reconcilePut(rows: FeadsPresenceRow[], accepted: boolean): void {
 		for (const row of rows) {
 			const key = rowKey(row);
-			if (accepted) {
-				if (this.terminalRuns.has(key)) this.terminalRetries.delete(key);
-				continue;
-			}
+			const terminalRow = this.terminalRows.get(key);
 			if (this.terminalRuns.has(key)) {
-				if (this.terminalRetries.has(key)) this.terminalRetries.delete(key);
-				else this.terminalRetries.set(key, row);
+				if (terminalRow !== row) continue;
+				if (accepted) {
+					this.terminalRetries.delete(key);
+					this.terminalRetryAttempted.delete(key);
+					this.pending.delete(key);
+				} else if (this.terminalRetries.has(key)) {
+					this.terminalRetryAttempted.add(key);
+					this.pending.delete(key);
+				} else {
+					this.terminalRetries.set(key, row);
+					this.terminalRetryAttempted.delete(key);
+					this.pending.delete(key);
+				}
 				continue;
 			}
+			if (accepted) continue;
 			const current = this.active.get(key);
 			if (current && !this.pending.has(key)) this.pending.set(key, current);
 		}
@@ -381,12 +413,23 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		}
 	}
 
-	private async finishDispose(
-		terminalRows: FeadsPresenceRow[],
-		activeByRuntime: Map<string, string[]>,
-	): Promise<void> {
+	private async finishDispose(activeByRuntime: Map<string, string[]>): Promise<void> {
+		if (this.inFlight) {
+			await this.inFlight;
+			await Promise.resolve();
+		}
+		const terminalRowsByKey = new Map<string, FeadsPresenceRow>();
+		for (const [key, row] of this.pending) {
+			if (this.terminalRuns.has(key)) terminalRowsByKey.set(key, row);
+		}
+		for (const [key, row] of this.terminalRetries) terminalRowsByKey.set(key, row);
+		this.pending.clear();
+		this.terminalRuns.clear();
+		this.terminalRows.clear();
+		this.terminalRetries.clear();
+		this.terminalRetryAttempted.clear();
 		if (!this.token || feadsSessionState.current.disabled) return;
-		if (this.inFlight) await this.inFlight;
+		const terminalRows = [...terminalRowsByKey.values()];
 		for (let offset = 0; offset < terminalRows.length; offset += FEADS_PRESENCE_MAX_ROWS) {
 			if (feadsSessionState.current.disabled) return;
 			await this.runPut(terminalRows.slice(offset, offset + FEADS_PRESENCE_MAX_ROWS));
@@ -407,7 +450,9 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		this.pending.clear();
 		this.active.clear();
 		this.terminalRuns.clear();
+		this.terminalRows.clear();
 		this.terminalRetries.clear();
+		this.terminalRetryAttempted.clear();
 		if (this.request) {
 			this.request.suppressDiagnostic = suppressDiagnostic;
 			this.request.controller.abort();
@@ -416,6 +461,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 
 	private noteFailure(error: unknown): void {
 		const category = diagnosticCategory(error);
+		if (category === "timeout" || category === "network" || category === "aborted") return;
 		const now = Date.now();
 		if (now - (this.diagnostics.get(category) ?? 0) < DIAGNOSTIC_INTERVAL_MS) return;
 		this.diagnostics.set(category, now);

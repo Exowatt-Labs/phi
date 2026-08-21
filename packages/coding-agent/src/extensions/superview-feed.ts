@@ -31,6 +31,15 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let model: string | undefined;
 
+	const disposeSessionResources = (): void => {
+		if (heartbeat) {
+			clearInterval(heartbeat);
+			heartbeat = undefined;
+		}
+		transport?.dispose();
+		transport = undefined;
+	};
+
 	const agent = (ctx: ExtensionContext, status: AgentStatus, safeActivity?: SafeActivity) => ({
 		agentKey: sessionId,
 		runId: process.env.PI_SUBAGENT_ID,
@@ -62,6 +71,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_start", (event, ctx) => {
+		disposeSessionResources();
 		sessionId = ctx.sessionManager.getSessionId();
 		feadsSessionState.ensureSession(sessionId, event);
 		startedAt = Date.now();
@@ -104,9 +114,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	// A rename must reach the feed immediately; republish with the last real status so a mid-turn auto-name can't flip a working row to idle.
 	pi.on("session_info_changed", (_event, ctx) => publish(ctx, "subagent_update", lastStatus));
 	pi.on("session_shutdown", (_event, ctx) => {
-		if (heartbeat) clearInterval(heartbeat);
 		publish(ctx, "agent_end", "done", "done");
-		transport?.dispose();
-		transport = undefined;
+		disposeSessionResources();
 	});
 }
