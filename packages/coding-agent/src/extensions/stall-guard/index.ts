@@ -31,20 +31,36 @@ import { findOrphanedBackgroundRuns, isNestedSubagent } from "../subagents/index
 export const STALL_NUDGE_MESSAGE_TYPE = "stall-guard-nudge";
 /** customType of the visible give-up warning after consecutive stalls. */
 export const STALL_WARNING_MESSAGE_TYPE = "stall-guard-warning";
+/** customType of the resume-time stale-claim note (a stalled turn was the session's last word before a restart). */
+export const STALL_RESUME_NOTE_MESSAGE_TYPE = "stall-guard-resume-note";
 
 /**
- * Claims that work is happening. Deliberately narrow: a legitimate final
- * answer describes what WAS done; a stall describes what is supposedly
- * happening right now or next, with nothing running.
+ * Claims that work is happening or is about to. A legitimate final answer
+ * describes what WAS done; a stall describes what is supposedly happening
+ * right now or next, with nothing running. Precision comes from the hard
+ * gates in detectStall (text-only stop, zero reasoning tokens, nothing
+ * outstanding), so this list favors recall: sol stalls in two dialects —
+ * first person ("I'm at the final shipping stage now") and third-person
+ * planning speak ("Work continues now on T-003", "The next controller slice
+ * is …"), both observed sitting dead for hours (session 01a0208f, 2026-08-21).
  */
 const IN_PROGRESS_CLAIM_PATTERNS: RegExp[] = [
 	/^\s*continuing\b/i,
-	/\b(?:i['’]m|i am|i['’]ll|i will)\s+(?:now\s+)?(?:doing|running|executing|moving|proceeding|continuing|starting|working|implementing|finishing|shipping|deploying|building|verifying|applying|going)\b/i,
+	/\b(?:i['’]m|i am|i['’]ll|i will)\s+(?:now\s+)?(?:doing|running|executing|moving|proceeding|continuing|starting|working|implementing|finishing|shipping|deploying|building|verifying|applying|going|picking)\b/i,
 	/\b(?:i['’]m|i am)\s+(?:at|in)\s+the\s+\w+(?:\s\w+){0,3}\s(?:stage|step|phase)\b/i,
 	/\bis\s+(?:now|still|currently)\s+(?:running|active|implementing|building|deploying|working|underway|in\s+progress)\b/i,
 	/\b(?:now|still)\s+(?:in\s+progress|running|underway)\b/i,
 	/\bmy next (?:message|update|reply) will\b/i,
 	/\bdoing (?:that|this|it) now\b/i,
+	// Third-person / passive planning dialect:
+	/\b(?:work|implementation|integration|validation|verification|rollout|shipping|generation)\s+continues\b/i,
+	/\bcontinues?\s+now\b/i,
+	/\bthe next\s+\w+(?:\s+\w+){0,4}\s+(?:is|are|will)\b/i,
+	/\bis\s+(?:now\s+)?being\s+(?:built|implemented|wired|added|created|prepared|generated|finalized)\b/i,
+	/\b(?:is|are)\s+(?:now\s+)?(?:active|underway|in\s+flight)\b/i,
+	/\bnext\s+immediately\b/i,
+	/\bremains?\s+(?:blocked|pending|outstanding)\b/i,
+	/\bwill\s+(?:be\s+)?(?:built|implemented|generated|published|deployed|verified|merged|rolled\s+out)\b/i,
 ];
 
 export function textClaimsWorkInProgress(text: string): boolean {
@@ -93,6 +109,38 @@ export default function stallGuardExtension(pi: ExtensionAPI): void {
 
 	let consecutiveStalls = 0;
 
+	// A stalled turn detected at agent_end gets nudged live — but a session can
+	// be restarted while sitting on a stalled final turn, and no agent_end ever
+	// fires for it again. On resume, mark the stale claim so the model corrects
+	// course on the next prompt instead of re-anchoring on its own false status.
+	// No turn is triggered: resuming a session must never start work unasked.
+	pi.on("session_start", (_event, ctx) => {
+		const branch = ctx.sessionManager.getBranch();
+		let lastMessage: AgentMessage | undefined;
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i];
+			if (entry.type === "custom_message" && entry.customType.startsWith("stall-guard")) return; // already noted
+			if (entry.type !== "message") continue;
+			lastMessage = entry.message;
+			break;
+		}
+		if (!lastMessage || lastMessage.role !== "assistant") return;
+		if (!detectStall(lastMessage).stalled) return;
+		const ranTools = branch.some((entry) => entry.type === "message" && entry.message.role === "toolResult");
+		if (!ranTools) return;
+		// The subagents extension reconciles orphaned receipts first (it registers
+		// earlier), so anything still unsettled here is genuinely in flight.
+		if (findOrphanedBackgroundRuns(branch).runIds.length > 0) return;
+		pi.sendMessage({
+			customType: STALL_RESUME_NOTE_MESSAGE_TYPE,
+			content:
+				"[stall guard] The last message claims work is in progress, but nothing is running — the claim went stale " +
+				"(the turn ended without tool calls, and any restart killed nothing because nothing was active). " +
+				"On the next turn, continue the actual work with tool calls, or state plainly that you are blocked and on what.",
+			display: true,
+		});
+	});
+
 	pi.on("agent_end", async (event, ctx) => {
 		// Only reasoning-enabled models exhibit (and can be judged by) the
 		// zero-reasoning fingerprint.
@@ -140,5 +188,16 @@ export default function stallGuardExtension(pi: ExtensionAPI): void {
 	pi.registerMessageRenderer(STALL_WARNING_MESSAGE_TYPE, (message, _options, theme) => {
 		const text = typeof message.content === "string" ? message.content : WARNING_TEXT;
 		return new Text(theme.fg("error", text), 0, 0);
+	});
+
+	pi.registerMessageRenderer(STALL_RESUME_NOTE_MESSAGE_TYPE, (_message, _options, theme) => {
+		return new Text(
+			theme.fg(
+				"warning",
+				"stall guard: the last turn claimed in-progress work but nothing is running — prompting will resume it",
+			),
+			0,
+			0,
+		);
 	});
 }

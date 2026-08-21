@@ -266,6 +266,27 @@ describe("stall guard detector", () => {
 		).toBe(true);
 	});
 
+	it("flags the third-person planning dialect (session 01a0208f, 2026-08-21)", () => {
+		// Both sat dead — one for 13 hours overnight — because the original
+		// pattern list only covered first-person claims.
+		expect(
+			detectStall(
+				assistantStop(
+					"T-002 connectivity history is accepted and fully green. The next controller slice is direct commander and router/site commitment recording.\n\nT-010 remains blocked only on honest browser evidence.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+		expect(
+			detectStall(
+				assistantStop(
+					"T-002 and the full UI workstream are complete. UI PR #369 is merged and its main-built immutable image is published.\n\nWork continues now on T-003 historical interval readers and controller-side report generation.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+	});
+
 	it("ignores healthy final answers that spent reasoning tokens", () => {
 		expect(detectStall(assistantStop("I’m now implementing the registry.", 250)).stalled).toBe(false);
 	});
