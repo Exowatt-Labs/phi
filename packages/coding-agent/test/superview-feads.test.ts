@@ -3,6 +3,7 @@ import {
 	FEADS_PRESENCE_DEBOUNCE_MS,
 	FEADS_PRESENCE_HEARTBEAT_MS,
 	FEADS_PRESENCE_MAX_ROWS,
+	FEADS_PRESENCE_RETRY_BASE_MS,
 	FeadsPresencePublisher,
 } from "../src/extensions/feads-agent/presence-publisher.ts";
 import { feadsSessionState } from "../src/extensions/feads-agent/session-state.ts";
@@ -75,6 +76,7 @@ describe("FeadsPresencePublisher", () => {
 
 	afterEach(() => {
 		for (const publisher of publishers.splice(0)) publisher.dispose();
+		vi.restoreAllMocks();
 		vi.unstubAllGlobals();
 		vi.unstubAllEnvs();
 		vi.useRealTimers();
@@ -212,6 +214,75 @@ describe("FeadsPresencePublisher", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(3);
 	});
 
+	it("honors Retry-After seconds and coalesces events through the shared cooldown", async () => {
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockResolvedValueOnce(new Response("", { status: 429, headers: { "Retry-After": "2" } }))
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher({ debounceMs: 10 });
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ ctxPct: 1 }));
+		await vi.advanceTimersByTimeAsync(10);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledOnce();
+
+		publisher.publish(mainEvent({ ctxPct: 2 }));
+		await vi.advanceTimersByTimeAsync(1_999);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		publisher.publish(mainEvent({ ctxPct: 3 }));
+		await vi.advanceTimersByTimeAsync(1);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		await vi.advanceTimersByTimeAsync(9);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(bodyOf(fetchMock.mock.calls[1]).rows).toEqual([expect.objectContaining({ context_percent: 3 })]);
+	});
+
+	it("honors Retry-After HTTP dates", async () => {
+		const retryAt = Date.parse(new Date(Date.now() + 5_000).toUTCString());
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockResolvedValueOnce(
+				new Response("", { status: 503, headers: { "Retry-After": new Date(retryAt).toUTCString() } }),
+			)
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher({ debounceMs: 10 });
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ ctxPct: 1 }));
+		await vi.advanceTimersByTimeAsync(10);
+		await settle();
+		const remaining = Math.max(0, retryAt - Date.now());
+		publisher.publish(mainEvent({ ctxPct: 2 }));
+		if (remaining > 1) await vi.advanceTimersByTimeAsync(remaining - 1);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(1);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("uses bounded exponential fallback backoff with deterministic jitter", async () => {
+		const random = vi.spyOn(Math, "random").mockReturnValue(0);
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockResolvedValueOnce(new Response("", { status: 503 }))
+			.mockResolvedValue(new Response("{}", { status: 200 }));
+		const publisher = new FeadsPresencePublisher({ debounceMs: 10 });
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ ctxPct: 1 }));
+		await vi.advanceTimersByTimeAsync(10);
+		await settle();
+		publisher.publish(mainEvent({ ctxPct: 2 }));
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_RETRY_BASE_MS - 1);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		await vi.advanceTimersByTimeAsync(1);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		random.mockRestore();
+	});
+
 	it("keeps a pending terminal row when its older active PUT fails", async () => {
 		let resolveFirst: ((value: Response) => void) | undefined;
 		const first = new Promise<Response>((resolve) => {
@@ -234,7 +305,7 @@ describe("FeadsPresencePublisher", () => {
 
 		resolveFirst?.(new Response("{}", { status: 503 }));
 		await settle();
-		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_RETRY_BASE_MS + 1_000);
 		await settle();
 		expect(fetchMock).toHaveBeenCalledTimes(2);
 		expect(bodyOf(fetchMock.mock.calls[0]).rows).toEqual([expect.objectContaining({ status: "working" })]);
@@ -316,6 +387,22 @@ describe("FeadsPresencePublisher", () => {
 		feadsSessionState.disable();
 		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS + FEADS_PRESENCE_HEARTBEAT_MS);
 		expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+	});
+
+	it("keeps HTTP failures quiet, including throttling responses", async () => {
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const fetchMock = vi
+			.mocked(fetch)
+			.mockReset()
+			.mockResolvedValue(new Response("secret error body", { status: 429 }));
+		const publisher = new FeadsPresencePublisher({ debounceMs: 1 });
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		await vi.advanceTimersByTimeAsync(1);
+		await settle();
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(warn).not.toHaveBeenCalled();
+		warn.mockRestore();
 	});
 
 	it("is inert without a token and tolerates server failures", async () => {

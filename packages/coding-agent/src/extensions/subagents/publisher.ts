@@ -26,11 +26,12 @@ export class SubagentStatusPublisher {
 	private readonly options: SubagentPublisherOptions;
 	private heartbeat: ReturnType<typeof setInterval> | undefined;
 	private latest = new Map<string, SubagentRunSnapshot>();
+	private emitted = new Map<string, { fingerprint: string; event: "subagent_update" | "subagent_end" }>();
 
-	constructor(options: SubagentPublisherOptions, transport = new SuperviewTransport()) {
+	constructor(options: SubagentPublisherOptions, transport?: SuperviewTransport) {
 		this.options = options;
 		feadsSessionState.ensureSession(options.parentSessionId ?? "unknown");
-		this.transport = transport;
+		this.transport = transport ?? new SuperviewTransport({ parentSessionId: options.parentSessionId });
 		this.heartbeat = setInterval(() => this.publishHeartbeat(), 30_000);
 	}
 
@@ -40,13 +41,16 @@ export class SubagentStatusPublisher {
 			const key = run.runId ?? run.id;
 			keys.push(key);
 			this.latest.set(key, run);
-			this.emit(run, run.endedAt !== undefined ? "subagent_end" : "subagent_update");
+			this.emitIfChanged(run, run.endedAt !== undefined ? "subagent_end" : "subagent_update");
 		}
 		if (keys.length > 0) this.transport.publish({ v: 1, event: "heartbeat", ts: Date.now(), agents: keys });
 	}
 
 	complete(runs: SubagentRunSnapshot[]): void {
-		for (const run of runs) this.emit(run, "subagent_end");
+		for (const run of runs) {
+			this.latest.set(run.runId ?? run.id, run);
+			this.emitIfChanged(run, "subagent_end");
+		}
 	}
 
 	dispose(): void {
@@ -57,6 +61,15 @@ export class SubagentStatusPublisher {
 
 	private publishHeartbeat(): void {
 		this.transport.publish({ v: 1, event: "heartbeat", ts: Date.now(), agents: [...this.latest.keys()] });
+	}
+
+	private emitIfChanged(run: SubagentRunSnapshot, event: "subagent_update" | "subagent_end"): void {
+		const key = run.runId ?? run.id;
+		const fingerprint = JSON.stringify(run);
+		const previous = this.emitted.get(key);
+		if (previous?.fingerprint === fingerprint && previous.event === event) return;
+		this.emitted.set(key, { fingerprint, event });
+		this.emit(run, event);
 	}
 
 	private emit(run: SubagentRunSnapshot, event: "subagent_update" | "subagent_end"): void {

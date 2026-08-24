@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SuperviewTransport } from "../src/extensions/superview-transport.ts";
 
 const pause = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+const waitForFile = async (path: string): Promise<void> => {
+	for (let attempt = 0; attempt < 100; attempt++) {
+		try {
+			await access(path);
+			return;
+		} catch {
+			await pause();
+		}
+	}
+	throw new Error(`Timed out waiting for ${path}`);
+};
 const temp = async () => mkdtemp(join(tmpdir(), "superview-"));
 
 describe("SuperviewTransport", () => {
@@ -20,11 +31,11 @@ describe("SuperviewTransport", () => {
 		const transport = new SuperviewTransport({ socketPath: join(dir, "missing.sock"), spoolPath: spool });
 		transports.push(transport);
 		transport.publish({ event: "one" });
-		await pause();
+		await waitForFile(spool);
 		expect(JSON.parse((await readFile(spool, "utf8")).trim())).toEqual({ event: "one" });
 		await writeFile(spool, "x".repeat(5 * 1024 * 1024));
 		transport.publish({ event: "rotated" });
-		await pause();
+		await waitForFile(`${spool}.1`);
 		expect((await stat(`${spool}.1`)).size).toBe(5 * 1024 * 1024);
 		expect((await readFile(spool, "utf8")).trim()).toBe(JSON.stringify({ event: "rotated" }));
 	});

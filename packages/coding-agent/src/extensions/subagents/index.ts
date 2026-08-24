@@ -433,6 +433,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
+		publisher?.dispose();
 		publisher = new SubagentStatusPublisher({
 			parentSessionId: ctx.sessionManager.getSessionId(),
 			cwd: ctx.cwd,

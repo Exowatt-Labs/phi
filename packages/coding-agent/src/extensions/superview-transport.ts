@@ -3,6 +3,7 @@ import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { FeadsPresencePublisher, type PresencePublisher } from "./feads-agent/presence-publisher.ts";
+import { feadsSessionState } from "./feads-agent/session-state.ts";
 
 export const SUPERVIEW_SOCKET_PATH = join(homedir(), ".pi", "agent", "superview.sock");
 export const SUPERVIEW_SPOOL_PATH = join(homedir(), ".pi", "agent", "superview-feed.jsonl");
@@ -12,21 +13,62 @@ const MAX_SPOOL_BYTES = 5 * 1024 * 1024;
 export interface SuperviewTransportOptions {
 	socketPath?: string;
 	spoolPath?: string;
+	/** Parent durable session whose transports share one Feads publisher. */
+	parentSessionId?: string;
 	/** Set to null to disable the optional Feads tee for local-only tests or callers. */
 	feadsPublisher?: PresencePublisher | null;
+}
+
+type SharedFeadsPublisher = { publisher: FeadsPresencePublisher; references: number };
+const sharedFeadsPublishers = new Map<string, SharedFeadsPublisher>();
+
+function acquireFeadsPublisher(parentSessionId?: string): {
+	publisher: PresencePublisher;
+	release: () => void;
+} {
+	const key = parentSessionId ?? feadsSessionState.current.sessionId ?? "unknown";
+	let shared = sharedFeadsPublishers.get(key);
+	if (!shared) {
+		shared = { publisher: new FeadsPresencePublisher(), references: 0 };
+		sharedFeadsPublishers.set(key, shared);
+	}
+	shared.references++;
+	let released = false;
+	return {
+		publisher: shared.publisher,
+		release: () => {
+			if (released) return;
+			released = true;
+			shared!.references--;
+			if (shared!.references > 0) return;
+			sharedFeadsPublishers.delete(key);
+			shared!.publisher.dispose();
+		},
+	};
 }
 
 export class SuperviewTransport {
 	private readonly socketPath: string;
 	private readonly spoolPath: string;
 	private readonly feadsPublisher: PresencePublisher | undefined;
+	private readonly releaseFeadsPublisher: (() => void) | undefined;
 	private socket: Socket | undefined;
+	private disposed = false;
 
 	constructor(options: SuperviewTransportOptions = {}) {
 		this.socketPath = options.socketPath ?? process.env.PI_SUPERVIEW_SOCKET_PATH ?? SUPERVIEW_SOCKET_PATH;
 		this.spoolPath = options.spoolPath ?? process.env.PI_SUPERVIEW_SPOOL_PATH ?? SUPERVIEW_SPOOL_PATH;
-		this.feadsPublisher =
-			options.feadsPublisher === null ? undefined : (options.feadsPublisher ?? new FeadsPresencePublisher());
+		if (options.feadsPublisher === null) {
+			this.feadsPublisher = undefined;
+			this.releaseFeadsPublisher = undefined;
+		} else if (options.feadsPublisher) {
+			this.feadsPublisher = options.feadsPublisher;
+			this.releaseFeadsPublisher = undefined;
+		} else {
+			const lease = acquireFeadsPublisher(options.parentSessionId);
+			this.feadsPublisher = lease.publisher;
+			this.releaseFeadsPublisher = lease.release;
+		}
 	}
 	private queue: string[] = [];
 	private flushing = false;
@@ -49,11 +91,14 @@ export class SuperviewTransport {
 	}
 
 	dispose(): void {
+		if (this.disposed) return;
+		this.disposed = true;
 		this.socket?.destroy();
 		this.socket = undefined;
 		this.queue = [];
 		try {
-			this.feadsPublisher?.dispose();
+			if (this.releaseFeadsPublisher) this.releaseFeadsPublisher();
+			else this.feadsPublisher?.dispose();
 		} catch {
 			// Remote cleanup is best effort.
 		}

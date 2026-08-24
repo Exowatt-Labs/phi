@@ -76,7 +76,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 		feadsSessionState.ensureSession(sessionId, event);
 		startedAt = Date.now();
 		model = ctx.model?.id;
-		transport = new SuperviewTransport();
+		transport = new SuperviewTransport({ parentSessionId: sessionId });
 		publish(ctx, "agent_register", "idle", "starting");
 		heartbeat = setInterval(
 			() => transport?.publish({ v: 1, event: "heartbeat", ts: Date.now(), agents: [sessionId] }),

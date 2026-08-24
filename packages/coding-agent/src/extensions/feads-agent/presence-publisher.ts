@@ -5,7 +5,9 @@ export const FEADS_PRESENCE_DEBOUNCE_MS = 250;
 export const FEADS_PRESENCE_HEARTBEAT_MS = 30_000;
 export const FEADS_PRESENCE_TIMEOUT_MS = 2_500;
 export const FEADS_PRESENCE_MAX_ROWS = 64;
-const DIAGNOSTIC_INTERVAL_MS = 30_000;
+export const FEADS_PRESENCE_RETRY_BASE_MS = 1_000;
+export const FEADS_PRESENCE_RETRY_MAX_MS = 30_000;
+const FEADS_PRESENCE_RETRY_JITTER_MAX_MS = 1_000;
 
 export type SafeActivityPhase = "starting" | "thinking" | "done" | "failed" | "aborted";
 export type SafeActivity = SafeActivityPhase | { kind: "tool"; name: string };
@@ -160,36 +162,16 @@ function urlFor(value: string | undefined): string {
 	return (value ?? DEFAULT_FEADS_URL).replace(/\/$/u, "");
 }
 
-type DiagnosticCategory =
-	| "auth"
-	| "not_found"
-	| "conflict"
-	| "throttled"
-	| "server"
-	| "http"
-	| "config"
-	| "timeout"
-	| "aborted"
-	| "network";
-
-function diagnosticCategory(error: unknown): DiagnosticCategory {
-	if (error instanceof Response) {
-		if (error.status === 401 || error.status === 403) return "auth";
-		if (error.status === 404) return "not_found";
-		if (error.status === 409) return "conflict";
-		if (error.status === 429) return "throttled";
-		if (error.status >= 500) return "server";
-		return "http";
+function retryAfterMs(response: Response, now = Date.now()): number | undefined {
+	const value = response.headers.get("Retry-After")?.trim();
+	if (!value) return undefined;
+	if (/^\d+(?:\.\d+)?$/u.test(value)) {
+		const milliseconds = Number(value) * 1000;
+		return Number.isFinite(milliseconds) ? Math.max(0, Math.round(milliseconds)) : undefined;
 	}
-	if (error instanceof Error && error.name === "TimeoutError") return "timeout";
-	if (error instanceof Error && error.name === "AbortError") return "aborted";
-	if (
-		error instanceof TypeError &&
-		(/invalid url/iu.test(error.message) || /failed to parse url/iu.test(error.message))
-	) {
-		return "config";
-	}
-	return "network";
+	if (!/^[A-Za-z]{3},/u.test(value)) return undefined;
+	const retryAt = Date.parse(value);
+	return Number.isFinite(retryAt) ? Math.max(0, retryAt - now) : undefined;
 }
 
 /** Sanitized, owner-authenticated runtime-presence projection for Feads. */
@@ -205,7 +187,6 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	private readonly terminalRows = new Map<string, FeadsPresenceRow>();
 	private readonly terminalRetries = new Map<string, FeadsPresenceRow>();
 	private readonly terminalRetryAttempted = new Set<string>();
-	private readonly diagnostics = new Map<string, number>();
 	private readonly unsubscribe: (() => void) | undefined;
 	private debounceTimer: ReturnType<typeof setTimeout> | undefined;
 	private heartbeatTimer: ReturnType<typeof setInterval> | undefined;
@@ -213,6 +194,9 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	private request: PendingRequest | undefined;
 	private disposed = false;
 	private generation: string | undefined;
+	private flushDueAt = 0;
+	private cooldownUntil = 0;
+	private failureStreak = 0;
 
 	constructor(options: FeadsPresencePublisherOptions = {}) {
 		this.token = options.token ?? process.env.FEADS_AGENT_TOKEN;
@@ -300,15 +284,30 @@ export class FeadsPresencePublisher implements PresencePublisher {
 
 	private scheduleFlush(delayMs: number): void {
 		if (this.disposed || feadsSessionState.current.disabled || this.pending.size === 0) return;
+		const now = Date.now();
+		const dueAt = Math.max(now + Math.max(0, delayMs), this.cooldownUntil);
+		// While throttled, keep the already scheduled release timer. Events only
+		// replace the latest row in `pending`; they must not move the next request
+		// ahead of the shared cooldown.
+		if (this.debounceTimer && this.cooldownUntil > now && this.flushDueAt <= dueAt) return;
 		if (this.debounceTimer) clearTimeout(this.debounceTimer);
-		this.debounceTimer = setTimeout(() => {
-			this.debounceTimer = undefined;
-			this.flush();
-		}, delayMs);
+		this.flushDueAt = dueAt;
+		this.debounceTimer = setTimeout(
+			() => {
+				this.debounceTimer = undefined;
+				this.flushDueAt = 0;
+				this.flush();
+			},
+			Math.max(0, dueAt - now),
+		);
 	}
 
 	private flush(): void {
 		if (this.disposed || feadsSessionState.current.disabled || this.inFlight || this.pending.size === 0) return;
+		if (Date.now() < this.cooldownUntil) {
+			this.scheduleFlush(0);
+			return;
+		}
 		const rows: FeadsPresenceRow[] = [];
 		for (const [key, row] of this.pending) {
 			rows.push(row);
@@ -316,15 +315,9 @@ export class FeadsPresencePublisher implements PresencePublisher {
 			if (rows.length >= FEADS_PRESENCE_MAX_ROWS) break;
 		}
 		void this.runPut(rows).then((accepted) => {
-			const hadPending = this.pending.size > 0;
 			this.reconcilePut(rows, accepted);
-			if (
-				!this.disposed &&
-				!feadsSessionState.current.disabled &&
-				this.pending.size > 0 &&
-				(accepted || hadPending)
-			) {
-				this.scheduleFlush(this.debounceMs);
+			if (!this.disposed && !feadsSessionState.current.disabled && this.pending.size > 0) {
+				this.scheduleFlush(accepted ? this.debounceMs : 0);
 			}
 		});
 	}
@@ -365,7 +358,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 				signal,
 			});
 			if (!response.ok) {
-				this.noteFailure(response);
+				this.applyCooldown(retryAfterMs(response));
 				return false;
 			}
 			return true;
@@ -382,7 +375,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 				signal,
 			});
 			if (!response.ok) {
-				this.noteFailure(response);
+				this.applyCooldown(retryAfterMs(response));
 				return false;
 			}
 			return true;
@@ -398,9 +391,11 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		const signal = AbortSignal.any([controller.signal, timeout]);
 		const promise = (async () => {
 			try {
-				return await operation(signal);
-			} catch (error) {
-				if (!request.suppressDiagnostic) this.noteFailure(error);
+				const accepted = await operation(signal);
+				if (accepted) this.clearCooldown();
+				return accepted;
+			} catch {
+				if (!request.suppressDiagnostic) this.applyCooldown();
 				return false;
 			}
 		})();
@@ -447,6 +442,9 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
 		this.debounceTimer = undefined;
 		this.heartbeatTimer = undefined;
+		this.flushDueAt = 0;
+		this.cooldownUntil = 0;
+		this.failureStreak = 0;
 		this.pending.clear();
 		this.active.clear();
 		this.terminalRuns.clear();
@@ -459,13 +457,23 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		}
 	}
 
-	private noteFailure(error: unknown): void {
-		const category = diagnosticCategory(error);
-		if (category === "timeout" || category === "network" || category === "aborted") return;
-		const now = Date.now();
-		if (now - (this.diagnostics.get(category) ?? 0) < DIAGNOSTIC_INTERVAL_MS) return;
-		this.diagnostics.set(category, now);
-		console.warn(`[feads-presence] ${category}`);
+	private applyCooldown(retryAfter?: number): void {
+		this.failureStreak = Math.min(this.failureStreak + 1, 31);
+		const exponential = Math.min(
+			FEADS_PRESENCE_RETRY_MAX_MS,
+			FEADS_PRESENCE_RETRY_BASE_MS * 2 ** (this.failureStreak - 1),
+		);
+		const fallback = Math.min(
+			FEADS_PRESENCE_RETRY_MAX_MS,
+			exponential + Math.floor(Math.random() * Math.min(FEADS_PRESENCE_RETRY_JITTER_MAX_MS, exponential)),
+		);
+		const delay = retryAfter ?? fallback;
+		this.cooldownUntil = Math.max(this.cooldownUntil, Date.now() + delay);
+	}
+
+	private clearCooldown(): void {
+		this.failureStreak = 0;
+		this.cooldownUntil = 0;
 	}
 }
 
