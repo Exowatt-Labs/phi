@@ -317,6 +317,19 @@ describe("stall guard detector", () => {
 		).toBe(true);
 	});
 
+	it("flags leaked raw-reasoning finals (VM session 01a034aa, dialect 4)", () => {
+		// Telegraphic self-instructions in the text channel — no first-person
+		// future anywhere, so shape patterns alone missed it.
+		expect(
+			detectStall(
+				assistantStop(
+					"Oops we need not end final; but here system provided tool screenshot? Actually after tool output was enormous image attachment from prior? We are still in analysis but maybe no. Need proceed.\n\nNeed request re-review because pushed. Copilot comments fixed. Reply to comments. Could POST replies. Then re-request review. We can do one re-review. We need ensure PR head updated and checks rerun maybe CodeQL. Reply. Use gh api. Do.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+	});
+
 	it("never fires on terminal declarations or questions to the user", () => {
 		expect(detectStall(assistantStop("BLOCKED: I need the Grafana admin key from you to continue.", 0)).stalled).toBe(
 			false,

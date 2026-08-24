@@ -72,6 +72,14 @@ const IN_PROGRESS_CLAIM_PATTERNS: RegExp[] = [
 	/\b(?:ping|notify)\s+you\b/i,
 	/\blet\s+you\s+know\s+(?:when|once|as\s+soon\s+as)\b/i,
 	/→/,
+	// Leaked raw-reasoning dialect (VM session 01a034aa, 2026-08-24): on a
+	// zero-reasoning turn the model's hidden planning spills into the text
+	// channel as telegraphic self-instructions — "We need ensure PR head
+	// updated", "Need proceed.", "Then re-request review.", a bare "Do." line.
+	/\bwe\s+(?:need|can|should|must|will)\s+\w+/i,
+	/\bneed\s+(?:to\s+)?(?:proceed|reply|request|re-request|ensure|update|merge|post|check|verify|run)\b/i,
+	/^\s*(?:do|proceed|reply|continue)\.\s*$/im,
+	/\bthen\s+(?:re-)?(?:request|reply|merge|deploy|verify|poll|run|check|post)\b/i,
 ];
 
 export function textClaimsWorkInProgress(text: string): boolean {
