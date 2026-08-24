@@ -35,36 +35,65 @@ export const STALL_WARNING_MESSAGE_TYPE = "stall-guard-warning";
 export const STALL_RESUME_NOTE_MESSAGE_TYPE = "stall-guard-resume-note";
 
 /**
- * Claims that work is happening or is about to. A legitimate final answer
- * describes what WAS done; a stall describes what is supposedly happening
- * right now or next, with nothing running. Precision comes from the hard
+ * Forward commitments — the text says work is happening or about to happen.
+ * v1 and v2 of this list enumerated verbs and lost whack-a-mole three times
+ * ("verifying" was listed, "validating" was not; "shipping" was, "merging"
+ * was not — sessions 01a01f8d, 01a0208f, 01a034aa). v3 matches commitment
+ * SHAPES instead: any first-person progressive or future ("I'm <verb>ing",
+ * "I'll <anything>", "I've started"), the third-person planning dialect, plan
+ * arrows, and notify-you-later promises. Precision is carried by the hard
  * gates in detectStall (text-only stop, zero reasoning tokens, nothing
- * outstanding), so this list favors recall: sol stalls in two dialects —
- * first person ("I'm at the final shipping stage now") and third-person
- * planning speak ("Work continues now on T-003", "The next controller slice
- * is …"), both observed sitting dead for hours (session 01a0208f, 2026-08-21).
+ * outstanding) plus the terminal check below — not by this list being narrow.
  */
 const IN_PROGRESS_CLAIM_PATTERNS: RegExp[] = [
 	/^\s*continuing\b/i,
-	/\b(?:i['’]m|i am|i['’]ll|i will)\s+(?:now\s+)?(?:doing|running|executing|moving|proceeding|continuing|starting|working|implementing|finishing|shipping|deploying|building|verifying|applying|going|picking)\b/i,
+	// First person, by shape: progressive, future, or just-started.
+	/\b(?:i['’]m|i am)\s+(?:now\s+|currently\s+|also\s+)?(?:about\s+to\b|going\s+to\b|\w+ing\b)/i,
+	/\b(?:i['’]ll|i will)\s+\w+/i,
+	/\bi['’]ve\s+(?:started|begun|kicked\s+off|launched)\b/i,
 	/\b(?:i['’]m|i am)\s+(?:at|in)\s+the\s+\w+(?:\s\w+){0,3}\s(?:stage|step|phase)\b/i,
+	// Third-person / passive planning dialect.
 	/\bis\s+(?:now|still|currently)\s+(?:running|active|implementing|building|deploying|working|underway|in\s+progress)\b/i,
 	/\b(?:now|still)\s+(?:in\s+progress|running|underway)\b/i,
 	/\bmy next (?:message|update|reply) will\b/i,
 	/\bdoing (?:that|this|it) now\b/i,
-	// Third-person / passive planning dialect:
 	/\b(?:work|implementation|integration|validation|verification|rollout|shipping|generation)\s+continues\b/i,
 	/\bcontinues?\s+now\b/i,
 	/\bthe next\s+\w+(?:\s+\w+){0,4}\s+(?:is|are|will)\b/i,
-	/\bis\s+(?:now\s+)?being\s+(?:built|implemented|wired|added|created|prepared|generated|finalized)\b/i,
+	/\bnext\s+(?:is|up|steps?)\b/i,
+	/\bis\s+(?:now\s+)?being\s+\w+(?:ed|en|t)\b/i,
 	/\b(?:is|are)\s+(?:now\s+)?(?:active|underway|in\s+flight)\b/i,
 	/\bnext\s+immediately\b/i,
 	/\bremains?\s+(?:blocked|pending|outstanding)\b/i,
-	/\bwill\s+(?:be\s+)?(?:built|implemented|generated|published|deployed|verified|merged|rolled\s+out)\b/i,
+	// Future work, by shape plus common bare verbs.
+	/\bwill\s+(?:be\s+)?\w+(?:ed|ing)\b/i,
+	/\bwill\s+(?:validate|verify|merge|deploy|ship|build|implement|generate|publish|open|create|run|start|continue|proceed|report|follow|stay|keep|remain|notify|ping)\b/i,
+	// Notify-you-later promises and plan-chain arrows ("regression → merge → deploy").
+	/\b(?:ping|notify)\s+you\b/i,
+	/\blet\s+you\s+know\s+(?:when|once|as\s+soon\s+as)\b/i,
+	/→/,
 ];
 
 export function textClaimsWorkInProgress(text: string): boolean {
 	return IN_PROGRESS_CLAIM_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
+ * Legitimate ways to end a run without tool calls: an explicit terminal
+ * declaration in the /unstuck contract's ALL-CAPS words, or a genuine
+ * question handing the decision to the user. Checked BEFORE the commitment
+ * patterns — asking the user always wins — while lower-case completion prose
+ * ("implemented, committed, and pushed") deliberately does NOT count: the
+ * worst stalls pair completion claims with an unexecuted "next" promise.
+ */
+const TERMINAL_ASK_PATTERNS: RegExp[] = [
+	/\b(?:do you want|would you like|should i|shall i|which (?:one|option|approach)|your call|let me know if)\b/i,
+];
+
+export function textReadsTerminal(text: string): boolean {
+	if (/\bCOMPLETE\b/.test(text) || /\bBLOCKED\b/.test(text)) return true;
+	if (/\?\s*$/.test(text.trim())) return true;
+	return TERMINAL_ASK_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 export interface StallVerdict {
@@ -87,7 +116,11 @@ export function detectStall(finalMessage: AgentMessage | undefined): StallVerdic
 		.filter((block) => block.type === "text")
 		.map((block) => block.text)
 		.join("\n");
-	if (!text.trim() || !textClaimsWorkInProgress(text)) return { stalled: false };
+	if (!text.trim()) return { stalled: false };
+	// A question to the user or an explicit COMPLETE/BLOCKED beats any
+	// commitment phrasing: handing over the decision is a legitimate ending.
+	if (textReadsTerminal(text)) return { stalled: false, reason: "terminal declaration or question to the user" };
+	if (!textClaimsWorkInProgress(text)) return { stalled: false };
 	return { stalled: true, reason: "text-only stop with zero reasoning tokens and an in-progress claim" };
 }
 
@@ -95,7 +128,9 @@ const NUDGE_TEXT =
 	"[stall guard] Your previous message ended the turn while claiming work is in progress, " +
 	"but nothing runs between turns: no tool was called and no background subagent is active, " +
 	"so the claimed work is NOT happening. Continue the actual work NOW with tool calls. " +
-	"If you are genuinely finished or blocked, say exactly that instead of claiming progress.";
+	"The only legitimate ways to end a turn without tool calls are: the word COMPLETE with " +
+	"verification output, the word BLOCKED naming exactly what you need from the user, or a " +
+	"direct question handing the user a decision.";
 
 const WARNING_TEXT =
 	"stall guard: the model stalled twice in a row claiming in-progress work. " +

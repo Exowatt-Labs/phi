@@ -15,7 +15,7 @@ import {
 	isPruneCompaction,
 	SessionManager,
 } from "../src/core/session-manager.ts";
-import { detectStall, textClaimsWorkInProgress } from "../src/extensions/stall-guard/index.ts";
+import { detectStall, textClaimsWorkInProgress, textReadsTerminal } from "../src/extensions/stall-guard/index.ts";
 
 const SETTINGS = { ...DEFAULT_COMPACTION_SETTINGS };
 
@@ -285,6 +285,53 @@ describe("stall guard detector", () => {
 				),
 			).stalled,
 		).toBe(true);
+	});
+
+	it("flags commitment shapes the verb allowlist missed (VM session 01a034aa, 2026-08-24)", () => {
+		// v1/v2 enumerated verbs and lost whack-a-mole; these three sat stalled
+		// on exo.12 because "validating", "opening", "merging", and "will
+		// validate" were not in the list. v3 matches shapes, not verbs.
+		expect(
+			detectStall(
+				assistantStop(
+					"I found the current Agentwatch layout issue. The pasted temp image expired, but the live slide reproduces it. I’ve started a responsive fix and will validate it at desktop, tablet, mobile, 320px, and short landscape sizes before shipping.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+		expect(
+			detectStall(
+				assistantStop(
+					"On it. I’ve reproduced the narrow-screen failure, implemented the adaptive layout, and I’m validating the rendered breakpoints now. Next is regression suite → merge → deploy → live verification. I’ll ping you once the production URL is confirmed working.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+		expect(
+			detectStall(
+				assistantStop(
+					"You’re right — I paused again when I should have kept executing. The fix is now implemented, validated, committed, and pushed. I’m opening and merging the PR next, then I’ll stay on the deployment until production is verified.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+	});
+
+	it("never fires on terminal declarations or questions to the user", () => {
+		expect(detectStall(assistantStop("BLOCKED: I need the Grafana admin key from you to continue.", 0)).stalled).toBe(
+			false,
+		);
+		expect(detectStall(assistantStop("COMPLETE — all 34 tests green, feed verified.", 0)).stalled).toBe(false);
+		expect(
+			detectStall(assistantStop("The fix is ready. Do you want me to also update the runbook?", 0)).stalled,
+		).toBe(false);
+		expect(
+			detectStall(assistantStop("I can take the riskier path or the safe one — which option do you prefer?", 0))
+				.stalled,
+		).toBe(false);
+		// Lower-case completion prose does NOT count as terminal: the worst
+		// stalls pair completion claims with an unexecuted "next" promise.
+		expect(textReadsTerminal("implemented, validated, committed, and pushed. I’m opening the PR next.")).toBe(false);
 	});
 
 	it("ignores healthy final answers that spent reasoning tokens", () => {
