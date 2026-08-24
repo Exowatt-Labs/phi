@@ -144,6 +144,49 @@ Object fields, all optional:
 - `browser`: set `false` to keep a session silent — it will refresh a stored
   login but never open a browser. Useful for CI and headless runs.
 
+### Remote OAuth from an SSH terminal
+
+Forca-managed SSH sessions can set `PI_MCP_OAUTH_BRIDGE_COMMAND` to one
+executable path/name. phi then creates a host integration per MCP
+manager/session and sends protocol-v1 JSON requests over stdin/stdout:
+
+- `prepare` runs after phi's remote loopback callback listener is live and
+  returns a short-lived lease plus an exact `http://` loopback
+  `/oauth/callback` URI.
+- `open` receives the complete authorization URL only in the bounded stdin
+  payload; it is never a shell command, terminal escape, or argv value.
+- `close` runs in `finally` before phi closes the callback listener and releases
+  the cross-process login lock.
+
+Protocol-v1 lifecycle messages are exact bounded JSON objects. `prepare` sends
+`{schema: 1, op: "prepare", requestId, serverName, remotePort, path,
+preferredRedirectUri?}`, where `requestId` is a client-generated UUID. A
+successful `ready` response echoes that ID and returns `leaseId`, `redirectUri`,
+and `expiresInMs`; the relative TTL is a positive integer no greater than five
+minutes. `close` sends `{schema: 1, op: "close", requestId, leaseId?, outcome}`.
+phi maps a valid lease ID back to its prepare request ID for normal close. If a
+ready response is failed or malformed, phi makes one bounded best-effort close
+using the known request ID, even when the response's lease ID is missing,
+overlong, or contains control characters. No absolute expiry is sent over the
+wire, so the lifecycle does not depend on workstation/SSH-host clock skew.
+
+The returned URI is used unchanged for dynamic registration, authorization, and
+token exchange. A cached OAuth client is reused only when its declared
+`redirect_uris` includes that URI. A configured client with no declared redirect
+list keeps the existing server-side validation behaviour. If the environment
+variable is absent, standalone phi uses its existing local browser flow.
+
+The host controls callback forwarding and workstation-browser presentation;
+phi retains state and PKCE validation, token exchange, token storage, and login
+serialization. Bridge responses and failures are bounded and redacted. An
+explicit `auth.browser: false` always suppresses browser/host login, including
+when the host variable is present. The SSH host already runs phi and owns its
+MCP token store, so the bridge does not add protection from a compromised SSH
+host. Forca's complete wire, lifecycle, compatibility, and redacted-diagnostics
+contract is maintained in
+[`docs/forca/remote-mcp-oauth.md`](https://github.com/Exowatt-Labs/forca/blob/main/docs/forca/remote-mcp-oauth.md);
+this page documents only phi's engine boundary.
+
 ### Where tokens are stored
 
 phi reuses `mcp-remote`'s layout rather than inventing a second store:

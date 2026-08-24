@@ -328,6 +328,26 @@ export {
 	type ProjectTrustStoreEntry,
 	type ProjectTrustUpdate,
 } from "./core/trust-manager.ts";
+export type { McpOAuthBridgeTimeoutOverrides, McpOAuthRequestIdFactory } from "./extensions/mcp/oauth/command-host.ts";
+export {
+	createCommandMcpOAuthHost,
+	createMcpOAuthHostIntegration,
+	MCP_OAUTH_BRIDGE_COMMAND_ENV,
+	MCP_OAUTH_BRIDGE_ERROR_CODES,
+	MCP_OAUTH_BRIDGE_TIMEOUT_MS,
+} from "./extensions/mcp/oauth/command-host.ts";
+export type { McpOAuthHostCode, McpOAuthHostIntegration } from "./extensions/mcp/oauth/host.ts";
+export {
+	MCP_OAUTH_BRIDGE_SCHEMA,
+	MCP_OAUTH_CALLBACK_PATH,
+	MCP_OAUTH_MAX_LEASE_TTL_MS,
+	MCP_OAUTH_MAX_REQUEST_BYTES,
+	MCP_OAUTH_MAX_REQUEST_ID_LENGTH,
+	MCP_OAUTH_MAX_RESPONSE_BYTES,
+	MCP_OAUTH_MAX_URL_LENGTH,
+	McpOAuthHostError,
+	validateLoopbackRedirectUri,
+} from "./extensions/mcp/oauth/host.ts";
 // Main entry point
 export { type MainOptions, main } from "./main.ts";
 // Run modes for programmatic SDK usage

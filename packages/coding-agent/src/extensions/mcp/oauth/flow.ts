@@ -18,11 +18,19 @@ import { asRecord, readNumber, readString, safeJsonParse } from "../json.ts";
 import type { RequestOptions } from "../protocol.ts";
 import type { AuthorizationServerMetadata } from "./discovery.ts";
 import { requireAuthorizationEndpoint } from "./discovery.ts";
+import {
+	isValidMcpOAuthLeaseExpiry,
+	isValidMcpOAuthLeaseId,
+	MCP_OAUTH_CALLBACK_PATH,
+	McpOAuthHostError,
+	type McpOAuthHostIntegration,
+	validateLoopbackRedirectUri,
+} from "./host.ts";
 import { assertSafeEndpoint, isLoopbackHost, OAuthError, oauthFetch } from "./http.ts";
 import type { OAuthClientInfo, OAuthTokens } from "./store.ts";
 
 /** The path mcp-remote registers, kept identical so its clients stay reusable. */
-export const CALLBACK_PATH = "/oauth/callback";
+export const CALLBACK_PATH = MCP_OAUTH_CALLBACK_PATH;
 
 /** How long a user gets to finish a login in the browser. */
 export const DEFAULT_BROWSER_FLOW_TIMEOUT_MS = 5 * 60_000;
@@ -66,12 +74,7 @@ export async function requestTokens(
 
 	const response = await oauthFetch(endpoint, { method: "POST", headers, body: body.toString() }, options);
 	const text = await response.text().catch(() => "");
-	if (!response.ok) {
-		throw new OAuthError(
-			`${endpoint} rejected the token request (HTTP ${response.status}${describeError(text)}).`,
-			response.status,
-		);
-	}
+	if (!response.ok) throw new OAuthError("token_rejected", response.status);
 	return parseTokens(text);
 }
 
@@ -98,11 +101,7 @@ export async function registerClient(
 	request: { redirectUri: string; scope?: string },
 	options: RequestOptions,
 ): Promise<OAuthClientInfo> {
-	if (!metadata.registration_endpoint) {
-		throw new OAuthError(
-			"This server has no OAuth client for phi yet and its authorization server does not support dynamic client registration. Set auth.clientId in mcp.json.",
-		);
-	}
+	if (!metadata.registration_endpoint) throw new OAuthError("registration_unavailable");
 	const endpoint = assertSafeEndpoint(metadata.registration_endpoint, "registration_endpoint");
 	const payload: Record<string, unknown> = {
 		client_name: CLIENT_NAME,
@@ -122,15 +121,10 @@ export async function registerClient(
 		options,
 	);
 	const text = await response.text().catch(() => "");
-	if (!response.ok) {
-		throw new OAuthError(
-			`${endpoint} refused client registration (HTTP ${response.status}${describeError(text)}).`,
-			response.status,
-		);
-	}
+	if (!response.ok) throw new OAuthError("registration_rejected", response.status);
 	const record = asRecord(safeJsonParse(text));
 	const clientId = readString(record, "client_id");
-	if (!clientId) throw new OAuthError(`${endpoint} returned no client_id.`);
+	if (!clientId) throw new OAuthError("registration_missing_client_id");
 	return {
 		client_id: clientId,
 		client_secret: readString(record, "client_secret"),
@@ -148,6 +142,8 @@ export interface BrowserFlowOptions {
 	resource?: string;
 	serverName: string;
 	openBrowser: (url: string) => void;
+	/** Optional per-session host for remote callback exposure and browser presentation. */
+	host?: McpOAuthHostIntegration;
 	notice?: (message: string, level: "info" | "warning") => void;
 	/** Called once the callback socket is up, so the login lock can publish the port. */
 	onCallbackPort?: (port: number) => void | Promise<void>;
@@ -159,12 +155,14 @@ export async function runAuthorizationCodeFlow(options: BrowserFlowOptions): Pro
 	const authorizationEndpoint = requireAuthorizationEndpoint(options.metadata);
 	const requestOptions: RequestOptions = { signal: options.signal, timeoutMs: TOKEN_REQUEST_TIMEOUT_MS };
 
-	// A cached client can only be reused on the exact redirect URI it registered,
-	// so try that port first and fall back to an ephemeral one plus a fresh
-	// registration. A busy port must never be fatal, and never a crash.
+	// A cached client can only be reused on the exact redirect URI it registered.
+	// Without a host, retain the existing port-reuse behaviour. A host maps the
+	// remote listener to its own local loopback port, so the remote side always
+	// binds an ephemeral port and asks the host to reserve the preferred local one.
 	const registered = registeredCallback(options.client);
-	let listener = await startCallbackServer(registered?.port ?? 0).catch((error: unknown) => {
-		if (!registered) throw error;
+	const listenerPort = options.host ? 0 : (registered?.port ?? 0);
+	let listener = await startCallbackServer(listenerPort).catch((error: unknown) => {
+		if (!registered || options.host) throw error;
 		return undefined;
 	});
 	let client = options.client;
@@ -177,10 +175,34 @@ export async function runAuthorizationCodeFlow(options: BrowserFlowOptions): Pro
 			"info",
 		);
 	}
-	if (!client || !redirectUri) redirectUri = `http://localhost:${listener.port}${CALLBACK_PATH}`;
+	if (!options.host && (!client || !redirectUri)) redirectUri = `http://localhost:${listener.port}${CALLBACK_PATH}`;
 
+	let leaseId: string | undefined;
+	let outcome: "complete" | "cancelled" | "failed" = "failed";
 	try {
 		await options.onCallbackPort?.(listener.port);
+		if (options.host) {
+			let prepared: Awaited<ReturnType<McpOAuthHostIntegration["prepareCallback"]>>;
+			try {
+				prepared = await options.host.prepareCallback({
+					serverName: options.serverName,
+					remotePort: listener.port,
+					path: CALLBACK_PATH,
+					preferredRedirectUri: hostPreferredRedirectUri(options.client),
+					signal: options.signal,
+				});
+			} catch (error) {
+				if (error instanceof McpOAuthHostError) throw error;
+				throw new McpOAuthHostError("bridge_error");
+			}
+			if (!isValidMcpOAuthLeaseId(prepared.leaseId)) throw new McpOAuthHostError("invalid_response");
+			leaseId = prepared.leaseId;
+			if (!isValidMcpOAuthLeaseExpiry(prepared.expiresAt)) throw new McpOAuthHostError("invalid_response");
+			redirectUri = validateLoopbackRedirectUri(prepared.redirectUri, CALLBACK_PATH);
+			// A dynamic client is bound to its declared redirect URIs. A configured
+			// client without that declaration keeps the legacy server-side validation.
+			if (client?.redirect_uris && !client.redirect_uris.includes(redirectUri)) client = undefined;
+		}
 		const scope = options.scope ?? client?.scope ?? options.metadata.scopes_supported?.join(" ");
 		if (!client) client = await registerClient(options.metadata, { redirectUri, scope }, requestOptions);
 
@@ -200,11 +222,28 @@ export async function runAuthorizationCodeFlow(options: BrowserFlowOptions): Pro
 		if (options.resource) authorizeUrl.searchParams.set("resource", options.resource);
 
 		const target = authorizeUrl.toString();
-		options.notice?.(
-			`mcp: ${options.serverName} needs an OAuth login — opening ${authorizationEndpoint} in your browser.`,
-			"warning",
-		);
-		options.openBrowser(target);
+		options.notice?.(`mcp: ${options.serverName} needs an OAuth login — opening a browser.`, "warning");
+		if (options.host) {
+			if (!leaseId) throw new OAuthError("host_lease_missing");
+			try {
+				await options.host.presentAuthorization({
+					leaseId,
+					serverName: options.serverName,
+					authorizationUrl: target,
+					redirectUri,
+					signal: options.signal,
+				});
+			} catch (error) {
+				if (error instanceof McpOAuthHostError) throw error;
+				throw new McpOAuthHostError("bridge_error");
+			}
+		} else {
+			try {
+				options.openBrowser(target);
+			} catch {
+				throw new OAuthError("browser_open_failed");
+			}
+		}
 
 		const code = await listener.waitForCode(state, {
 			signal: options.signal,
@@ -222,8 +261,19 @@ export async function runAuthorizationCodeFlow(options: BrowserFlowOptions): Pro
 			}),
 			requestOptions,
 		);
+		outcome = "complete";
 		return { tokens, client };
+	} catch (error) {
+		if (options.signal?.aborted || (error instanceof McpOAuthHostError && error.code === "user_denied")) {
+			outcome = "cancelled";
+		}
+		throw error;
 	} finally {
+		// The lease must be closed while the callback listener is still live, and
+		// before the caller releases the cross-process login lock.
+		if (leaseId && options.host) {
+			await options.host.close({ leaseId, outcome }).catch(() => undefined);
+		}
 		await listener.close();
 	}
 }
@@ -247,7 +297,7 @@ interface CallbackListener {
 async function startCallbackServer(port: number): Promise<CallbackListener> {
 	const pending: Array<{ resolve: (value: { code: string; state: string }) => void }> = [];
 	let received: { code: string; state: string } | undefined;
-	let failure: string | undefined;
+	let failure = false;
 
 	const handle: RequestListener = (request, response) => {
 		const url = new URL(request.url ?? "/", "http://localhost");
@@ -259,12 +309,14 @@ async function startCallbackServer(port: number): Promise<CallbackListener> {
 		const code = url.searchParams.get("code");
 		const state = url.searchParams.get("state") ?? "";
 		if (error) {
-			// The description is the server's own text; it never contains our secrets.
-			failure = url.searchParams.get("error_description") ?? error;
+			// The authorization server controls both error fields. Keep them out of
+			// thrown errors, notices, and MCP diagnostics.
+			failure = true;
+			received = { code: "", state };
 			respondHtml(response, 400, "Login failed", "You can close this tab and check phi for details.");
 		} else if (!code) {
 			respondHtml(response, 400, "Login failed", "The authorization server returned no code.");
-			failure = "the authorization server returned no code";
+			failure = true;
 		} else {
 			respondHtml(response, 200, "Login complete", "You can close this tab and return to phi.");
 			received = { code, state };
@@ -277,7 +329,7 @@ async function startCallbackServer(port: number): Promise<CallbackListener> {
 	const address = primary.address() as AddressInfo | null;
 	if (!address) {
 		primary.close();
-		throw new OAuthError("The local OAuth callback server reported no address.");
+		throw new OAuthError("callback_listener_failed");
 	}
 
 	const servers = [primary];
@@ -301,11 +353,11 @@ async function startCallbackServer(port: number): Promise<CallbackListener> {
 				(await new Promise<{ code: string; state: string }>((resolve, reject) => {
 					const timer = setTimeout(() => {
 						cleanup();
-						reject(new OAuthError("Timed out waiting for the browser to complete the OAuth login."));
+						reject(new OAuthError("callback_timeout"));
 					}, waitOptions.timeoutMs);
 					const onAbort = (): void => {
 						cleanup();
-						reject(new OAuthError("The OAuth login was cancelled."));
+						reject(new OAuthError("callback_cancelled"));
 					};
 					const waiter = {
 						resolve: (value: { code: string; state: string }) => {
@@ -326,11 +378,9 @@ async function startCallbackServer(port: number): Promise<CallbackListener> {
 					waitOptions.signal?.addEventListener("abort", onAbort, { once: true });
 					pending.push(waiter);
 				}));
-			if (failure) throw new OAuthError(`The authorization server refused the login: ${failure}`);
-			if (!result.code) throw new OAuthError("The OAuth login did not return an authorization code.");
-			if (!statesMatch(result.state, expectedState)) {
-				throw new OAuthError("The OAuth callback carried the wrong state parameter; the login was discarded.");
-			}
+			if (failure) throw new OAuthError("callback_rejected");
+			if (!result.code) throw new OAuthError("callback_missing_code");
+			if (!statesMatch(result.state, expectedState)) throw new OAuthError("callback_state_mismatch");
 			return result.code;
 		},
 		async close(): Promise<void> {
@@ -350,9 +400,9 @@ async function startCallbackServer(port: number): Promise<CallbackListener> {
 
 function listen(server: Server, port: number, host: string): Promise<void> {
 	return new Promise<void>((resolve, reject) => {
-		const onError = (error: unknown): void => {
+		const onError = (): void => {
 			server.removeListener("listening", onListening);
-			reject(new OAuthError(`Could not open a local OAuth callback port (${(error as Error).message}).`));
+			reject(new OAuthError("callback_port_unavailable"));
 		};
 		const onListening = (): void => {
 			server.removeListener("error", onError);
@@ -388,6 +438,17 @@ function registeredCallback(client: OAuthClientInfo | undefined): { uri: string;
 	return undefined;
 }
 
+function hostPreferredRedirectUri(client: OAuthClientInfo | undefined): string | undefined {
+	for (const uri of client?.redirect_uris ?? []) {
+		try {
+			return validateLoopbackRedirectUri(uri, CALLBACK_PATH);
+		} catch {
+			// A malformed or non-callback registered URI cannot be offered as a preference.
+		}
+	}
+	return undefined;
+}
+
 function usesBasicAuth(metadata: AuthorizationServerMetadata): boolean {
 	const methods = metadata.token_endpoint_auth_methods_supported;
 	if (!methods) return false;
@@ -397,7 +458,7 @@ function usesBasicAuth(metadata: AuthorizationServerMetadata): boolean {
 function parseTokens(text: string): OAuthTokens {
 	const record = asRecord(safeJsonParse(text));
 	const accessToken = readString(record, "access_token");
-	if (!accessToken) throw new OAuthError("The token endpoint returned no access_token.");
+	if (!accessToken) throw new OAuthError("token_missing_access_token");
 	const expiresIn = readNumber(record, "expires_in");
 	return {
 		access_token: accessToken,
@@ -407,19 +468,6 @@ function parseTokens(text: string): OAuthTokens {
 		expires_at: expiresIn !== undefined ? Date.now() + expiresIn * 1000 : undefined,
 		scope: readString(record, "scope"),
 	};
-}
-
-/**
- * Only the standard error fields are quoted back. A token endpoint body is never
- * echoed wholesale: it can contain credentials, and an error message ends up in
- * logs and in the model's context.
- */
-function describeError(text: string): string {
-	const record = asRecord(safeJsonParse(text));
-	const code = readString(record, "error");
-	const description = readString(record, "error_description");
-	if (!code && !description) return "";
-	return `: ${[code, description].filter(Boolean).join(" — ").slice(0, 200)}`;
 }
 
 function statesMatch(actual: string, expected: string): boolean {

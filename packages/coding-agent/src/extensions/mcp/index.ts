@@ -12,6 +12,8 @@ import {
 import { writeEnablement } from "./enablement.ts";
 import { FINDER_TOOL_NAME, registerToolFinder } from "./finder.ts";
 import { errorMessage } from "./json.ts";
+import { createMcpOAuthHostIntegration } from "./oauth/command-host.ts";
+import type { McpOAuthHostIntegration } from "./oauth/host.ts";
 import { McpError, type McpServerIdentity, type McpToolInfo } from "./protocol.ts";
 import {
 	type FinderCatalogEntry,
@@ -70,6 +72,7 @@ export class McpManager implements McpFinderRuntime {
 	private announcedReadyEpoch = -1;
 	private readonly pi: ExtensionAPI;
 	private readonly listeners = new Set<() => void>();
+	private oauthHost: McpOAuthHostIntegration | undefined;
 	private manifest: readonly ServerManifestEntry[] = [];
 	private currentConfigPath = "";
 	private currentAgentDir = "";
@@ -218,6 +221,7 @@ export class McpManager implements McpFinderRuntime {
 		this.epoch++;
 		this.currentConfigPath = config.path;
 		this.currentConfigPresent = config.present;
+		this.oauthHost = createMcpOAuthHostIntegration();
 		this.currentDefaults = config.defaults;
 		this.manifest = config.manifest;
 		this.emit();
@@ -286,6 +290,7 @@ export class McpManager implements McpFinderRuntime {
 		this.cache = undefined;
 		this.reportContext = undefined;
 		this.report = () => undefined;
+		this.oauthHost = undefined;
 		this.manifest = [];
 		this.currentDefaults = undefined;
 		this.reconcile();
@@ -434,6 +439,7 @@ export class McpManager implements McpFinderRuntime {
 		const promise = connectServer(state.serverName, state.entry.config, controller.signal, {
 			// An OAuth login has to be visible: the user is being sent to a browser.
 			notice: (message, level) => this.report(this.reportContext as ExtensionContext, message, level),
+			oauthHost: this.oauthHost,
 		})
 			.then(async (client) => {
 				if (!this.isCurrent(state, epoch, operation)) {

@@ -80,19 +80,26 @@ export function withTimeout(options: RequestOptions): { signal: AbortSignal; tim
 /**
  * Unwrap a JSON-RPC response envelope into its `result`, or throw its `error`.
  */
-export function unwrapJsonRpcResult(payload: unknown, method: string, endpoint: string): unknown {
+export function unwrapJsonRpcResult(payload: unknown, method: string, endpoint: string, safeErrors = false): unknown {
 	const record = asRecord(payload);
 	if (!record) {
-		throw new McpError(`${endpoint} returned a non-object response to ${method}.`);
+		throw new McpError(
+			safeErrors
+				? "The MCP OAuth server returned an invalid response."
+				: `${endpoint} returned a non-object response to ${method}.`,
+		);
 	}
 	const error = asRecord(record.error);
 	if (error) {
 		const code = readNumber(error, "code");
+		if (safeErrors) throw new McpError("The MCP OAuth server rejected the request.", code);
 		const message = readString(error, "message") ?? "unknown error";
 		throw new McpError(`${endpoint} rejected ${method}: ${message}`, code);
 	}
 	if (!("result" in record)) {
-		throw new McpError(`${endpoint} returned no result for ${method}.`);
+		throw new McpError(
+			safeErrors ? "The MCP OAuth server returned no result." : `${endpoint} returned no result for ${method}.`,
+		);
 	}
 	return record.result;
 }

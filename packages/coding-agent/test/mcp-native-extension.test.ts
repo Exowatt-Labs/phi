@@ -429,6 +429,30 @@ describe("native MCP extension", () => {
 		expect(await loadCatalogCache(agentDir)).toEqual(new Map());
 	});
 
+	it("redacts a 200 JSON-RPC error from the transport and tool before OAuth recovery", async () => {
+		const endpoint = "http://mcp.test/mcp?configured-query-secret=1";
+		writeConfig({ type: "http", url: endpoint });
+		const remoteMarker = `remote-marker ${endpoint}`;
+		installFakeServer({ callError: { code: -32001, message: remoteMarker } });
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+
+		const tool = definition(extension, "mcp_demo_ping");
+		let failure: unknown;
+		try {
+			await tool.execute("call", {}, undefined, undefined, context);
+		} catch (error) {
+			failure = error;
+		}
+		expect(failure).toBeInstanceOf(Error);
+		const message = (failure as Error).message;
+		expect(message).not.toContain(remoteMarker);
+		expect(message).not.toContain(endpoint);
+		expect(message).not.toContain("configured-query-secret");
+		expect(message).toContain("MCP OAuth server rejected the request");
+	});
+
 	it("invalidates and refetches after an MCP schema/tool error", async () => {
 		writeConfig();
 		let listCalls = 0;
@@ -461,7 +485,9 @@ describe("native MCP extension", () => {
 		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_old")).toBe(true));
 
 		const oldTool = definition(extension, "mcp_demo_old");
-		await expect(oldTool.execute("old-call", {}, undefined, undefined, context)).rejects.toThrow(/unknown tool/);
+		await expect(oldTool.execute("old-call", {}, undefined, undefined, context)).rejects.toThrow(
+			"MCP OAuth server rejected the request.",
+		);
 		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_new")).toBe(true));
 		expect(extension.tools.has("mcp_demo_new")).toBe(true);
 	});

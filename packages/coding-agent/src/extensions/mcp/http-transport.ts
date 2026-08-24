@@ -39,6 +39,7 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 	const endpoint = options.url;
 	const configuredHeaders = options.headers ?? {};
 	const authorizer = options.authorizer;
+	const oauthSafe = authorizer !== undefined;
 	let nextId = 1;
 	let sessionId: string | undefined;
 	let protocolVersion: string | undefined;
@@ -74,11 +75,22 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 				signal,
 			});
 		} catch (error) {
-			if (requestOptions.signal?.aborted) throw new McpError(`Request to ${endpoint} was cancelled.`);
+			if (requestOptions.signal?.aborted)
+				throw new McpError(
+					oauthSafe ? "The MCP OAuth request was cancelled." : `Request to ${endpoint} was cancelled.`,
+				);
 			if (timedOut()) {
-				throw new McpError(`${endpoint} did not respond within ${requestOptions.timeoutMs}ms.`);
+				throw new McpError(
+					oauthSafe
+						? "The MCP OAuth server did not respond in time."
+						: `${endpoint} did not respond within ${requestOptions.timeoutMs}ms.`,
+				);
 			}
-			throw new McpError(`Could not reach ${endpoint} (${errorMessage(error)}). Check network or VPN.`);
+			throw new McpError(
+				oauthSafe
+					? "Could not reach the MCP OAuth server. Check network or VPN."
+					: `Could not reach ${endpoint} (${errorMessage(error)}). Check network or VPN.`,
+			);
 		}
 
 		// The server assigns the session on the initialize response and expects it echoed thereafter.
@@ -129,8 +141,8 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			);
 			if (!response.ok) throw await httpError(endpoint, response, authorizer);
 
-			const payload = await readResponsePayload(response, id, endpoint, requestOptions);
-			const identity = parseInitializeResult(unwrapJsonRpcResult(payload, "initialize", endpoint));
+			const payload = await readResponsePayload(response, id, endpoint, requestOptions, oauthSafe);
+			const identity = parseInitializeResult(unwrapJsonRpcResult(payload, "initialize", endpoint, oauthSafe));
 			protocolVersion = identity.protocolVersion;
 
 			const initialized = await postAuthorized(
@@ -198,12 +210,13 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 		endpoint,
 
 		async request(method, params, requestOptions) {
-			if (closed) throw new McpError(`${endpoint} transport is closed.`);
+			if (closed)
+				throw new McpError(oauthSafe ? "MCP OAuth transport is closed." : `${endpoint} transport is closed.`);
 			const id = nextId++;
 			const response = await postWithRecovery({ jsonrpc: "2.0", id, method, params }, requestOptions);
 			if (!response.ok) throw await httpError(endpoint, response, authorizer);
-			const payload = await readResponsePayload(response, id, endpoint, requestOptions);
-			return unwrapJsonRpcResult(payload, method, endpoint);
+			const payload = await readResponsePayload(response, id, endpoint, requestOptions, oauthSafe);
+			return unwrapJsonRpcResult(payload, method, endpoint, oauthSafe);
 		},
 
 		async notify(method, params, requestOptions) {
@@ -242,28 +255,60 @@ async function readResponsePayload(
 	id: number,
 	endpoint: string,
 	requestOptions: RequestOptions,
+	safeErrors: boolean,
 ): Promise<unknown> {
 	const contentType = response.headers.get("content-type") ?? "";
 	if (contentType.includes("text/event-stream")) {
-		const payload = await readSseResponse(response, id, requestOptions);
+		let payload: unknown;
+		try {
+			payload = await readSseResponse(response, id, requestOptions);
+		} catch {
+			throw new McpError(
+				safeErrors ? "The MCP OAuth event stream could not be read." : `${endpoint} event stream failed.`,
+			);
+		}
 		if (payload === undefined) {
-			throw new McpError(`${endpoint} closed its event stream before answering request ${id}.`);
+			throw new McpError(
+				safeErrors
+					? "The MCP OAuth server closed its event stream before answering."
+					: `${endpoint} closed its event stream before answering request ${id}.`,
+			);
 		}
 		return payload;
 	}
 
-	const text = await response.text();
+	let text: string;
+	try {
+		text = await response.text();
+	} catch {
+		throw new McpError(
+			safeErrors ? "The MCP OAuth response could not be read." : `${endpoint} response could not be read.`,
+		);
+	}
 	if (!text.trim()) {
-		throw new McpError(`${endpoint} returned an empty body for request ${id}.`);
+		throw new McpError(
+			safeErrors
+				? "The MCP OAuth server returned an empty body."
+				: `${endpoint} returned an empty body for request ${id}.`,
+		);
 	}
 	const payload = safeJsonParse(text);
 	if (payload === undefined) {
-		throw new McpError(`${endpoint} returned a non-JSON body: ${truncate(text)}`);
+		throw new McpError(
+			safeErrors
+				? "The MCP OAuth server returned a non-JSON body."
+				: `${endpoint} returned a non-JSON body: ${truncate(text)}`,
+		);
 	}
 	// A batched array response is legal; pick out our own id.
 	if (Array.isArray(payload)) {
 		const match = payload.find((entry) => isResponseTo(entry, id));
-		if (!match) throw new McpError(`${endpoint} returned a batch without a response to request ${id}.`);
+		if (!match)
+			throw new McpError(
+				safeErrors
+					? "The MCP OAuth server returned no response for the request."
+					: `${endpoint} returned a batch without a response to request ${id}.`,
+			);
 		return match;
 	}
 	return payload;
@@ -331,10 +376,17 @@ function hasAuthorizationHeader(headers: Record<string, string>): boolean {
 async function httpError(endpoint: string, response: Response, authorizer?: McpAuthorizer): Promise<McpError> {
 	const body = await response.text().catch(() => "");
 	// A surviving 401 means OAuth could not produce a credential; say why, since
-	// the server's own body usually just says "unauthorized".
+	// the server's own body usually just says "unauthorized". OAuth responses are
+	// deliberately reduced to status and the authorizer's local failure message.
 	const reason = response.status === 401 ? authorizer?.describeFailure() : undefined;
+	if (authorizer) {
+		return new McpError(
+			`The MCP OAuth server returned HTTP ${response.status}${reason ? ` (${reason})` : ""}.`,
+			response.status,
+		);
+	}
 	return new McpError(
-		`${endpoint} returned HTTP ${response.status}${body ? `: ${truncate(body)}` : ""}${reason ? ` (${reason})` : ""}`,
+		`${endpoint} returned HTTP ${response.status}${body ? `: ${truncate(body)}` : ""}`,
 		response.status,
 	);
 }

@@ -84,9 +84,39 @@ These variables are read by Pi itself:
 | `PI_REFUSAL_FALLBACK_CHAIN` | Override `refusalFallback.chain` for one run: a comma-separated list of `provider/modelId` rungs, or `off` to disable client-side refusal escalation. See [Settings](settings.md#refusal-fallback) |
 | `PI_ERROR_FALLBACK_CHAIN` | Override `errorFallback.chain` for one run: a comma-separated list of `provider/modelId` rungs, or `off` to disable provider-outage rerouting. See [Settings](settings.md#error-fallback) |
 | `PI_DEBUG_FORCE_REFUSAL` | Treat the next _n_ completed turns as safety-classifier declines, so the refusal ladder can be exercised without writing a violative prompt |
+| `PI_MCP_OAUTH_BRIDGE_COMMAND` | Optional executable path/name for the per-session remote MCP OAuth bridge. Requests and responses use bounded protocol-v1 JSON over stdin/stdout; the value is never parsed as a shell command and authorization URLs are never passed as argv. |
 | `PI_SHARE_VIEWER_URL` | Override the base URL used by `/share` |
 | `PI_HARDWARE_CURSOR` | Set to `1` to show the hardware cursor; see [Terminal setup](terminal-setup.md) |
 | `VISUAL`, `EDITOR` | External editor fallback when `externalEditor` is unset |
 | `HTTP_PROXY`, `HTTPS_PROXY` | Proxy outbound HTTP requests |
 
 Provider credentials such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and cloud-provider configuration are listed in [Providers](providers.md#environment-variables-or-auth-file).
+
+### Remote MCP OAuth bridge
+
+When `PI_MCP_OAUTH_BRIDGE_COMMAND` is set, each MCP manager/session creates its
+own command-backed host integration. The executable receives one JSON request
+for `prepare`, `open`, or `close` on stdin and must return one bounded JSON
+response on stdout. It has no configured arguments and is not invoked through a
+shell. The host may return only an exact `http://` loopback
+`/oauth/callback` URI; phi keeps that URI unchanged for registration,
+authorization, and token exchange.
+
+The host receives the complete authorization URL only in the bounded `open`
+payload. It controls callback reachability and workstation-browser
+presentation; phi continues to own the callback listener, state/PKCE checks,
+token exchange, token storage, and cross-process login lock. Host protocol and
+command failures are redacted before they reach MCP diagnostics.
+
+The protocol-v1 lifecycle uses a client-generated UUID `requestId`: `prepare`
+includes it, `ready` echoes it and returns `leaseId`, `redirectUri`, and a
+relative `expiresInMs` no greater than five minutes, and `close` includes the
+request ID plus an optional valid lease ID and outcome. The wire contract never
+uses an absolute expiry, avoiding clock-skew dependence. A malformed or failed
+`ready` response receives a bounded best-effort `close` by request ID before phi
+reports the validation error.
+
+With no variable set, standalone phi uses its existing local browser flow. An
+explicit `auth.browser: false` in `mcp.json` remains authoritative even when a
+host is configured. A remote callback host is inside the SSH target's trust
+boundary and can observe the phi process and its local MCP token store.

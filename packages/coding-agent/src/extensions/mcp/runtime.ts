@@ -1,6 +1,7 @@
 import type { McpClient } from "./client.ts";
 import type { ServerConfig, ServerEntry } from "./config.ts";
 import { errorMessage } from "./json.ts";
+import { OAuthError } from "./oauth/http.ts";
 import type { McpServerIdentity, McpToolInfo } from "./protocol.ts";
 
 export type ServerConnectionStatus = "idle" | "cached" | "connecting" | "ready" | "failed" | "closed";
@@ -32,6 +33,9 @@ export interface FinderCatalogEntry {
 
 /** Keep transport/server failures useful without exposing transport details. */
 export function safeMcpError(error: unknown, config?: ServerConfig): string {
+	if (config?.type === "http" && config.auth.mode === "oauth" && !(error instanceof OAuthError)) {
+		return "MCP OAuth request failed.";
+	}
 	let message = errorMessage(error);
 	if (config?.type === "http") {
 		message = message.split(config.url).join("[endpoint]");
@@ -64,7 +68,10 @@ export function safeMcpError(error: unknown, config?: ServerConfig): string {
 	return message
 		.replace(/https?:\/\/[^\s'"]+/gi, "[endpoint]")
 		.replace(/(Bearer|Basic)\s+[^\s]+/gi, "$1 [redacted]")
-		.replace(/([?&](?:token|secret|password|key|authorization)=)[^&\s]+/gi, "$1[redacted]")
+		.replace(
+			/([?&](?:token|secret|password|key|authorization|state|code|code_verifier|code_challenge|client_secret|refresh_token|access_token|error_description|redirect_uri)=)[^&\s]+/gi,
+			"$1[redacted]",
+		)
 		.replace(/(?:^|\s)(?:\/[^\s]+|[A-Za-z]:\\[^\s]+)/g, " [path]")
 		.slice(0, 500);
 }
