@@ -15,11 +15,11 @@
  */
 
 import { openBrowser } from "../../../utils/open-browser.ts";
-import { errorMessage } from "../json.ts";
 import type { RequestOptions } from "../protocol.ts";
 import type { Discovery, WwwAuthenticateChallenge } from "./discovery.ts";
 import { discoverAuthorizationServer, parseWwwAuthenticate } from "./discovery.ts";
 import { refreshTokens, runAuthorizationCodeFlow } from "./flow.ts";
+import type { McpOAuthHostIntegration } from "./host.ts";
 import { isCredentialRejection, OAuthError } from "./http.ts";
 import { acquireLoginLock } from "./lock.ts";
 import { CredentialStore, type OAuthClientInfo, type OAuthTokens } from "./store.ts";
@@ -55,6 +55,8 @@ export interface OAuthAuthorizerOptions {
 	notice?: (message: string, level: "info" | "warning") => void;
 	/** Injection points for tests; production uses the platform browser and `~/.mcp-auth`. */
 	openBrowser?: (url: string) => void;
+	/** Per-session remote callback/browser host; absent keeps local browser behaviour. */
+	host?: McpOAuthHostIntegration;
 	store?: CredentialStore;
 	browserTimeoutMs?: number;
 	lockPollIntervalMs?: number;
@@ -172,7 +174,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 		try {
 			discovery = await this.ensureDiscovery(challenge, options);
 		} catch (error) {
-			this.failure = errorMessage(error);
+			this.failure = describeOAuthFailure(error);
 			return false;
 		}
 
@@ -187,7 +189,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 				this.options.notice?.(`mcp: ${this.options.serverName} OAuth token renewed.`, "info");
 				return true;
 			} catch (error) {
-				this.failure = errorMessage(error);
+				this.failure = describeOAuthFailure(error);
 				if (!isCredentialRejection(error)) return false;
 				// The refresh token itself is dead, for every session, so drop it
 				// rather than making each new session pay for the same rejection.
@@ -251,6 +253,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 				resource: discovery.resource,
 				serverName: this.options.serverName,
 				openBrowser: this.options.openBrowser ?? openBrowser,
+				host: this.options.host,
 				notice: this.options.notice,
 				onCallbackPort: (port) => acquisition.holder.publishPort(port),
 				signal: options.signal,
@@ -262,7 +265,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 			this.options.notice?.(`mcp: ${this.options.serverName} OAuth login complete.`, "info");
 			return true;
 		} catch (error) {
-			this.failure = errorMessage(error);
+			this.failure = describeOAuthFailure(error);
 			return false;
 		} finally {
 			await acquisition.holder.release();
@@ -320,11 +323,8 @@ class OAuthAuthorizer implements McpAuthorizer {
 		this.rejected.delete(tokens.access_token);
 		this.failure = undefined;
 		// A cache write failure costs a re-login later; it must not fail the session.
-		await store.writeTokens(tokens).catch((error: unknown) => {
-			this.options.notice?.(
-				`mcp: ${this.options.serverName} OAuth tokens could not be cached (${errorMessage(error)}).`,
-				"warning",
-			);
+		await store.writeTokens(tokens).catch(() => {
+			this.options.notice?.(`mcp: ${this.options.serverName} OAuth tokens could not be cached.`, "warning");
 		});
 	}
 
@@ -357,6 +357,10 @@ class OAuthAuthorizer implements McpAuthorizer {
 	private isExpired(tokens: OAuthTokens): boolean {
 		return tokens.expires_at !== undefined && this.now() >= tokens.expires_at - EXPIRY_SKEW_MS;
 	}
+}
+
+function describeOAuthFailure(error: unknown): string {
+	return error instanceof OAuthError ? error.message : "OAuth recovery failed.";
 }
 
 export { OAuthError };

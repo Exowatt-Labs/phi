@@ -19,7 +19,8 @@ import { isSessionInteractive, setSessionInteractive } from "../src/config.ts";
 import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
 import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
 import { discoverAuthorizationServer } from "../src/extensions/mcp/oauth/discovery.ts";
-import { runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
+import { registerClient, requestTokens, runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
+import type { McpOAuthHostIntegration } from "../src/extensions/mcp/oauth/host.ts";
 import { acquireLoginLock } from "../src/extensions/mcp/oauth/lock.ts";
 import { createOAuthAuthorizer, type OAuthAuthorizerOptions } from "../src/extensions/mcp/oauth/provider.ts";
 import {
@@ -32,8 +33,24 @@ import {
 	resolveCredentialPaths,
 	serverKey,
 } from "../src/extensions/mcp/oauth/store.ts";
+import { safeMcpError } from "../src/extensions/mcp/runtime.ts";
 
 const REQUEST_OPTIONS = { timeoutMs: 10_000 };
+const OAUTH_SECRET_MARKERS = [
+	"URL_MARKER",
+	"STATE_MARKER",
+	"PKCE_MARKER",
+	"CODE_MARKER",
+	"CLIENT_SECRET_MARKER",
+	"REFRESH_TOKEN_MARKER",
+	"ACCESS_TOKEN_MARKER",
+	"ERROR_DESCRIPTION_MARKER",
+];
+
+function expectNoOAuthMarkers(values: readonly unknown[]): void {
+	const text = values.map((value) => String(value ?? "")).join("\n");
+	for (const marker of OAUTH_SECRET_MARKERS) expect(text).not.toContain(marker);
+}
 
 let authDir: string;
 let fakes: Fake[];
@@ -64,6 +81,8 @@ interface FakeOptions {
 	noRegistration?: boolean;
 	/** Delay before the simulated browser hits the callback, to widen races. */
 	browserDelayMs?: number;
+	/** Authorization-server-controlled text used only by redaction tests. */
+	errorMarker?: string;
 	expiresIn?: number;
 	/**
 	 * Publish an RFC 9728 protected-resource document. Absent means 404 at both
@@ -163,7 +182,10 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 		}
 		if (url.pathname === "/register") {
 			if (options.noRegistration) {
-				json(response, 400, { error: "invalid_client_metadata", error_description: "registration is closed" });
+				json(response, 400, {
+					error: "invalid_client_metadata",
+					error_description: options.errorMarker ?? "registration is closed",
+				});
 				return;
 			}
 			registrations++;
@@ -183,7 +205,10 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 			resourceParams.push(form.get("resource"));
 			if (grant === "refresh_token") {
 				if (options.refreshRejected || form.get("refresh_token") !== refreshToken) {
-					json(response, 400, { error: "invalid_grant", error_description: "refresh token is not valid" });
+					json(response, 400, {
+						error: "invalid_grant",
+						error_description: options.errorMarker ?? "refresh token is not valid",
+					});
 					return;
 				}
 				accessToken = `refreshed-${++issued}`;
@@ -202,7 +227,10 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 				// Verify PKCE the way the authorization server does, so a flow that
 				// skipped or mismatched the verifier fails the test.
 				if (!expected || base64Url(createHash("sha256").update(verifier).digest()) !== expected) {
-					json(response, 400, { error: "invalid_grant", error_description: "PKCE verification failed" });
+					json(response, 400, {
+						error: "invalid_grant",
+						error_description: options.errorMarker ?? "PKCE verification failed",
+					});
 					return;
 				}
 				accessToken = `granted-${++issued}`;
@@ -361,6 +389,165 @@ describe("MCP native OAuth", () => {
 		// mode, so the message names it instead of guessing which one applied.
 		expect(authorizer.describeFailure()).toMatch(/cannot open a browser/);
 		expect(authorizer.describeFailure()).toMatch(/interactively/);
+	});
+
+	it("keeps an explicit non-interactive OAuth policy from invoking a remote host", async () => {
+		const fake = await startFake({ accessToken: "unknown-to-us" });
+		const host: McpOAuthHostIntegration = {
+			prepareCallback: vi.fn(),
+			presentAuthorization: vi.fn(),
+			close: vi.fn(),
+		};
+		const { authorizer } = authorizerFor(fake, { interactive: false, host });
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow();
+		expect(host.prepareCallback).not.toHaveBeenCalled();
+		expect(host.presentAuthorization).not.toHaveBeenCalled();
+		expect(host.close).not.toHaveBeenCalled();
+		await transport.close();
+	});
+
+	it("keeps authorization-server text out of OAuth failures, notices, and MCP diagnostics", async () => {
+		const markerText = OAUTH_SECRET_MARKERS.join(" ");
+		const fake = await startFake({
+			accessToken: "server-side-only",
+			refreshToken: "REFRESH_TOKEN_MARKER",
+			refreshRejected: true,
+			noMetadata: true,
+			noRegistration: true,
+			errorMarker: markerText,
+		});
+		seed(
+			fake.url,
+			{
+				access_token: "ACCESS_TOKEN_MARKER",
+				refresh_token: "REFRESH_TOKEN_MARKER",
+				expires_at: Date.now() - 1_000,
+			},
+			{ client_id: "CODE_MARKER", client_secret: "CLIENT_SECRET_MARKER" },
+		);
+		const { authorizer, notice } = authorizerFor(fake, { interactive: false });
+		const config = { type: "http", url: `${fake.url}?state=STATE_MARKER`, auth: { mode: "oauth" } } as const;
+		const transport = createHttpTransport({ url: config.url, authorizer });
+		let transportError: unknown;
+		try {
+			await transport.request("initialize", {}, REQUEST_OPTIONS);
+		} catch (error) {
+			transportError = error;
+		}
+		const directRefresh = requestTokens(
+			{
+				token_endpoint: `${fake.origin}/token?code_challenge=PKCE_MARKER`,
+			},
+			{ client_id: "CODE_MARKER", client_secret: "CLIENT_SECRET_MARKER" },
+			new URLSearchParams({ grant_type: "refresh_token", refresh_token: "REFRESH_TOKEN_MARKER" }),
+			REQUEST_OPTIONS,
+		);
+		const directRegistration = registerClient(
+			{
+				token_endpoint: `${fake.origin}/token`,
+				registration_endpoint: `${fake.origin}/register?access_token=ACCESS_TOKEN_MARKER`,
+			},
+			{ redirectUri: "http://localhost:49152/oauth/callback", scope: "STATE_MARKER" },
+			REQUEST_OPTIONS,
+		);
+		const directDiscovery = discoverAuthorizationServer(
+			{ serverUrl: `not-a-url-${OAUTH_SECRET_MARKERS.join("-")}` },
+			REQUEST_OPTIONS,
+		);
+		const [refreshError, registrationError, discoveryError] = await Promise.all(
+			[directRefresh, directRegistration, directDiscovery].map(async (promise) => {
+				try {
+					await promise;
+					return undefined;
+				} catch (error) {
+					return error;
+				}
+			}),
+		);
+		await transport.close();
+
+		expect(transportError).toBeDefined();
+		expect(authorizer.describeFailure()).toBeTruthy();
+		expectNoOAuthMarkers([
+			transportError,
+			authorizer.describeFailure(),
+			safeMcpError(transportError, config),
+			...notice.mock.calls.flat(),
+			refreshError,
+			registrationError,
+			discoveryError,
+		]);
+	});
+
+	it("keeps callback URL, state, and error_description markers out of notices and failures", async () => {
+		const fake = await startFake({ accessToken: "unknown-to-us" });
+		let remotePort = 0;
+		const notice = vi.fn();
+		const host: McpOAuthHostIntegration = {
+			async prepareCallback(input) {
+				remotePort = input.remotePort;
+				return {
+					leaseId: "lease-redaction",
+					redirectUri: "http://127.0.0.1:49152/oauth/callback",
+					expiresAt: Date.now() + 300_000,
+				};
+			},
+			async presentAuthorization() {
+				const callback = new URL(`http://127.0.0.1:${remotePort}/oauth/callback`);
+				callback.searchParams.set("error", "access_denied");
+				callback.searchParams.set("error_description", "ERROR_DESCRIPTION_MARKER");
+				callback.searchParams.set("state", "STATE_MARKER");
+				await fetch(callback);
+			},
+			close: vi.fn(),
+		};
+		let failure: unknown;
+		try {
+			await runAuthorizationCodeFlow({
+				metadata: {
+					authorization_endpoint: `${fake.origin}/authorize?code=CODE_MARKER&state=STATE_MARKER`,
+					token_endpoint: `${fake.origin}/token?access_token=ACCESS_TOKEN_MARKER`,
+					registration_endpoint: `${fake.origin}/register?client_secret=CLIENT_SECRET_MARKER`,
+				},
+				serverName: "demo",
+				openBrowser: () => undefined,
+				host,
+				notice,
+			});
+		} catch (error) {
+			failure = error;
+		}
+		await fake.close();
+
+		expect(failure).toBeDefined();
+		expect(host.close).toHaveBeenCalledWith({ leaseId: "lease-redaction", outcome: "failed" });
+		expectNoOAuthMarkers([failure, safeMcpError(failure), ...notice.mock.calls.flat()]);
+	});
+
+	it("redacts a browser launcher failure that contains the authorization URL", async () => {
+		const fake = await startFake();
+		let failure: unknown;
+		try {
+			await runAuthorizationCodeFlow({
+				metadata: {
+					authorization_endpoint: `${fake.origin}/authorize?state=STATE_MARKER&code=CODE_MARKER`,
+					token_endpoint: `${fake.origin}/token?access_token=ACCESS_TOKEN_MARKER`,
+				},
+				client: { client_id: "CLIENT_SECRET_MARKER" },
+				serverName: "demo",
+				openBrowser: (target) => {
+					throw new Error(`browser failed for ${target} PKCE_MARKER REFRESH_TOKEN_MARKER`);
+				},
+			});
+		} catch (error) {
+			failure = error;
+		}
+		await fake.close();
+
+		expect(failure).toMatchObject({ code: "browser_open_failed" });
+		expectNoOAuthMarkers([failure, safeMcpError(failure)]);
 	});
 
 	it("turns a 401 into discovery, registration, a PKCE login, and one retry", async () => {
@@ -566,7 +753,7 @@ describe("MCP native OAuth", () => {
 		const { authorizer, openBrowser } = authorizerFor(fake);
 		const transport = createHttpTransport({ url: fake.url, authorizer });
 		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow(
-			/HTTP 401.*refused client registration \(HTTP 400: invalid_client_metadata/s,
+			/MCP OAuth server returned HTTP 401.*rejected client registration/s,
 		);
 		expect(openBrowser).not.toHaveBeenCalled();
 		await transport.close();

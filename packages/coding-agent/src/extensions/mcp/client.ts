@@ -9,6 +9,7 @@
 import { isSessionInteractive } from "../../config.ts";
 import type { HttpServerConfig, ServerConfig } from "./config.ts";
 import { createHttpTransport } from "./http-transport.ts";
+import type { McpOAuthHostIntegration } from "./oauth/host.ts";
 import { createOAuthAuthorizer, type McpAuthorizer } from "./oauth/provider.ts";
 import {
 	CLIENT_INFO,
@@ -44,6 +45,8 @@ export interface McpClient {
 export interface ConnectHooks {
 	/** Progress a user needs to see, such as an OAuth login opening a browser. */
 	notice?: (message: string, level: "info" | "warning") => void;
+	/** Host integration scoped to this MCP manager/session, never process-global. */
+	oauthHost?: McpOAuthHostIntegration;
 }
 
 export async function connectServer(
@@ -118,10 +121,11 @@ function createAuthorizer(
 		clientId: config.auth.clientId,
 		clientSecret: config.auth.clientSecret,
 		authorizationServer: config.auth.authorizationServer,
-		// An explicit `auth.browser` wins; otherwise the run mode decides, because a
-		// headless session cannot complete a browser login and must not wait for one.
-		interactive: config.auth.browser ?? isSessionInteractive(),
+		// An explicit `auth.browser` wins; otherwise the run mode decides. A host
+		// can present the workstation browser for an otherwise headless SSH session.
+		interactive: config.auth.browser ?? (isSessionInteractive() || hooks?.oauthHost !== undefined),
 		notice: hooks?.notice,
+		host: hooks?.oauthHost,
 	});
 }
 

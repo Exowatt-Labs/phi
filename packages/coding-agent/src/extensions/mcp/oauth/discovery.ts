@@ -96,11 +96,14 @@ export async function discoverAuthorizationServer(input: DiscoveryInput, options
 
 	// Servers older than RFC 8414 publish nothing; the MCP spec's fallback is the
 	// origin's default endpoints. Same origin as the server that challenged us.
-	const origin = new URL(input.serverUrl).origin;
-	const token = `${origin}/token`;
-	if (!isSafeEndpoint(token)) {
-		throw new OAuthError(`No OAuth metadata for ${input.serverUrl} and its origin is not https.`);
+	let origin: string;
+	try {
+		origin = new URL(input.serverUrl).origin;
+	} catch {
+		throw new OAuthError("discovery_failed");
 	}
+	const token = `${origin}/token`;
+	if (!isSafeEndpoint(token)) throw new OAuthError("discovery_insecure");
 	return {
 		metadata: {
 			issuer: origin,
@@ -304,8 +307,6 @@ function readStringArray(record: Record<string, unknown> | undefined, key: strin
 
 /** Used by the browser flow, which cannot proceed without an authorization endpoint. */
 export function requireAuthorizationEndpoint(metadata: AuthorizationServerMetadata): string {
-	if (!metadata.authorization_endpoint) {
-		throw new OAuthError("The authorization server published no authorization_endpoint.");
-	}
+	if (!metadata.authorization_endpoint) throw new OAuthError("missing_authorization_endpoint");
 	return assertSafeEndpoint(metadata.authorization_endpoint, "authorization_endpoint");
 }
