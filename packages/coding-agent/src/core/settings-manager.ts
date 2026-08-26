@@ -71,14 +71,14 @@ export interface RefusalFallbackSettings {
  * rung; the chain is also tried as a last resort when the retry budget
  * exhausts on any other transient error.
  *
- * The default chain routes to Bedrock Claude Opus through the Exowatt gateway
- * (`exowatt` provider in models.json). Rungs that do not resolve on this
- * machine — unknown model, provider without auth — are skipped, so the default
- * is inert where the gateway is not configured.
+ * The default chain routes to the Anthropic API directly, NOT through the
+ * Exowatt gateway. Rungs that do not resolve on this machine — unknown model,
+ * provider without auth — are skipped, so each rung is inert where its
+ * provider is not configured.
  */
 export interface ErrorFallbackSettings {
 	enabled?: boolean; // default: true
-	/** Ordered "provider/modelId" refs, best model first. Default: Exowatt gateway Bedrock Opus. */
+	/** Ordered "provider/modelId" refs, best model first. Default: Anthropic-direct Fable/Opus, then gateway Opus. */
 	chain?: string[];
 	/** default: true — stay on the fallback model for the rest of the session. */
 	sticky?: boolean;
@@ -86,11 +86,20 @@ export interface ErrorFallbackSettings {
 
 /**
  * Where a session lands when its provider goes down and no `errorFallback.chain`
- * is configured: Bedrock Claude Opus 5 via the Exowatt gateway, then the
- * gateway's plain `opus` group for machines whose models.json predates the
- * `claude-opus-5` entry.
+ * is configured. Anthropic-direct rungs come first: the 2026-08-26 Bedrock
+ * Opus 5 outage showed the old gateway-only default shares fate with the
+ * gateway — most sessions' primary IS the gateway, so falling back to another
+ * gateway model group re-asks the same sick litellm/Bedrock path. api.anthropic.com
+ * is an independent serving path. The gateway rungs stay as the tail for
+ * machines with no Anthropic auth (they resolve to nothing elsewhere and are
+ * skipped).
  */
-const DEFAULT_ERROR_FALLBACK_CHAIN = ["exowatt/claude-opus-5", "exowatt/opus"];
+const DEFAULT_ERROR_FALLBACK_CHAIN = [
+	"anthropic/claude-fable-5",
+	"anthropic/claude-opus-5",
+	"exowatt/claude-opus-5",
+	"exowatt/opus",
+];
 
 export type UiMode = "regular" | "fullscreen";
 

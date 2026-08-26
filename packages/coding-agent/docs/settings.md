@@ -228,12 +228,12 @@ The availability sibling of `refusalFallback`: when the provider cannot serve *a
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `errorFallback.enabled` | boolean | `true` | Reroute to the next model in `chain` when the provider is down, unreachable, or out of quota |
-| `errorFallback.chain` | string[] | `["exowatt/claude-opus-5", "exowatt/opus"]` | Ordered `"provider/modelId"` rungs, best model first. Rungs that name an unknown model or a provider with no auth are skipped |
+| `errorFallback.chain` | string[] | `["anthropic/claude-fable-5", "anthropic/claude-opus-5", "exowatt/claude-opus-5", "exowatt/opus"]` | Ordered `"provider/modelId"` rungs, best model first. Rungs that name an unknown model or a provider with no auth are skipped |
 | `errorFallback.sticky` | boolean | `true` | Stay on the fallback model for the rest of the session. `false` restores the original model after each rerouted turn |
 
-The default chain routes to Bedrock Claude Opus through the Exowatt gateway (the `exowatt` provider in `models.json`). On a machine without that provider the default resolves to nothing and the feature is silently inert — no configuration needed either way. `PI_ERROR_FALLBACK_CHAIN` overrides the chain for one run (`off` disables it), mirroring `PI_REFUSAL_FALLBACK_CHAIN`.
+The default chain routes to the Anthropic API directly (Fable 5, then Opus 5), with Bedrock Claude Opus through the Exowatt gateway (the `exowatt` provider in `models.json`) as the tail. Anthropic-direct comes first because most sessions' primary already *is* the gateway — during the 2026-08-26 Bedrock Opus 5 outage the old gateway-only default just re-asked the same sick litellm/Bedrock path; `api.anthropic.com` is an independent serving path. Rungs whose provider has no auth on this machine resolve to nothing and are skipped, so with neither Anthropic auth nor the gateway configured the feature is silently inert — no configuration needed either way. `PI_ERROR_FALLBACK_CHAIN` overrides the chain for one run (`off` disables it), mirroring `PI_REFUSAL_FALLBACK_CHAIN`.
 
-Reroutes are visible in the transcript (`exowatt/sol is unavailable — rerouting to exowatt/claude-opus-5 …`) and recorded in the session as a model change; `defaultModel` is deliberately left alone. When every rung is down too, the original error surfaces with the list of models that were tried.
+Reroutes are visible in the transcript (`exowatt/sol is unavailable — rerouting to anthropic/claude-fable-5 …`) and recorded in the session as a model change; `defaultModel` is deliberately left alone. When every rung is down too, the original error surfaces with the list of models that were tried.
 
 ### Message Delivery
 

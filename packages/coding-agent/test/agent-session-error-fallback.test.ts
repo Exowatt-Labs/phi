@@ -244,17 +244,25 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		expect(created.events.filter((event) => event.type === "error_fallback")).toHaveLength(0);
 	});
 
-	it("the shipped default chain is silently inert when its provider is not configured", async () => {
-		// No errorFallback in settings: the default exowatt/* chain applies, and no
-		// exowatt provider exists in this registry — behave as if the feature were
-		// absent (retries only, no exhausted noise).
+	it("the shipped default chain reroutes to Anthropic-direct rungs and skips the unconfigured gateway tail", async () => {
+		// No errorFallback in settings: the shipped default applies. This registry
+		// has anthropic auth, so the Anthropic-direct rungs resolve and the turn
+		// escalates through them; the exowatt/* gateway tail names a provider that
+		// does not exist here and is skipped without noise.
 		const created = await createSession({ failCount: 99, maxRetries: 1 });
 
 		await created.session.prompt("Test");
 
-		expect(created.getCallCount()).toBe(2);
-		expect(created.modelsUsed.every((ref) => ref === HEAD)).toBe(true);
-		expect(created.events.filter((event) => event.type.startsWith("error_fallback"))).toHaveLength(0);
+		expect(created.getCallCount()).toBe(4);
+		// Provider-down reroutes immediately (no same-model retry); the retry
+		// budget only applies once the chain is exhausted, on the last rung.
+		expect(created.modelsUsed).toEqual([
+			HEAD,
+			"anthropic/claude-fable-5",
+			"anthropic/claude-opus-5",
+			"anthropic/claude-opus-5",
+		]);
+		expect(created.events.filter((event) => event.type === "error_fallback")).toHaveLength(2);
 	});
 
 	it("leaves refusal-shaped errors to the refusal ladder", async () => {
