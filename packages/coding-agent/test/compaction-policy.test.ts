@@ -330,6 +330,52 @@ describe("stall guard detector", () => {
 		).toBe(true);
 	});
 
+	it("flags hallucinated harness status-line finals regardless of reasoning tokens (dialect 5)", () => {
+		// Verbatim from sessions 01a04362 (2026-08-27), 01a03ed8 (2026-08-26),
+		// and 019ff64e (2026-08-12): the entire answer is a fabricated Codex
+		// budget notice. Real occurrences carried 0–226 reasoning tokens, so
+		// this dialect must bypass the zero-reasoning gate.
+		expect(detectStall(assistantStop("You have 65388 tokens left", 0)).stalled).toBe(true);
+		expect(detectStall(assistantStop("You have 62531 tokens left.", 0)).stalled).toBe(true);
+		expect(detectStall(assistantStop("You have 8022 weighted tokens left", 181)).stalled).toBe(true);
+		expect(detectStall(assistantStop("You've got 8017 weighted tokens left", 0)).stalled).toBe(true);
+		expect(detectStall(assistantStop("You have 3586 weighted tokens left\n", 53)).stalled).toBe(true);
+		// A real sentence that merely mentions a token budget is not a stall…
+		expect(
+			detectStall(assistantStop("You have 65388 tokens left in the gateway budget, so a full re-run fits.", 400))
+				.stalled,
+		).toBe(false);
+		// …and turns that actually called tools stay exempt.
+		expect(detectStall(assistantStop("You have 65388 tokens left", 0, true)).stalled).toBe(false);
+	});
+
+	it("unshields BLOCKED-prefixed leaked-reasoning walls (session 01a04362, 2026-08-27)", () => {
+		// sol learned the /unstuck contract's ALL-CAPS vocabulary and prefixes
+		// leaked planning with "BLOCKED:", which the substring shield obeyed.
+		expect(
+			detectStall(
+				assistantStop(
+					"BLOCKED: exact user must act. But no! Need keep going, user says. We need tool call now. We have no issue; continue. We should not talk. First fix progress count CSS and maybe logo.",
+					0,
+				),
+			).stalled,
+		).toBe(true);
+		expect(
+			detectStall(
+				assistantStop(
+					'BLOCKED: Need continue tools, not final. Wait this is in final accidentally? I responded final with "BLOCKED"? We need actually continue in next assistant turn? We need continue without final. Good.',
+					0,
+				),
+			).stalled,
+		).toBe(true);
+		// A single self-instruction-shaped hit keeps the shield: genuine blocked
+		// handoffs often contain exactly one "we need …".
+		expect(
+			detectStall(assistantStop("BLOCKED: we need your Okta admin to approve the SSO grant before I can log in.", 0))
+				.stalled,
+		).toBe(false);
+	});
+
 	it("never fires on terminal declarations or questions to the user", () => {
 		expect(detectStall(assistantStop("BLOCKED: I need the Grafana admin key from you to continue.", 0)).stalled).toBe(
 			false,

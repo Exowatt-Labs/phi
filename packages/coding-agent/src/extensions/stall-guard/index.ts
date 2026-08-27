@@ -35,6 +35,21 @@ export const STALL_WARNING_MESSAGE_TYPE = "stall-guard-warning";
 export const STALL_RESUME_NOTE_MESSAGE_TYPE = "stall-guard-resume-note";
 
 /**
+ * Leaked raw-reasoning dialect (VM session 01a034aa, 2026-08-24): on a
+ * zero-reasoning turn the model's hidden planning spills into the text
+ * channel as telegraphic self-instructions — "We need ensure PR head
+ * updated", "Need proceed.", "Then re-request review.", a bare "Do." line.
+ * Kept as its own list because textLeaksRawReasoning counts hits against it
+ * to override the terminal shield; it also folds into the claim patterns.
+ */
+const LEAKED_REASONING_PATTERNS: RegExp[] = [
+	/\bwe\s+(?:need|can|should|must|will)\s+\w+/i,
+	/\bneed\s+(?:to\s+)?(?:proceed|reply|request|re-request|ensure|update|merge|post|check|verify|run|keep|continue|fix)\b/i,
+	/^\s*(?:do|proceed|reply|continue)\.\s*$/im,
+	/\bthen\s+(?:re-)?(?:request|reply|merge|deploy|verify|poll|run|check|post)\b/i,
+];
+
+/**
  * Forward commitments — the text says work is happening or about to happen.
  * v1 and v2 of this list enumerated verbs and lost whack-a-mole three times
  * ("verifying" was listed, "validating" was not; "shipping" was, "merging"
@@ -72,18 +87,48 @@ const IN_PROGRESS_CLAIM_PATTERNS: RegExp[] = [
 	/\b(?:ping|notify)\s+you\b/i,
 	/\blet\s+you\s+know\s+(?:when|once|as\s+soon\s+as)\b/i,
 	/→/,
-	// Leaked raw-reasoning dialect (VM session 01a034aa, 2026-08-24): on a
-	// zero-reasoning turn the model's hidden planning spills into the text
-	// channel as telegraphic self-instructions — "We need ensure PR head
-	// updated", "Need proceed.", "Then re-request review.", a bare "Do." line.
-	/\bwe\s+(?:need|can|should|must|will)\s+\w+/i,
-	/\bneed\s+(?:to\s+)?(?:proceed|reply|request|re-request|ensure|update|merge|post|check|verify|run)\b/i,
-	/^\s*(?:do|proceed|reply|continue)\.\s*$/im,
-	/\bthen\s+(?:re-)?(?:request|reply|merge|deploy|verify|poll|run|check|post)\b/i,
+	...LEAKED_REASONING_PATTERNS,
 ];
 
 export function textClaimsWorkInProgress(text: string): boolean {
 	return IN_PROGRESS_CLAIM_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/**
+ * Two or more distinct self-instruction hits mean the dialect is unmistakable
+ * and outrank a terminal shield in detectStall: sol prefixes leaked planning
+ * walls with "BLOCKED:" (session 01a04362, 2026-08-27), and a substring shield
+ * would stand down on exactly the turns this guard exists for. A single hit
+ * keeps the shield — a genuine "BLOCKED: we need your Okta admin to approve
+ * the grant" reads as exactly one.
+ */
+export function textLeaksRawReasoning(text: string): boolean {
+	let hits = 0;
+	for (const pattern of LEAKED_REASONING_PATTERNS) {
+		const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+		hits += text.match(new RegExp(pattern.source, flags))?.length ?? 0;
+		if (hits >= 2) return true;
+	}
+	return false;
+}
+
+/**
+ * Dialect 5 — hallucinated harness status line (recurring since 2026-08-06,
+ * confirmed in session 01a04362, 2026-08-27): the entire final answer is a
+ * fabricated Codex-harness budget notice — "You have 65388 tokens left",
+ * "You have 8022 weighted tokens left", "You've got …". "Weighted tokens" is
+ * Codex rate-limit vocabulary and the numbers cluster identically across
+ * unrelated sessions (~65.4k / ~8k) regardless of real context size:
+ * memorized training telemetry, not a computation. No legitimate answer
+ * consists solely of this sentence, so the match is anchored to the whole
+ * text — and, unlike every other dialect, exempt from the zero-reasoning
+ * gate: real occurrences carried up to ~226 reasoning tokens.
+ */
+const HALLUCINATED_STATUS_LINE_PATTERN =
+	/^you(?:['’]ve| have)\s+(?:got\s+)?[\d,]+\s+(?:weighted\s+)?tokens?\s+left[.!]?$/i;
+
+export function textIsHallucinatedStatusLine(text: string): boolean {
+	return HALLUCINATED_STATUS_LINE_PATTERN.test(text.trim());
 }
 
 /**
@@ -116,24 +161,35 @@ export function detectStall(finalMessage: AgentMessage | undefined): StallVerdic
 	if (message.stopReason !== "stop" || message.errorMessage) return { stalled: false };
 	if (!Array.isArray(message.content)) return { stalled: false };
 	if (message.content.some((block) => block.type === "toolCall")) return { stalled: false };
-	// The observed stall fingerprint: the model skipped its reasoning phase
-	// entirely. Providers that report reasoning tokens always set a number on
-	// this path (0 when absent); undefined means "not reported" and never fires.
-	if (message.usage?.reasoning !== 0) return { stalled: false };
 	const text = message.content
 		.filter((block) => block.type === "text")
 		.map((block) => block.text)
 		.join("\n");
 	if (!text.trim()) return { stalled: false };
+	// Dialect 5 short-circuits the reasoning gate: an answer that IS a
+	// fabricated harness budget line is a stall no matter how many reasoning
+	// tokens the turn spent — the anchored full-text match carries precision.
+	if (textIsHallucinatedStatusLine(text)) {
+		return { stalled: true, reason: "text-only stop that is a hallucinated harness status line" };
+	}
+	// The observed stall fingerprint: the model skipped its reasoning phase
+	// entirely. Providers that report reasoning tokens always set a number on
+	// this path (0 when absent); undefined means "not reported" and never fires.
+	if (message.usage?.reasoning !== 0) return { stalled: false };
 	// A question to the user or an explicit COMPLETE/BLOCKED beats any
-	// commitment phrasing: handing over the decision is a legitimate ending.
-	if (textReadsTerminal(text)) return { stalled: false, reason: "terminal declaration or question to the user" };
+	// commitment phrasing: handing over the decision is a legitimate ending —
+	// unless the same text unmistakably leaks raw reasoning, where "BLOCKED:"
+	// is the wall's first word, not a handoff.
+	if (textReadsTerminal(text) && !textLeaksRawReasoning(text)) {
+		return { stalled: false, reason: "terminal declaration or question to the user" };
+	}
 	if (!textClaimsWorkInProgress(text)) return { stalled: false };
 	return { stalled: true, reason: "text-only stop with zero reasoning tokens and an in-progress claim" };
 }
 
 const NUDGE_TEXT =
-	"[stall guard] Your previous message ended the turn while claiming work is in progress, " +
+	"[stall guard] Your previous message ended the turn without finishing anything — an " +
+	"in-progress claim, leaked planning notes, or a bare status line — " +
 	"but nothing runs between turns: no tool was called and no background subagent is active, " +
 	"so the claimed work is NOT happening. Continue the actual work NOW with tool calls. " +
 	"The only legitimate ways to end a turn without tool calls are: the word COMPLETE with " +
