@@ -41,6 +41,7 @@ import { piMessagesApi } from "./api/pi-messages.lazy.ts";
 import { getEnvApiKey } from "./env-api-keys.ts";
 import type { ModelsApiStreamOptions } from "./models.ts";
 import { builtinModels, getBuiltinModel, getBuiltinModels, getBuiltinProviders } from "./providers/all.ts";
+import { guardStreamIdle, resolveStreamIdleTimeoutMs } from "./utils/stream-idle-guard.ts";
 
 export type { BuiltinProvider } from "./providers/all.ts";
 
@@ -247,20 +248,49 @@ function resolveApiProvider(api: Api) {
 	return provider;
 }
 
+/**
+ * Wrap a produced provider stream in the idle watchdog (see
+ * `utils/stream-idle-guard.ts`). The guard owns its own AbortController and
+ * composes it with the caller's signal, so an idle abort kills the transport
+ * without being mistaken for a caller abort: the terminal event is rewritten
+ * into a retryable error instead of a terminal "aborted".
+ */
+function withStreamIdleGuard<TOptions extends { signal?: AbortSignal; idleTimeoutMs?: number } | undefined>(
+	model: Model<Api>,
+	options: TOptions,
+	produce: (options: TOptions) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const idleTimeoutMs = resolveStreamIdleTimeoutMs(options?.idleTimeoutMs);
+	if (idleTimeoutMs <= 0) return produce(options);
+	const idleController = new AbortController();
+	const callerSignal = options?.signal;
+	const composedSignal = callerSignal ? AbortSignal.any([callerSignal, idleController.signal]) : idleController.signal;
+	const guardedOptions = { ...(options ?? {}), signal: composedSignal } as NonNullable<TOptions>;
+	const source = produce(guardedOptions);
+	return guardStreamIdle(source, {
+		idleTimeoutMs,
+		abortTransport: () => idleController.abort(),
+		callerSignal,
+		model,
+	});
+}
+
 export function stream<TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
 	options?: ProviderStreamOptions,
 ): AssistantMessageEventStream {
-	const builtinProvider = getBuiltinProviderForModel(model);
-	if (builtinProvider) {
-		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
-			return compatModels.stream(model, context, options as ModelsApiStreamOptions<TApi> | undefined);
+	return withStreamIdleGuard(model, options, (guardedOptions) => {
+		const builtinProvider = getBuiltinProviderForModel(model);
+		if (builtinProvider) {
+			if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(guardedOptions)) {
+				return compatModels.stream(model, context, guardedOptions as ModelsApiStreamOptions<TApi> | undefined);
+			}
+			return builtinProvider.stream(model, context, withEnvApiKey(model, guardedOptions) as ApiStreamOptions<TApi>);
 		}
-		return builtinProvider.stream(model, context, withEnvApiKey(model, options) as ApiStreamOptions<TApi>);
-	}
-	const provider = resolveApiProvider(model.api);
-	return provider.stream(model, context, withEnvApiKey(model, options) as StreamOptions);
+		const provider = resolveApiProvider(model.api);
+		return provider.stream(model, context, withEnvApiKey(model, guardedOptions) as StreamOptions);
+	});
 }
 
 export async function complete<TApi extends Api>(
@@ -277,15 +307,17 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	const builtinProvider = getBuiltinProviderForModel(model);
-	if (builtinProvider) {
-		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
-			return compatModels.streamSimple(model, context, options);
+	return withStreamIdleGuard(model, options, (guardedOptions) => {
+		const builtinProvider = getBuiltinProviderForModel(model);
+		if (builtinProvider) {
+			if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(guardedOptions)) {
+				return compatModels.streamSimple(model, context, guardedOptions);
+			}
+			return builtinProvider.streamSimple(model, context, withEnvApiKey(model, guardedOptions));
 		}
-		return builtinProvider.streamSimple(model, context, withEnvApiKey(model, options));
-	}
-	const provider = resolveApiProvider(model.api);
-	return provider.streamSimple(model, context, withEnvApiKey(model, options));
+		const provider = resolveApiProvider(model.api);
+		return provider.streamSimple(model, context, withEnvApiKey(model, guardedOptions));
+	});
 }
 
 export async function completeSimple<TApi extends Api>(

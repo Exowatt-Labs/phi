@@ -85,9 +85,14 @@ Three modes, exactly one per call:
 
 | Mode | Shape | Behavior |
 |---|---|---|
-| single | `{ task, name?, agent?, model?, cwd? }` | One child, result is its final answer |
+| single | `{ task, name?, agent?, model?, cwd?, timeoutSeconds? }` | One child, result is its final answer |
 | parallel | `{ tasks: [...], concurrency? }` | Up to 24 tasks, default concurrency 6 (max 12) |
 | chain | `{ chain: [...] }` | Sequential; `{previous}` in a task is replaced with the prior step's output |
+
+Two management verbs ride on the same tool, so the parent model never has to hunt PIDs with
+`ps`/`kill`: `{"action":"status"}` returns a plain-text live board (status, stall flags, idle
+time, usage, kill provenance), and `{"action":"kill","target":"<name|handle|runId>"}`
+terminates one run through the same session-scoped kill handles the `/subagents` viewer uses.
 
 Each task resolves its model in this order:
 
@@ -103,6 +108,47 @@ opportunistic and fail-open: it never delays process launch. When `/no-feads` is
 the parent session, the built-in runtime guard skips delegation, flares, and heartbeats
 entirely, so spawning a child makes zero built-in Feads requests. See
 [Feads coordination and `/no-feads`](../feads.md).
+
+## Liveness watchdog and budgets
+
+A child can wedge in ways that produce no error: a silently dead provider stream (connection
+open, no bytes — the 2026-08-28 t03-ci incident: 1h26m of nothing) or a hung tool process
+(a 19h e2e run). Two layers of defense:
+
+1. **Stream idle timeout (all of phi, not just subagents).** `packages/ai` guards every
+   provider stream: no stream event for `retry.streamIdleTimeoutSeconds` (default 300, `0`
+   disables) aborts the transport and surfaces a *retryable* error, which the normal retry
+   policy restarts. A wedged child therefore usually unwedges itself within minutes.
+2. **Subagent liveness watchdog (the runner).** Any child stdout/stderr counts as proof of
+   life (`--mode json` children emit events constantly when healthy). Total silence past a
+   soft threshold flags the run **stalled** on the board and injects a `subagent-stall-note`
+   into the parent thread; past a hard threshold the child is killed (SIGTERM → SIGKILL) and
+   reported as a failure whose text says it was wedged and is safe to relaunch. Thresholds
+   are tool-aware: quiet is tolerated far longer while a tool execution is outstanding
+   (builds are legitimately silent) than while awaiting model output.
+
+Every run also has a **wall-clock budget** (default 120 minutes): exceeded → killed and
+reported, even if chatty. Raise it per task with `timeoutSeconds` (0 disables) for known-long
+work, or change the default in settings.
+
+`settings.json` knobs (all optional, minutes):
+
+```jsonc
+{
+  "retry": { "streamIdleTimeoutSeconds": 300 },
+  "subagents": {
+    "watchdogEnabled": true,
+    "stallSoftMinutes": 5,      // silent while awaiting model output → flagged stalled
+    "stallHardMinutes": 15,     // → auto-killed
+    "toolStallSoftMinutes": 20, // silent while a tool execution is outstanding
+    "toolStallHardMinutes": 60,
+    "maxRunMinutes": 120        // wall-clock budget; 0 disables
+  }
+}
+```
+
+A watchdog/budget kill unblocks the group delivery too: the finished lanes' results no longer
+wait on a wedged sibling.
 
 ## Usage accounting
 
@@ -139,5 +185,8 @@ Short `name`s keep the board readable; duplicate names are uniquified (`luna:max
 | `extensions/subagents/agents.ts` | Named-agent discovery (user + project scopes) |
 | `extensions/subagents/format.ts` | Theme-free formatting (tokens, cost, durations, tool one-liners) |
 | `extensions/subagents/types.ts` | Run snapshot / details types shared by all of the above |
+| `extensions/subagents/watchdog.ts` | Pure liveness/budget verdict logic + threshold resolution |
 
-Unit tests: `packages/coding-agent/test/subagents-extension.test.ts`.
+Unit tests: `packages/coding-agent/test/subagents-extension.test.ts`,
+`packages/coding-agent/test/subagents-watchdog.test.ts` (includes real child-process kill
+paths), `packages/ai/test/stream-idle-guard.test.ts`.

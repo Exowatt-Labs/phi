@@ -15,6 +15,14 @@ import * as path from "node:path";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import { describeToolCall, truncateText } from "./format.ts";
 import type { SubagentRunSnapshot, SubagentTimelineItem } from "./types.ts";
+import {
+	budgetKillMessage,
+	evaluateWatchdog,
+	formatIdleMinutes,
+	type SubagentWatchdogConfig,
+	stallKillMessage,
+	type WatchdogVerdict,
+} from "./watchdog.ts";
 
 const MAX_TIMELINE_ITEMS = 160;
 const MAX_TEXT_SNIPPET_CHARS = 400;
@@ -41,6 +49,14 @@ export interface RunProcessOptions {
 	onSpawn?: (
 		env: Record<string, string>,
 	) => Promise<Record<string, string> | undefined> | Record<string, string> | undefined;
+	/** Liveness watchdog config. Undefined disables the watchdog entirely. */
+	watchdog?: SubagentWatchdogConfig;
+	/** Wall-clock budget for this run (ms). Overrides watchdog.maxRuntimeMs; 0 disables. */
+	maxRuntimeMs?: number;
+	/** Notified on watchdog verdicts (soft stall, recovery, kills) for parent-session surfacing. */
+	onStall?: (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }) => void;
+	/** Test seam: base command to spawn instead of re-invoking phi. Args are appended. */
+	invocation?: { command: string; args: string[] };
 }
 
 export function accumulateUsage(target: Usage, source: Usage): void {
@@ -140,6 +156,17 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 	const pendingToolItems = new Map<string, Extract<SubagentTimelineItem, { kind: "tool" }>>();
 	let wasAborted = false;
 
+	// Liveness bookkeeping: any child output counts as proof of life, and a
+	// stalled flag clears the moment the child speaks again.
+	const bumpActivity = (): void => {
+		run.lastEventAt = Date.now();
+		if (run.stalled) {
+			run.stalled = false;
+			options.onStall?.(run, { kind: "recovered" });
+			onChange();
+		}
+	};
+
 	const handleEvent = (event: Record<string, unknown>): void => {
 		switch (event.type) {
 			case "tool_execution_start": {
@@ -204,7 +231,9 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 		args.push(`Task: ${run.task}`);
 
-		const invocation = getPiInvocation(args);
+		const invocation = options.invocation
+			? { command: options.invocation.command, args: [...options.invocation.args, ...args] }
+			: getPiInvocation(args);
 		const spawnEnv: Record<string, string> = { ...process.env, ...options.env } as Record<string, string>;
 		const contributedEnv = await options.onSpawn?.(spawnEnv);
 		if (contributedEnv) Object.assign(spawnEnv, contributedEnv);
@@ -218,6 +247,63 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			run.pid = proc.pid;
 			let buffer = "";
 
+			const killProcEscalating = (): void => {
+				proc.kill("SIGTERM");
+				const escalate = setTimeout(() => {
+					if (!proc.killed) proc.kill("SIGKILL");
+				}, 5000);
+				escalate.unref?.();
+			};
+
+			// Watchdog tick: evaluates silence and budget, escalating soft → hard.
+			// One interval covers both; it is cleared when the process closes.
+			let watchdogTimer: ReturnType<typeof setInterval> | undefined;
+			if (
+				options.watchdog &&
+				(options.watchdog.enabled || (options.maxRuntimeMs ?? options.watchdog.maxRuntimeMs) > 0)
+			) {
+				const config = options.watchdog;
+				watchdogTimer = setInterval(() => {
+					if (run.status !== "running" || run.killedBy || wasAborted) return;
+					const verdict = evaluateWatchdog(
+						config,
+						{
+							startedAt: run.startedAt ?? Date.now(),
+							lastEventAt: run.lastEventAt,
+							inTool: pendingToolItems.size > 0,
+							alreadyStalled: run.stalled === true,
+							maxRuntimeMs: options.maxRuntimeMs,
+						},
+						Date.now(),
+					);
+					if (verdict.kind === "ok") return;
+					if (verdict.kind === "soft-stall") {
+						run.stalled = true;
+						run.activity = `stalled — no events for ${formatIdleMinutes(verdict.idleMs)}`;
+						options.onStall?.(run, verdict);
+						onChange();
+						return;
+					}
+					if (verdict.kind === "stall-kill") {
+						run.killedBy = "watchdog";
+						const lastTool = [...run.timeline].reverse().find((item) => item.kind === "tool");
+						run.errorMessage = stallKillMessage(
+							verdict.idleMs,
+							verdict.inTool,
+							lastTool && lastTool.kind === "tool" ? `${lastTool.name}: ${lastTool.detail}` : run.activity,
+						);
+					} else {
+						run.killedBy = "budget";
+						run.errorMessage = budgetKillMessage(verdict.elapsedMs, verdict.budgetMs);
+					}
+					run.activity = run.killedBy === "watchdog" ? "killed: stalled" : "killed: over budget";
+					options.onStall?.(run, verdict);
+					onChange();
+					killProcEscalating();
+				}, config.checkIntervalMs);
+				watchdogTimer.unref?.();
+			}
+
 			const processLine = (line: string) => {
 				if (!line.trim()) return;
 				let event: Record<string, unknown>;
@@ -230,6 +316,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			};
 
 			proc.stdout.on("data", (data) => {
+				bumpActivity();
 				buffer += data.toString();
 				const lines = buffer.split("\n");
 				buffer = lines.pop() || "";
@@ -237,12 +324,16 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			});
 
 			proc.stderr.on("data", (data) => {
+				bumpActivity();
 				run.stderrTail = ((run.stderrTail ?? "") + data.toString()).slice(-MAX_STDERR_TAIL_CHARS);
 			});
 
-			proc.on("close", (code) => {
+			proc.on("close", (code, signal) => {
+				if (watchdogTimer !== undefined) clearInterval(watchdogTimer);
 				if (buffer.trim()) processLine(buffer);
-				resolve(code ?? 0);
+				// A signal-terminated child reports a null code; map it to the
+				// conventional 128+SIGTERM so kills never masquerade as success.
+				resolve(code ?? (signal ? 143 : 0));
 			});
 
 			proc.on("error", (error) => {
@@ -267,9 +358,9 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 		if (wasAborted) {
 			run.status = "aborted";
 			run.activity = "aborted";
-		} else if (exitCode !== 0 || run.stopReason === "error" || run.stopReason === "aborted") {
+		} else if (run.killedBy || exitCode !== 0 || run.stopReason === "error" || run.stopReason === "aborted") {
 			run.status = "failed";
-			run.activity = "failed";
+			if (!run.killedBy) run.activity = "failed";
 		} else {
 			run.status = "done";
 			run.activity = "done";

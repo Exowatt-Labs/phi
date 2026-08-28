@@ -33,6 +33,32 @@ export interface RetrySettings {
 	maxRetries?: number; // default: 3
 	baseDelayMs?: number; // default: 2000 (exponential backoff: 2s, 4s, 8s)
 	provider?: ProviderRetrySettings;
+	/**
+	 * Max silence (seconds) between model-stream events before the request is
+	 * treated as a silently dead connection, aborted, and retried through the
+	 * normal retry policy. Default: 300. 0 disables the watchdog.
+	 */
+	streamIdleTimeoutSeconds?: number;
+}
+
+/**
+ * Liveness watchdog + budgets for subagent child processes (the `subagent`
+ * tool). All thresholds are minutes; see `extensions/subagents/watchdog.ts`
+ * for the resolved defaults and semantics.
+ */
+export interface SubagentsSettings {
+	/** Enable the liveness watchdog. Default: true. */
+	watchdogEnabled?: boolean;
+	/** Minutes of total child silence (awaiting model output) before a run is flagged stalled. Default: 5. */
+	stallSoftMinutes?: number;
+	/** Minutes of total child silence (awaiting model output) before a stalled run is killed. Default: 15. */
+	stallHardMinutes?: number;
+	/** Stalled flag threshold while a tool execution is outstanding (quiet builds are legitimate). Default: 20. */
+	toolStallSoftMinutes?: number;
+	/** Kill threshold while a tool execution is outstanding. Default: 60. */
+	toolStallHardMinutes?: number;
+	/** Default wall-clock budget per subagent run, minutes. 0 disables. Default: 120. */
+	maxRunMinutes?: number;
 }
 
 /**
@@ -195,6 +221,7 @@ export interface Settings {
 	compaction?: CompactionSettings;
 	branchSummary?: BranchSummarySettings;
 	retry?: RetrySettings;
+	subagents?: SubagentsSettings;
 	refusalFallback?: RefusalFallbackSettings;
 	errorFallback?: ErrorFallbackSettings;
 	hideThinkingBlock?: boolean;
@@ -962,6 +989,23 @@ export class SettingsManager {
 			maxRetries: this.settings.retry?.maxRetries ?? 3,
 			baseDelayMs: this.settings.retry?.baseDelayMs ?? 2000,
 		};
+	}
+
+	/**
+	 * Stream idle watchdog threshold in seconds (see `RetrySettings.streamIdleTimeoutSeconds`).
+	 * Default 300s; 0 disables. Applied process-wide at session creation via
+	 * `setDefaultStreamIdleTimeoutMs`, so subagent child processes inherit it from
+	 * their own settings read.
+	 */
+	getStreamIdleTimeoutSeconds(): number {
+		const seconds = this.settings.retry?.streamIdleTimeoutSeconds;
+		if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return 300;
+		return seconds;
+	}
+
+	/** Raw subagent watchdog/budget settings (minutes); resolution happens in the subagents extension. */
+	getSubagentsSettings(): SubagentsSettings {
+		return this.settings.subagents ?? {};
 	}
 
 	/**

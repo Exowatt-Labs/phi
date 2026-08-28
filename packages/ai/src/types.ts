@@ -119,6 +119,14 @@ export interface StreamOptions {
 	signal?: AbortSignal;
 	apiKey?: string;
 	/**
+	 * Max silence (ms) between stream events before the request is treated as a
+	 * dead connection: the transport is aborted and the turn ends with a
+	 * retryable error instead of hanging forever. `undefined` uses the
+	 * process-wide default (300s, see `setDefaultStreamIdleTimeoutMs`); `0`
+	 * disables the watchdog for this call.
+	 */
+	idleTimeoutMs?: number;
+	/**
 	 * Optional fetch implementation for provider HTTP requests.
 	 * Defaults to `globalThis.fetch`. Provider adapters that cannot inject a custom implementation may reject it.
 	 * This does not affect WebSocket transports.

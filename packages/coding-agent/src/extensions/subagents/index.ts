@@ -27,12 +27,14 @@
 import { StringEnum, type Usage, uuidv7 } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { getAgentDir } from "../../config.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { parseModelPattern } from "../../core/model-resolver.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
+import { SettingsManager } from "../../core/settings-manager.ts";
 import { type AgentConfig, discoverAgents } from "./agents.ts";
 import { SubagentDashboard } from "./dashboard.ts";
-import { aggregateUsage, formatUsageSummary, shortModelLabel, truncateText } from "./format.ts";
+import { aggregateUsage, formatDuration, formatUsageSummary, shortModelLabel, truncateText } from "./format.ts";
 import { SubagentStatusPublisher } from "./publisher.ts";
 import {
 	buildBoardLines,
@@ -50,13 +52,16 @@ import {
 	SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE,
 	SUBAGENT_LOST_MESSAGE_TYPE,
 	SUBAGENT_RESULTS_MESSAGE_TYPE,
+	SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
 	type SubagentLostMessageDetails,
 	type SubagentMode,
 	type SubagentResultsMessageDetails,
 	type SubagentRunSnapshot,
+	type SubagentStallNoteDetails,
 	type SubagentToolDetails,
 } from "./types.ts";
 import { SubagentViewer } from "./viewer.ts";
+import { resolveWatchdogConfig, type SubagentWatchdogConfig, type WatchdogVerdict } from "./watchdog.ts";
 
 const MAX_PARALLEL_TASKS = 24;
 const DEFAULT_CONCURRENCY = 6;
@@ -72,6 +77,13 @@ const TaskItem = Type.Object({
 		Type.String({ description: 'Model override as "provider/modelId" with optional ":thinkingLevel" suffix' }),
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the subagent process" })),
+	timeoutSeconds: Type.Optional(
+		Type.Number({
+			minimum: 0,
+			description:
+				"Wall-clock budget for this subagent in seconds (0 disables). Default: the subagents.maxRunMinutes setting (120 minutes). Raise it for legitimately long tasks.",
+		}),
+	),
 });
 
 const AgentScopeSchema = StringEnum(["user", "project", "both"] as const, {
@@ -112,6 +124,21 @@ const SubagentParams = Type.Object({
 				"Run in the background (default in interactive sessions): the tool returns immediately and results are delivered as a message when the subagents finish. Set false to block until they are done.",
 		}),
 	),
+	timeoutSeconds: Type.Optional(
+		Type.Number({
+			minimum: 0,
+			description: "Wall-clock budget in seconds for the single-mode task (0 disables; default 120 minutes).",
+		}),
+	),
+	action: Type.Optional(
+		StringEnum(["run", "status", "kill"] as const, {
+			description:
+				'Manage running subagents instead of launching: "status" returns the live board (names, liveness, usage); "kill" terminates one run (requires "target"). Default: "run".',
+		}),
+	),
+	target: Type.Optional(
+		Type.String({ description: 'For action:"kill" — the run to terminate, by name, handle, or runId.' }),
+	),
 });
 
 interface TaskInput {
@@ -120,6 +147,7 @@ interface TaskInput {
 	agent?: string;
 	model?: string;
 	cwd?: string;
+	timeoutSeconds?: number;
 }
 
 interface PreparedRun {
@@ -128,6 +156,58 @@ interface PreparedRun {
 	modelArg?: string;
 	tools?: string[];
 	systemPrompt?: string;
+	/** Wall-clock budget for this run (ms). Undefined = use the watchdog config default. */
+	maxRuntimeMs?: number;
+}
+
+/** Human/model-facing text for a watchdog verdict on a live run. Exported for tests. */
+export function stallNoteText(name: string, verdict: WatchdogVerdict | { kind: "recovered" }): string | undefined {
+	switch (verdict.kind) {
+		case "soft-stall":
+			return (
+				`[subagent watchdog] "${name}" looks stalled: no child events for ${Math.round(verdict.idleMs / 60_000)}m` +
+				`${verdict.inTool ? " (a tool execution is still outstanding)" : " while awaiting model output"}. ` +
+				`It will be auto-killed if the silence continues. To act now: {"action":"kill","target":"${name}"} on the subagent tool.`
+			);
+		case "recovered":
+			return `[subagent watchdog] "${name}" resumed activity and is no longer considered stalled.`;
+		case "stall-kill":
+			return (
+				`[subagent watchdog] "${name}" was auto-killed after ${Math.round(verdict.idleMs / 60_000)}m of total silence — ` +
+				"it was wedged, not working. Its failure report arrives with the group results; re-launching the task fresh is safe."
+			);
+		case "budget-kill":
+			return (
+				`[subagent watchdog] "${name}" was killed after exceeding its ${Math.round(verdict.budgetMs / 60_000)}m run budget. ` +
+				"Its failure report arrives with the group results; relaunch with a larger timeoutSeconds if the task legitimately needs longer."
+			);
+		default:
+			return undefined;
+	}
+}
+
+/** Plain-text live board for action:"status" (goes to the model, not the TUI). Exported for tests. */
+export function buildStatusText(runs: SubagentRunSnapshot[], now: number = Date.now()): string {
+	if (runs.length === 0) return "No subagents have run in this session.";
+	const lines = runs.map((run) => {
+		const elapsed = run.startedAt ? formatDuration((run.endedAt ?? now) - run.startedAt) : "-";
+		const idle =
+			isRunActive(run) && (run.lastEventAt ?? run.startedAt)
+				? `idle ${formatDuration(now - (run.lastEventAt ?? run.startedAt ?? now))}`
+				: undefined;
+		const bits = [
+			`- ${run.name} [${run.status}${run.stalled ? ", STALLED" : ""}]`,
+			run.modelLabel ?? run.model,
+			`up ${elapsed}`,
+			idle,
+			`${run.usage.turns} turns · ${run.usage.toolCalls} tools`,
+			run.activity ? `now: ${truncateText(run.activity, 80)}` : undefined,
+			run.killedBy ? `killedBy: ${run.killedBy}` : undefined,
+		];
+		return bits.filter(Boolean).join(" · ");
+	});
+	const active = runs.filter(isRunActive).length;
+	return [`Subagents (${active} active of ${runs.length}):`, ...lines].join("\n");
 }
 
 const CROCKFORD = "0123456789abcdefghjkmnpqrstvwxyz";
@@ -232,6 +312,8 @@ interface GroupExecutionOptions {
 	onChange: () => void;
 	groupUsage: Usage;
 	onSpawn: (run: SubagentRunSnapshot) => Promise<Record<string, string>>;
+	watchdog: SubagentWatchdogConfig;
+	onStall: (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }) => void;
 }
 
 /** Run a whole group (chain/parallel/single) to completion, mutating the runs. Returns the text for the model. */
@@ -245,6 +327,9 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 			tools: step.tools,
 			systemPrompt: step.systemPrompt,
 			signal: options.signalFor(step.run),
+			watchdog: options.watchdog,
+			maxRuntimeMs: step.maxRuntimeMs,
+			onStall: options.onStall,
 			onChange,
 			groupUsage,
 			env: {
@@ -420,6 +505,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 						kill: (run) => {
 							const controller = killRegistry.get(run);
 							if (!controller || !isRunActive(run)) return false;
+							run.killedBy = "kill-action";
+							run.errorMessage = `Killed from the /subagents viewer (last activity: ${run.activity ?? "unknown"}).`;
 							controller.abort();
 							return true;
 						},
@@ -496,16 +583,77 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			'Each task can use a named agent definition ("agent"), a direct model reference ("model": "provider/modelId[:thinkingLevel]"), or neither to inherit the session model.',
 			"Give every task a short descriptive name so the live dashboard is readable.",
 			"Progress, per-agent token/cost/context usage and a step timeline are shown live and preserved in the result.",
+			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged stalled, then auto-killed and reported as a failure that is safe to relaunch; per-task timeoutSeconds caps wall-clock time (default 120 minutes).",
+			'Manage in-flight runs with action:"status" (live board) and action:"kill" + target (terminate one run) — never hunt subagent PIDs with ps/kill.',
 		].join(" "),
 		promptSnippet: "Delegate independent tasks to parallel subagents with isolated context",
 		promptGuidelines: [
 			"Use subagent with a tasks array to parallelize independent chunks of work, or a single task to isolate large exploration from this context. Give each task a short name and a self-contained prompt; results come back as each agent's final answer.",
 			"Do not use subagent for small edits or questions you can handle directly — the child process has none of this conversation's context.",
+			'If a background launch receipt is old and results have not arrived, check liveness with {"action":"status"} — a wedged run is auto-killed by the watchdog, or kill it yourself with {"action":"kill","target":"<name>"} and relaunch it. Set timeoutSeconds per task when a run may legitimately exceed the default 120-minute budget.',
 		],
 		parameters: SubagentParams,
 
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
+
+			// Management verbs: inspect or terminate running subagents without
+			// launching anything. Session-scoped and PID-free by design — models
+			// must never resort to ps/kill for a run this extension owns.
+			const action = params.action ?? "run";
+			const managementDetails = (runs: SubagentRunSnapshot[] = []): SubagentToolDetails => ({
+				mode: "single",
+				agentScope: "user",
+				projectAgentsDir: null,
+				runs,
+			});
+			if (action === "status") {
+				return {
+					content: [{ type: "text", text: buildStatusText(currentRuns()) }],
+					details: managementDetails(),
+				};
+			}
+			if (action === "kill") {
+				const targetKey = params.target?.trim().toLowerCase();
+				if (!targetKey) {
+					return {
+						content: [{ type: "text", text: 'action:"kill" requires "target": the run name, handle, or runId.' }],
+						details: managementDetails(),
+					};
+				}
+				const active = currentRuns().filter(isRunActive);
+				const match = active.find((run) =>
+					[run.name, run.handle, run.runId, run.id].some((key) => key?.toLowerCase() === targetKey),
+				);
+				if (!match) {
+					const names = active.map((run) => run.name).join(", ") || "none";
+					return {
+						content: [{ type: "text", text: `No active subagent matches "${params.target}". Active: ${names}.` }],
+						details: managementDetails(),
+					};
+				}
+				const controller = killRegistry.get(match);
+				if (!controller) {
+					return {
+						content: [
+							{ type: "text", text: `Subagent "${match.name}" is no longer killable (already settling).` },
+						],
+						details: managementDetails(),
+					};
+				}
+				match.killedBy = "kill-action";
+				match.errorMessage = `Killed on request via the subagent kill action (last activity: ${match.activity ?? "unknown"}).`;
+				controller.abort();
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Killed subagent "${match.name}". Its (aborted) report will arrive with the group results; re-launch the task if its work is still needed.`,
+						},
+					],
+					details: managementDetails([structuredClone(match)]),
+				};
+			}
 
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const discovery = discoverAgents(ctx.cwd, agentScope);
@@ -546,6 +694,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 								agent: params.agent,
 								model: params.model,
 								cwd: params.cwd,
+								timeoutSeconds: params.timeoutSeconds,
 							},
 						];
 
@@ -562,6 +711,33 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			}
 			const runs = prepared.map((p) => p.run);
 			uniquifyNames(runs);
+
+			// Liveness watchdog + budgets: thresholds come from settings (read fresh
+			// per launch so settings.json edits apply without a restart); per-task
+			// timeoutSeconds overrides the budget for that run only.
+			const watchdog = resolveWatchdogConfig(SettingsManager.create(ctx.cwd, getAgentDir()).getSubagentsSettings());
+			for (let i = 0; i < prepared.length; i++) {
+				const timeoutSeconds = items[i]?.timeoutSeconds;
+				if (timeoutSeconds !== undefined) prepared[i].maxRuntimeMs = timeoutSeconds * 1000;
+			}
+			const onStall = (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }): void => {
+				if (verdict.kind === "ok") return;
+				const content = stallNoteText(run.name, verdict);
+				if (!content) return;
+				try {
+					pi.sendMessage<SubagentStallNoteDetails>(
+						{
+							customType: SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
+							content,
+							display: true,
+							details: { name: run.name, verdict: verdict.kind },
+						},
+						{ deliverAs: "steer" },
+					);
+				} catch {
+					// Session tearing down; the kill/flag still happened.
+				}
+			};
 
 			// Project agents are repo-controlled code paths: confirm before running them.
 			if (
@@ -623,6 +799,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							defaultCwd: ctx.cwd,
 							parentSessionId: ctx.sessionManager.getSessionId(),
 							groupId: toolCallId,
+							watchdog,
+							onStall,
 							onSpawn: (run) =>
 								pi.emitSubagentSpawn({
 									type: "subagent_spawn",
@@ -717,6 +895,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					defaultCwd: ctx.cwd,
 					parentSessionId: ctx.sessionManager.getSessionId(),
 					groupId: toolCallId,
+					watchdog,
+					onStall,
 					onSpawn: (run) =>
 						pi.emitSubagentSpawn({
 							type: "subagent_spawn",
@@ -750,6 +930,19 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			return renderSubagentResult(result, options, theme);
 		},
 	});
+
+	// Watchdog verdicts render as a single warning line (the details carry the verdict).
+	pi.registerMessageRenderer<SubagentStallNoteDetails>(
+		SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
+		(message, _options, theme) => {
+			const text =
+				typeof message.content === "string"
+					? message.content
+					: `subagent watchdog: ${message.details?.verdict ?? "note"}`;
+			const color = message.details?.verdict === "recovered" ? "muted" : "warning";
+			return new Text(theme.fg(color, truncateText(text, 220)), 0, 0);
+		},
+	);
 
 	// Post-compaction continuity notes render as a single muted line.
 	pi.registerMessageRenderer<{ names: string[] }>(

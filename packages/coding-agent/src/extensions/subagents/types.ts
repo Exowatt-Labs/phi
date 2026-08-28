@@ -17,6 +17,19 @@ export const SUBAGENT_RESULTS_MESSAGE_TYPE = "subagent-results";
 export const SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE = "subagent-compaction-note";
 
 /**
+ * Custom message surfacing a watchdog verdict on a live run: flagged stalled,
+ * recovered, auto-killed for silence, or killed for exceeding its budget.
+ * Displayed to the user immediately and steered into the model's next turn.
+ */
+export const SUBAGENT_STALL_NOTE_MESSAGE_TYPE = "subagent-stall-note";
+
+/** Details persisted on stall-note messages. */
+export interface SubagentStallNoteDetails {
+	name: string;
+	verdict: "soft-stall" | "recovered" | "stall-kill" | "budget-kill";
+}
+
+/**
  * Custom message recording that background runs died with a previous phi
  * process before their results were delivered. Appended at session start when
  * a background launch receipt on the branch has no matching results message,
@@ -80,6 +93,12 @@ export interface SubagentRunSnapshot {
 	stopReason?: string;
 	errorMessage?: string;
 	stderrTail?: string;
+	/** Timestamp of the last child output (any stdout/stderr data). Liveness signal. */
+	lastEventAt?: number;
+	/** Soft watchdog flag: the child has been silent past the stall threshold. */
+	stalled?: boolean;
+	/** Set when the run was terminated by the watchdog, its budget, or a kill action. */
+	killedBy?: "watchdog" | "budget" | "kill-action";
 
 	usage: SubagentUsageTotals;
 	/** One-line description of what the agent is doing right now (last tool call / phase). */
