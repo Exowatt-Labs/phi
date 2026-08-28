@@ -441,6 +441,135 @@ describe("agentLoop with AgentMessage", () => {
 		expect(messages[messages.length - 1].role).toBe("assistant");
 	});
 
+	it("should stop after three consecutive length-truncated tool-call responses", async () => {
+		const toolSchema = Type.Object({ value: Type.String() });
+		const executed: string[] = [];
+		const tool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				executed.push(params.value);
+				return {
+					content: [{ type: "text", text: `echoed: ${params.value}` }],
+					details: { value: params.value },
+				};
+			},
+		};
+
+		const context: AgentContext = {
+			systemPrompt: "",
+			messages: [],
+			tools: [tool],
+		};
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+		};
+
+		let streamCalls = 0;
+		const streamFn = () => {
+			const callNumber = ++streamCalls;
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				const message = createAssistantMessage(
+					[
+						{
+							type: "toolCall",
+							id: `tool-${callNumber}`,
+							name: "echo",
+							arguments: { value: "oversized" },
+						},
+					],
+					"length",
+				);
+				stream.push({ type: "done", reason: "length", message });
+			});
+			return stream;
+		};
+
+		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, streamFn);
+		const events: AgentEvent[] = [];
+		for await (const event of stream) {
+			events.push(event);
+		}
+
+		expect(streamCalls).toBe(3);
+		expect(executed).toEqual([]);
+		expect(events.filter((event) => event.type === "tool_execution_end")).toHaveLength(3);
+		const messages = await stream.result();
+		expect(messages[messages.length - 1].role).toBe("toolResult");
+	});
+
+	it("should reset the truncation budget after a successful normal tool round", async () => {
+		const toolSchema = Type.Object({ value: Type.String() });
+		const executed: string[] = [];
+		const tool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "echo",
+			label: "Echo",
+			description: "Echo tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				executed.push(params.value);
+				return {
+					content: [{ type: "text", text: `echoed: ${params.value}` }],
+					details: { value: params.value },
+				};
+			},
+		};
+
+		const context: AgentContext = {
+			systemPrompt: "",
+			messages: [],
+			tools: [tool],
+		};
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+		};
+
+		let streamCalls = 0;
+		const streamFn = () => {
+			const callNumber = ++streamCalls;
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				if (callNumber === 2) {
+					const message = createAssistantMessage(
+						[{ type: "toolCall", id: "tool-normal", name: "echo", arguments: { value: "normal" } }],
+						"toolUse",
+					);
+					stream.push({ type: "done", reason: "toolUse", message });
+					return;
+				}
+
+				const message = createAssistantMessage(
+					[
+						{
+							type: "toolCall",
+							id: `tool-truncated-${callNumber}`,
+							name: "echo",
+							arguments: { value: "oversized" },
+						},
+					],
+					"length",
+				);
+				stream.push({ type: "done", reason: "length", message });
+			});
+			return stream;
+		};
+
+		const stream = agentLoop([createUserMessage("echo something")], context, config, undefined, streamFn);
+		for await (const _event of stream) {
+			// consume
+		}
+
+		expect(streamCalls).toBe(5);
+		expect(executed).toEqual(["normal"]);
+		const messages = await stream.result();
+		expect(messages[messages.length - 1].role).toBe("toolResult");
+	});
+
 	it("should execute mutated beforeToolCall args without revalidation", async () => {
 		const toolSchema = Type.Object({ value: Type.String() });
 		const executed: Array<string | number> = [];

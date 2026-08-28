@@ -22,6 +22,8 @@ import type {
 	StreamFn,
 } from "./types.ts";
 
+const MAX_CONSECUTIVE_TRUNCATED_TOOL_CALLS = 3;
+
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
 
 /**
@@ -163,6 +165,7 @@ async function runLoop(
 	let currentContext = initialContext;
 	let config = initialConfig;
 	let firstTurn = true;
+	let consecutiveTruncatedToolCallResponses = 0;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -201,6 +204,10 @@ async function runLoop(
 
 			// Check for tool calls
 			const toolCalls = message.content.filter((c) => c.type === "toolCall");
+			const isTruncatedToolCallResponse = message.stopReason === "length" && toolCalls.length > 0;
+			consecutiveTruncatedToolCallResponses = isTruncatedToolCallResponse
+				? consecutiveTruncatedToolCallResponses + 1
+				: 0;
 
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
@@ -208,10 +215,13 @@ async function runLoop(
 				// A "length" stop means the output was cut off by the token limit, so
 				// every tool call in the message may carry truncated arguments. Fail
 				// them all instead of executing potentially borked calls.
-				const executedToolBatch =
-					message.stopReason === "length"
-						? await failToolCallsFromTruncatedMessage(toolCalls, emit)
-						: await executeToolCalls(currentContext, message, config, signal, emit);
+				const executedToolBatch = isTruncatedToolCallResponse
+					? await failToolCallsFromTruncatedMessage(
+							toolCalls,
+							emit,
+							consecutiveTruncatedToolCallResponses >= MAX_CONSECUTIVE_TRUNCATED_TOOL_CALLS,
+						)
+					: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
 				hasMoreToolCalls = !executedToolBatch.terminate;
 
@@ -381,6 +391,7 @@ async function streamAssistantResponse(
 async function failToolCallsFromTruncatedMessage(
 	toolCalls: AgentToolCall[],
 	emit: AgentEventSink,
+	terminate: boolean,
 ): Promise<ExecutedToolCallBatch> {
 	const messages: ToolResultMessage[] = [];
 	for (const toolCall of toolCalls) {
@@ -393,7 +404,7 @@ async function failToolCallsFromTruncatedMessage(
 		const finalized: FinalizedToolCallOutcome = {
 			toolCall,
 			result: createErrorToolResult(
-				`Tool call "${toolCall.name}" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.`,
+				`Tool call "${toolCall.name}" was not executed because the response hit the output token limit. Do not re-issue the same call unchanged; emit a strictly smaller call instead, splitting file writes into smaller chunks (create the file first, then append or edit).`,
 			),
 			isError: true,
 		};
@@ -402,7 +413,7 @@ async function failToolCallsFromTruncatedMessage(
 		await emitToolResultMessage(toolResultMessage, emit);
 		messages.push(toolResultMessage);
 	}
-	return { messages, terminate: false };
+	return { messages, terminate };
 }
 
 /**

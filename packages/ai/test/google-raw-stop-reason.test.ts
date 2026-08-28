@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 const googleGenAiMock = vi.hoisted(() => ({
 	finishReason: "MALFORMED_FUNCTION_CALL",
+	parts: null as Array<Record<string, unknown>> | null,
 }));
 
 vi.mock("@google/genai", () => {
@@ -13,6 +14,7 @@ vi.mock("@google/genai", () => {
 					candidates: [
 						{
 							finishReason: googleGenAiMock.finishReason,
+							...(googleGenAiMock.parts ? { content: { parts: googleGenAiMock.parts } } : {}),
 						},
 					],
 					usageMetadata: {
@@ -77,6 +79,7 @@ const context: Context = {
 describe("Google raw stop reasons", () => {
 	it("preserves raw Gemini finish reasons for Google Generative AI errors", async () => {
 		googleGenAiMock.finishReason = "MALFORMED_FUNCTION_CALL";
+		googleGenAiMock.parts = null;
 
 		const stream = streamGoogleGenerativeAi(getModel("google", "gemini-2.5-flash"), context, {
 			apiKey: "test-api-key",
@@ -91,6 +94,7 @@ describe("Google raw stop reasons", () => {
 
 	it("preserves raw Gemini finish reasons for Google Vertex errors", async () => {
 		googleGenAiMock.finishReason = "SAFETY";
+		googleGenAiMock.parts = null;
 
 		const stream = streamGoogleVertex(getModel("google-vertex", "gemini-3-flash-preview"), context, {
 			project: "test-project",
@@ -102,5 +106,61 @@ describe("Google raw stop reasons", () => {
 		expect(message.stopReason).toBe("error");
 		expect(message.rawStopReason).toBe("SAFETY");
 		expect(message.errorMessage).toBe("Provider stopped with: SAFETY");
+	});
+
+	it("preserves length stops when Google Generative AI responses carry tool calls", async () => {
+		googleGenAiMock.finishReason = "MAX_TOKENS";
+		googleGenAiMock.parts = [{ functionCall: { name: "write", args: { path: "a.md" } } }];
+
+		const stream = streamGoogleGenerativeAi(getModel("google", "gemini-2.5-flash"), context, {
+			apiKey: "test-api-key",
+		});
+
+		const message = await stream.result();
+
+		expect(message.stopReason).toBe("length");
+		expect(message.content.some((block) => block.type === "toolCall")).toBe(true);
+	});
+
+	it("promotes stop to toolUse for Google Generative AI responses with tool calls", async () => {
+		googleGenAiMock.finishReason = "STOP";
+		googleGenAiMock.parts = [{ functionCall: { name: "write", args: { path: "a.md" } } }];
+
+		const stream = streamGoogleGenerativeAi(getModel("google", "gemini-2.5-flash"), context, {
+			apiKey: "test-api-key",
+		});
+
+		const message = await stream.result();
+
+		expect(message.stopReason).toBe("toolUse");
+	});
+
+	it("preserves length stops when Google Vertex responses carry tool calls", async () => {
+		googleGenAiMock.finishReason = "MAX_TOKENS";
+		googleGenAiMock.parts = [{ functionCall: { name: "write", args: { path: "a.md" } } }];
+
+		const stream = streamGoogleVertex(getModel("google-vertex", "gemini-3-flash-preview"), context, {
+			project: "test-project",
+			location: "us-central1",
+		});
+
+		const message = await stream.result();
+
+		expect(message.stopReason).toBe("length");
+		expect(message.content.some((block) => block.type === "toolCall")).toBe(true);
+	});
+
+	it("promotes stop to toolUse for Google Vertex responses with tool calls", async () => {
+		googleGenAiMock.finishReason = "STOP";
+		googleGenAiMock.parts = [{ functionCall: { name: "write", args: { path: "a.md" } } }];
+
+		const stream = streamGoogleVertex(getModel("google-vertex", "gemini-3-flash-preview"), context, {
+			project: "test-project",
+			location: "us-central1",
+		});
+
+		const message = await stream.result();
+
+		expect(message.stopReason).toBe("toolUse");
 	});
 });
