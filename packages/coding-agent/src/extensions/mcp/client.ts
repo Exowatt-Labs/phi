@@ -10,7 +10,7 @@ import { isSessionInteractive } from "../../config.ts";
 import type { HttpServerConfig, ServerConfig } from "./config.ts";
 import { createHttpTransport } from "./http-transport.ts";
 import type { McpOAuthHostIntegration } from "./oauth/host.ts";
-import { createOAuthAuthorizer, type McpAuthorizer } from "./oauth/provider.ts";
+import { createOAuthAuthorizer, type McpAuthorizer, type OAuthAuthorizerOptions } from "./oauth/provider.ts";
 import {
 	CLIENT_INFO,
 	MCP_FALLBACK_PROTOCOL_VERSION,
@@ -113,8 +113,18 @@ function createAuthorizer(
 	config: HttpServerConfig,
 	hooks: ConnectHooks | undefined,
 ): McpAuthorizer | undefined {
+	const options = oauthAuthorizerOptions(serverName, config, hooks);
+	return options ? createOAuthAuthorizer(options) : undefined;
+}
+
+/** Split out from `createAuthorizer` so the config-to-OAuth wiring is assertable. */
+export function oauthAuthorizerOptions(
+	serverName: string,
+	config: HttpServerConfig,
+	hooks: ConnectHooks | undefined,
+): OAuthAuthorizerOptions | undefined {
 	if (config.auth.mode !== "oauth") return undefined;
-	return createOAuthAuthorizer({
+	return {
 		serverUrl: config.url,
 		serverName,
 		scope: config.auth.scope,
@@ -124,9 +134,12 @@ function createAuthorizer(
 		// An explicit `auth.browser` wins; otherwise the run mode decides. A host
 		// can present the workstation browser for an otherwise headless SSH session.
 		interactive: config.auth.browser ?? (isSessionInteractive() || hooks?.oauthHost !== undefined),
+		// Undefined leaves the flow and lock modules on their own defaults.
+		browserTimeoutMs: config.auth.browserTimeoutMs,
+		lockWaitTimeoutMs: config.auth.lockWaitTimeoutMs,
 		notice: hooks?.notice,
 		host: hooks?.oauthHost,
-	});
+	};
 }
 
 /**

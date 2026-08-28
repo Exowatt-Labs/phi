@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isSessionInteractive, setSessionInteractive } from "../src/config.ts";
+import { oauthAuthorizerOptions } from "../src/extensions/mcp/client.ts";
 import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
 import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
 import { discoverAuthorizationServer } from "../src/extensions/mcp/oauth/discovery.ts";
@@ -55,14 +56,22 @@ function expectNoOAuthMarkers(values: readonly unknown[]): void {
 let authDir: string;
 let fakes: Fake[];
 
+let previousAuthDir: string | undefined;
+
 beforeEach(() => {
 	authDir = mkdtempSync(join(tmpdir(), "phi-mcp-oauth-"));
 	fakes = [];
+	// Every test in this file must be pinned to the temp dir: an unset override
+	// resolves to the developer's real ~/.mcp-auth, which these tests write to.
+	previousAuthDir = process.env[MCP_AUTH_DIR_ENV_VAR];
+	process.env[MCP_AUTH_DIR_ENV_VAR] = authDir;
 });
 
 afterEach(async () => {
 	for (const fake of fakes) await fake.close();
 	vi.restoreAllMocks();
+	if (previousAuthDir === undefined) delete process.env[MCP_AUTH_DIR_ENV_VAR];
+	else process.env[MCP_AUTH_DIR_ENV_VAR] = previousAuthDir;
 	rmSync(authDir, { recursive: true, force: true });
 });
 
@@ -1051,6 +1060,12 @@ describe("MCP OAuth configuration", () => {
 		return loadBridgeConfig(agentDir);
 	}
 
+	function oauthAuth(config: Awaited<ReturnType<typeof parse>>, name: string) {
+		const entry = config.servers.find((server) => server.name === name)?.config;
+		if (entry?.type !== "http" || entry.auth.mode !== "oauth") throw new Error(`${name} is not an OAuth HTTP server`);
+		return entry.auth;
+	}
+
 	it("defaults HTTP servers to OAuth and opts out for a configured Authorization header", async () => {
 		const config = await parse({
 			plain: { type: "http", url: "https://plain.test/mcp" },
@@ -1134,6 +1149,60 @@ describe("MCP OAuth configuration", () => {
 		// An explicit setting still wins outright, in either spelling and direction.
 		expect(auth("pinned").browser).toBe(false);
 		expect(auth("forced").browser).toBe(true);
+	});
+
+	it("leaves the OAuth wait timeouts unset unless configured", async () => {
+		const config = await parse({
+			plain: { type: "http", url: "https://plain.test/mcp" },
+			detailed: { type: "http", url: "https://detailed.test/mcp", auth: { scope: "read" } },
+			bogus: { type: "http", url: "https://bogus.test/mcp", auth: { browserTimeoutMs: 0, lockWaitTimeoutMs: -1 } },
+		});
+		const auth = (name: string) => oauthAuth(config, name);
+		// Undefined is load-bearing: it is what keeps the five-minute defaults in
+		// flow.ts and lock.ts as the behaviour nobody configured anything for.
+		expect(auth("plain").browserTimeoutMs).toBeUndefined();
+		expect(auth("plain").lockWaitTimeoutMs).toBeUndefined();
+		expect(auth("detailed").browserTimeoutMs).toBeUndefined();
+		expect(auth("detailed").lockWaitTimeoutMs).toBeUndefined();
+		// A non-positive wait would expire before it started, so it warns and defaults.
+		expect(auth("bogus").browserTimeoutMs).toBeUndefined();
+		expect(auth("bogus").lockWaitTimeoutMs).toBeUndefined();
+		expect(config.warnings.join(" ")).toMatch(/"auth.browserTimeoutMs" is 0/);
+		expect(config.warnings.join(" ")).toMatch(/"auth.lockWaitTimeoutMs" is -1/);
+	});
+
+	it("reads the OAuth wait timeouts and forwards them to the authorizer", async () => {
+		const config = await parse({
+			zip: {
+				type: "http",
+				url: "https://zip.test/mcp",
+				auth: { browserTimeoutMs: 30_000, lockWaitTimeoutMs: 30_000 },
+			},
+			snake: {
+				type: "http",
+				url: "https://snake.test/mcp",
+				auth: { browser_timeout_ms: 1_000, lock_wait_timeout_ms: 2_000 },
+			},
+		});
+		expect(oauthAuth(config, "zip")).toMatchObject({ browserTimeoutMs: 30_000, lockWaitTimeoutMs: 30_000 });
+		expect(oauthAuth(config, "snake")).toMatchObject({ browserTimeoutMs: 1_000, lockWaitTimeoutMs: 2_000 });
+		expect(config.warnings).toEqual([]);
+
+		// The point of the config keys: they must reach the provider options that
+		// bound the lock wait and the browser flow.
+		const zip = config.servers.find((server) => server.name === "zip")?.config;
+		if (zip?.type !== "http") throw new Error("zip is not an HTTP server");
+		expect(oauthAuthorizerOptions("zip", zip, undefined)).toMatchObject({
+			browserTimeoutMs: 30_000,
+			lockWaitTimeoutMs: 30_000,
+		});
+
+		const plain = await parse({ plain: { type: "http", url: "https://plain.test/mcp" } });
+		const plainConfig = plain.servers[0]?.config;
+		if (plainConfig?.type !== "http") throw new Error("plain is not an HTTP server");
+		const options = oauthAuthorizerOptions("plain", plainConfig, undefined);
+		expect(options?.browserTimeoutMs).toBeUndefined();
+		expect(options?.lockWaitTimeoutMs).toBeUndefined();
 	});
 
 	it("keeps client secrets out of the cache fingerprint but keeps the client identity", () => {
