@@ -65,6 +65,14 @@ export type HttpAuthConfig =
 			 * headless run has none, so only an explicit setting here pins the behaviour.
 			 */
 			browser?: boolean;
+			/**
+			 * How long a browser login may stay unfinished before the flow gives up.
+			 * Unset keeps the built-in five minutes; a short value suits a server whose
+			 * login the user usually ignores, so startup does not appear hung.
+			 */
+			browserTimeoutMs?: number;
+			/** Upper bound on waiting for another session's browser login to finish. */
+			lockWaitTimeoutMs?: number;
 	  };
 
 export interface HttpServerConfig {
@@ -509,6 +517,8 @@ function parseHttpAuth(
 	const clientSecret = readString(nested, "clientSecret", "client_secret");
 	const authorizationServer = readString(nested, "authorizationServer", "authorization_server", "issuer");
 	const scope = readString(nested, "scope");
+	const browserTimeoutMs = readPositiveTimeout(name, nested, warnings, "browserTimeoutMs", "browser_timeout_ms");
+	const lockWaitTimeoutMs = readPositiveTimeout(name, nested, warnings, "lockWaitTimeoutMs", "lock_wait_timeout_ms");
 	return {
 		mode: "oauth",
 		scope: scope === undefined ? undefined : interpolate(scope, `${name}.auth.scope`),
@@ -519,7 +529,28 @@ function parseHttpAuth(
 				? undefined
 				: interpolate(authorizationServer, `${name}.auth.authorizationServer`),
 		browser: readBoolean(nested, "browser", "interactive"),
+		browserTimeoutMs,
+		lockWaitTimeoutMs,
 	};
+}
+
+/**
+ * A zero or negative timeout would make the wait expire before it began, so it is
+ * rejected with a warning and the built-in default is kept instead.
+ */
+function readPositiveTimeout(
+	name: string,
+	record: Record<string, unknown>,
+	warnings: string[],
+	...keys: string[]
+): number | undefined {
+	const value = readNumber(record, ...keys);
+	if (value === undefined) return undefined;
+	if (value <= 0) {
+		warnings.push(`Server "${name}" "auth.${keys[0]}" is ${value}; expected a positive number. Using the default.`);
+		return undefined;
+	}
+	return value;
 }
 
 function readAuthMode(value: string): "oauth" | "none" | undefined {

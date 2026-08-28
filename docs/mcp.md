@@ -143,6 +143,27 @@ Object fields, all optional:
   authorization server cannot be discovered.
 - `browser`: set `false` to keep a session silent — it will refresh a stored
   login but never open a browser. Useful for CI and headless runs.
+- `browserTimeoutMs`: how long an unfinished browser login is waited for before
+  the flow gives up. Defaults to five minutes; a shorter value stops startup
+  looking hung on a server whose login you usually ignore.
+- `lockWaitTimeoutMs`: upper bound on waiting for *another* phi session's browser
+  login for the same server to finish. Also five minutes by default.
+
+Both accept a positive number of milliseconds — also spelled
+`browser_timeout_ms` / `lock_wait_timeout_ms`, like the other `auth` fields — and
+a non-positive value warns and keeps the default:
+
+```json
+{
+  "mcpServers": {
+    "zip": {
+      "type": "http",
+      "url": "https://mcp-us-c-001.zip.com/mcp",
+      "auth": { "browserTimeoutMs": 30000, "lockWaitTimeoutMs": 30000 }
+    }
+  }
+}
+```
 
 ### Remote OAuth from an SSH terminal
 
