@@ -149,8 +149,9 @@ Object fields, all optional:
 - `lockWaitTimeoutMs`: upper bound on waiting for *another* phi session's browser
   login for the same server to finish. Also five minutes by default.
 
-Both accept a positive number of milliseconds; a non-positive value warns and
-keeps the default:
+Both accept a positive number of milliseconds — also spelled
+`browser_timeout_ms` / `lock_wait_timeout_ms`, like the other `auth` fields — and
+a non-positive value warns and keeps the default:
 
 ```json
 {
