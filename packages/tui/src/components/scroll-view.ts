@@ -54,6 +54,11 @@ export class ScrollView extends Container {
 		return this.followingEnd;
 	}
 
+	/** Lines between the current scroll position and the end of the content. */
+	get scrollDistanceFromEnd(): number {
+		return Math.max(0, this.contentHeight - this.currentViewportHeight - this.currentScrollTop);
+	}
+
 	get viewportHeight(): number {
 		return this.currentViewportHeight;
 	}

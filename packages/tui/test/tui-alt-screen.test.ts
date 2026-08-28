@@ -39,7 +39,7 @@ class RecordingTerminal extends VirtualTerminal {
 describe("TuiAltScreen", () => {
 	it("renders a terminal-height viewport and preserves manual scroll position", async () => {
 		const terminal = new VirtualTerminal(20, 4);
-		const tui = new TuiAltScreen(terminal);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { jumpToBottom: { enabled: false } });
 		const text = new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0);
 		tui.addChild(text);
 		tui.start();
@@ -73,7 +73,7 @@ describe("TuiAltScreen", () => {
 
 	it("keeps an explicit dock fixed while the transcript scrolls", async () => {
 		const terminal = new VirtualTerminal(20, 6);
-		const tui = new TuiAltScreen(terminal);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { jumpToBottom: { enabled: false } });
 		const transcriptText = new Text(Array.from({ length: 8 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0);
 		const transcript = new ScrollView(transcriptText, { follow: "end", primary: true });
 		const dock = new VStack([new Text("editor", 0, 0), new Text("footer", 0, 0)]);
@@ -253,7 +253,7 @@ describe("TuiAltScreen", () => {
 
 	it("supports configurable keyboard viewport navigation with four rows of page overlap", async () => {
 		const terminal = new VirtualTerminal(20, 8);
-		const tui = new TuiAltScreen(terminal);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { jumpToBottom: { enabled: false } });
 		tui.addChild(new Text(Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
 		tui.start();
 		await terminal.waitForRender();
@@ -656,5 +656,98 @@ describe("TuiAltScreen", () => {
 			assert.ok(restoreEvent.data.includes("sixth"));
 			assert.ok(restoreEvent.data.indexOf("first") < restoreEvent.data.indexOf("sixth"));
 		}
+	});
+
+	it("shows a clickable jump-to-bottom pill once scrolled past the threshold", async () => {
+		const terminal = new RecordingTerminal(30, 6);
+		const tui = new TuiAltScreen(terminal);
+		const transcript = new ScrollView(
+			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
+			{ follow: "end", primary: true },
+		);
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+				{ component: new Text("editor", 0, 0), basis: "auto", minSize: 1 },
+			]),
+		);
+		tui.start();
+		await terminal.waitForRender();
+
+		// Following the end: no pill.
+		assert.ok(!terminal.getViewport().join("\n").includes("jump to bottom"));
+
+		// One line up is inside the threshold: still no pill.
+		terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		assert.strictEqual(transcript.isFollowingEnd, false);
+		assert.ok(!terminal.getViewport().join("\n").includes("jump to bottom"));
+
+		// Three lines up crosses the default threshold: pill on the viewport's bottom row.
+		terminal.sendInput("\x1b[<64;1;1M");
+		terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		const pillRow = terminal.getViewport()[4] ?? "";
+		assert.ok(pillRow.includes("↓ jump to bottom (end)"), `expected pill, got: ${JSON.stringify(pillRow)}`);
+
+		// Clicking the pill jumps to the bottom and resumes following.
+		const column = pillRow.indexOf("jump") + 1;
+		terminal.sendInput(`\x1b[<0;${column};5M`);
+		terminal.sendInput(`\x1b[<0;${column};5m`);
+		await terminal.waitForRender();
+		assert.strictEqual(transcript.isFollowingEnd, true);
+		assert.deepStrictEqual(
+			terminal.getViewport().map((line) => line.trimEnd()),
+			["line 16", "line 17", "line 18", "line 19", "line 20", "editor"],
+		);
+		// The click was consumed by the pill: no selection copy was emitted.
+		assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b]52;c;")));
+		tui.stop();
+	});
+
+	it("honors jump-to-bottom label, threshold, and overlay suppression", async () => {
+		const terminal = new VirtualTerminal(30, 6);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, {
+			jumpToBottom: { threshold: 1, label: " DOWN " },
+		});
+		const transcript = new ScrollView(
+			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
+			{ follow: "end", primary: true },
+		);
+		tui.setLayoutRoot(new VStack([{ component: transcript, basis: 0, grow: 1, minSize: 1 }]));
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().join("\n").includes("DOWN"));
+
+		// An overlay owns the screen: the pill must disappear while it is up.
+		const overlay = tui.showOverlay(new Text("dialog", 0, 0));
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.ok(!terminal.getViewport().join("\n").includes("DOWN"));
+		overlay.hide();
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.ok(terminal.getViewport().join("\n").includes("DOWN"));
+		tui.stop();
+	});
+
+	it("keeps the pill disabled when jumpToBottom.enabled is false", async () => {
+		const terminal = new VirtualTerminal(30, 6);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { jumpToBottom: { enabled: false } });
+		const transcript = new ScrollView(
+			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
+			{ follow: "end", primary: true },
+		);
+		tui.setLayoutRoot(new VStack([{ component: transcript, basis: 0, grow: 1, minSize: 1 }]));
+		tui.start();
+		await terminal.waitForRender();
+		for (let tick = 0; tick < 6; tick++) terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		assert.ok(transcript.scrollDistanceFromEnd >= 3);
+		assert.ok(!terminal.getViewport().join("\n").includes("jump to bottom"));
+		tui.stop();
 	});
 });

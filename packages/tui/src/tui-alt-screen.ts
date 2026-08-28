@@ -26,6 +26,7 @@ import {
 	getOsc8LinkAtColumn,
 	sliceByColumn,
 	stripTerminalSequences,
+	truncateToWidth,
 	visibleWidth,
 } from "./utils.ts";
 
@@ -72,6 +73,23 @@ interface ScrollbarTarget {
 	geometry: ScrollbarGeometry;
 }
 
+interface JumpToBottomRect {
+	x: number;
+	y: number;
+	width: number;
+}
+
+export interface JumpToBottomOptions {
+	/** Disable the pill entirely. */
+	enabled?: boolean;
+	/** Lines scrolled up from the end before the pill appears. */
+	threshold?: number;
+	/** Pill label; defaults to "↓ jump to bottom" plus the bound key hint. */
+	label?: string;
+	/** Style applied to the pill label (default: inverse video). */
+	style?: (text: string) => string;
+}
+
 export interface TuiAltScreenOptions {
 	/** Number of logical lines moved for each mouse-wheel event. */
 	wheelScrollLines?: number;
@@ -79,6 +97,8 @@ export interface TuiAltScreenOptions {
 	mouse?: boolean;
 	/** Open an OSC 8 hyperlink activated with a primary-button click. */
 	openUrl?: (url: string) => void;
+	/** Floating, clickable "jump to bottom" pill shown when the primary scroll view is scrolled up. */
+	jumpToBottom?: JumpToBottomOptions;
 }
 
 /** Alternate-screen TUI with a scrollable, application-owned viewport. */
@@ -109,6 +129,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private readonly wheelScrollLines: number;
 	private readonly mouseEnabled: boolean;
 	private readonly openUrl?: (url: string) => void;
+	private readonly jumpToBottomEnabled: boolean;
+	private readonly jumpToBottomThreshold: number;
+	private readonly jumpToBottomLabel: string | undefined;
+	private readonly jumpToBottomStyle: (text: string) => string;
+	private jumpToBottomRect?: JumpToBottomRect;
 
 	constructor(
 		terminal: Terminal,
@@ -128,6 +153,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.wheelScrollLines = Math.max(1, Math.floor(options.wheelScrollLines ?? 1));
 		this.mouseEnabled = options.mouse ?? true;
 		this.openUrl = options.openUrl;
+		this.jumpToBottomEnabled = options.jumpToBottom?.enabled ?? true;
+		this.jumpToBottomThreshold = Math.max(1, Math.floor(options.jumpToBottom?.threshold ?? 3));
+		this.jumpToBottomLabel = options.jumpToBottom?.label;
+		this.jumpToBottomStyle = options.jumpToBottom?.style ?? ((text) => `\x1b[7m${text}\x1b[27m`);
 		this.addInputListener((data) => this.handleViewportInput(data));
 	}
 
@@ -230,6 +259,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.previousScreenWidth = 0;
 		this.previousScreenHeight = 0;
 		this.currentLayout = undefined;
+		this.jumpToBottomRect = undefined;
 	}
 
 	scrollBy(lines: number): void {
@@ -291,6 +321,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		const mouseEvent = this.parseSgrMouseEvent(data);
 		if (mouseEvent) {
+			if (this.handleJumpToBottomMouseEvent(mouseEvent)) return { consume: true };
 			const handled = this.handleScrollbarMouseEvent(mouseEvent);
 			if (!this.scrollbarDrag) this.updateScrollbarHover(mouseEvent.x, mouseEvent.y);
 			if (!handled) this.handleSelectionMouseEvent(mouseEvent);
@@ -736,6 +767,62 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return /^\x1b\[<\d+;\d+;\d+[Mm]$/.test(data) || (data.length === 6 && data.startsWith("\x1b[M"));
 	}
 
+	private getJumpToBottomLabel(): string {
+		if (this.jumpToBottomLabel !== undefined) return this.jumpToBottomLabel;
+		const keys = getKeybindings().getKeys("tui.altScreen.bottom");
+		return keys.length > 0 ? ` ↓ jump to bottom (${keys[0]}) ` : " ↓ jump to bottom ";
+	}
+
+	/** Overlay a clickable "jump to bottom" pill when the primary scroll view is scrolled up. */
+	private compositeJumpToBottom(screen: string[], width: number, layout: LayoutFrame): string[] {
+		this.jumpToBottomRect = undefined;
+		if (!this.jumpToBottomEnabled || this.hasOverlay()) return screen;
+		const scrollView = layout.primaryScrollView;
+		if (!scrollView || scrollView.isFollowingEnd) return screen;
+		if (scrollView.scrollDistanceFromEnd < this.jumpToBottomThreshold) return screen;
+		const box = getScrollViewBox(layout, scrollView);
+		if (!box) return screen;
+		const visibleTop = Math.max(0, box.rect.y, box.clip.y);
+		const visibleBottom = Math.min(
+			screen.length - 1,
+			box.rect.y + box.rect.height - 1,
+			box.clip.y + box.clip.height - 1,
+		);
+		if (visibleBottom < visibleTop) return screen;
+		const clipLeft = Math.max(0, box.clip.x);
+		const clipWidth = Math.min(width, box.clip.x + box.clip.width) - clipLeft;
+		if (clipWidth <= 0) return screen;
+		const label = truncateToWidth(this.getJumpToBottomLabel(), clipWidth, "");
+		const pillWidth = visibleWidth(label);
+		if (pillWidth <= 0 || isImageLine(screen[visibleBottom] ?? "")) return screen;
+		const x = clipLeft + Math.max(0, Math.floor((clipWidth - pillWidth) / 2));
+		const result = [...screen];
+		result[visibleBottom] = compositeTuiLine(
+			result[visibleBottom] ?? "",
+			this.jumpToBottomStyle(label),
+			x,
+			pillWidth,
+			width,
+		);
+		this.jumpToBottomRect = { x, y: visibleBottom, width: pillWidth };
+		return result;
+	}
+
+	private handleJumpToBottomMouseEvent(event: SgrMouseEvent): boolean {
+		const rect = this.jumpToBottomRect;
+		if (!rect || event.release) return false;
+		if ((event.button & 32) !== 0 || (event.button & 3) !== 0) return false;
+		if (event.y !== rect.y || event.x < rect.x || event.x >= rect.x + rect.width) return false;
+		this.stopSelectionAutoScroll();
+		this.selectionPressActive = false;
+		this.selectionAnchor = undefined;
+		this.selectionFocus = undefined;
+		this.pressedUrl = undefined;
+		this.selectionDragged = false;
+		this.scrollToBottom();
+		return true;
+	}
+
 	private compositeFlashes(screen: string[], width: number, height: number): string[] {
 		const flashLines = this.flashes.render(width).slice(-height);
 		if (flashLines.length === 0) return screen;
@@ -757,6 +844,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const root = this.layoutRoot ?? this.implicitScrollView;
 		const nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
 		let screen = nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX, ""));
+		screen = this.compositeJumpToBottom(screen, width, nextLayout);
 		screen = this.compositeOverlays(screen, width, height);
 		if (screen.length > height) screen = screen.slice(screen.length - height);
 		screen = this.applySelection(screen, nextLayout);
