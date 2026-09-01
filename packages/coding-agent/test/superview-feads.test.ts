@@ -72,6 +72,7 @@ describe("FeadsPresencePublisher", () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
 		vi.stubEnv("FEADS_AGENT_TOKEN", "test-token");
+		vi.stubEnv("FEADS_TOKEN", undefined);
 		vi.stubEnv("FEADS_URL", "http://feads.test");
 		feadsSessionState.startSession(`session-${Math.random()}`);
 		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
@@ -83,6 +84,81 @@ describe("FeadsPresencePublisher", () => {
 		vi.unstubAllGlobals();
 		vi.unstubAllEnvs();
 		vi.useRealTimers();
+	});
+
+	it("prefers the canonical token when both enrollment variables are present", async () => {
+		vi.stubEnv("FEADS_AGENT_TOKEN", "canonical-token");
+		vi.stubEnv("FEADS_TOKEN", "legacy-token");
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const fetchMock = vi.mocked(fetch);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual(
+			expect.objectContaining({ Authorization: "Bearer canonical-token" }),
+		);
+		expect(getFeadsPresenceStatus()).toMatchObject({ credentialSource: "canonical", tokenConfigured: true });
+	});
+
+	it("keeps an opaque canonical value authoritative for server-side validation", async () => {
+		const invalidCanonical = "not-a-valid-feads-token";
+		vi.stubEnv("FEADS_AGENT_TOKEN", invalidCanonical);
+		vi.stubEnv("FEADS_TOKEN", "legacy-token");
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const fetchMock = vi.mocked(fetch);
+		expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual(
+			expect.objectContaining({ Authorization: `Bearer ${invalidCanonical}` }),
+		);
+		expect(getFeadsPresenceStatus().credentialSource).toBe("canonical");
+		expect(formatFeadsPresenceStatus()).not.toContain(invalidCanonical);
+	});
+
+	it("falls back to the legacy token only when the canonical value is absent", async () => {
+		vi.stubEnv("FEADS_AGENT_TOKEN", "   ");
+		vi.stubEnv("FEADS_TOKEN", " legacy-token ");
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const fetchMock = vi.mocked(fetch);
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toEqual(
+			expect.objectContaining({ Authorization: "Bearer legacy-token" }),
+		);
+		const status = getFeadsPresenceStatus();
+		expect(status).toMatchObject({ credentialSource: "legacy", tokenConfigured: true });
+		const rendered = formatFeadsPresenceStatus(status);
+		expect(rendered).toContain("migration: rename FEADS_TOKEN to FEADS_AGENT_TOKEN and restart phi");
+		expect(rendered).not.toContain("legacy-token");
+	});
+
+	it("treats blank and absent enrollment values as unconfigured without sending requests", async () => {
+		for (const publisher of publishers.splice(0)) publisher.dispose();
+		vi.stubEnv("FEADS_AGENT_TOKEN", "\t ");
+		vi.stubEnv("FEADS_TOKEN", "");
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS + FEADS_PRESENCE_HEARTBEAT_MS);
+		await settle();
+
+		expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+		expect(presenceTesting.resolvePresenceCredential()).toEqual({ token: undefined, source: "none" });
+		expect(getFeadsPresenceStatus()).toMatchObject({
+			tokenConfigured: false,
+			credentialSource: "none",
+			disabledReason: "token-not-configured",
+		});
 	});
 
 	it("projects separate main and child rows with frozen lineage and no private detail", async () => {

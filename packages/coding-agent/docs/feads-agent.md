@@ -1,12 +1,13 @@
 # Feads agent extension
 
-The built-in `feads-agent` extension connects phi subagents to Feads identities and work flares. Runtime presence and Feads requests are inert unless `FEADS_AGENT_TOKEN` is present in the phi process environment.
+The built-in `feads-agent` extension connects phi subagents to Feads identities and work flares. Runtime presence reads `FEADS_AGENT_TOKEN` first and, for compatibility with the published `tchild/phi-first-run-setup@10` environment pattern, falls back to `FEADS_TOKEN` only when the canonical variable is unset or blank. Delegation and work flares remain canonical-only.
 
 ## Environment contract
 
 - `FEADS_AGENT_TOKEN` must be one valid Feads agent bearer token in the exact `fdsa_` + 32 lowercase hexadecimal characters format. Set the raw token value only: do not include `Bearer `, an invite token (`fdsi_`), a `${FEADS_AGENT_TOKEN}` placeholder, or surrounding text.
-- The token is per user. Feads attributes runtime presence, delegation, and flares to the identity that owns the token. Each user must run phi with that user's own token; sharing one token makes the runs appear under the token owner's identity.
-- phi reads `FEADS_AGENT_TOKEN` when the process starts. Changing or adding the variable requires restarting phi (and starting a new child process); `/feads-status` does not reload credentials.
+- Runtime presence accepts legacy `FEADS_TOKEN` only when `FEADS_AGENT_TOKEN` is unset or blank. The canonical variable wins when both are present. Rename the legacy variable to `FEADS_AGENT_TOKEN` and restart phi; this compatibility fallback does not enable delegation or flares.
+- The token is per user. Feads attributes each request to the identity that owns the bearer token. Each user must run phi with that user's own token; sharing one token makes the runs appear under the token owner's identity.
+- phi reads the selected token when the process starts. Changing or adding the variable requires restarting phi (and starting a new child process); `/feads-status` does not reload credentials.
 - `FEADS_URL` selects the Feads base URL. It defaults to `https://feads.apps.exowatt.com`. The status command reports only its parsed host, never credentials, paths, query strings, or fragments.
 - `BEADS_ACTOR` is set in a delegated child environment to the actor returned by Feads. The extension does not invent or overwrite it in the parent.
 - `FEADS_BOARD` is an optional fallback board id when a touched issue does not provide a `board` argument and its id does not contain a usable prefix.
@@ -24,6 +25,7 @@ The command registers with `acceptsArgs: false`, so `/no-feads <prompt>` activat
 Run `/feads-status` in an interactive phi session. It makes no network request and displays only these safe categories:
 
 - whether a token is configured;
+- the credential source (`canonical`, `legacy`, or `none`), with migration guidance for `legacy`;
 - the effective Feads host, without credentials, paths, query strings, or fragments;
 - whether presence is enabled and, when disabled, a bounded reason such as `token not configured`, `PI_NO_FEADS=1`, or `/no-feads`;
 - whether the publisher has started;
@@ -44,4 +46,4 @@ The Feads HTTP server must use the per-process token rather than a literal beare
 
 The mcp-bridge resolves `${...}` from each process environment. Consequently, a child authenticates with the token present in its process environment. Do not commit the token or put it in an agent definition.
 
-Without `FEADS_AGENT_TOKEN`, this extension makes no network requests. Feads failures never block agent work; flares are advisory and their absence is safe.
+Without a configured `FEADS_AGENT_TOKEN` or legacy `FEADS_TOKEN`, this extension makes no runtime-presence requests. The legacy fallback is scoped to presence; delegation and flares still require `FEADS_AGENT_TOKEN`. Feads failures never block agent work; flares are advisory and their absence is safe.

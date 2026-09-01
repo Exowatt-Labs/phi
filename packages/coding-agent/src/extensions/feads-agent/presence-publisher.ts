@@ -10,6 +10,7 @@ export const FEADS_PRESENCE_RETRY_MAX_MS = 30_000;
 const FEADS_PRESENCE_RETRY_JITTER_MAX_MS = 1_000;
 
 export type FeadsPresenceFailureCategory = "401" | "403" | "404" | "409" | "429" | "timeout" | "network" | "other";
+export type FeadsCredentialSource = "canonical" | "legacy" | "none";
 export type FeadsPresenceDisabledReason =
 	| "token-not-configured"
 	| "environment"
@@ -19,6 +20,7 @@ export type FeadsPresenceDisabledReason =
 
 export interface FeadsPresenceStatus {
 	tokenConfigured: boolean;
+	credentialSource: FeadsCredentialSource;
 	effectiveHost: string;
 	enabled: boolean;
 	disabledReason: FeadsPresenceDisabledReason | undefined;
@@ -64,8 +66,34 @@ type PresenceStatus = FeadsPresenceRow["status"];
 type PendingRequest = { controller: AbortController; suppressDiagnostic: boolean };
 type MutableFeadsPresenceStatus = FeadsPresenceStatus;
 
+interface FeadsCredential {
+	token: string | undefined;
+	source: FeadsCredentialSource;
+}
+
+type FeadsCredentialEnvironment = Partial<Pick<NodeJS.ProcessEnv, "FEADS_AGENT_TOKEN" | "FEADS_TOKEN">>;
+
+function usableToken(value: string | undefined): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const token = value.trim();
+	return token.length > 0 ? token : undefined;
+}
+
+function resolvePresenceCredential(environment: FeadsCredentialEnvironment = process.env): FeadsCredential {
+	const canonical = usableToken(environment.FEADS_AGENT_TOKEN);
+	if (canonical) return { token: canonical, source: "canonical" };
+	const legacy = usableToken(environment.FEADS_TOKEN);
+	if (legacy) return { token: legacy, source: "legacy" };
+	return { token: undefined, source: "none" };
+}
+
 function hasConfiguredToken(token: string | undefined): boolean {
-	return typeof token === "string" && token.length > 0;
+	return usableToken(token) !== undefined;
+}
+
+function explicitCredential(value: string): FeadsCredential {
+	const token = usableToken(value);
+	return { token, source: token ? "canonical" : "none" };
 }
 
 function effectiveHost(value: string | undefined, token?: string): string {
@@ -82,10 +110,12 @@ function statusForConfig(
 	token: string | undefined,
 	url: string | undefined,
 	snapshot = feadsSessionState.current,
+	credentialSource: FeadsCredentialSource = token ? "canonical" : "none",
 ): MutableFeadsPresenceStatus {
 	const tokenConfigured = hasConfiguredToken(token);
 	return {
 		tokenConfigured,
+		credentialSource,
 		effectiveHost: effectiveHost(url, token),
 		enabled: false,
 		disabledReason: !tokenConfigured
@@ -102,10 +132,20 @@ function statusForConfig(
 	};
 }
 
-let presenceStatus = statusForConfig(process.env.FEADS_AGENT_TOKEN, process.env.FEADS_URL);
+const initialCredential = resolvePresenceCredential();
+let presenceStatus = statusForConfig(
+	initialCredential.token,
+	process.env.FEADS_URL,
+	feadsSessionState.current,
+	initialCredential.source,
+);
 
-function resetPresenceStatus(token: string | undefined, url: string): void {
-	presenceStatus = statusForConfig(token, url);
+function resetPresenceStatus(
+	token: string | undefined,
+	url: string,
+	credentialSource: FeadsCredentialSource = token ? "canonical" : "none",
+): void {
+	presenceStatus = statusForConfig(token, url, feadsSessionState.current, credentialSource);
 }
 
 function statusDisabledReason(
@@ -196,9 +236,16 @@ export function getFeadsPresenceStatus(): FeadsPresenceStatus {
 		presenceStatus.lastSuccessfulAt === undefined &&
 		presenceStatus.lastFailure === undefined
 	) {
-		const current = statusForConfig(process.env.FEADS_AGENT_TOKEN, process.env.FEADS_URL);
+		const credential = resolvePresenceCredential();
+		const current = statusForConfig(
+			credential.token,
+			process.env.FEADS_URL,
+			feadsSessionState.current,
+			credential.source,
+		);
 		if (
 			current.tokenConfigured !== presenceStatus.tokenConfigured ||
+			current.credentialSource !== presenceStatus.credentialSource ||
 			current.effectiveHost !== presenceStatus.effectiveHost
 		) {
 			presenceStatus = current;
@@ -228,6 +275,10 @@ export function formatFeadsPresenceStatus(status: FeadsPresenceStatus = getFeads
 	return [
 		"Feads Agentwatch status",
 		`configured token: ${status.tokenConfigured ? "yes" : "no"}`,
+		`credential source: ${status.credentialSource}`,
+		...(status.credentialSource === "legacy"
+			? ["migration: rename FEADS_TOKEN to FEADS_AGENT_TOKEN and restart phi"]
+			: []),
 		`effective host: ${status.effectiveHost}`,
 		`enabled: ${status.enabled ? "yes" : "no"}`,
 		`disabled reason: ${formatDisabledReason(status.disabledReason)}`,
@@ -393,12 +444,13 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	private failureStreak = 0;
 
 	constructor(options: FeadsPresencePublisherOptions = {}) {
-		this.token = options.token ?? process.env.FEADS_AGENT_TOKEN;
+		const credential = options.token === undefined ? resolvePresenceCredential() : explicitCredential(options.token);
+		this.token = credential.token;
 		this.url = urlFor(options.url ?? process.env.FEADS_URL);
 		this.debounceMs = options.debounceMs ?? FEADS_PRESENCE_DEBOUNCE_MS;
 		this.heartbeatMs = options.heartbeatMs ?? FEADS_PRESENCE_HEARTBEAT_MS;
 		this.timeoutMs = options.timeoutMs ?? FEADS_PRESENCE_TIMEOUT_MS;
-		resetPresenceStatus(this.token, this.url);
+		resetPresenceStatus(this.token, this.url, credential.source);
 		if (process.env.PI_NO_FEADS === "1") feadsSessionState.disable("environment");
 		if (!this.token) return;
 
@@ -695,5 +747,6 @@ export const __testing = {
 	failureCategoryForStatus,
 	failureCategoryForError,
 	effectiveHost,
+	resolvePresenceCredential,
 	resetPresenceStatus,
 };

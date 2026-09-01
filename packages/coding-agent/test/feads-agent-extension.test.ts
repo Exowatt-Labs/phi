@@ -32,6 +32,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	vi.useRealTimers();
 	delete process.env.FEADS_AGENT_TOKEN;
+	delete process.env.FEADS_TOKEN;
 	delete process.env.FEADS_URL;
 	delete process.env.PI_SUBAGENT_ID;
 	presenceTesting.resetPresenceStatus(undefined, "https://feads.apps.exowatt.com");
@@ -76,6 +77,13 @@ describe("feads-agent extension", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
+	it("keeps legacy enrollment scoped to runtime presence, not delegation", async () => {
+		process.env.FEADS_TOKEN = "legacy-token";
+		const shared = createExtensionRuntime();
+		await loadExtensionFromFactory(feadsAgentExtension, process.cwd(), createEventBus(), shared, "<inline>");
+		expect(shared.subagentSpawnHooks).toHaveLength(0);
+	});
+
 	it("delegation failure stays fail-open", async () => {
 		process.env.FEADS_AGENT_TOKEN = "parent";
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
@@ -105,6 +113,7 @@ describe("feads-agent extension", () => {
 		const [message, level] = notify.mock.calls[0] as [string, string];
 		expect(level).toBe("info");
 		expect(message).toContain("configured token: yes");
+		expect(message).toContain("credential source: canonical");
 		expect(message).toContain("effective host: agentwatch.example:8443");
 		expect(message).toContain("enabled: no");
 		expect(message).toContain("disabled reason: publisher not started");
@@ -114,6 +123,20 @@ describe("feads-agent extension", () => {
 		expect(message).toContain("last failure: none");
 		for (const secret of [token, "password", "private", "query-secret"]) expect(message).not.toContain(secret);
 		expect(presenceTesting.effectiveHost(`https://${token}.example`, token)).toBe("redacted");
+	});
+
+	it("reports legacy enrollment and migration guidance without exposing the token", async () => {
+		const legacyToken = "fdsa_legacy0123456789abcdef012345678";
+		process.env.FEADS_TOKEN = legacyToken;
+		const extension = await load();
+		const notify = vi.fn();
+		await extension.commands.get("feads-status")?.handler("", { ui: { notify } } as never);
+
+		const [message] = notify.mock.calls[0] as [string, string];
+		expect(message).toContain("configured token: yes");
+		expect(message).toContain("credential source: legacy");
+		expect(message).toContain("migration: rename FEADS_TOKEN to FEADS_AGENT_TOKEN and restart phi");
+		expect(message).not.toContain(legacyToken);
 	});
 
 	it("does not start an idle heartbeat", async () => {

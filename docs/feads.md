@@ -60,8 +60,11 @@ idle subagents generate no heartbeat traffic.
 ## Runtime presence in Agentwatch
 
 phi optionally publishes a sanitized projection of its local Superview feed to
-`PUT /api/runtime-presence` using `FEADS_AGENT_TOKEN`. `FEADS_URL` selects the Feads
-service and defaults to `https://feads.apps.exowatt.com`. A runtime incarnation gets one
+`PUT /api/runtime-presence` using `FEADS_AGENT_TOKEN`. For compatibility with the published
+`tchild/phi-first-run-setup@10` environment pattern, the presence publisher falls back to
+`FEADS_TOKEN` only when `FEADS_AGENT_TOKEN` is unset or blank; the canonical variable always
+wins. `FEADS_URL` selects the Feads service and defaults to `https://feads.apps.exowatt.com`.
+A runtime incarnation gets one
 fresh UUIDv7 on each real `session_start`; the main row uses that UUID as `run_id`, and
 parent-authoritative child rows use their stable `runId` with the runtime UUID as
 `parent_run_id`. Resuming the same durable transcript therefore creates a distinct
@@ -84,15 +87,20 @@ current tool name whose timeline association is proven.
 `FEADS_AGENT_TOKEN` must be the current user's raw Feads agent token: `fdsa_` followed by
 32 lowercase hexadecimal characters. Do not include `Bearer `, an invite token, a literal
 environment placeholder, or a shared token from another user. Feads attributes presence to
-the identity that owns the token, so each user needs their own token. phi reads the token
-when the process starts; adding or changing it requires restarting phi and starting any
-new child process. Missing tokens create no presence timers or requests.
+the identity that owns the bearer token, so each user needs their own token. For existing
+installations generated with `FEADS_TOKEN`, rename that environment variable to
+`FEADS_AGENT_TOKEN`; the fallback is presence-only and does not change delegation or flare
+authentication. phi reads the selected token when the process starts; adding or changing it
+requires restarting phi and starting any new child process. Missing or blank values create no
+presence timers or requests.
 
 Run `/feads-status` to diagnose enrollment without making a network request. It reports only
-whether a token is configured, the parsed effective host, whether presence is enabled and
-why it is disabled, whether the publisher started, the last successful accepted row count
-and time, and the last failure category (`401`, `403`, `404`, `409`, `429`, `timeout`,
-`network`, or `other`). It never prints token values, request bodies, task or prompt text,
+whether a token is configured, whether the credential source is `canonical`, `legacy`, or
+`none`, the parsed effective host, whether presence is enabled and why it is disabled,
+whether the publisher started, the last successful accepted row count and time, and the last
+failure category (`401`, `403`, `404`, `409`, `429`, `timeout`, `network`, or `other`). A
+legacy source includes a migration instruction to set `FEADS_AGENT_TOKEN` and restart phi.
+It never prints token values, request bodies, task or prompt text,
 paths, or raw server error bodies. Timeouts, authentication errors, old-server 404s,
 conflicts, throttling, server errors, and network failures never block local socket/spool
 delivery or subagent execution. Diagnostics remain category-only and bounded.
