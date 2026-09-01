@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "../core/extensions/types.ts
 import { type SafeActivity, sanitizeSafeActivity } from "./feads-agent/presence-publisher.ts";
 import { feadsSessionState } from "./feads-agent/session-state.ts";
 import { isNestedSubagent } from "./subagents/index.ts";
+import { getHostIdentity } from "./superview-host-identity.ts";
 import { SuperviewTransport } from "./superview-transport.ts";
 
 function preview(value: unknown): string | undefined {
@@ -19,6 +20,12 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 	// The parent-side publisher is authoritative for child rows and preserves lineage.
 	if (isNestedSubagent()) return;
 
+	let host: ReturnType<typeof getHostIdentity>;
+	try {
+		host = getHostIdentity();
+	} catch {
+		host = undefined;
+	}
 	let transport: SuperviewTransport | undefined;
 	let lastStatus: AgentStatus = "idle";
 	let sessionId = "unknown";
@@ -61,6 +68,7 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 			return usage?.tokens && usage.contextWindow ? (usage.tokens / usage.contextWindow) * 100 : 0;
 		})(),
 		cwd: ctx.cwd,
+		...(host ? { host } : {}),
 		startedAt,
 		lastSeenAt: Date.now(),
 		source: "socket",
