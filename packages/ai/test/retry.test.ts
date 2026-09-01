@@ -2,11 +2,24 @@ import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
 import {
 	getRefusalDetails,
+	isProviderUnavailableAssistantError,
 	isRefusalAssistantError,
 	isRetryableAssistantError,
 	type RetryPolicy,
 	retryAssistantCall,
 } from "../src/utils/retry.ts";
+
+/**
+ * Auth-layer failures from a revoked or rotated-away Anthropic OAuth refresh
+ * token, in the shapes phi actually surfaces them (the raw provider body, and
+ * the `ModelsError` wrapper thrown before any request is sent).
+ */
+const deadOAuthMessages = [
+	'OAuth refresh failed for anthropic: Anthropic token refresh request failed. body={"error": "invalid_grant", "error_description": "Refresh token not found or invalid"}',
+	'{"error": "invalid_grant", "error_description": "Refresh token not found or invalid"}',
+	"OAuth auth derivation failed for anthropic",
+	"OAuth refresh returned a token that expires too soon for anthropic",
+];
 
 const openAIExplicitRetryMessage =
 	"An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.";
@@ -85,6 +98,14 @@ describe("provider retry classification", () => {
 		).toBe(false);
 	});
 
+	it("keeps dead-credential errors out of the same-model retry budget", () => {
+		// Re-asking the same provider with the same revoked refresh token just spends
+		// the budget on a guaranteed identical failure.
+		for (const errorMessage of deadOAuthMessages) {
+			expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
+		}
+	});
+
 	it("classifies assistant error messages", () => {
 		expect(
 			isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" })),
@@ -95,6 +116,37 @@ describe("provider retry classification", () => {
 			),
 		).toBe(true);
 		expect(isRetryableAssistantError(fauxAssistantMessage("not an error"))).toBe(false);
+	});
+});
+
+describe("provider-unavailable classification", () => {
+	it("treats dead credentials as unavailable so the ladder reroutes", () => {
+		// The 2026-09-01 cascade: a Bedrock blip rerouted onto an Anthropic-direct
+		// rung whose refresh token was revoked. Unless this classifies as
+		// "unavailable", the reroute ladder never advances past the dead rung.
+		for (const errorMessage of deadOAuthMessages) {
+			expect(
+				isProviderUnavailableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage })),
+			).toBe(true);
+		}
+	});
+
+	it("does not treat a bare authorization failure as a dead credential", () => {
+		// A single 401/403 can be a transient upstream auth hiccup; rewriting the
+		// session's model on that would be an overreaction.
+		for (const errorMessage of ["401 Unauthorized", "403 Forbidden", "invalid api key"]) {
+			expect(
+				isProviderUnavailableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage })),
+			).toBe(false);
+		}
+	});
+
+	it("still treats capacity throttling as the retry budget's job", () => {
+		expect(
+			isProviderUnavailableAssistantError(
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" }),
+			),
+		).toBe(false);
 	});
 });
 

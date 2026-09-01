@@ -3409,9 +3409,24 @@ export class AgentSession {
 	/**
 	 * Resolve a fallback chain (`refusalFallback.chain`, `errorFallback.chain`)
 	 * into the models that are actually usable now: refs that name a known model
-	 * and whose provider has auth configured. An unusable rung is dropped rather
+	 * and whose provider auth actually resolves. An unusable rung is dropped rather
 	 * than failing the ladder — a chain that names a gateway model on a machine
 	 * without the gateway key should still escalate through the rungs it can reach.
+	 *
+	 * `checkAuth` is not sufficient on its own. For OAuth providers it only reports
+	 * whether a credential-shaped object exists on disk, never whether it is still
+	 * live, so a months-old expired token with a revoked refresh token passes it.
+	 * A rung like that used to be kept in the ladder and then throw `ModelsError`
+	 * during auth resolution — before any request was made, so the failure never
+	 * became an assistant error the reroute logic could classify. One stale
+	 * `auth.json` entry silently disarmed the whole outage-fallback feature and
+	 * turned a survivable gateway blip into a hard turn failure.
+	 *
+	 * So each candidate is probed with `getAuth`, which performs the refresh a real
+	 * request would perform, and any rung that throws or resolves to nothing is
+	 * skipped. This runs only on the failure path (a turn already failed), so the
+	 * extra probe costs nothing in the common case — unlike `checkAuth`, which is
+	 * called for every provider when listing models and must stay cheap and offline.
 	 */
 	private async _resolveFallbackChain(chain: string[]): Promise<Array<{ ref: string; model: Model<any> }>> {
 		const resolved: Array<{ ref: string; model: Model<any> }> = [];
@@ -3424,10 +3439,37 @@ export class AgentSession {
 			if (separator <= 0 || separator === ref.length - 1) continue;
 			const model = this._modelRuntime.getModel(ref.slice(0, separator), ref.slice(separator + 1));
 			if (!model) continue;
-			if (!(await this._modelRuntime.checkAuth(model.provider))) continue;
+			if (!(await this._isFallbackRungReachable(model))) continue;
 			resolved.push({ ref: AgentSession._modelRef(model), model });
 		}
 		return resolved;
+	}
+
+	/**
+	 * Whether a fallback rung can actually serve a request right now.
+	 *
+	 * Cheap structural check first (is auth configured at all), then the real
+	 * resolution a request would do, so an expired OAuth credential whose refresh
+	 * token is dead is recognised as unusable here instead of throwing mid-reroute.
+	 * Every failure mode is "skip this rung", never "fail the ladder": a provider
+	 * that cannot authenticate is exactly what the next rung exists for.
+	 */
+	private async _isFallbackRungReachable(model: Model<any>): Promise<boolean> {
+		try {
+			if (!(await this._modelRuntime.checkAuth(model.provider))) return false;
+		} catch {
+			return false;
+		}
+		try {
+			const resolution = await this._modelRuntime.getAuth(model);
+			// A provider needing no key (ambient/local) resolves to nothing and is fine;
+			// one that declares `authHeader` but produced no key cannot sign a request.
+			if (!resolution) return !this._modelRuntime.getCompatibilityRequestConfig(model).authHeader;
+			return true;
+		} catch {
+			// Expired/revoked OAuth, unreadable credential store, failed key resolution.
+			return false;
+		}
 	}
 
 	/**

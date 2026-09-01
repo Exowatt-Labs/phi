@@ -23,6 +23,34 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	"billing",
 ]);
 
+/**
+ * Text signatures of a provider whose *credentials* are dead, as opposed to its
+ * endpoint being down: an OAuth refresh token that has been revoked or rotated
+ * away, or a key that no longer authenticates. Deterministic for this provider
+ * until a human re-authenticates, so — exactly like account exhaustion — the
+ * same-model retry budget cannot clear it and only another provider can answer.
+ *
+ * These arise on the auth-resolution path rather than from an HTTP response, so
+ * they carry no status code to key on. `invalid_grant` is the OAuth 2.0 error
+ * code for a refresh token the authorization server rejects; the rest are the
+ * wrappers phi puts around it (see `ModelsError` in packages/ai/src/auth).
+ *
+ * Deliberately narrow: a bare 401/403 stays out, because a single unauthorized
+ * response can also mean a transient upstream auth hiccup, and misclassifying
+ * that would rewrite a whole session's model on a blip.
+ */
+const PROVIDER_AUTH_DEAD_ERROR_PATTERN = buildProviderErrorPattern([
+	// OAuth 2.0 refresh rejection (RFC 6749 §5.2) and its human-readable forms.
+	"invalid_grant",
+	"refresh token not found or invalid",
+	"refresh token (is )?(invalid|expired|revoked)",
+
+	// phi's own auth-layer wrappers, thrown before any request is sent.
+	"oauth refresh failed",
+	"oauth auth derivation failed",
+	"oauth refresh returned a token that expires too soon",
+]);
+
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// Generic provider load, HTTP status, and server-side transient failures.
 	"overloaded",
@@ -308,6 +336,9 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (isRefusalAssistantError(message)) return false;
 	const errorMessage = message.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
+	// Dead credentials are deterministic: re-asking the same provider with the same
+	// revoked token just spends the budget before surfacing the identical failure.
+	if (PROVIDER_AUTH_DEAD_ERROR_PATTERN.test(errorMessage)) return false;
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }
 
@@ -330,6 +361,9 @@ export function isProviderUnavailableAssistantError(message: AssistantMessage): 
 	// Account-level exhaustion: deterministic for this provider until a human
 	// intervenes — the "another model is the only way through" case exactly.
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return true;
+	// Dead credentials: same shape as exhaustion — no retry and no other model on
+	// this provider can help, so the turn belongs on a different provider.
+	if (PROVIDER_AUTH_DEAD_ERROR_PATTERN.test(errorMessage)) return true;
 	// Capacity throttling clears on its own; that is the retry budget's job.
 	if (PROVIDER_CAPACITY_ERROR_PATTERN.test(errorMessage)) return false;
 	return PROVIDER_UNAVAILABLE_ERROR_PATTERN.test(errorMessage);

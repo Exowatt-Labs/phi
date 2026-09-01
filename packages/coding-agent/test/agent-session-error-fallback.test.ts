@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, type AssistantMessageEvent, EventStream, getModel } from "@earendil-works/pi-ai/compat";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession, type AgentSessionEvent } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -62,6 +62,23 @@ const HEAD = "anthropic/claude-sonnet-4-5";
 const MIDDLE = "anthropic/claude-opus-4-5";
 const TAIL = "anthropic/claude-haiku-4-5";
 
+/** The 400 `invalid_grant` body a revoked Anthropic refresh token comes back with. */
+function stubDeadRefreshEndpoint(): void {
+	vi.stubGlobal(
+		"fetch",
+		vi.fn(
+			async () =>
+				new Response(
+					JSON.stringify({ error: "invalid_grant", error_description: "Refresh token not found or invalid" }),
+					{
+						status: 400,
+						headers: { "Content-Type": "application/json" },
+					},
+				),
+		),
+	);
+}
+
 describe("AgentSession error fallback (provider-outage rerouting)", () => {
 	let session: AgentSession;
 	let tempDir: string;
@@ -75,6 +92,7 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		if (session) session.dispose();
 		if (tempDir && existsSync(tempDir)) rmSync(tempDir, { recursive: true });
 		delete process.env.PI_ERROR_FALLBACK_CHAIN;
+		vi.unstubAllGlobals();
 	});
 
 	/**
@@ -88,6 +106,13 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		sticky?: boolean;
 		enabled?: boolean;
 		maxRetries?: number;
+		/**
+		 * Seed a stale OAuth credential (expired access token) for these providers
+		 * instead of a working API key, so their rungs must be probed for real.
+		 */
+		deadOAuthProviders?: string[];
+		/** Providers that get a usable API key alongside any dead OAuth ones. */
+		liveApiKeyProviders?: string[];
 	}) {
 		const modelsUsed: string[] = [];
 		let callCount = 0;
@@ -122,7 +147,21 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		const settingsManager = SettingsManager.create(tempDir, tempDir);
 		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
 		const modelRegistry = await createModelRegistry(authStorage, tempDir);
-		await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+		if (options.deadOAuthProviders?.length) {
+			for (const providerId of options.deadOAuthProviders) {
+				await authStorage.modify(providerId, async () => ({
+					type: "oauth",
+					access: "stale-access-token",
+					refresh: "revoked-refresh-token",
+					expires: Date.now() - 60_000,
+				}));
+			}
+		} else {
+			await authStorage.modify("anthropic", async () => ({ type: "api_key", key: "test-key" }));
+		}
+		for (const providerId of options.liveApiKeyProviders ?? []) {
+			await authStorage.modify(providerId, async () => ({ type: "api_key", key: "test-key" }));
+		}
 		settingsManager.applyOverrides({
 			retry: { enabled: true, maxRetries: options.maxRetries ?? 3, baseDelayMs: 1 },
 			defaultProvider: "anthropic",
@@ -263,6 +302,51 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 			"anthropic/claude-opus-5",
 		]);
 		expect(created.events.filter((event) => event.type === "error_fallback")).toHaveLength(2);
+	});
+
+	it("skips a rung whose OAuth credential is expired and cannot refresh", async () => {
+		// The 2026-09-01 cascade, end to end: a Bedrock blip on the gateway rerouted
+		// onto an Anthropic-direct rung whose refresh token had been revoked. The
+		// dead rung used to stay in the ladder and then throw during auth resolution
+		// — before any request — so the reroute never advanced and the turn died on a
+		// provider outage that a later rung could have served.
+		stubDeadRefreshEndpoint();
+		const created = await createSession({
+			failCount: 1,
+			chain: [HEAD, MIDDLE, "openai/gpt-5"],
+			deadOAuthProviders: ["anthropic"],
+			liveApiKeyProviders: ["openai"],
+		});
+
+		await created.session.prompt("Test");
+
+		// HEAD fails, both anthropic rungs are unreachable, so the ladder lands on
+		// the one provider that can actually authenticate.
+		expect(created.modelsUsed).toEqual([HEAD, "openai/gpt-5"]);
+		const reroutes = created.events.filter((event) => event.type === "error_fallback");
+		expect(reroutes).toHaveLength(1);
+		expect(reroutes[0]).toMatchObject({ from: HEAD, to: "openai/gpt-5" });
+		// The dead rung is filtered out of the resolved chain entirely, not merely
+		// tried and failed: only the reachable rung is counted.
+		expect(reroutes[0]).toMatchObject({ chainLength: 1 });
+	});
+
+	it("reroutes when a rung dies with invalid_grant at request time", async () => {
+		// Same fault arriving as a provider error instead of at resolution time (the
+		// credential looked live when the chain was resolved, then the refresh was
+		// rejected). Must reroute, not spend the same-model retry budget.
+		const created = await createSession({
+			failCount: 1,
+			errorMessage:
+				'OAuth refresh failed for anthropic: Anthropic token refresh request failed. body={"error": "invalid_grant", "error_description": "Refresh token not found or invalid"}',
+			chain: [HEAD, MIDDLE],
+		});
+
+		await created.session.prompt("Test");
+
+		expect(created.modelsUsed).toEqual([HEAD, MIDDLE]);
+		expect(created.events.filter((event) => event.type === "auto_retry_start")).toHaveLength(0);
+		expect(created.events.filter((event) => event.type === "error_fallback")).toHaveLength(1);
 	});
 
 	it("leaves refusal-shaped errors to the refusal ladder", async () => {
