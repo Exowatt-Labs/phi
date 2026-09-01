@@ -4,6 +4,19 @@ import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/ex
 import superviewFeedExtension from "../src/extensions/superview-feed.ts";
 import { SuperviewTransport } from "../src/extensions/superview-transport.ts";
 
+type TestHostIdentity = {
+	hostname?: string;
+	tmuxSession?: string;
+	tmuxPane?: string;
+	devboxProfileId?: string;
+	sshConnection?: true;
+};
+
+let mockedHostIdentity: TestHostIdentity | undefined;
+vi.mock("../src/extensions/superview-host-identity.ts", () => ({
+	getHostIdentity: () => mockedHostIdentity,
+}));
+
 let sessionName: string | undefined;
 
 const context = {
@@ -18,6 +31,7 @@ describe("superview feed extension", () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
+		mockedHostIdentity = undefined;
 		sessionName = undefined;
 	});
 
@@ -54,6 +68,7 @@ describe("superview feed extension", () => {
 			"<inline:superview-feed>",
 		);
 
+		expect(extension.handlers.size).toBe(0);
 		for (const handler of (
 			extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>
 		).values()) {
@@ -63,6 +78,13 @@ describe("superview feed extension", () => {
 	});
 
 	it("publishes register, tool activity, and end through the transport seam for the main session", async () => {
+		mockedHostIdentity = {
+			hostname: "forca-workstation",
+			tmuxSession: "devbox-roam-3-dbfix",
+			tmuxPane: "%7",
+			devboxProfileId: "roam",
+			sshConnection: true,
+		};
 		vi.stubEnv("PI_SUBAGENT_ID", undefined);
 		vi.stubEnv("PI_SUBAGENT_NAME", undefined);
 		vi.stubEnv("PI_SUBAGENT_HANDLE", undefined);
@@ -81,11 +103,18 @@ describe("superview feed extension", () => {
 			for (const handler of handlers.get(name) ?? []) handler(event, context);
 		};
 		expect(() => invoke("session_start", {})).not.toThrow();
+		expect(publish).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "agent_register",
+				agent: expect.objectContaining({ host: mockedHostIdentity }),
+			}),
+		);
 		expect(() => invoke("tool_execution_start", { toolName: "bash", args: { command: "pwd" } })).not.toThrow();
 		expect(publish).toHaveBeenCalledWith(
 			expect.objectContaining({
 				event: "subagent_update",
 				agent: expect.objectContaining({
+					host: mockedHostIdentity,
 					safeActivity: { kind: "tool", name: "bash" },
 					activity: { tool: "bash", argsPreview: JSON.stringify({ command: "pwd" }) },
 				}),
@@ -93,7 +122,36 @@ describe("superview feed extension", () => {
 		);
 		expect(() => invoke("tool_execution_end", {})).not.toThrow();
 		expect(() => invoke("session_shutdown", {})).not.toThrow();
+		expect(publish).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "agent_register",
+				agent: expect.objectContaining({ host: mockedHostIdentity }),
+			}),
+		);
 		expect(publish).toHaveBeenCalledWith(expect.objectContaining({ event: "agent_register" }));
+	});
+
+	it("omits host when the identity provider has no information", async () => {
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
+		const extension = await loadExtensionFromFactory(
+			superviewFeedExtension,
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:superview-feed>",
+		);
+		const handlers = extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
+		for (const handler of handlers.get("session_start") ?? []) handler({}, context);
+
+		const register = publish.mock.calls.find(([event]) => {
+			return typeof event === "object" && event !== null && "event" in event && event.event === "agent_register";
+		})?.[0];
+		expect(register).toBeDefined();
+		const agent = (register as { agent?: Record<string, unknown> }).agent;
+		expect(agent).not.toHaveProperty("host");
+		const serializedAgent = JSON.parse(JSON.stringify(agent)) as Record<string, unknown>;
+		expect(serializedAgent).not.toHaveProperty("host");
 	});
 
 	it("cleans up the previous transport and heartbeat on a repeated session start", async () => {
