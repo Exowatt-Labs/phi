@@ -21,6 +21,7 @@ import type {
 	AgentMessage,
 	AgentState,
 	AgentTool,
+	NewContextRequest,
 	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
@@ -122,6 +123,8 @@ import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, createUsageTotals } from "./usage-totals.ts";
 
+const MAX_CONTEXT_HANDOFF_CHARS = 20_000;
+
 // ============================================================================
 // Skill Block Parsing
 // ============================================================================
@@ -173,6 +176,7 @@ export type AgentSessionEvent =
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
+			contextWindowStarted?: boolean;
 			errorMessage?: string;
 			/** True for LLM-free tool-result pruning: nothing was summarized away — UIs should surface a status line, not a compaction card. */
 			prune?: boolean;
@@ -409,6 +413,7 @@ export class AgentSession {
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _pendingNewContext: NewContextRequest | undefined;
 	/** Manual /compact issued while a run was active; consumed at the next safe boundary. */
 	private _pendingManualCompaction: { customInstructions?: string } | undefined = undefined;
 	/** In-flight background summarization. Never locks the session — see _startBackgroundCompaction. */
@@ -639,6 +644,38 @@ export class AgentSession {
 		};
 	}
 
+	private _consumeNewContext(request?: NewContextRequest): AgentContext | undefined {
+		const next = request ?? this._pendingNewContext;
+		if (!next) return undefined;
+		this._pendingNewContext = undefined;
+
+		const handoff = next.handoff?.trim().slice(0, MAX_CONTEXT_HANDOFF_CHARS) || undefined;
+		const usage = this.getContextUsage();
+		this.sessionManager.appendContextWindow(handoff, usage?.tokens ?? null);
+		const messages = this.sessionManager.buildSessionContext().messages;
+		this.agent.state.messages = messages;
+
+		const marker = messages[0]!;
+		this._emit({ type: "message_start", message: marker });
+		this._emit({ type: "message_end", message: marker });
+
+		return {
+			systemPrompt: this.agent.state.systemPrompt,
+			messages: messages.slice(),
+			tools: this.agent.state.tools.slice(),
+		};
+	}
+
+	/** Start a fresh model context while preserving the full session transcript. */
+	newContext(options: NewContextRequest = {}): void {
+		const request = { handoff: options.handoff?.trim() || undefined };
+		if (this.isStreaming) {
+			this._pendingNewContext = request;
+			return;
+		}
+		this._consumeNewContext(request);
+	}
+
 	private _installAgentNextTurnRefresh(): void {
 		const previousPrepareNextTurnWithContext =
 			this.agent.prepareNextTurnWithContext ??
@@ -646,8 +683,10 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
-			const previousContext = previousSnapshot?.context ?? turn.context;
+			const startedNewContext = this._consumeNewContext(turn.newContext);
+			const baseContext = startedNewContext ?? turn.context;
+			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context: baseContext }, signal);
+			const previousContext = previousSnapshot?.context ?? baseContext;
 			let nextContext = previousContext;
 			const settings = this.settingsManager.getCompactionSettings();
 			const contextWindow = this.model?.contextWindow ?? 0;
@@ -664,9 +703,10 @@ export class AgentSession {
 			// trailing tool results, which that usage cannot include yet. Without the
 			// trailing estimate a turn that just read huge files still looks "under"
 			// the threshold and the next LLM call overflows instead of compacting here.
-			const contextEstimate = runContinues ? estimateContextTokens(turn.context.messages) : undefined;
+			const contextEstimate = runContinues ? estimateContextTokens(previousContext.messages) : undefined;
 			const effectiveWindow = effectiveContextWindow(contextWindow, settings);
 			const canManageContext =
+				!startedNewContext &&
 				settings.enabled &&
 				runContinues &&
 				contextWindow > 0 &&
@@ -734,6 +774,8 @@ export class AgentSession {
 					nextContext = { ...previousContext, messages: this.agent.state.messages.slice() };
 				}
 			}
+
+			nextContext = this._consumeNewContext() ?? nextContext;
 
 			return {
 				...previousSnapshot,
@@ -1319,6 +1361,14 @@ export class AgentSession {
 		if (!msg) {
 			return false;
 		}
+		if (msg.stopReason === "aborted") {
+			this._pendingNewContext = undefined;
+			return false;
+		}
+
+		if (this._consumeNewContext()) {
+			return true;
+		}
 
 		// Refusals are checked before retries on purpose: a policy decline is
 		// deterministic in the request, so the same-model retry budget can only spend
@@ -1355,7 +1405,8 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
-		if (await this._checkCompaction(msg)) {
+		const compacted = await this._checkCompaction(msg);
+		if (this._consumeNewContext() || compacted) {
 			return true;
 		}
 
@@ -2477,6 +2528,19 @@ export class AgentSession {
 					signal: this._autoCompactionAbortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
+				if (extensionResult?.newContext) {
+					this.newContext(extensionResult.newContext);
+					this._emit({
+						type: "compaction_end",
+						reason,
+						result: undefined,
+						aborted: true,
+						willRetry,
+						contextWindowStarted: true,
+					});
+					return willRetry || this.agent.hasQueuedMessages();
+				}
+
 				if (extensionResult?.cancel) {
 					this._emit({
 						type: "compaction_end",
@@ -3040,6 +3104,7 @@ export class AgentSession {
 					this._extensionShutdownHandler?.();
 				},
 				getContextUsage: () => this.getContextUsage(),
+				newContext: (options) => this.newContext(options),
 				compact: (options) => {
 					void (async () => {
 						try {
@@ -4106,7 +4171,8 @@ export class AgentSession {
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.
 		const branchEntries = this.sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const firstActiveEntry = this.sessionManager.buildContextEntries()[0];
+		const latestCompaction = firstActiveEntry?.type === "compaction" ? firstActiveEntry : null;
 
 		if (latestCompaction) {
 			// Check if there's a valid assistant usage after the compaction boundary

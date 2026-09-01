@@ -751,6 +751,13 @@ export function prepareCompaction(
 	settings: CompactionSettings,
 	contextWindow = 0,
 ): CompactionPreparation | undefined {
+	for (let i = pathEntries.length - 1; i >= 0; i--) {
+		if (pathEntries[i].type === "context_window") {
+			pathEntries = pathEntries.slice(i);
+			break;
+		}
+	}
+
 	const lastEntry = pathEntries[pathEntries.length - 1];
 	// A trailing prune marker does not block a real (summary) compaction.
 	if (lastEntry?.type === "compaction" && !isPruneCompaction(lastEntry)) {
