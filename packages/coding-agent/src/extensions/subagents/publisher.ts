@@ -10,6 +10,16 @@ export interface SubagentPublisherOptions {
 	cwd: string;
 }
 
+const MAX_RECENT_TERMINAL_KEYS = 256;
+
+function agentKeyForRun(run: SubagentRunSnapshot): string {
+	return run.runId ?? run.id;
+}
+
+function isTerminalRun(run: SubagentRunSnapshot): boolean {
+	return run.endedAt !== undefined || run.status === "done" || run.status === "failed" || run.status === "aborted";
+}
+
 function safeActivityForRun(
 	run: SubagentRunSnapshot,
 	status: "working" | "idle" | "done" | "failed" | "aborted" | "unknown",
@@ -27,6 +37,7 @@ export class SubagentStatusPublisher {
 	private heartbeat: ReturnType<typeof setInterval> | undefined;
 	private latest = new Map<string, SubagentRunSnapshot>();
 	private emitted = new Map<string, { fingerprint: string; event: "subagent_update" | "subagent_end" }>();
+	private recentTerminalKeys = new Set<string>();
 
 	constructor(options: SubagentPublisherOptions, transport?: SuperviewTransport) {
 		this.options = options;
@@ -36,20 +47,29 @@ export class SubagentStatusPublisher {
 	}
 
 	update(runs: SubagentRunSnapshot[]): void {
-		const keys: string[] = [];
+		const keys = new Set<string>();
 		for (const run of runs) {
-			const key = run.runId ?? run.id;
-			keys.push(key);
+			const key = agentKeyForRun(run);
+			if (this.recentTerminalKeys.has(key)) continue;
+			const terminal = isTerminalRun(run);
 			this.latest.set(key, run);
-			this.emitIfChanged(run, run.endedAt !== undefined ? "subagent_end" : "subagent_update");
+			this.emitIfChanged(run, terminal ? "subagent_end" : "subagent_update");
+			if (terminal) {
+				this.releaseTerminal(key);
+			} else {
+				keys.add(key);
+			}
 		}
-		if (keys.length > 0) this.transport.publish({ v: 1, event: "heartbeat", ts: Date.now(), agents: keys });
+		if (keys.size > 0) this.transport.publish({ v: 1, event: "heartbeat", ts: Date.now(), agents: [...keys] });
 	}
 
 	complete(runs: SubagentRunSnapshot[]): void {
 		for (const run of runs) {
-			this.latest.set(run.runId ?? run.id, run);
+			const key = agentKeyForRun(run);
+			if (this.recentTerminalKeys.has(key)) continue;
+			this.latest.set(key, run);
 			this.emitIfChanged(run, "subagent_end");
+			this.releaseTerminal(key);
 		}
 	}
 
@@ -64,12 +84,24 @@ export class SubagentStatusPublisher {
 	}
 
 	private emitIfChanged(run: SubagentRunSnapshot, event: "subagent_update" | "subagent_end"): void {
-		const key = run.runId ?? run.id;
+		const key = agentKeyForRun(run);
 		const fingerprint = JSON.stringify(run);
 		const previous = this.emitted.get(key);
 		if (previous?.fingerprint === fingerprint && previous.event === event) return;
 		this.emitted.set(key, { fingerprint, event });
 		this.emit(run, event);
+	}
+
+	private releaseTerminal(key: string): void {
+		this.latest.delete(key);
+		this.emitted.delete(key);
+		this.recentTerminalKeys.delete(key);
+		this.recentTerminalKeys.add(key);
+		while (this.recentTerminalKeys.size > MAX_RECENT_TERMINAL_KEYS) {
+			const oldest = this.recentTerminalKeys.values().next().value;
+			if (oldest === undefined) break;
+			this.recentTerminalKeys.delete(oldest);
+		}
 	}
 
 	private emit(run: SubagentRunSnapshot, event: "subagent_update" | "subagent_end"): void {
@@ -92,7 +124,7 @@ export class SubagentStatusPublisher {
 			event,
 			ts: Date.now(),
 			agent: {
-				agentKey: run.handle ?? run.runId ?? run.id,
+				agentKey: agentKeyForRun(run),
 				runId: run.runId,
 				handle: run.handle ?? run.id,
 				displayName: run.name,
