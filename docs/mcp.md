@@ -45,8 +45,9 @@ A server entry uses `type: "http"` with `url` and optional `headers` and
 `auth`, or `type: "stdio"` with `command`, optional `args`, `env`, and `cwd`.
 `type` can be inferred from `url` or `command`. `disabled`, per-server mode and
 instruction settings, `timeoutMs` (default 15,000), and `callTimeoutMs`
-(default 120,000) are also supported. `servers` is accepted as an alias for
-`mcpServers`.
+(default 120,000) are also supported. `timeoutMs` remains the ordinary MCP
+network request bound; it does not control how long phi waits for human OAuth
+consent. `servers` is accepted as an alias for `mcpServers`.
 
 String values may be literal or `$NAME` / `${NAME}` environment references;
 `$$` is a literal dollar sign. References resolve when the session starts.
@@ -144,10 +145,11 @@ Object fields, all optional:
 - `browser`: set `false` to keep a session silent — it will refresh a stored
   login but never open a browser. Useful for CI and headless runs.
 - `browserTimeoutMs`: how long an unfinished browser login is waited for before
-  the flow gives up. Defaults to five minutes; a shorter value stops startup
-  looking hung on a server whose login you usually ignore.
+  the flow gives up. Defaults to 30 minutes; a shorter value stops startup looking
+  hung on a server whose login you usually ignore. This is the human-authorization
+  window and is separate from the ordinary MCP `timeoutMs` network bound.
 - `lockWaitTimeoutMs`: upper bound on waiting for *another* phi session's browser
-  login for the same server to finish. Also five minutes by default.
+  login for the same server to finish. Five minutes by default.
 
 Both accept a positive number of milliseconds — also spelled
 `browser_timeout_ms` / `lock_wait_timeout_ms`, like the other `auth` fields — and
@@ -175,7 +177,9 @@ manager/session and sends protocol-v1 JSON requests over stdin/stdout:
   returns a short-lived lease plus an exact `http://` loopback
   `/oauth/callback` URI.
 - `open` receives the complete authorization URL only in the bounded stdin
-  payload; it is never a shell command, terminal escape, or argv value.
+  payload; it is never a shell command, terminal escape, or argv value. Its
+  command-host wait is bounded to 30 minutes so the helper can cover the human
+  consent window.
 - `close` runs in `finally` before phi closes the callback listener and releases
   the cross-process login lock.
 
@@ -183,7 +187,7 @@ Protocol-v1 lifecycle messages are exact bounded JSON objects. `prepare` sends
 `{schema: 1, op: "prepare", requestId, serverName, remotePort, path,
 preferredRedirectUri?}`, where `requestId` is a client-generated UUID. A
 successful `ready` response echoes that ID and returns `leaseId`, `redirectUri`,
-and `expiresInMs`; the relative TTL is a positive integer no greater than five
+and `expiresInMs`; the relative TTL is a positive integer no greater than 30
 minutes. `close` sends `{schema: 1, op: "close", requestId, leaseId?, outcome}`.
 phi maps a valid lease ID back to its prepare request ID for normal close. If a
 ready response is failed or malformed, phi makes one bounded best-effort close

@@ -11,10 +11,11 @@ import {
 	MCP_OAUTH_BRIDGE_ERROR_CODES,
 	MCP_OAUTH_BRIDGE_TIMEOUT_MS,
 } from "../src/extensions/mcp/oauth/command-host.ts";
-import { runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
+import { DEFAULT_BROWSER_FLOW_TIMEOUT_MS, runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
 import {
 	isValidMcpOAuthRequestId,
 	MCP_OAUTH_CALLBACK_PATH,
+	MCP_OAUTH_MAX_LEASE_TTL_MS,
 	McpOAuthHostError,
 	type McpOAuthHostIntegration,
 	validateLoopbackRedirectUri,
@@ -277,8 +278,8 @@ process.stdout.write(response);
 		expect(records[1]?.request.outcome).toBe("failed");
 	});
 
-	it("rejects a relative lease TTL beyond five minutes", async () => {
-		process.env.PHI_TEST_EXPIRES_IN_MS = "300001";
+	it("rejects a relative lease TTL beyond 30 minutes", async () => {
+		process.env.PHI_TEST_EXPIRES_IN_MS = String(30 * 60_000 + 1);
 		const host = createCommandMcpOAuthHost(command);
 		await expect(
 			host.prepareCallback({ serverName: "serval", remotePort: 41783, path: MCP_OAUTH_CALLBACK_PATH }),
@@ -359,31 +360,34 @@ process.stdout.write(response);
 		expect(records[1]?.request).toMatchObject({ requestId: FIXTURE_REQUEST_ID, outcome: "failed" });
 	});
 
-	it.each([-10 * 60_000, 10 * 60_000])("accepts relative lease TTL with a %sms local clock offset", async (offset) => {
-		process.env.PHI_TEST_EXPIRES_IN_MS = "300000";
-		const localNow = Date.now() + offset;
-		vi.spyOn(Date, "now").mockReturnValue(localNow);
-		const host = createCommandMcpOAuthHost(command, {}, () => FIXTURE_REQUEST_ID);
-		const prepared = await host.prepareCallback({
-			serverName: "serval",
-			remotePort: 41783,
-			path: MCP_OAUTH_CALLBACK_PATH,
-		});
-		expect(prepared.expiresAt).toBe(localNow + 300000);
-		await host.close({ leaseId: prepared.leaseId, outcome: "complete" });
-		const records = readFileSync(capture, "utf8")
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line) as { request: Record<string, unknown> });
-		expect(records[0]?.request).not.toHaveProperty("expiresAt");
-		expect(records[1]?.request).toEqual({
-			schema: 1,
-			op: "close",
-			requestId: FIXTURE_REQUEST_ID,
-			leaseId: prepared.leaseId,
-			outcome: "complete",
-		});
-	});
+	it.each([-10 * 60_000, 10 * 60_000])(
+		"accepts the maximum relative lease TTL with a %sms local clock offset",
+		async (offset) => {
+			process.env.PHI_TEST_EXPIRES_IN_MS = String(MCP_OAUTH_MAX_LEASE_TTL_MS);
+			const localNow = Date.now() + offset;
+			vi.spyOn(Date, "now").mockReturnValue(localNow);
+			const host = createCommandMcpOAuthHost(command, {}, () => FIXTURE_REQUEST_ID);
+			const prepared = await host.prepareCallback({
+				serverName: "serval",
+				remotePort: 41783,
+				path: MCP_OAUTH_CALLBACK_PATH,
+			});
+			expect(prepared.expiresAt).toBe(localNow + MCP_OAUTH_MAX_LEASE_TTL_MS);
+			await host.close({ leaseId: prepared.leaseId, outcome: "complete" });
+			const records = readFileSync(capture, "utf8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { request: Record<string, unknown> });
+			expect(records[0]?.request).not.toHaveProperty("expiresAt");
+			expect(records[1]?.request).toEqual({
+				schema: 1,
+				op: "close",
+				requestId: FIXTURE_REQUEST_ID,
+				leaseId: prepared.leaseId,
+				outcome: "complete",
+			});
+		},
+	);
 
 	it("aborts a command without waiting for its bounded timeout", async () => {
 		process.env.PHI_TEST_SLEEP = "1";
@@ -397,6 +401,16 @@ process.stdout.write(response);
 		});
 		controller.abort();
 		await expect(pending).rejects.toMatchObject({ code: "aborted" });
+	});
+
+	it("uses a 30-minute human-authorization bound without changing short operations", () => {
+		expect(DEFAULT_BROWSER_FLOW_TIMEOUT_MS).toBe(30 * 60_000);
+		expect(MCP_OAUTH_MAX_LEASE_TTL_MS).toBe(30 * 60_000);
+		expect(MCP_OAUTH_BRIDGE_TIMEOUT_MS).toEqual({
+			prepare: 15_000,
+			open: 30 * 60_000,
+			close: 15_000,
+		});
 	});
 
 	it("times out a bounded command and uses the wire code field", async () => {

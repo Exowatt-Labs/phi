@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isSessionInteractive, setSessionInteractive } from "../src/config.ts";
-import { oauthAuthorizerOptions } from "../src/extensions/mcp/client.ts";
+import { DEFAULT_CONNECT_TIMEOUT_MS, oauthAuthorizerOptions } from "../src/extensions/mcp/client.ts";
 import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
 import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
 import { discoverAuthorizationServer } from "../src/extensions/mcp/oauth/discovery.ts";
@@ -1151,6 +1151,24 @@ describe("MCP OAuth configuration", () => {
 		expect(auth("forced").browser).toBe(true);
 	});
 
+	it("keeps the MCP network timeout separate from human OAuth consent", async () => {
+		const config = await parse({
+			plain: {
+				type: "http",
+				url: "https://plain.test/mcp",
+				timeoutMs: 15_000,
+				auth: { browserTimeoutMs: 30 * 60_000 },
+			},
+		});
+		const plain = config.servers[0]?.config;
+		if (plain?.type !== "http") throw new Error("plain is not an HTTP server");
+		expect(DEFAULT_CONNECT_TIMEOUT_MS).toBe(15_000);
+		expect(plain.timeoutMs).toBe(15_000);
+		expect(oauthAuthorizerOptions("plain", plain, undefined)).toMatchObject({
+			browserTimeoutMs: 30 * 60_000,
+		});
+	});
+
 	it("leaves the OAuth wait timeouts unset unless configured", async () => {
 		const config = await parse({
 			plain: { type: "http", url: "https://plain.test/mcp" },
@@ -1158,8 +1176,8 @@ describe("MCP OAuth configuration", () => {
 			bogus: { type: "http", url: "https://bogus.test/mcp", auth: { browserTimeoutMs: 0, lockWaitTimeoutMs: -1 } },
 		});
 		const auth = (name: string) => oauthAuth(config, name);
-		// Undefined is load-bearing: it is what keeps the five-minute defaults in
-		// flow.ts and lock.ts as the behaviour nobody configured anything for.
+		// Undefined is load-bearing: it keeps flow.ts's thirty-minute browser default
+		// and lock.ts's five-minute wait default when nobody configured anything.
 		expect(auth("plain").browserTimeoutMs).toBeUndefined();
 		expect(auth("plain").lockWaitTimeoutMs).toBeUndefined();
 		expect(auth("detailed").browserTimeoutMs).toBeUndefined();

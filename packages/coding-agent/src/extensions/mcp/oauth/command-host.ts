@@ -36,7 +36,7 @@ export { MCP_OAUTH_BRIDGE_ERROR_CODES } from "./host.ts";
 /** Keep prepare/close bounded while allowing a human to complete first-use consent. */
 export const MCP_OAUTH_BRIDGE_TIMEOUT_MS = {
 	prepare: 15_000,
-	open: 5 * 60_000,
+	open: 30 * 60_000,
 	close: 15_000,
 } as const;
 

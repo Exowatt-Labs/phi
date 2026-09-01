@@ -67,8 +67,9 @@ export type HttpAuthConfig =
 			browser?: boolean;
 			/**
 			 * How long a browser login may stay unfinished before the flow gives up.
-			 * Unset keeps the built-in five minutes; a short value suits a server whose
-			 * login the user usually ignores, so startup does not appear hung.
+			 * Unset keeps the built-in thirty-minute human-authorization window; a short
+			 * value suits a server whose login the user usually ignores, so startup does not
+			 * appear hung.
 			 */
 			browserTimeoutMs?: number;
 			/** Upper bound on waiting for another session's browser login to finish. */

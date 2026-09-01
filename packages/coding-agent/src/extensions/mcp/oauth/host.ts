@@ -19,7 +19,7 @@ export const MCP_OAUTH_MAX_REQUEST_ID_LENGTH = 128;
 export const MCP_OAUTH_MAX_LEASE_ID_LENGTH = 128;
 export const MCP_OAUTH_MAX_REQUEST_BYTES = 256 * 1024;
 export const MCP_OAUTH_MAX_RESPONSE_BYTES = 64 * 1024;
-export const MCP_OAUTH_MAX_LEASE_TTL_MS = 5 * 60_000;
+export const MCP_OAUTH_MAX_LEASE_TTL_MS = 30 * 60_000;
 
 export function isValidMcpOAuthRequestId(value: unknown): value is string {
 	return (

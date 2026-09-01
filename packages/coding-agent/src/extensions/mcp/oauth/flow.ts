@@ -33,7 +33,7 @@ import type { OAuthClientInfo, OAuthTokens } from "./store.ts";
 export const CALLBACK_PATH = MCP_OAUTH_CALLBACK_PATH;
 
 /** How long a user gets to finish a login in the browser. */
-export const DEFAULT_BROWSER_FLOW_TIMEOUT_MS = 5 * 60_000;
+export const DEFAULT_BROWSER_FLOW_TIMEOUT_MS = 30 * 60_000;
 
 /** Network steps of the flow are quick; only the human is slow. */
 const TOKEN_REQUEST_TIMEOUT_MS = 30_000;
