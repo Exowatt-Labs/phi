@@ -9,6 +9,25 @@ export const FEADS_PRESENCE_RETRY_BASE_MS = 1_000;
 export const FEADS_PRESENCE_RETRY_MAX_MS = 30_000;
 const FEADS_PRESENCE_RETRY_JITTER_MAX_MS = 1_000;
 
+export type FeadsPresenceFailureCategory = "401" | "403" | "404" | "409" | "429" | "timeout" | "network" | "other";
+export type FeadsPresenceDisabledReason =
+	| "token-not-configured"
+	| "environment"
+	| "command"
+	| "publisher-not-started"
+	| "publisher-disposed";
+
+export interface FeadsPresenceStatus {
+	tokenConfigured: boolean;
+	effectiveHost: string;
+	enabled: boolean;
+	disabledReason: FeadsPresenceDisabledReason | undefined;
+	publisherStarted: boolean;
+	lastSuccessfulAcceptedCount: number | undefined;
+	lastSuccessfulAt: number | undefined;
+	lastFailure: FeadsPresenceFailureCategory | undefined;
+}
+
 export type SafeActivityPhase = "starting" | "thinking" | "done" | "failed" | "aborted";
 export type SafeActivity = SafeActivityPhase | { kind: "tool"; name: string };
 
@@ -43,6 +62,181 @@ export interface PresencePublisher {
 type AgentRecord = Record<string, unknown>;
 type PresenceStatus = FeadsPresenceRow["status"];
 type PendingRequest = { controller: AbortController; suppressDiagnostic: boolean };
+type MutableFeadsPresenceStatus = FeadsPresenceStatus;
+
+function hasConfiguredToken(token: string | undefined): boolean {
+	return typeof token === "string" && token.length > 0;
+}
+
+function effectiveHost(value: string | undefined, token?: string): string {
+	try {
+		const parsed = new URL(value ?? DEFAULT_FEADS_URL);
+		const host = parsed.host;
+		return host && (!token || !host.includes(token)) ? host : host ? "redacted" : "invalid";
+	} catch {
+		return "invalid";
+	}
+}
+
+function statusForConfig(
+	token: string | undefined,
+	url: string | undefined,
+	snapshot = feadsSessionState.current,
+): MutableFeadsPresenceStatus {
+	const tokenConfigured = hasConfiguredToken(token);
+	return {
+		tokenConfigured,
+		effectiveHost: effectiveHost(url, token),
+		enabled: false,
+		disabledReason: !tokenConfigured
+			? "token-not-configured"
+			: snapshot.disabled
+				? snapshot.disabledReason === "environment"
+					? "environment"
+					: "command"
+				: "publisher-not-started",
+		publisherStarted: false,
+		lastSuccessfulAcceptedCount: undefined,
+		lastSuccessfulAt: undefined,
+		lastFailure: undefined,
+	};
+}
+
+let presenceStatus = statusForConfig(process.env.FEADS_AGENT_TOKEN, process.env.FEADS_URL);
+
+function resetPresenceStatus(token: string | undefined, url: string): void {
+	presenceStatus = statusForConfig(token, url);
+}
+
+function statusDisabledReason(
+	snapshot: FeadsSessionSnapshot,
+	token: string | undefined,
+): FeadsPresenceDisabledReason | undefined {
+	if (!hasConfiguredToken(token)) return "token-not-configured";
+	if (snapshot.disabled) return snapshot.disabledReason === "environment" ? "environment" : "command";
+	return undefined;
+}
+
+function updatePublisherState(
+	token: string | undefined,
+	snapshot: FeadsSessionSnapshot,
+	publisherStarted: boolean,
+	disabledReason?: FeadsPresenceDisabledReason,
+): void {
+	presenceStatus = {
+		...presenceStatus,
+		tokenConfigured: hasConfiguredToken(token),
+		enabled: publisherStarted && !snapshot.disabled,
+		publisherStarted,
+		disabledReason: disabledReason ?? statusDisabledReason(snapshot, token),
+	};
+}
+
+function recordSuccess(acceptedCount: number): void {
+	presenceStatus = {
+		...presenceStatus,
+		lastSuccessfulAcceptedCount: acceptedCount,
+		lastSuccessfulAt: Date.now(),
+	};
+}
+
+function recordFailure(category: FeadsPresenceFailureCategory): void {
+	presenceStatus = { ...presenceStatus, lastFailure: category };
+}
+
+async function acceptedCountFromResponse(response: Response, fallback: number): Promise<number> {
+	try {
+		const body = asRecord(await response.json());
+		const accepted = body?.accepted;
+		return typeof accepted === "number" && Number.isInteger(accepted) && accepted >= 0 ? accepted : fallback;
+	} catch {
+		return fallback;
+	}
+}
+
+function failureCategoryForStatus(status: number): FeadsPresenceFailureCategory {
+	switch (status) {
+		case 401:
+		case 403:
+		case 404:
+		case 409:
+		case 429:
+			return String(status) as FeadsPresenceFailureCategory;
+		default:
+			return "other";
+	}
+}
+
+function errorName(value: unknown): string | undefined {
+	if (value instanceof DOMException) return value.name;
+	const record = asRecord(value);
+	return typeof record?.name === "string" ? record.name : undefined;
+}
+
+function failureCategoryForError(error: unknown, signal: AbortSignal): FeadsPresenceFailureCategory {
+	const signalName = errorName(signal.reason);
+	const name = errorName(error);
+	if (
+		signalName === "TimeoutError" ||
+		signalName === "AbortError" ||
+		name === "TimeoutError" ||
+		name === "AbortError"
+	) {
+		return "timeout";
+	}
+	if (name === "TypeError" || name === "NetworkError" || name === "FetchError") return "network";
+	return "other";
+}
+
+export function getFeadsPresenceStatus(): FeadsPresenceStatus {
+	// Before a publisher is constructed, reflect the current process environment.
+	// Once it has run, preserve its last safe observation for /feads-status.
+	if (
+		!presenceStatus.publisherStarted &&
+		presenceStatus.lastSuccessfulAt === undefined &&
+		presenceStatus.lastFailure === undefined
+	) {
+		const current = statusForConfig(process.env.FEADS_AGENT_TOKEN, process.env.FEADS_URL);
+		if (
+			current.tokenConfigured !== presenceStatus.tokenConfigured ||
+			current.effectiveHost !== presenceStatus.effectiveHost
+		) {
+			presenceStatus = current;
+		}
+	}
+	return { ...presenceStatus };
+}
+
+function formatDisabledReason(reason: FeadsPresenceDisabledReason | undefined): string {
+	switch (reason) {
+		case "token-not-configured":
+			return "token not configured";
+		case "environment":
+			return "PI_NO_FEADS=1";
+		case "command":
+			return "/no-feads";
+		case "publisher-not-started":
+			return "publisher not started";
+		case "publisher-disposed":
+			return "publisher disposed";
+		default:
+			return "none";
+	}
+}
+
+export function formatFeadsPresenceStatus(status: FeadsPresenceStatus = getFeadsPresenceStatus()): string {
+	return [
+		"Feads Agentwatch status",
+		`configured token: ${status.tokenConfigured ? "yes" : "no"}`,
+		`effective host: ${status.effectiveHost}`,
+		`enabled: ${status.enabled ? "yes" : "no"}`,
+		`disabled reason: ${formatDisabledReason(status.disabledReason)}`,
+		`publisher started: ${status.publisherStarted ? "yes" : "no"}`,
+		`last successful accepted count: ${status.lastSuccessfulAcceptedCount ?? "none"}`,
+		`last successful time: ${status.lastSuccessfulAt === undefined ? "never" : new Date(status.lastSuccessfulAt).toISOString()}`,
+		`last failure: ${status.lastFailure ?? "none"}`,
+	].join("\n");
+}
 
 const SAFE_PHASES = new Set<SafeActivityPhase>(["starting", "thinking", "done", "failed", "aborted"]);
 const TOOL_NAME = /^[A-Za-z0-9_.:-]{1,128}$/u;
@@ -204,13 +398,15 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		this.debounceMs = options.debounceMs ?? FEADS_PRESENCE_DEBOUNCE_MS;
 		this.heartbeatMs = options.heartbeatMs ?? FEADS_PRESENCE_HEARTBEAT_MS;
 		this.timeoutMs = options.timeoutMs ?? FEADS_PRESENCE_TIMEOUT_MS;
-		if (process.env.PI_NO_FEADS === "1") feadsSessionState.disable();
+		resetPresenceStatus(this.token, this.url);
+		if (process.env.PI_NO_FEADS === "1") feadsSessionState.disable("environment");
 		if (!this.token) return;
 
 		this.unsubscribe = feadsSessionState.subscribe((snapshot) => this.onSessionState(snapshot));
 		const snapshot = feadsSessionState.current;
 		this.generation = snapshot.runtimeId;
 		if (!snapshot.disabled) this.startHeartbeat();
+		else updatePublisherState(this.token, snapshot, false);
 	}
 
 	publish(event: unknown): void {
@@ -241,6 +437,13 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		this.debounceTimer = undefined;
 		this.heartbeatTimer = undefined;
 		this.unsubscribe?.();
+		const snapshot = feadsSessionState.current;
+		updatePublisherState(
+			this.token,
+			snapshot,
+			false,
+			snapshot.disabled ? statusDisabledReason(snapshot, this.token) : "publisher-disposed",
+		);
 
 		const activeByRuntime = new Map<string, string[]>();
 		for (const row of this.active.values()) {
@@ -259,6 +462,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 		}
 		if (snapshot.disabled) {
 			this.cancelPending(true);
+			updatePublisherState(this.token, snapshot, false);
 			return;
 		}
 		if (!this.disposed) this.startHeartbeat();
@@ -274,6 +478,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 			}
 			if (this.pending.size > 0) this.scheduleFlush(0);
 		}, this.heartbeatMs);
+		updatePublisherState(this.token, feadsSessionState.current, true);
 	}
 
 	private rememberActive(row: FeadsPresenceRow): void {
@@ -358,9 +563,11 @@ export class FeadsPresencePublisher implements PresencePublisher {
 				signal,
 			});
 			if (!response.ok) {
+				recordFailure(failureCategoryForStatus(response.status));
 				this.applyCooldown(retryAfterMs(response));
 				return false;
 			}
+			recordSuccess(await acceptedCountFromResponse(response, rows.length));
 			return true;
 		});
 	}
@@ -375,6 +582,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 				signal,
 			});
 			if (!response.ok) {
+				recordFailure(failureCategoryForStatus(response.status));
 				this.applyCooldown(retryAfterMs(response));
 				return false;
 			}
@@ -394,8 +602,11 @@ export class FeadsPresencePublisher implements PresencePublisher {
 				const accepted = await operation(signal);
 				if (accepted) this.clearCooldown();
 				return accepted;
-			} catch {
-				if (!request.suppressDiagnostic) this.applyCooldown();
+			} catch (error) {
+				if (!request.suppressDiagnostic) {
+					recordFailure(failureCategoryForError(error, signal));
+					this.applyCooldown();
+				}
 				return false;
 			}
 		})();
@@ -477,4 +688,12 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	}
 }
 
-export const __testing = { projectEvent, sanitizeSafeActivity, safeToolName };
+export const __testing = {
+	projectEvent,
+	sanitizeSafeActivity,
+	safeToolName,
+	failureCategoryForStatus,
+	failureCategoryForError,
+	effectiveHost,
+	resetPresenceStatus,
+};

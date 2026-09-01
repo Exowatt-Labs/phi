@@ -2,10 +2,13 @@ import { uuidv7 } from "@earendil-works/pi-ai";
 
 const NO_FEADS_ENV = "PI_NO_FEADS";
 
+export type FeadsDisableReason = "environment" | "command";
+
 export interface FeadsSessionSnapshot {
 	sessionId: string | undefined;
 	runtimeId: string | undefined;
 	disabled: boolean;
+	disabledReason: FeadsDisableReason | undefined;
 }
 
 type SessionStartMarker = object;
@@ -21,6 +24,7 @@ export class FeadsSessionState {
 		sessionId: undefined,
 		runtimeId: undefined,
 		disabled: process.env[NO_FEADS_ENV] === "1",
+		disabledReason: process.env[NO_FEADS_ENV] === "1" ? "environment" : undefined,
 	};
 	private lastStartMarker: SessionStartMarker | undefined;
 	private readonly subscribers = new Set<Subscriber>();
@@ -44,6 +48,7 @@ export class FeadsSessionState {
 			sessionId,
 			runtimeId: uuidv7(),
 			disabled: process.env[NO_FEADS_ENV] === "1",
+			disabledReason: process.env[NO_FEADS_ENV] === "1" ? "environment" : undefined,
 		};
 		delete process.env[NO_FEADS_ENV];
 		this.notify();
@@ -62,9 +67,9 @@ export class FeadsSessionState {
 		return this.current;
 	}
 
-	disable(): void {
-		if (this.snapshot.disabled) return;
-		this.snapshot = { ...this.snapshot, disabled: true };
+	disable(reason: FeadsDisableReason = "command"): void {
+		if (this.snapshot.disabled && this.snapshot.disabledReason === reason) return;
+		this.snapshot = { ...this.snapshot, disabled: true, disabledReason: reason };
 		this.notify();
 	}
 

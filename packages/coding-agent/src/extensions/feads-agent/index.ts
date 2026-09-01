@@ -1,4 +1,5 @@
 import type { ExtensionAPI, SubagentSpawnEvent } from "../../core/extensions/types.ts";
+import { formatFeadsPresenceStatus, getFeadsPresenceStatus } from "./presence-publisher.ts";
 import { feadsSessionState, __testing as sessionStateTesting } from "./session-state.ts";
 
 const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
@@ -70,10 +71,8 @@ function delegate(event: SubagentSpawnEvent, token: string): void {
 		.then((response) => {
 			if (!response.ok) throw new Error(`HTTP ${response.status}`);
 		})
-		.catch((error) => {
-			console.warn(
-				`[feads-agent] delegation failed for ${event.handle}: ${error instanceof Error ? error.message : "unknown error"}`,
-			);
+		.catch(() => {
+			console.warn("[feads-agent] delegation failed");
 		})
 		.finally(() => clearTimeout(timeout));
 }
@@ -92,7 +91,7 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 		flares.clear();
 	};
 	const disable = () => {
-		feadsSessionState.disable();
+		feadsSessionState.disable("command");
 		clear(false);
 	};
 
@@ -102,6 +101,14 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 		handler: async (_args, ctx) => {
 			disable();
 			ctx.ui.notify("Feads disabled for this session; subagents still launch normally.", "info");
+		},
+	});
+
+	pi.registerCommand("feads-status", {
+		description: "Show safe Feads Agentwatch runtime-presence status",
+		acceptsArgs: false,
+		handler: async (_args, ctx) => {
+			ctx.ui.notify(formatFeadsPresenceStatus(getFeadsPresenceStatus()), "info");
 		},
 	});
 

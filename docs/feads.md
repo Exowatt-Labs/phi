@@ -81,10 +81,21 @@ its existing `activity` fields for Forca compatibility and may add `safeActivity
 a narrow phase (`starting`, `thinking`, `done`, `failed`, or `aborted`) or a structured
 current tool name whose timeline association is proven.
 
-Missing tokens create no presence timers or requests. Timeouts, authentication errors,
-old-server 404s, conflicts, throttling, server errors, and network failures never block
-local socket/spool delivery or subagent execution. Diagnostics are category-only and
-rate-limited.
+`FEADS_AGENT_TOKEN` must be the current user's raw Feads agent token: `fdsa_` followed by
+32 lowercase hexadecimal characters. Do not include `Bearer `, an invite token, a literal
+environment placeholder, or a shared token from another user. Feads attributes presence to
+the identity that owns the token, so each user needs their own token. phi reads the token
+when the process starts; adding or changing it requires restarting phi and starting any
+new child process. Missing tokens create no presence timers or requests.
+
+Run `/feads-status` to diagnose enrollment without making a network request. It reports only
+whether a token is configured, the parsed effective host, whether presence is enabled and
+why it is disabled, whether the publisher started, the last successful accepted row count
+and time, and the last failure category (`401`, `403`, `404`, `409`, `429`, `timeout`,
+`network`, or `other`). It never prints token values, request bodies, task or prompt text,
+paths, or raw server error bodies. Timeouts, authentication errors, old-server 404s,
+conflicts, throttling, server errors, and network failures never block local socket/spool
+delivery or subagent execution. Diagnostics remain category-only and bounded.
 
 The initial `PI_NO_FEADS=1`, `/no-feads`, and `/skill:no-feads` paths disable presence as
 well as delegation, flares, and explicit Feads tools. The shared guard cancels pending

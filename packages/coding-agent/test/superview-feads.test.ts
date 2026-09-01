@@ -5,6 +5,9 @@ import {
 	FEADS_PRESENCE_MAX_ROWS,
 	FEADS_PRESENCE_RETRY_BASE_MS,
 	FeadsPresencePublisher,
+	formatFeadsPresenceStatus,
+	getFeadsPresenceStatus,
+	__testing as presenceTesting,
 } from "../src/extensions/feads-agent/presence-publisher.ts";
 import { feadsSessionState } from "../src/extensions/feads-agent/session-state.ts";
 
@@ -176,6 +179,7 @@ describe("FeadsPresencePublisher", () => {
 		await settle();
 		expect(fetchMock).toHaveBeenCalledOnce();
 		expect(warn).not.toHaveBeenCalled();
+		await vi.waitFor(() => expect(getFeadsPresenceStatus().lastFailure).toBe("timeout"));
 		warn.mockRestore();
 		feadsSessionState.disable();
 		publisher.dispose();
@@ -412,9 +416,15 @@ describe("FeadsPresencePublisher", () => {
 		noToken.publish(mainEvent());
 		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS + FEADS_PRESENCE_HEARTBEAT_MS);
 		expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+		expect(getFeadsPresenceStatus()).toMatchObject({
+			tokenConfigured: false,
+			enabled: false,
+			disabledReason: "token-not-configured",
+			publisherStarted: false,
+		});
 
 		vi.stubEnv("FEADS_AGENT_TOKEN", "test-token");
-		const failures = [401, 404, 409, 429, 500];
+		const failures = [401, 403, 404, 409, 429, 500];
 		for (const status of failures) {
 			vi.mocked(fetch).mockResolvedValueOnce(new Response("secret error body", { status }));
 			feadsSessionState.startSession(`failure-${status}`);
@@ -423,8 +433,44 @@ describe("FeadsPresencePublisher", () => {
 			publisher.publish(mainEvent());
 			await vi.advanceTimersByTimeAsync(1);
 			await settle();
+			expect(getFeadsPresenceStatus().lastFailure).toBe(status === 500 ? "other" : String(status));
 		}
 		expect(vi.mocked(fetch).mock.calls.length).toBe(failures.length);
+		expect(formatFeadsPresenceStatus(getFeadsPresenceStatus())).not.toContain("secret error body");
+	});
+
+	it("reports safe accepted counts and never exposes credentials or error details", async () => {
+		const token = "fdsa_0123456789abcdef0123456789abcdef";
+		vi.stubEnv("FEADS_AGENT_TOKEN", token);
+		vi.stubEnv("FEADS_URL", "https://user:password@feads.example/private?secret=query-secret");
+		vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ accepted: 7 }), { status: 200 }));
+		const publisher = new FeadsPresencePublisher({ debounceMs: 1 });
+		publishers.push(publisher);
+		publisher.publish(mainEvent({ activity: { tool: "read /private/task" } }));
+		await vi.advanceTimersByTimeAsync(1);
+		await settle();
+
+		const status = getFeadsPresenceStatus();
+		const rendered = formatFeadsPresenceStatus(status);
+		expect(status).toMatchObject({
+			tokenConfigured: true,
+			effectiveHost: "feads.example",
+			enabled: true,
+			publisherStarted: true,
+			lastSuccessfulAcceptedCount: 7,
+			lastFailure: undefined,
+		});
+		expect(status.lastSuccessfulAt).toEqual(expect.any(Number));
+		expect(
+			presenceTesting.failureCategoryForError(new TypeError("network secret"), new AbortController().signal),
+		).toBe("network");
+		expect(
+			presenceTesting.failureCategoryForError(new Error("raw server error body"), new AbortController().signal),
+		).toBe("other");
+		expect(rendered).not.toContain(token);
+		for (const secret of ["password", "private", "query-secret", "SECRET_PROMPT", "secret error body"]) {
+			expect(rendered).not.toContain(secret);
+		}
 	});
 
 	it("creates a new runtime UUID for a resumed durable session", () => {

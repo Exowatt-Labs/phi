@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import feadsAgentExtension, { __testing } from "../src/extensions/feads-agent/index.ts";
+import { __testing as presenceTesting } from "../src/extensions/feads-agent/presence-publisher.ts";
 
 const context = { cwd: "/tmp", sessionManager: { getSessionId: () => "s" } } as never;
 const invokeHandlers = async (
@@ -31,7 +32,9 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	vi.useRealTimers();
 	delete process.env.FEADS_AGENT_TOKEN;
+	delete process.env.FEADS_URL;
 	delete process.env.PI_SUBAGENT_ID;
+	presenceTesting.resetPresenceStatus(undefined, "https://feads.apps.exowatt.com");
 	delete process.env[__testing.NO_FEADS_ENV];
 });
 
@@ -86,6 +89,31 @@ describe("feads-agent extension", () => {
 			),
 		).toEqual({});
 		await vi.waitFor(() => expect(warn).toHaveBeenCalledOnce());
+		expect(warn).toHaveBeenCalledWith("[feads-agent] delegation failed");
+		expect(warn.mock.calls.flat().join(" ")).not.toContain("offline");
+	});
+
+	it("reports only safe Agentwatch status categories", async () => {
+		const token = "fdsa_0123456789abcdef0123456789abcdef";
+		process.env.FEADS_AGENT_TOKEN = token;
+		process.env.FEADS_URL = "https://user:password@agentwatch.example:8443/private?token=query-secret";
+		const extension = await load();
+		const notify = vi.fn();
+		await extension.commands.get("feads-status")?.handler("", { ui: { notify } } as never);
+
+		expect(notify).toHaveBeenCalledOnce();
+		const [message, level] = notify.mock.calls[0] as [string, string];
+		expect(level).toBe("info");
+		expect(message).toContain("configured token: yes");
+		expect(message).toContain("effective host: agentwatch.example:8443");
+		expect(message).toContain("enabled: no");
+		expect(message).toContain("disabled reason: publisher not started");
+		expect(message).toContain("publisher started: no");
+		expect(message).toContain("last successful accepted count: none");
+		expect(message).toContain("last successful time: never");
+		expect(message).toContain("last failure: none");
+		for (const secret of [token, "password", "private", "query-secret"]) expect(message).not.toContain(secret);
+		expect(presenceTesting.effectiveHost(`https://${token}.example`, token)).toBe("redacted");
 	});
 
 	it("does not start an idle heartbeat", async () => {
@@ -140,6 +168,9 @@ describe("feads-agent extension", () => {
 		const command = extension.commands.get("no-feads");
 		expect(command).toBeDefined();
 		await command?.handler("", { ui: { notify: vi.fn() } } as never);
+		const notify = vi.fn();
+		await extension.commands.get("feads-status")?.handler("", { ui: { notify } } as never);
+		expect(notify.mock.calls[0]?.[0]).toContain("disabled reason: /no-feads");
 		expect(
 			await shared.subagentSpawnHooks[0](
 				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
@@ -153,9 +184,10 @@ describe("feads-agent extension", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("declares acceptsArgs false so a trailing prompt is forwarded, not swallowed", async () => {
+	it("declares acceptsArgs false so trailing input is forwarded, not swallowed", async () => {
 		const extension = await load();
 		expect(extension.commands.get("no-feads")?.acceptsArgs).toBe(false);
+		expect(extension.commands.get("feads-status")?.acceptsArgs).toBe(false);
 	});
 
 	it("activates the same guard through the disable-model-invocation skill command", async () => {
