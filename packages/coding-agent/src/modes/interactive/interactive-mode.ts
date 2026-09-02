@@ -348,6 +348,7 @@ interface InteractiveTuiOptions {
 	uiMode: UiMode;
 	showHardwareCursor: boolean;
 	logDirectory: string;
+	wheelScrollLines?: number;
 	terminal?: Terminal;
 }
 
@@ -356,6 +357,7 @@ export function createInteractiveTui(options: InteractiveTuiOptions): TUI {
 	const terminal = options.terminal ?? new ProcessTerminal();
 	if (options.uiMode === "fullscreen") {
 		return new TuiAltScreen(terminal, options.showHardwareCursor, options.logDirectory, {
+			wheelScrollLines: options.wheelScrollLines,
 			openUrl: openBrowser,
 			jumpToBottom: { style: (text) => theme.bg("scrollbarThumb", theme.fg("accent", text)) },
 		});
@@ -566,6 +568,7 @@ export class InteractiveMode {
 			uiMode,
 			showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
 			logDirectory: getAgentDir(),
+			wheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
 		});
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
@@ -4781,6 +4784,7 @@ export class InteractiveMode {
 					showTerminalProgress: this.settingsManager.getShowTerminalProgress(),
 					uiMode: this.settingsManager.getUiMode(),
 					fullscreenScrollbar: this.settingsManager.getFullscreenScrollbar(),
+					fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
 					warnings: this.settingsManager.getWarnings(),
 				},
 				{
@@ -4944,6 +4948,12 @@ export class InteractiveMode {
 					onFullscreenScrollbarChange: (mode) => {
 						this.settingsManager.setFullscreenScrollbar(mode);
 						this.applyFullscreenScrollbarSetting();
+					},
+					onFullscreenWheelScrollLinesChange: (lines) => {
+						this.settingsManager.setFullscreenWheelScrollLines(lines);
+						if (this.ui instanceof TuiAltScreen) {
+							this.ui.setWheelScrollLines(this.settingsManager.getFullscreenWheelScrollLines());
+						}
 					},
 					onWarningsChange: (warnings) => {
 						this.settingsManager.setWarnings(warnings);

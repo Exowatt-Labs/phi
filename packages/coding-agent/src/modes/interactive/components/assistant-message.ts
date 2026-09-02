@@ -21,6 +21,8 @@ export class AssistantMessageComponent extends Container {
 	private lastMessage?: AssistantMessage;
 	private hasToolCalls = false;
 	private isStreaming = false;
+	private cachedRenderWidth?: number;
+	private cachedRenderLines?: string[];
 
 	constructor(
 		message?: AssistantMessage,
@@ -76,17 +78,21 @@ export class AssistantMessageComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		const lines = super.render(width);
-		if (this.hasToolCalls || lines.length === 0) {
-			return lines;
-		}
+		if (this.cachedRenderLines && this.cachedRenderWidth === width) return this.cachedRenderLines;
 
-		lines[0] = OSC133_ZONE_START + lines[0];
-		lines[lines.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + lines[lines.length - 1];
+		const lines = [...super.render(width)];
+		if (!this.hasToolCalls && lines.length > 0) {
+			lines[0] = OSC133_ZONE_START + lines[0];
+			lines[lines.length - 1] = OSC133_ZONE_END + OSC133_ZONE_FINAL + lines[lines.length - 1];
+		}
+		this.cachedRenderWidth = width;
+		this.cachedRenderLines = lines;
 		return lines;
 	}
 
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
+		this.cachedRenderWidth = undefined;
+		this.cachedRenderLines = undefined;
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 

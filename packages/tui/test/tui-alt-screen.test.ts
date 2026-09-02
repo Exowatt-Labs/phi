@@ -750,4 +750,25 @@ describe("TuiAltScreen", () => {
 		assert.ok(!terminal.getViewport().join("\n").includes("jump to bottom"));
 		tui.stop();
 	});
+
+	it("applies updated wheel scroll lines live", async () => {
+		const terminal = new VirtualTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		const primary = new ScrollView(
+			new Text(Array.from({ length: 12 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
+			{ follow: "end", primary: true },
+		);
+		tui.setLayoutRoot(primary);
+		tui.start();
+		await terminal.waitForRender();
+
+		tui.scrollToTop();
+		await terminal.waitForRender();
+		tui.setWheelScrollLines(5);
+		terminal.sendInput("\x1b[<65;1;1M");
+		await terminal.waitForRender();
+		assert.strictEqual(primary.scrollTop, 5);
+
+		tui.stop();
+	});
 });

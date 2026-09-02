@@ -84,6 +84,7 @@ export interface SettingsConfig {
 	showTerminalProgress: boolean;
 	uiMode: UiMode;
 	fullscreenScrollbar: ScrollViewScrollbar;
+	fullscreenWheelScrollLines: number;
 	warnings: WarningSettings;
 }
 
@@ -119,6 +120,7 @@ export interface SettingsCallbacks {
 	onShowTerminalProgressChange: (enabled: boolean) => void;
 	onUiModeChange: (mode: UiMode) => void;
 	onFullscreenScrollbarChange: (mode: ScrollViewScrollbar) => void;
+	onFullscreenWheelScrollLinesChange: (lines: number) => void;
 	onWarningsChange: (warnings: WarningSettings) => void;
 	onCancel: () => void;
 }
@@ -641,6 +643,13 @@ export class SettingsSelectorComponent extends Container {
 				values: ["auto", "always", "hidden"],
 			},
 			{
+				id: "fullscreen-wheel-scroll-lines",
+				label: "Fullscreen wheel scroll lines",
+				description: "Lines moved per mouse-wheel tick; no effect in regular mode",
+				currentValue: String(config.fullscreenWheelScrollLines),
+				values: ["1", "2", "3", "5", "8", "10"],
+			},
+			{
 				id: "theme",
 				label: "Theme",
 				description: "Color theme for the interface",
@@ -871,6 +880,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "fullscreen-scrollbar":
 						callbacks.onFullscreenScrollbarChange(newValue as ScrollViewScrollbar);
+						break;
+					case "fullscreen-wheel-scroll-lines":
+						callbacks.onFullscreenWheelScrollLinesChange(parseInt(newValue, 10));
 						break;
 					case "theme":
 						callbacks.onThemeChange(newValue);

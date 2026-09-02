@@ -208,38 +208,63 @@ type OverlayFocusRestorePolicy = "clear" | "preserve";
 /**
  * Container - a component that contains other components
  */
+type ContainerRenderCache = {
+	width: number;
+	children: Component[];
+	childLines: string[][];
+	lines: string[];
+};
+
 export class Container implements Component {
 	children: Component[] = [];
+	private renderCache?: ContainerRenderCache;
 
 	addChild(component: Component): void {
 		this.children.push(component);
+		this.renderCache = undefined;
 	}
 
 	removeChild(component: Component): void {
 		const index = this.children.indexOf(component);
 		if (index !== -1) {
 			this.children.splice(index, 1);
+			this.renderCache = undefined;
 		}
 	}
 
 	clear(): void {
 		this.children = [];
+		this.renderCache = undefined;
 	}
 
 	invalidate(): void {
+		this.renderCache = undefined;
 		for (const child of this.children) {
 			child.invalidate?.();
 		}
 	}
 
 	render(width: number): string[] {
-		const lines: string[] = [];
+		const cache = this.renderCache;
+		const sameChildren =
+			cache?.children.length === this.children.length &&
+			cache.children.every((child, i) => child === this.children[i]);
+		const childLines: string[][] = [];
+		let unchanged = cache !== undefined && cache.width === width && sameChildren;
+
 		for (const child of this.children) {
-			const childLines = child.render(width);
-			for (const line of childLines) {
-				lines.push(line);
-			}
+			const lines = child.render(width);
+			childLines.push(lines);
+			if (unchanged && lines !== cache?.childLines[childLines.length - 1]) unchanged = false;
 		}
+
+		if (unchanged && cache !== undefined) return cache.lines;
+
+		const lines: string[] = [];
+		for (const child of childLines) {
+			for (const line of child) lines.push(line);
+		}
+		this.renderCache = { width, children: [...this.children], childLines, lines };
 		return lines;
 	}
 }

@@ -7,6 +7,7 @@ import {
 	getScrollViewBox,
 	getScrollViewsAt,
 	type LayoutFrame,
+	type LayoutRenderCache,
 	renderLayoutFrame,
 	type ScrollbarGeometry,
 } from "./layout.ts";
@@ -110,6 +111,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private previousScreenHeight = 0;
 	private layoutRoot: Component | undefined;
 	private currentLayout: LayoutFrame | undefined;
+	private readonly layoutRenderCache: LayoutRenderCache = new Map();
 	private readonly implicitDocument: Component;
 	private readonly implicitScrollView: ScrollView;
 	private readonly flashes: AltScreenFlashContainer;
@@ -126,7 +128,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private scrollbarHover?: ScrollView;
 	private pressedUrl?: string;
 	private selectionDragged = false;
-	private readonly wheelScrollLines: number;
+	private wheelScrollLines: number;
 	private readonly mouseEnabled: boolean;
 	private readonly openUrl?: (url: string) => void;
 	private readonly jumpToBottomEnabled: boolean;
@@ -172,6 +174,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (this.layoutRoot === component) return;
 		this.layoutRoot = component;
 		this.currentLayout = undefined;
+		this.layoutRenderCache.clear();
 		this.requestRender();
 	}
 
@@ -182,6 +185,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	override invalidate(): void {
 		super.invalidate();
 		this.layoutRoot?.invalidate();
+		this.layoutRenderCache.clear();
 	}
 
 	protected override getMountedRoots(): readonly Component[] {
@@ -259,22 +263,38 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.previousScreenWidth = 0;
 		this.previousScreenHeight = 0;
 		this.currentLayout = undefined;
+		this.layoutRenderCache.clear();
 		this.jumpToBottomRect = undefined;
+	}
+
+	/** Scroll-only invalidation keeps the immutable transcript lines cached. */
+	private requestScrollRender(): void {
+		super.requestRender();
+	}
+
+	/** Any ordinary render request may reflect content/state changes, so drop cached layout lines. */
+	override requestRender(force = false): void {
+		this.layoutRenderCache.clear();
+		super.requestRender(force);
+	}
+
+	setWheelScrollLines(lines: number): void {
+		this.wheelScrollLines = Math.max(1, Math.floor(lines));
 	}
 
 	scrollBy(lines: number): void {
 		this.getPrimaryScrollView().scrollBy(lines);
-		this.requestRender();
+		this.requestScrollRender();
 	}
 
 	scrollToTop(): void {
 		this.getPrimaryScrollView().scrollToStart();
-		this.requestRender();
+		this.requestScrollRender();
 	}
 
 	scrollToBottom(): void {
 		this.getPrimaryScrollView().scrollToEnd();
-		this.requestRender();
+		this.requestScrollRender();
 	}
 
 	private scrollToPrompt(direction: -1 | 1): void {
@@ -286,7 +306,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		for (let row = scrollView.scrollTop + direction; row >= 0 && row < lines.length; row += direction) {
 			if (!OSC133_PROMPT_START.test(lines[row] ?? "")) continue;
 			scrollView.scrollTo(row);
-			this.requestRender();
+			this.requestScrollRender();
 			return;
 		}
 	}
@@ -400,7 +420,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const primary = this.getPrimaryScrollView();
 		if (remaining !== 0 && !seen.has(primary)) primary.scrollBy(remaining);
 		this.updateScrollbarHover(event.x, event.y);
-		this.requestRender();
+		this.requestScrollRender();
 	}
 
 	private parseSgrMouseEvent(data: string): SgrMouseEvent | undefined {
@@ -564,7 +584,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		const point = this.getScrollSelectionPoint(scrollView, pointer.x, pointer.y);
 		if (point) this.selectionFocus = point;
-		this.requestRender();
+		this.requestScrollRender();
 	}
 
 	private stopSelectionAutoScroll(): void {
@@ -842,7 +862,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const width = Math.max(1, this.terminal.columns);
 		const height = Math.max(1, this.terminal.rows);
 		const root = this.layoutRoot ?? this.implicitScrollView;
-		const nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender());
+		const nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender(), {
+			requestScrollRender: () => this.requestScrollRender(),
+			renderCache: this.layoutRenderCache,
+		});
 		let screen = nextLayout.lines.map((line) => line.replace(OSC133_ZONE_PREFIX, ""));
 		screen = this.compositeJumpToBottom(screen, width, nextLayout);
 		screen = this.compositeOverlays(screen, width, height);

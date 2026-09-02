@@ -2,7 +2,8 @@ import type { Component } from "../tui.ts";
 import { applyBackgroundToLine, visibleWidth } from "../utils.ts";
 
 type RenderCache = {
-	childLines: string[];
+	children: Component[];
+	childLines: string[][];
 	width: number;
 	bgSample: string | undefined;
 	lines: string[];
@@ -64,13 +65,19 @@ export class Box implements Component {
 		this.cache = undefined;
 	}
 
-	private matchCache(width: number, childLines: string[], bgSample: string | undefined): boolean {
+	private matchCache(
+		width: number,
+		children: Component[],
+		childLines: string[][],
+		bgSample: string | undefined,
+	): boolean {
 		const cache = this.cache;
 		return (
 			!!cache &&
 			cache.width === width &&
 			cache.bgSample === bgSample &&
-			cache.childLines.length === childLines.length &&
+			cache.children.length === children.length &&
+			cache.children.every((child, i) => child === children[i]) &&
 			cache.childLines.every((line, i) => line === childLines[i])
 		);
 	}
@@ -90,24 +97,23 @@ export class Box implements Component {
 		const contentWidth = Math.max(1, width - this.paddingX * 2);
 		const leftPad = " ".repeat(this.paddingX);
 
-		// Render all children
-		const childLines: string[] = [];
+		// Render children and retain their line-array identities. Most transcript
+		// children cache by width, so scrolling can reuse the already-flattened box
+		// without rebuilding every line on every frame.
+		const childLines: string[][] = [];
 		for (const child of this.children) {
-			const lines = child.render(contentWidth);
-			for (const line of lines) {
-				childLines.push(leftPad + line);
-			}
+			childLines.push(child.render(contentWidth));
 		}
 
-		if (childLines.length === 0) {
+		if (childLines.every((lines) => lines.length === 0)) {
 			return [];
 		}
 
 		// Check if bgFn output changed by sampling
 		const bgSample = this.bgFn ? this.bgFn("test") : undefined;
 
-		// Check cache validity
-		if (this.matchCache(width, childLines, bgSample)) {
+		// Check cache validity before adding padding/background to every line.
+		if (this.matchCache(width, this.children, childLines, bgSample)) {
 			return this.cache!.lines;
 		}
 
@@ -120,8 +126,10 @@ export class Box implements Component {
 		}
 
 		// Content
-		for (const line of childLines) {
-			result.push(this.applyBg(line, width));
+		for (const child of childLines) {
+			for (const line of child) {
+				result.push(this.applyBg(leftPad + line, width));
+			}
 		}
 
 		// Bottom padding
@@ -130,7 +138,7 @@ export class Box implements Component {
 		}
 
 		// Update cache
-		this.cache = { childLines, width, bgSample, lines: result };
+		this.cache = { children: [...this.children], childLines, width, bgSample, lines: result };
 
 		return result;
 	}

@@ -72,6 +72,7 @@ Select **Service tier** in `/settings` to persist the default, or use `--service
 | `showHardwareCursor` | boolean | `false` | Show the terminal cursor while TUI positions it for IME support |
 | `uiMode` | string | `"regular"` | Interactive UI mode: `"regular"` or experimental `"fullscreen"`. Changes from `/settings` apply after restart; `--ui-mode` overrides this setting for one run |
 | `fullscreenScrollbar` | string | `"auto"` | Fullscreen transcript scrollbar: `"auto"` shows it temporarily while scrolling, `"always"` reserves the rightmost column and keeps it visible, and `"hidden"` hides it. Has no effect in regular UI mode |
+| `fullscreenWheelScrollLines` | number | `3` | Number of transcript lines moved per mouse-wheel tick in fullscreen UI (clamped to 1-20). Has no effect in regular UI mode |
 
 For VS Code, include `--wait` so pi resumes after the editor exits:
 

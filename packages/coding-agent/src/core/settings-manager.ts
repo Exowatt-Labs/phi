@@ -262,6 +262,8 @@ export interface Settings {
 	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
 	uiMode?: UiMode; // default: "regular"
 	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular UI mode
+	/** Number of transcript lines moved per mouse-wheel event; default: 3; no effect in regular UI mode. */
+	fullscreenWheelScrollLines?: number;
 	btw?: BtwSettings; // Settings for /btw side-question feature
 	loop?: LoopSettings;
 }
@@ -1381,6 +1383,19 @@ export class SettingsManager {
 	setFullscreenScrollbar(mode: ScrollViewScrollbar): void {
 		this.globalSettings.fullscreenScrollbar = mode;
 		this.markModified("fullscreenScrollbar");
+		this.save();
+	}
+
+	getFullscreenWheelScrollLines(): number {
+		const lines = this.settings.fullscreenWheelScrollLines;
+		if (lines === undefined || !Number.isFinite(lines)) return 3;
+		return Math.max(1, Math.min(20, Math.floor(lines)));
+	}
+
+	setFullscreenWheelScrollLines(lines: number): void {
+		const value = Number.isFinite(lines) ? Math.max(1, Math.min(20, Math.floor(lines))) : 3;
+		this.globalSettings.fullscreenWheelScrollLines = value;
+		this.markModified("fullscreenWheelScrollLines");
 		this.save();
 	}
 
