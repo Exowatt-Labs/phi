@@ -80,6 +80,14 @@ interface JumpToBottomRect {
 	width: number;
 }
 
+interface ScrollShift {
+	top: number;
+	bottom: number;
+	delta: number;
+	scrollbarColumn?: number;
+	expectedScreen: string[];
+}
+
 export interface JumpToBottomOptions {
 	/** Disable the pill entirely. */
 	enabled?: boolean;
@@ -109,6 +117,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private lastDocument: string[] = [];
 	private previousScreenWidth = 0;
 	private previousScreenHeight = 0;
+	private previousPrimaryScrollTop?: number;
 	private layoutRoot: Component | undefined;
 	private currentLayout: LayoutFrame | undefined;
 	private readonly layoutRenderCache: LayoutRenderCache = new Map();
@@ -262,6 +271,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.previousScreen = [];
 		this.previousScreenWidth = 0;
 		this.previousScreenHeight = 0;
+		this.previousPrimaryScrollTop = undefined;
 		this.currentLayout = undefined;
 		this.layoutRenderCache.clear();
 		this.jumpToBottomRect = undefined;
@@ -334,9 +344,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		if (data === FOCUS_IN) return { consume: true };
 
-		const wheelEvent = this.parseWheelEvent(data);
-		if (wheelEvent) {
-			this.routeWheel(wheelEvent);
+		const wheelEvents = this.parseWheelEvents(data);
+		if (wheelEvents) {
+			this.routeWheel(wheelEvents);
 			return { consume: true };
 		}
 		const mouseEvent = this.parseSgrMouseEvent(data);
@@ -409,17 +419,56 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return undefined;
 	}
 
-	private routeWheel(event: WheelEvent): void {
-		let remaining = event.direction * this.wheelScrollLines;
-		const seen = new Set<ScrollView>();
-		for (const scrollView of this.currentLayout ? getScrollViewsAt(this.currentLayout, event.x, event.y) : []) {
-			seen.add(scrollView);
-			remaining = scrollView.scrollBy(remaining);
-			if (remaining === 0 || scrollView.overscroll === "contain") break;
+	private parseWheelEvents(data: string): WheelEvent[] | undefined {
+		const events: WheelEvent[] = [];
+		let offset = 0;
+		while (offset < data.length) {
+			const remaining = data.slice(offset);
+			const sgr = /^\x1b\[<\d+;\d+;\d+[Mm]/.exec(remaining);
+			if (sgr) {
+				const event = this.parseWheelEvent(sgr[0]);
+				if (!event) return undefined;
+				events.push(event);
+				offset += sgr[0].length;
+				continue;
+			}
+			if (remaining.startsWith("\x1b[M")) {
+				if (remaining.length < 6) return undefined;
+				const event = this.parseWheelEvent(remaining.slice(0, 6));
+				if (!event) return undefined;
+				events.push(event);
+				offset += 6;
+				continue;
+			}
+			return undefined;
 		}
-		const primary = this.getPrimaryScrollView();
-		if (remaining !== 0 && !seen.has(primary)) primary.scrollBy(remaining);
-		this.updateScrollbarHover(event.x, event.y);
+		return events.length > 0 ? events : undefined;
+	}
+
+	private routeWheel(events: readonly WheelEvent[]): void {
+		const grouped: Array<{ x: number; y: number; delta: number }> = [];
+		for (const event of events) {
+			const previous = grouped[grouped.length - 1];
+			const delta = event.direction * this.wheelScrollLines;
+			if (previous && previous.x === event.x && previous.y === event.y) {
+				previous.delta += delta;
+			} else {
+				grouped.push({ x: event.x, y: event.y, delta });
+			}
+		}
+
+		for (const event of grouped) {
+			let remaining = event.delta;
+			const seen = new Set<ScrollView>();
+			for (const scrollView of this.currentLayout ? getScrollViewsAt(this.currentLayout, event.x, event.y) : []) {
+				seen.add(scrollView);
+				remaining = scrollView.scrollBy(remaining);
+				if (remaining === 0 || scrollView.overscroll === "contain") break;
+			}
+			const primary = this.getPrimaryScrollView();
+			if (remaining !== 0 && !seen.has(primary)) primary.scrollBy(remaining);
+			this.updateScrollbarHover(event.x, event.y);
+		}
 		this.requestScrollRender();
 	}
 
@@ -456,6 +505,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.scrollbarHover?.setScrollbarActive(false);
 		this.scrollbarHover = scrollView;
 		this.scrollbarHover?.setScrollbarActive(true);
+		this.requestScrollRender();
 	}
 
 	private updateScrollbarHover(x: number, y: number): void {
@@ -857,10 +907,115 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return result;
 	}
 
+	private sameJumpToBottomRect(a: JumpToBottomRect | undefined, b: JumpToBottomRect | undefined): boolean {
+		return a?.x === b?.x && a?.y === b?.y && a?.width === b?.width;
+	}
+
+	private withoutColumn(line: string, column: number | undefined, width: number): string {
+		if (column === undefined || column < 0 || column >= width) return line;
+		return `${sliceByColumn(line, 0, column, true)}${sliceByColumn(line, column + 1, width - column - 1, true)}`;
+	}
+
+	/** Strip fixed-position cells that are redrawn independently after a terminal scroll. */
+	private withoutSpans(
+		line: string,
+		scrollbarColumn: number | undefined,
+		pillSpan: JumpToBottomRect | undefined,
+		width: number,
+	): string {
+		const spans: Array<{ start: number; width: number }> = [];
+		if (scrollbarColumn !== undefined && scrollbarColumn >= 0 && scrollbarColumn < width) {
+			spans.push({ start: scrollbarColumn, width: 1 });
+		}
+		if (pillSpan) spans.push({ start: pillSpan.x, width: pillSpan.width });
+		// Strip higher-start spans first so lower column indices stay valid.
+		spans.sort((a, b) => b.start - a.start);
+		let result = line;
+		for (const span of spans) {
+			const end = Math.min(width, span.start + span.width);
+			if (span.start < 0 || span.start >= width || end <= span.start) continue;
+			result = `${sliceByColumn(result, 0, span.start, true)}${sliceByColumn(result, end, width - end, true)}`;
+		}
+		// compositeTuiLine adds boundary resets and overlay styling around the pill;
+		// those sequences are not part of the underlying row being compared.
+		return pillSpan ? stripTerminalSequences(result) : result;
+	}
+
+	private detectScrollShift(
+		screen: string[],
+		nextLayout: LayoutFrame,
+		width: number,
+		height: number,
+		delta: number,
+	): ScrollShift | undefined {
+		const scrollView = nextLayout.primaryScrollView;
+		const previousLayout = this.currentLayout;
+		if (!scrollView || !previousLayout || previousLayout.primaryScrollView !== scrollView) return undefined;
+		if (Math.abs(delta) < 1 || Math.abs(delta) >= height) return undefined;
+
+		const previousBox = getScrollViewBox(previousLayout, scrollView);
+		const nextBox = getScrollViewBox(nextLayout, scrollView);
+		if (!previousBox || !nextBox) return undefined;
+		const sameRect = (a: typeof previousBox.rect, b: typeof nextBox.rect): boolean =>
+			a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+		const sameClip = (a: typeof previousBox.clip, b: typeof nextBox.clip): boolean =>
+			a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+		if (!sameRect(previousBox.rect, nextBox.rect) || !sameClip(previousBox.clip, nextBox.clip)) return undefined;
+		// DECSTBM scrolls every column, so only use it when the viewport owns the full terminal width.
+		if (
+			previousBox.rect.x !== 0 ||
+			previousBox.rect.width !== width ||
+			previousBox.clip.x !== 0 ||
+			previousBox.clip.width !== width
+		) {
+			return undefined;
+		}
+
+		const top = Math.max(0, previousBox.rect.y, previousBox.clip.y);
+		const bottom = Math.min(
+			height - 1,
+			previousBox.rect.y + previousBox.rect.height - 1,
+			previousBox.clip.y + previousBox.clip.height - 1,
+		);
+		if (bottom < top || Math.abs(delta) >= bottom - top + 1) return undefined;
+
+		const previousScrollbar = getScrollbarGeometry(previousBox);
+		const nextScrollbar = getScrollbarGeometry(nextBox);
+		if (previousScrollbar && nextScrollbar && previousScrollbar.column !== nextScrollbar.column) return undefined;
+		const scrollbarColumn = nextScrollbar?.column ?? previousScrollbar?.column;
+
+		// The pill is composited at a fixed viewport row before this comparison, even
+		// though the content underneath it moved. A changed pill rect is already a
+		// conservative full-diff fallback in doRender; with a stable rect, exclude
+		// the pill on either side of the shifted row pair and repaint it below.
+		const pillRect = this.jumpToBottomRect;
+		const overlapStart = top + Math.max(0, -delta);
+		const overlapEnd = bottom - Math.max(0, delta);
+		for (let row = overlapStart; row <= overlapEnd; row++) {
+			const previousRow = row + delta;
+			const pillSpan = pillRect && (row === pillRect.y || previousRow === pillRect.y) ? pillRect : undefined;
+			if (
+				this.withoutSpans(screen[row] ?? "", scrollbarColumn, pillSpan, width) !==
+				this.withoutSpans(this.previousScreen[previousRow] ?? "", scrollbarColumn, pillSpan, width)
+			) {
+				return undefined;
+			}
+		}
+
+		const expectedScreen = Array.from({ length: height }, (_, row) => this.previousScreen[row] ?? "");
+		for (let row = top; row <= bottom; row++) {
+			const previousRow = row + delta;
+			expectedScreen[row] =
+				previousRow >= top && previousRow <= bottom ? (this.previousScreen[previousRow] ?? "") : "";
+		}
+		return { top, bottom, delta, scrollbarColumn, expectedScreen };
+	}
+
 	protected override doRender(): void {
 		if (this.stopped || !this.altScreenActive) return;
 		const width = Math.max(1, this.terminal.columns);
 		const height = Math.max(1, this.terminal.rows);
+		const previousJumpToBottomRect = this.jumpToBottomRect;
 		const root = this.layoutRoot ?? this.implicitScrollView;
 		const nextLayout = renderLayoutFrame(root, width, height, () => this.requestRender(), {
 			requestScrollRender: () => this.requestScrollRender(),
@@ -885,6 +1040,24 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			(line, row) =>
 				line !== this.previousScreen[row] && (isImageLine(line) || isImageLine(this.previousScreen[row] ?? "")),
 		);
+		const jumpToBottomChanged = !this.sameJumpToBottomRect(previousJumpToBottomRect, this.jumpToBottomRect);
+		const selectionActive = this.getSelectionBounds() !== undefined;
+		const hasImageLines = screen.some(isImageLine) || this.previousScreen.some(isImageLine);
+		const primaryScrollTop = nextLayout.primaryScrollView?.scrollTop;
+		const primaryScrollDelta =
+			primaryScrollTop === undefined || this.previousPrimaryScrollTop === undefined
+				? 0
+				: primaryScrollTop - this.previousPrimaryScrollTop;
+		const scrollShift =
+			!fullRedraw &&
+			!imagesNeedRedraw &&
+			!this.hasOverlay() &&
+			!selectionActive &&
+			!jumpToBottomChanged &&
+			!hasImageLines &&
+			primaryScrollDelta !== 0
+				? this.detectScrollShift(screen, nextLayout, width, height, primaryScrollDelta)
+				: undefined;
 
 		let buffer = BEGIN_SYNCHRONIZED_OUTPUT;
 		if (fullRedraw) {
@@ -894,9 +1067,31 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			buffer += this.imageProtocol === "iterm2" ? "\x1b[2J" : this.deleteKittyImages();
 		}
 
-		for (let row = 0; row < height; row++) {
-			if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
-			buffer += `\x1b[${row + 1};1H\x1b[2K${screen[row] ?? ""}`;
+		if (scrollShift) {
+			// Reset SGR first: terminals fill rows exposed by SU/SD with the current background (BCE).
+			buffer += `\x1b[0m\x1b[${scrollShift.top + 1};${scrollShift.bottom + 1}r`;
+			buffer += scrollShift.delta > 0 ? `\x1b[${scrollShift.delta}S` : `\x1b[${-scrollShift.delta}T`;
+			buffer += "\x1b[r\x1b[1;1H";
+			for (let row = 0; row < height; row++) {
+				if (screen[row] === scrollShift.expectedScreen[row]) continue;
+				if (
+					scrollShift.scrollbarColumn !== undefined &&
+					row >= scrollShift.top &&
+					row <= scrollShift.bottom &&
+					this.withoutColumn(screen[row] ?? "", scrollShift.scrollbarColumn, width) ===
+						this.withoutColumn(scrollShift.expectedScreen[row] ?? "", scrollShift.scrollbarColumn, width)
+				) {
+					const scrollbarCell = sliceByColumn(screen[row] ?? "", scrollShift.scrollbarColumn, 1, true) || " ";
+					buffer += `\x1b[${row + 1};${scrollShift.scrollbarColumn + 1}H${scrollbarCell}\x1b[0m`;
+				} else {
+					buffer += `\x1b[${row + 1};1H\x1b[2K${screen[row] ?? ""}`;
+				}
+			}
+		} else {
+			for (let row = 0; row < height; row++) {
+				if (!fullRedraw && !imagesNeedRedraw && screen[row] === this.previousScreen[row]) continue;
+				buffer += `\x1b[${row + 1};1H\x1b[2K${screen[row] ?? ""}`;
+			}
 		}
 
 		if (cursorPos) {
@@ -911,6 +1106,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.previousScreen = screen;
 		this.previousScreenWidth = width;
 		this.previousScreenHeight = height;
+		this.previousPrimaryScrollTop = primaryScrollTop;
 		this.currentLayout = nextLayout;
 	}
 }

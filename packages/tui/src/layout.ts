@@ -310,11 +310,17 @@ function paintScrollbar(box: LayoutBox, screen: string[], totalWidth: number): v
 }
 
 function paintBox(box: LayoutBox, screen: string[], totalWidth: number): void {
+	// A long transcript's scroll child can be thousands of rows tall while its
+	// clip is only the viewport. Do not walk every off-screen row (or recurse
+	// into every off-screen message) on each scroll frame.
+	if (box.clip.width <= 0 || box.clip.height <= 0) return;
 	if (box.lines) {
 		const offset = box.lineOffset ?? 0;
-		for (let localRow = 0; localRow < box.rect.height; localRow++) {
+		const firstVisibleRow = Math.max(0, box.clip.y - box.rect.y);
+		const endVisibleRow = Math.min(box.rect.height, box.clip.y + box.clip.height - box.rect.y);
+		for (let localRow = firstVisibleRow; localRow < endVisibleRow; localRow++) {
 			const row = box.rect.y + localRow;
-			if (row < box.clip.y || row >= box.clip.y + box.clip.height || row < 0 || row >= screen.length) continue;
+			if (row < 0 || row >= screen.length) continue;
 			const sourceLine = box.lines[offset + localRow];
 			if (sourceLine === undefined) continue;
 			let line = sourceLine.replace(OSC133_ZONE_PREFIX, "");
