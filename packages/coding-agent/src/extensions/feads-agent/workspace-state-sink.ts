@@ -217,6 +217,13 @@ let pendingWork: Promise<unknown> = Promise.resolve();
  * entirely, in the tokenless case). Queued work therefore checks its own generation when it
  * runs, so displacing a sink cancels its outstanding writes instead of letting them land
  * with a stale token.
+ *
+ * Bumping this on registration — rather than relying on the disposer — is what makes the
+ * guarantee hold in practice: nothing calls the disposer on a reload, the new registration
+ * is the only signal. The cost is that a write queued microseconds before a reload is
+ * dropped instead of completed, which is the right trade: the alternative to dropping it is
+ * either writing with a stale credential, or replaying the still-current record into the new
+ * sink and commenting twice on an epic whose first comment already landed.
  */
 let sinkGeneration = 0;
 
