@@ -51,6 +51,59 @@ describe("extension provider model lifecycle", () => {
 		return modelsPath;
 	}
 
+	it.each(["fable", "opus", "claude-opus-5", "sonnet", "haiku"])(
+		"routes legacy Exowatt Claude alias %s through native Anthropic Messages for prompt caching",
+		async (modelId) => {
+			const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-anthropic-cache-compat-"));
+			const modelsPath = writeGatewayModels(tempDir, { modelId });
+			const before = readFileSync(modelsPath, "utf8");
+			try {
+				const runtime = await ModelRuntime.create({
+					credentials: AuthStorage.inMemory(),
+					modelsStore: new InMemoryModelsStore(),
+					modelsPath,
+					allowModelNetwork: false,
+				});
+				const configured = runtime.getModel("exowatt", modelId);
+				expect(configured?.api).toBe("anthropic-messages");
+				expect(configured?.baseUrl).toBe("https://llm.dev.exowatt.com");
+				expect(readFileSync(modelsPath, "utf8")).toBe(before);
+			} finally {
+				rmSync(tempDir, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it("honors an explicit Chat Completions opt-out for a legacy Exowatt Claude alias", async () => {
+		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-anthropic-cache-opt-out-"));
+		const modelsPath = join(tempDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					exowatt: {
+						baseUrl: "https://llm.dev.exowatt.com/v1",
+						apiKey: "gateway-key",
+						api: "openai-completions",
+						models: [{ id: "opus", name: "opus", reasoning: true, input: ["text"] }],
+						modelOverrides: { opus: { api: "openai-completions" } },
+					},
+				},
+			}),
+		);
+		try {
+			const runtime = await ModelRuntime.create({
+				credentials: AuthStorage.inMemory(),
+				modelsStore: new InMemoryModelsStore(),
+				modelsPath,
+				allowModelNetwork: false,
+			});
+			expect(runtime.getModel("exowatt", "opus")?.api).toBe("openai-completions");
+		} finally {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it.each(["sol", "terra", "luna", "sol-mantle", "terra-mantle", "luna-mantle"])(
 		"migrates stale Exowatt gateway alias %s in memory",
 		async (modelId) => {
@@ -285,7 +338,7 @@ describe("extension provider model lifecycle", () => {
 
 	it("preserves unrelated aliases on the canonical gateway", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "pi-exowatt-gateway-unrelated-"));
-		const modelsPath = writeGatewayModels(tempDir, { modelId: "sonnet" });
+		const modelsPath = writeGatewayModels(tempDir, { modelId: "deepseek" });
 		try {
 			const runtime = await ModelRuntime.create({
 				credentials: AuthStorage.inMemory(),
@@ -293,7 +346,7 @@ describe("extension provider model lifecycle", () => {
 				modelsPath,
 				allowModelNetwork: false,
 			});
-			expect(runtime.getModel("exowatt", "sonnet")?.api).toBe("openai-completions");
+			expect(runtime.getModel("exowatt", "deepseek")?.api).toBe("openai-completions");
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}
@@ -335,7 +388,7 @@ describe("extension provider model lifecycle", () => {
 				allowModelNetwork: false,
 			});
 			expect(runtime.getModel("exowatt", "luna")?.api).toBe("openai-responses");
-			expect(runtime.getModel("exowatt", "sonnet")?.api).toBe("openai-completions");
+			expect(runtime.getModel("exowatt", "sonnet")?.api).toBe("anthropic-messages");
 		} finally {
 			rmSync(tempDir, { recursive: true, force: true });
 		}

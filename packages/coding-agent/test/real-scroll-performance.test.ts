@@ -2,6 +2,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import {
 	type Component,
 	Container,
@@ -38,10 +39,9 @@ const WHEEL_LINES = 3;
 const FRAME_COUNT = Number.parseInt(process.env.PHI_SCROLL_FRAMES ?? "40", 10);
 const WHEEL_FRAME_COUNT = Number.parseInt(process.env.PHI_SCROLL_WHEEL_FRAMES ?? "12", 10);
 const CACHE_CLEAR_FRAME_COUNT = Number.parseInt(process.env.PHI_SCROLL_CLEAR_FRAMES ?? "1", 10);
-const SESSION_PATHS = [
-	"/Users/felipearce/.pi/agent/sessions/--Users-felipearce-exowatt--/2026-09-02T15-50-59-629Z_01a062d1-012d-703f-b4fc-26b4340a35f7.jsonl",
-	"/Users/felipearce/.pi/agent/sessions/--Users-felipearce-exowatt--/2026-09-02T15-22-22-856Z_01a062b6-cf08-796a-958f-5b5a740aec55.jsonl",
-];
+// Performance tests must be reproducible in a clean CI checkout. Never point
+// fixtures at an engineer's untracked local session directory.
+const SESSION_PATHS = [fileURLToPath(new URL("./fixtures/large-session.jsonl", import.meta.url))];
 
 class RecordingTerminal extends VirtualTerminal implements Terminal {
 	readonly writes: string[] = [];
@@ -420,12 +420,12 @@ if (process.env.PHI_SCROLL_DIRECT === "1") {
 	let results: Record<string, unknown>[] = [];
 
 	describe("real-session fullscreen scroll performance", () => {
-		it("renders both provided transcripts through the real chat components", async () => {
+		it("renders the tracked transcript fixture through the real chat components", async () => {
 			initTheme("light");
 			results = [];
 			for (const path of SESSION_PATHS) results.push(await runCase(path));
 			console.log(JSON.stringify({ cases: results }, null, 2));
-			expect(results).toHaveLength(2);
+			expect(results).toHaveLength(1);
 			for (const result of results) {
 				expect(result.renderedLines).toBeGreaterThan(0);
 				expect(result.messageCount).toBeGreaterThan(0);

@@ -76,6 +76,7 @@ export type AuthStatus = {
 export const clearApiKeyCache = clearConfigValueCache;
 
 const EXOWATT_GATEWAY_ORIGIN = "https://llm.dev.exowatt.com";
+const EXOWATT_ANTHROPIC_ALIASES = new Set(["fable", "opus", "claude-opus-5", "sonnet", "haiku"]);
 const EXOWATT_GPT56_ALIASES = new Set(["sol", "terra", "luna", "sol-mantle", "terra-mantle", "luna-mantle"]);
 const EXOWATT_GPT56_LONG_CONTEXT_INPUT_THRESHOLD = 272_000;
 const EXOWATT_GPT56_COSTS: Record<"luna" | "terra" | "sol", Model<Api>["cost"]> = {
@@ -152,10 +153,41 @@ function isExowattGatewayModel(providerId: string, model: Model<Api>): boolean {
 }
 
 /**
- * Keep the legacy gateway config readable while routing only its known GPT-5.6
- * aliases through the Responses adapter. This is deliberately an in-memory
- * composition migration: the user's models.json and hub layers are untouched.
+ * Keep legacy gateway config readable while routing known aliases through the
+ * protocol that preserves their native capabilities. This is deliberately an
+ * in-memory composition migration: the user's models.json and hub layers are
+ * untouched.
+ *
+ * Claude prompt caching is represented by Anthropic `cache_control` blocks,
+ * which LiteLLM only forwards on its native `/v1/messages` route. Sending a
+ * Claude alias through OpenAI Chat Completions silently bills repeated context
+ * at full price. Explicit per-model API configuration always wins so users can
+ * deliberately opt out for a proxy that lacks the native route.
  */
+function applyExowattAnthropicCacheCompatibility(
+	providerId: string,
+	model: Model<Api>,
+	legacyProviderApi: boolean,
+	hasExplicitApi: boolean,
+): Model<Api> {
+	if (
+		!legacyProviderApi ||
+		hasExplicitApi ||
+		providerId !== "exowatt" ||
+		model.provider !== "exowatt" ||
+		model.api !== "openai-completions" ||
+		!EXOWATT_ANTHROPIC_ALIASES.has(model.id.toLowerCase())
+	) {
+		return model;
+	}
+	try {
+		if (new URL(model.baseUrl).origin !== EXOWATT_GATEWAY_ORIGIN) return model;
+	} catch {
+		return model;
+	}
+	return { ...model, api: "anthropic-messages", baseUrl: EXOWATT_GATEWAY_ORIGIN };
+}
+
 function hasSameCost(left: Model<Api>["cost"], right: Model<Api>["cost"]): boolean {
 	return (
 		left.input === right.input &&
@@ -573,7 +605,12 @@ export function composeModelProvider(
 				override?.api !== undefined ||
 				config?.models?.find((entry) => entry.id === model.id)?.api !== undefined ||
 				currentExtension()?.models?.find((entry) => entry.id === model.id)?.api !== undefined;
-			return applyExowattGatewayCompatibility(providerId, composed, legacyProviderApi, hasExplicitApi);
+			return applyExowattGatewayCompatibility(
+				providerId,
+				applyExowattAnthropicCacheCompatibility(providerId, composed, legacyProviderApi, hasExplicitApi),
+				legacyProviderApi,
+				hasExplicitApi,
+			);
 		});
 	};
 	// Validate eagerly so registration/reload reports structural errors immediately.
