@@ -9,6 +9,7 @@ import stallGuardExtension from "./stall-guard/index.ts";
 import subagentsExtension from "./subagents/index.ts";
 import superviewFeedExtension from "./superview-feed.ts";
 import updaterExtension from "./updater/index.ts";
+import workspaceStateExtension from "./workspace-state/index.ts";
 
 export const builtInExtensions: InlineExtension[] = [
 	{ name: "feads-agent", factory: feadsAgentExtension, hidden: true },
@@ -17,6 +18,9 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
 	{ name: "stall-guard", factory: stallGuardExtension, hidden: true },
+	// Before superview-feed: handlers for one event run in registration order, so the emitter
+	// has published the settle record by the time the feed builds its payload from it.
+	{ name: "workspace-state", factory: workspaceStateExtension, hidden: true },
 	{ name: "superview-feed", factory: superviewFeedExtension, hidden: true },
 	{ name: "loop", factory: loopExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },

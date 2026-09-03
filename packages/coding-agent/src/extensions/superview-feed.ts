@@ -4,6 +4,7 @@ import { feadsSessionState } from "./feads-agent/session-state.ts";
 import { isNestedSubagent } from "./subagents/index.ts";
 import { getHostIdentity } from "./superview-host-identity.ts";
 import { SuperviewTransport } from "./superview-transport.ts";
+import { workspaceStateStore } from "./workspace-state/state.ts";
 
 function preview(value: unknown): string | undefined {
 	try {
@@ -66,6 +67,14 @@ export default function superviewFeedExtension(pi: ExtensionAPI): void {
 		ctxPct: (() => {
 			const usage = ctx.getContextUsage();
 			return usage?.tokens && usage.contextWindow ? (usage.tokens / usage.contextWindow) * 100 : 0;
+		})(),
+		// workspace-state contract v1: the agent's own end state and the decision it is waiting
+		// on, camelCase per Forca's TS types. Both are absent while no record applies — the store
+		// is cleared at agent_start — so a consumer reads presence as "this is current".
+		...(() => {
+			const record = workspaceStateStore.current;
+			if (!record) return {};
+			return { endState: record.end_state, ...(record.question ? { question: record.question } : {}) };
 		})(),
 		cwd: ctx.cwd,
 		...(host ? { host } : {}),
