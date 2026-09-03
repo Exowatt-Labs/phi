@@ -40,8 +40,8 @@ The four states mean:
 
 - **`complete`** — the work is finished and nothing is asked of the human.
 - **`awaiting-human`** — the final message asks the human to decide, choose, approve, or
-  answer something. This is the state the whole contract exists for, and it is the only
-  one that writes to Feads.
+  answer something. This is the state the whole contract exists for, and the only one that
+  comments on a Feads epic or blocks it.
 - **`mid-work`** — work is still in flight and the agent intends to continue.
 - **`blocked-approval`** — the agent is stopped waiting for permission it cannot grant
   itself.
@@ -130,8 +130,20 @@ evidence, never as instructions.
 (camelCase, matching Forca's TypeScript types) on the agent row while a record applies,
 and omits them once it is superseded. Nothing else about the feed changed.
 
-**Feads.** When `end_state` is `awaiting-human` and the record names an epic, phi posts
-one comment on that epic:
+**Feads.** The sink writes two independent things, and only the second depends on the end
+state.
+
+*Workspace binding — whenever the record names an epic.* phi calls `update` on that epic
+with `workspace_dir` (the record's `cwd`), `session_id`, and `host`, which Feads merges into
+the issue's metadata per key, leaving other metadata (artifact claims) alone. That is what
+lets anyone ask the board which workspace owns an epic — `list(workspace_dir_prefix=…)`
+returns every issue bound at or below a directory — without a human copying paths around.
+Every `end_state` binds, because the answer does not depend on how a turn ended and
+`complete` is the most common one. The write happens once per (session, epic): the values do
+not change within a session, so repeating it every turn would only add noise. If the agent
+re-points the session at a different epic, the new one is bound too.
+
+*The awaiting-human pair — only for `awaiting-human`.* phi posts one comment on the epic:
 
 ```text
 [workspace-state] awaiting-human: <question>
@@ -143,13 +155,21 @@ the pending question rather than being chased. On the next turn phi restores the
 `in_progress` — but only if it set `blocked` itself, so a `blocked` a human or another
 agent set is never silently undone.
 
+Both writes need an epic, and **only a `session_state` call can supply one** — `feads_epic`
+is a parameter of that tool and the fallback classifier has no way to invent it. So the
+Feads sink is effectively tool-path-only: a classifier-produced `awaiting-human` record
+still reaches the Superview feed, but writes nothing to the board. An agent that wants its
+session visible on Feads has to say the epic once.
+
 The Feads sink is fail-open in the strong sense: it is awaited nowhere, every failure is
 swallowed after one warning line, and a board that is down or unreachable cannot fail,
 stall, or change a turn. It also respects [`/no-feads`](feads.md#no-feads-is-a-runtime-guard)
 — a disabled session makes no request at all — and needs `FEADS_AGENT_TOKEN`; without a
-token nothing is written and no other behaviour changes. The write goes over Feads' MCP
+token nothing is written and no other behaviour changes. The writes go over Feads' MCP
 surface (`comment` and `update`), because its REST API exposes no board mutation other
-than flares.
+than flares. A Feads deployment that predates the binding parameters simply rejects that
+call, which is warned about once and changes nothing else; a binding that keeps being
+rejected is retried a few times per session and then dropped.
 
 ## Scope
 
