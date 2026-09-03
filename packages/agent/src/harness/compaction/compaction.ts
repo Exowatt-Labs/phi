@@ -13,7 +13,7 @@ import {
 	type Usage,
 	uuidv7,
 } from "@earendil-works/pi-ai";
-import type { AgentMessage, ThinkingLevel } from "../../types.ts";
+import type { AgentMessage, AgentTool, ThinkingLevel } from "../../types.ts";
 import {
 	convertToLlm,
 	createBranchSummaryMessage,
@@ -181,14 +181,18 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 export function calculateContextTokens(usage: Usage): number {
 	return usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
-function getAssistantUsage(msg: AgentMessage): Usage | undefined {
+function getAssistantUsage(
+	msg: AgentMessage,
+	model?: Pick<Model<any>, "provider" | "id">,
+): Usage | undefined {
 	if (msg.role === "assistant" && "usage" in msg) {
 		const assistantMsg = msg as AssistantMessage;
 		if (
 			assistantMsg.stopReason !== "aborted" &&
 			assistantMsg.stopReason !== "error" &&
 			assistantMsg.usage &&
-			calculateContextTokens(assistantMsg.usage) > 0
+			calculateContextTokens(assistantMsg.usage) > 0 &&
+			(!model || (assistantMsg.provider === model.provider && assistantMsg.model === model.id))
 		) {
 			return assistantMsg.usage;
 		}
@@ -220,20 +224,42 @@ export interface ContextUsageEstimate {
 	lastUsageIndex: number | null;
 }
 
-function getLastAssistantUsageInfo(messages: AgentMessage[]): { usage: Usage; index: number } | undefined {
+function getLastAssistantUsageInfo(
+	messages: AgentMessage[],
+	model?: Pick<Model<any>, "provider" | "id">,
+): { usage: Usage; index: number } | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
-		const usage = getAssistantUsage(messages[i]);
+		const usage = getAssistantUsage(messages[i], model);
 		if (usage) return { usage, index: i };
 	}
 	return undefined;
 }
 
+export interface ContextEstimateOptions {
+	/** Only usage reported by this model anchors the estimate; other models' counts are ignored. */
+	model?: Pick<Model<any>, "provider" | "id">;
+	/** Counted only when no usable usage exists; reported usage already includes them. */
+	systemPrompt?: string;
+	tools?: Pick<AgentTool, "name" | "description" | "parameters">[];
+	/** Set false when the active prompt or tool definitions changed after the reported usage. */
+	useReportedUsage?: boolean;
+}
+
 /** Estimate context tokens for messages using provider usage when available. */
-export function estimateContextTokens(messages: AgentMessage[]): ContextUsageEstimate {
-	const usageInfo = getLastAssistantUsageInfo(messages);
+export function estimateContextTokens(
+	messages: AgentMessage[],
+	options: ContextEstimateOptions = {},
+): ContextUsageEstimate {
+	const usageInfo =
+		options.useReportedUsage === false ? undefined : getLastAssistantUsageInfo(messages, options.model);
 
 	if (!usageInfo) {
-		let estimated = 0;
+		let estimated = Math.ceil((options.systemPrompt?.length ?? 0) / 4);
+		for (const tool of options.tools ?? []) {
+			estimated += Math.ceil(
+				JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }).length / 4,
+			);
+		}
 		for (const message of messages) {
 			estimated += estimateTokens(message);
 		}

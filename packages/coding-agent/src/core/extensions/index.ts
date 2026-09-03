@@ -108,8 +108,6 @@ export type {
 	ModelSelectEvent,
 	ModelSelectSource,
 	NewContextRequest,
-	PowerShellToolCallEvent,
-	PowerShellToolResultEvent,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventDecision,

@@ -248,6 +248,8 @@ export interface ContextEstimateOptions {
 	/** Counted only when no usable usage exists; reported usage already includes them. */
 	systemPrompt?: string;
 	tools?: Pick<Tool, "name" | "description" | "parameters">[];
+	/** Set false when the active prompt or tool definitions changed after the reported usage. */
+	useReportedUsage?: boolean;
 }
 
 /**
@@ -259,7 +261,8 @@ export function estimateContextTokens(
 	messages: AgentMessage[],
 	options: ContextEstimateOptions = {},
 ): ContextUsageEstimate {
-	const usageInfo = getLastAssistantUsageInfo(messages, options.model);
+	const usageInfo =
+		options.useReportedUsage === false ? undefined : getLastAssistantUsageInfo(messages, options.model);
 
 	if (!usageInfo) {
 		let estimated = Math.ceil((options.systemPrompt?.length ?? 0) / 4);

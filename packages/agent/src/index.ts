@@ -13,6 +13,10 @@ export {
 	prepareBranchEntries,
 } from "./harness/compaction/branch-summarization.ts";
 export {
+	type CompactionPreparation,
+	type CompactionSettings,
+	type ContextEstimateOptions,
+	type ContextUsageEstimate,
 	calculateContextTokens,
 	compact,
 	DEFAULT_COMPACTION_SETTINGS,

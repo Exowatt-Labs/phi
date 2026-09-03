@@ -110,7 +110,6 @@ export type {
 	MessageStartEvent,
 	MessageUpdateEvent,
 	NewContextRequest,
-	PowerShellToolCallEvent,
 	ProjectTrustContext,
 	ProjectTrustEvent,
 	ProjectTrustEventDecision,

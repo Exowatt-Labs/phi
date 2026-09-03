@@ -3357,6 +3357,10 @@ export class InteractiveMode {
 							? `Context compacted: ${formatTokens(event.result.tokensBefore)} → ~${formatTokens(after)} tokens (transcript view unchanged)`
 							: `Context compacted: ${formatTokens(event.result.tokensBefore)} tokens before (transcript view unchanged)`,
 					);
+					for (const message of event.pendingMessages ?? []) this.addMessageToChat(message);
+					this.footer.invalidate();
+				} else if (event.contextWindowStarted) {
+					for (const message of event.pendingMessages ?? []) this.addMessageToChat(message);
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
 					if (event.reason === "manual") {
