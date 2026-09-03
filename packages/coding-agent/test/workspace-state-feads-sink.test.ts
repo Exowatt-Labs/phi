@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
+import type { ExtensionAPI } from "../src/core/extensions/types.ts";
 import feadsAgentExtension from "../src/extensions/feads-agent/index.ts";
 import { __testing as presenceTesting } from "../src/extensions/feads-agent/presence-publisher.ts";
 import {
 	AWAITING_COMMENT_PREFIX,
 	awaitingComment,
+	bindWorkspace,
 	callSucceeded,
 	publishAwaitingHuman,
+	registerWorkspaceStateSink,
 	restoreInProgress,
 	__testing as sinkTesting,
 } from "../src/extensions/feads-agent/workspace-state-sink.ts";
@@ -34,7 +37,17 @@ const awaiting = (overrides: Partial<WorkspaceStateRecord> = {}): WorkspaceState
 
 /** An MCP reply the way the real endpoint frames it: an SSE `data:` line, not bare JSON. */
 const sseOk = (result: unknown) =>
-	new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`, { status: 200 });
+	new Response(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`, {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+
+/** The same reply framed as plain JSON, which the MCP spec also allows. */
+const jsonOk = (result: unknown) =>
+	new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), {
+		status: 200,
+		headers: { "content-type": "application/json" },
+	});
 
 const handshake = () => new Response("", { status: 200, headers: { "mcp-session-id": "sid-1" } });
 
@@ -72,6 +85,25 @@ describe("workspace-state feads sink wire format", () => {
 		expect(awaitingComment("Merge or hold?")).toBe("[workspace-state] awaiting-human: Merge or hold?");
 		// No question means no trailing space, so the comment never renders as a dangling colon-space.
 		expect(awaitingComment(undefined)).toBe("[workspace-state] awaiting-human:");
+	});
+
+	it("routes SSE-vs-JSON parsing on content-type, not on the body containing `data:`", () => {
+		// A plain-JSON reply whose *content* quotes `data:` used to be parsed as SSE, find no
+		// frames, and report failure. On the status write that false negative stranded the epic
+		// `blocked`, because the sink never recorded a block it had in fact made.
+		const quoting = JSON.stringify({
+			jsonrpc: "2.0",
+			id: 1,
+			result: { isError: false, content: [{ type: "text", text: "logged data: 1 row" }] },
+		});
+		expect(callSucceeded(quoting, "application/json")).toBe(true);
+		expect(callSucceeded(quoting)).toBe(true);
+		// An SSE body is only read as frames when the header says so.
+		const framed = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"isError":false}}';
+		expect(callSucceeded(framed, "text/event-stream; charset=utf-8")).toBe(true);
+		expect(callSucceeded(framed, "application/json")).toBe(false);
+		// A JSON-declared failure is still a failure, whichever framing carries it.
+		expect(callSucceeded('{"jsonrpc":"2.0","id":1,"result":{"isError":true}}', "application/json")).toBe(false);
 	});
 
 	it("reads success and failure out of both MCP reply framings", () => {
@@ -187,6 +219,53 @@ describe("workspace-state feads sink wire format", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
+	it("binds workspace_dir, session_id and host on the epic with feads' parameter names", async () => {
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body === "string" && body.includes('"initialize"')) return handshake();
+			return sseOk({ isError: false, content: [] });
+		});
+		expect(await bindWorkspace({ token: "t", record: awaiting() })).toEqual({ bound: true });
+		// Names are feads #57's exactly; feads merges them per key, so other metadata survives.
+		expect(toolCalls(fetchMock)).toEqual([
+			{
+				name: "update",
+				args: {
+					issue_id: "forca-w8u",
+					workspace_dir: "/tmp/project",
+					session_id: "s1",
+					host: "workstation",
+				},
+			},
+		]);
+	});
+
+	it("fails open when the endpoint does not accept the binding parameters yet", async () => {
+		// feads #57 not deployed: `update` rejects the unknown arguments. Reported, never thrown.
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body === "string" && body.includes('"initialize"')) return handshake();
+			return jsonOk({ isError: true, content: [{ type: "text", text: "unexpected keyword argument" }] });
+		});
+		expect(await bindWorkspace({ token: "t", record: awaiting() })).toEqual({
+			bound: false,
+			error: "feads rejected the workspace binding",
+		});
+
+		vi.restoreAllMocks();
+		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+		expect(await bindWorkspace({ token: "t", record: awaiting() })).toEqual({ bound: false, error: "offline" });
+	});
+
+	it("makes no binding request for a record without an epic", async () => {
+		const fetchMock = vi.spyOn(globalThis, "fetch");
+		expect(await bindWorkspace({ token: "t", record: awaiting({ feads: undefined }) })).toEqual({
+			bound: false,
+			error: "record carries no feads epic",
+		});
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("restores in_progress, and keeps the epic marked blocked when the restore fails", async () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
 			const body = (init as RequestInit | undefined)?.body;
@@ -224,8 +303,15 @@ describe("feads-agent workspace-state sink wiring", () => {
 
 		workspaceStateStore.publish(awaiting());
 		await sinkTesting.drain();
-		expect(toolCalls(fetchMock).map((call: ToolCall) => call.name)).toEqual(["comment", "update"]);
-		expect(toolCalls(fetchMock)[1].args).toEqual({ issue_id: "forca-w8u", status: "blocked" });
+		// The binding write comes first, then the awaiting-human pair.
+		expect(toolCalls(fetchMock).map((call: ToolCall) => call.name)).toEqual(["update", "comment", "update"]);
+		expect(toolCalls(fetchMock)[0].args).toEqual({
+			issue_id: "forca-w8u",
+			workspace_dir: "/tmp/project",
+			session_id: "s1",
+			host: "workstation",
+		});
+		expect(toolCalls(fetchMock)[2].args).toEqual({ issue_id: "forca-w8u", status: "blocked" });
 
 		fetchMock.mockClear();
 		await invoke(extension, "agent_start", { type: "agent_start" });
@@ -262,14 +348,129 @@ describe("feads-agent workspace-state sink wiring", () => {
 		expect(warn.mock.calls.flat().join(" ")).toContain("workspace-state sink");
 	});
 
-	it("writes nothing for the other three end states", async () => {
+	it("binds the epic but comments and blocks nothing for the other three end states", async () => {
 		process.env.FEADS_AGENT_TOKEN = "fdsa_t";
-		const fetchMock = vi.spyOn(globalThis, "fetch");
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body === "string" && body.includes('"initialize"')) return handshake();
+			return sseOk({ isError: false, content: [] });
+		});
 		await load();
 		for (const end_state of ["complete", "mid-work", "blocked-approval"] as const) {
 			workspaceStateStore.publish(awaiting({ end_state, question: undefined }));
 			await sinkTesting.drain();
 		}
+		// One binding write for the three turns, and no comment or status write at all.
+		expect(toolCalls(fetchMock)).toEqual([
+			{
+				name: "update",
+				args: { issue_id: "forca-w8u", workspace_dir: "/tmp/project", session_id: "s1", host: "workstation" },
+			},
+		]);
+	});
+
+	it("re-binds when the epic changes, and stops retrying a binding feads keeps rejecting", async () => {
+		process.env.FEADS_AGENT_TOKEN = "fdsa_t";
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body === "string" && body.includes('"initialize"')) return handshake();
+			return sseOk({ isError: false, content: [] });
+		});
+		await load();
+
+		workspaceStateStore.publish(awaiting({ end_state: "complete", question: undefined }));
+		await sinkTesting.drain();
+		fetchMock.mockClear();
+		// Same epic again: already bound, so nothing is written.
+		workspaceStateStore.publish(awaiting({ end_state: "complete", question: undefined }));
+		await sinkTesting.drain();
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		// A different epic (the agent re-pointed the session) is bound once more.
+		workspaceStateStore.publish(
+			awaiting({ end_state: "complete", question: undefined, feads: { epic: "forca-x1y" } }),
+		);
+		await sinkTesting.drain();
+		expect(toolCalls(fetchMock)).toEqual([
+			{
+				name: "update",
+				args: { issue_id: "forca-x1y", workspace_dir: "/tmp/project", session_id: "s1", host: "workstation" },
+			},
+		]);
+
+		// A feads that rejects the binding parameters is retried a bounded number of times, not
+		// asked again on every turn for the life of the session.
+		vi.restoreAllMocks();
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const rejecting = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body === "string" && body.includes('"initialize"')) return handshake();
+			return jsonOk({ isError: true, content: [] });
+		});
+		for (let turn = 0; turn < sinkTesting.MAX_BIND_ATTEMPTS + 2; turn++) {
+			workspaceStateStore.publish(
+				awaiting({ end_state: "complete", question: undefined, feads: { epic: "forca-zzz" } }),
+			);
+			await sinkTesting.drain();
+		}
+		expect(toolCalls(rejecting)).toHaveLength(sinkTesting.MAX_BIND_ATTEMPTS);
+	});
+
+	it("keeps a failing restore for one epic when another epic blocks", async () => {
+		process.env.FEADS_AGENT_TOKEN = "fdsa_t";
+		let failRestores = true;
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body !== "string") return sseOk({ isError: false, content: [] });
+			if (body.includes('"initialize"')) return handshake();
+			if (failRestores && body.includes('"in_progress"')) return sseOk({ isError: true, content: [] });
+			return sseOk({ isError: false, content: [] });
+		});
+		vi.spyOn(console, "warn").mockImplementation(() => undefined);
+		const extension = await load();
+
+		// Epic A blocks, then its restore fails, so it is kept for retry.
+		workspaceStateStore.publish(awaiting());
+		await sinkTesting.drain();
+		await invoke(extension, "agent_start", { type: "agent_start" });
+		await sinkTesting.drain();
+
+		// Epic B blocks in the meantime. With a single slot this evicted A's pending retry.
+		workspaceStateStore.publish(awaiting({ feads: { epic: "forca-x1y" } }));
+		await sinkTesting.drain();
+
+		failRestores = false;
+		fetchMock.mockClear();
+		await invoke(extension, "agent_start", { type: "agent_start" });
+		await sinkTesting.drain();
+		const restored = toolCalls(fetchMock)
+			.map((call: ToolCall) => call.args as { issue_id?: string; status?: string })
+			.filter((args) => args.status === "in_progress")
+			.map((args) => args.issue_id);
+		expect(new Set(restored)).toEqual(new Set(["forca-w8u", "forca-x1y"]));
+	});
+
+	it("cancels a queued write when a reload displaces the sink", async () => {
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body === "string" && body.includes('"initialize"')) return handshake();
+			return sseOk({ isError: false, content: [] });
+		});
+		const stubPi = { on: () => undefined } as unknown as ExtensionAPI;
+
+		// A write queued by the first sink, then a tokenless reload before the queue drains: the
+		// displaced sink's work must not execute with the credential this session no longer has.
+		registerWorkspaceStateSink(stubPi, { token: "stale_t" });
+		workspaceStateStore.publish(awaiting());
+		registerWorkspaceStateSink(stubPi, { token: undefined });
+		await sinkTesting.drain();
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		// Disposing has the same effect for work queued before the dispose call.
+		const dispose = registerWorkspaceStateSink(stubPi, { token: "live_t" });
+		workspaceStateStore.publish(awaiting({ feads: { epic: "forca-x1y" } }));
+		dispose();
+		await sinkTesting.drain();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
