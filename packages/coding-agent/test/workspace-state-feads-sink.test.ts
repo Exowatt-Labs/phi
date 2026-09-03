@@ -86,6 +86,33 @@ describe("workspace-state feads sink wire format", () => {
 		expect(callSucceeded("")).toBe(false);
 	});
 
+	it("stops reading a body at the byte cap instead of buffering an endless stream", async () => {
+		const chunk = new TextEncoder().encode("x".repeat(8 * 1024));
+		let pulls = 0;
+		let cancelled = false;
+		const endless = new ReadableStream<Uint8Array>({
+			pull(controller) {
+				pulls++;
+				controller.enqueue(chunk);
+			},
+			cancel() {
+				cancelled = true;
+			},
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+			const body = (init as RequestInit | undefined)?.body;
+			if (typeof body === "string" && body.includes('"initialize"')) return handshake();
+			return new Response(endless, { status: 200 });
+		});
+
+		// A body that never ends must not hang the sink or grow without bound; the read stops at
+		// the cap, the stream is cancelled, and an unparseable body counts as failure.
+		const outcome = await publishAwaitingHuman({ token: "t", record: awaiting() });
+		expect(outcome.blocked).toBe(false);
+		expect(cancelled).toBe(true);
+		expect(pulls).toBeLessThanOrEqual(sinkTesting.MAX_RESPONSE_BYTES / chunk.byteLength + 1);
+	});
+
 	it("comments then blocks the epic over the streamable-HTTP handshake", async () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
 			const body = (init as RequestInit | undefined)?.body;

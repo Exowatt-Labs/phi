@@ -45,9 +45,37 @@ export interface McpSession {
 	sessionId: string | undefined;
 }
 
+/**
+ * Read at most MAX_RESPONSE_BYTES of a response body, then stop reading.
+ *
+ * Streamed off the body rather than via `response.text()`: text() buffers the whole thing
+ * first, so truncating afterwards bounds what is returned but not what was allocated, and
+ * a wedged endpoint could still stream unbounded into memory. Cancelling the reader also
+ * releases the connection instead of waiting for an SSE stream that will not end.
+ */
 async function readBounded(response: Response): Promise<string> {
-	const body = await response.text();
-	return body.length > MAX_RESPONSE_BYTES ? body.slice(0, MAX_RESPONSE_BYTES) : body;
+	const body = response.body;
+	if (!body) return "";
+	const reader = body.getReader();
+	const decoder = new TextDecoder();
+	let read = 0;
+	let text = "";
+	try {
+		while (read < MAX_RESPONSE_BYTES) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			const take = value.subarray(0, MAX_RESPONSE_BYTES - read);
+			read += take.byteLength;
+			text += decoder.decode(take, { stream: true });
+		}
+		text += decoder.decode();
+	} catch {
+		// A truncated read is handled the same way as an unparseable one: not a success.
+	} finally {
+		await reader.cancel().catch(() => undefined);
+	}
+	return text;
 }
 
 async function post(session: McpSession, payload: unknown): Promise<Response> {

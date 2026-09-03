@@ -211,6 +211,63 @@ describe("workspace-state record", () => {
 	});
 });
 
+describe("workspace-state store", () => {
+	it("hands out deep copies so a consumer cannot mutate what other consumers see", () => {
+		const published = {
+			v: 1 as const,
+			session_id: "s1",
+			session_file: "/tmp/s1.jsonl",
+			cwd: "/tmp",
+			host: "h",
+			end_state: "awaiting-human" as const,
+			question: "Ship?",
+			open_items: ["docs"],
+			feads: { epic: "forca-w8u" },
+			source: "tool" as const,
+			ts: 1,
+		};
+		const seen: Array<WorkspaceStateRecord | undefined> = [];
+		const unsubscribe = workspaceStateStore.subscribe("test", (value) => seen.push(value));
+		workspaceStateStore.publish(published);
+
+		// Mutating the record the emitter still holds must not reach the store.
+		published.open_items.push("leaked");
+		published.feads.epic = "forca-other";
+		expect(workspaceStateStore.current?.open_items).toEqual(["docs"]);
+		expect(workspaceStateStore.current?.feads).toEqual({ epic: "forca-w8u" });
+
+		// Nor must a consumer mutating its own copy reach the next reader.
+		const first = workspaceStateStore.current as WorkspaceStateRecord;
+		first.open_items?.push("leaked");
+		(first.feads as { epic: string }).epic = "forca-other";
+		expect(workspaceStateStore.current?.open_items).toEqual(["docs"]);
+		expect(workspaceStateStore.current?.feads).toEqual({ epic: "forca-w8u" });
+		expect(seen[0]?.open_items).toEqual(["docs"]);
+		unsubscribe();
+	});
+
+	it("replaces a subscriber registered under the same key", () => {
+		const first: Array<unknown> = [];
+		const second: Array<unknown> = [];
+		workspaceStateStore.subscribe("dup", (value) => first.push(value));
+		const unsubscribe = workspaceStateStore.subscribe("dup", (value) => second.push(value));
+		workspaceStateStore.clear();
+		workspaceStateStore.publish({
+			v: 1,
+			session_id: "s1",
+			session_file: "",
+			cwd: "/tmp",
+			host: "h",
+			end_state: "complete",
+			source: "classifier",
+			ts: 1,
+		});
+		expect(first).toEqual([]);
+		expect(second).toHaveLength(1);
+		unsubscribe();
+	});
+});
+
 describe("workspace-state extension", () => {
 	it("registers the session_state tool with the contract parameter names", async () => {
 		const tool = sessionStateTool(await load());
