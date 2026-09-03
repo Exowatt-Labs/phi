@@ -1084,6 +1084,10 @@ Useful for attributing context bloat — a large `messages.byRole.toolResult` bu
 points at unfiltered tool output, which is the usual cause of a single turn
 overflowing the window.
 
+### ctx.getCompactionSettings()
+
+Returns the effective compaction settings (`enabled`, `reserveTokens`, `keepRecentTokens`) exactly as Pi resolved them, including whether project settings are trusted. Prefer this over re-reading settings files.
+
 ### ctx.compact()
 
 Trigger compaction without awaiting completion. Use `onComplete` and `onError` for follow-up actions.
