@@ -79,7 +79,7 @@ main() {
 	[ -x "$tmp_dir/phi/phi" ] || die "archive layout unexpected: $tmp_dir/phi/phi is missing"
 
 	# Swap the whole tree so a failed download can never leave a half-installed phi.
-	mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR"
+	mkdir -p "$(dirname "$INSTALL_DIR")"
 	previous_dir="$INSTALL_DIR.previous.$$"
 	if [ -e "$INSTALL_DIR" ]; then
 		mv "$INSTALL_DIR" "$previous_dir"
@@ -93,6 +93,7 @@ main() {
 
 	# Both names point at the same binary: `phi` is the brand, `pi` keeps older
 	# docs, wrappers, and muscle memory working.
+	mkdir -p "$BIN_DIR"
 	ln -sf "$INSTALL_DIR/phi" "$BIN_DIR/phi"
 	ln -sf "$INSTALL_DIR/phi" "$BIN_DIR/pi"
 

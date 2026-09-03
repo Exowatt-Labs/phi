@@ -28,6 +28,7 @@
 
 ### Fixed
 
+- Fixed the phi installer failing when `PHI_BIN_DIR` is nested under `PHI_INSTALL_DIR`, including the documented temporary-release smoke-test layout.
 - Fixed legacy Exowatt gateway model configurations silently sending Claude aliases through OpenAI Chat Completions, which prevents LiteLLM from forwarding Anthropic prompt-cache controls and repeatedly bills long context at full input price. The canonical `fable`, `opus`, `claude-opus-5`, `sonnet`, and `haiku` aliases now migrate in memory to the native Anthropic Messages transport; an explicit per-model API setting remains an opt-out for incompatible proxies.
 - Fixed Agentwatch enrollment for installations generated with the legacy `FEADS_TOKEN` environment pattern. Runtime presence now prefers `FEADS_AGENT_TOKEN`, falls back only when the canonical value is absent, and reports a value-free credential source plus migration guidance through `/feads-status`; delegation and flares remain canonical-only.
 - Fixed Feads runtime presence overwhelming its shared service limit and corrupting the terminal with repeated `[feads-presence] throttled` diagnostics during subagent swarms. Main and child status now share one publisher per parent session, unchanged child snapshots are deduplicated, `Retry-After` and bounded fallback backoff pause/coalesce retries, and advisory presence failures remain silent without affecting agent work.
