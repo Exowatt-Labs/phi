@@ -676,6 +676,19 @@ export class AgentSession {
 		this._consumeNewContext(request);
 	}
 
+	/**
+	 * Best available native estimate of the active context: the active model's last reported usage
+	 * plus trailing messages, or a chars/4 estimate of the system prompt, tool definitions, and
+	 * messages until the active model reports usage. Usage from other models is never reused.
+	 */
+	private _estimateContextTokens(context: AgentContext = this.agent.state) {
+		return estimateContextTokens(context.messages, {
+			model: this.model,
+			systemPrompt: context.systemPrompt,
+			tools: context.tools,
+		});
+	}
+
 	private _installAgentNextTurnRefresh(): void {
 		const previousPrepareNextTurnWithContext =
 			this.agent.prepareNextTurnWithContext ??
@@ -703,7 +716,7 @@ export class AgentSession {
 			// trailing tool results, which that usage cannot include yet. Without the
 			// trailing estimate a turn that just read huge files still looks "under"
 			// the threshold and the next LLM call overflows instead of compacting here.
-			const contextEstimate = runContinues ? estimateContextTokens(previousContext.messages) : undefined;
+			const contextEstimate = runContinues ? this._estimateContextTokens(previousContext) : undefined;
 			const effectiveWindow = effectiveContextWindow(contextWindow, settings);
 			const canManageContext =
 				!startedNewContext &&
@@ -2443,18 +2456,21 @@ export class AgentSession {
 		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
 		if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
 			const messages = this.agent.state.messages;
-			const estimate = estimateContextTokens(messages);
-			if (estimate.lastUsageIndex === null) return false; // No usage data at all
-			// Verify the usage source is post-compaction. Kept pre-compaction messages
-			// have stale usage reflecting the old (larger) context and would falsely
-			// trigger compaction right after one just finished.
-			const usageMsg = messages[estimate.lastUsageIndex];
-			if (
-				compactionEntry &&
-				usageMsg.role === "assistant" &&
-				(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
-			) {
-				return false;
+			const estimate = this._estimateContextTokens();
+			// Without provider usage, estimate.tokens is the pure size estimate (prompt, tools, messages).
+			// Only usage-backed estimates need the stale pre-compaction check.
+			if (estimate.lastUsageIndex !== null) {
+				// Verify the usage source is post-compaction. Kept pre-compaction messages
+				// have stale usage reflecting the old (larger) context and would falsely
+				// trigger compaction right after one just finished.
+				const usageMsg = messages[estimate.lastUsageIndex];
+				if (
+					compactionEntry &&
+					usageMsg.role === "assistant" &&
+					(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
+				) {
+					return false;
+				}
 			}
 			contextTokens = estimate.tokens;
 		} else {
@@ -4215,7 +4231,7 @@ export class AgentSession {
 			}
 		}
 
-		const estimate = estimateContextTokens(this.messages);
+		const estimate = this._estimateContextTokens();
 		const percent = (estimate.tokens / contextWindow) * 100;
 
 		return {
