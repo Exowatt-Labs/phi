@@ -1,6 +1,7 @@
 import type { ExtensionAPI, SubagentSpawnEvent } from "../../core/extensions/types.ts";
 import { formatFeadsPresenceStatus, getFeadsPresenceStatus } from "./presence-publisher.ts";
 import { feadsSessionState, __testing as sessionStateTesting } from "./session-state.ts";
+import { registerWorkspaceStateSink, __testing as sinkTesting } from "./workspace-state-sink.ts";
 
 const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
 const HEARTBEAT_MS = 30_000;
@@ -147,6 +148,13 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", () => clear(true));
 
+	// workspace-state contract v1 sink: awaiting-human goes to the epic as a comment plus
+	// status `blocked`, restored on the next turn. Store-driven rather than `agent_settled`
+	// driven, because this extension loads before the emitter and would otherwise read the
+	// previous turn's record. Registered unconditionally so a tokenless reload displaces a
+	// previous session's sink instead of leaving it live.
+	registerWorkspaceStateSink(pi, { token: parentToken });
+
 	if (!process.env.PI_SUBAGENT_ID || !parentToken) return;
 
 	const touch = (args: unknown) => {
@@ -175,6 +183,7 @@ export const __testing = {
 	delegate,
 	issueValues,
 	flareFor,
+	sink: sinkTesting,
 	NO_FEADS_ENV: sessionStateTesting.NO_FEADS_ENV,
 	NO_FEADS_INPUT,
 };

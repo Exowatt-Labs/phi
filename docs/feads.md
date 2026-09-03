@@ -105,6 +105,13 @@ paths, or raw server error bodies. Timeouts, authentication errors, old-server 4
 conflicts, throttling, server errors, and network failures never block local socket/spool
 delivery or subagent execution. Diagnostics remain category-only and bounded.
 
+## Workspace state on the board
+
+A session that ends on a question the human has to answer comments the pending decision on
+its Feads epic and sets that epic to `blocked`, restoring `in_progress` on the next turn.
+That sink is fail-open and `/no-feads`-aware like everything else here; see [Workspace
+state](workspace-state.md#consumers) for the record it is driven by.
+
 The initial `PI_NO_FEADS=1`, `/no-feads`, and `/skill:no-feads` paths disable presence as
 well as delegation, flares, and explicit Feads tools. The shared guard cancels pending
 presence work and clears active maps without sending cleanup traffic; local Superview

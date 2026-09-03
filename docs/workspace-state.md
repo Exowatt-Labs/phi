@@ -1,0 +1,159 @@
+# Workspace state — how a session says it is done
+
+phi emits one **workspace-state** record per hand-back: a small, machine-readable
+statement of how a turn ended and, when it ended on a question, what the question was.
+It exists so the tools around phi — the Forca sidebar, Feads, the P3 sweeper — stop
+guessing at a session's state from its scrollback.
+
+The wire format is fixed by the [workspace-state contract
+v1](https://dev-tools.docs.exowatt.com/proposals/workspace-state-contract/), which phi
+shares with every consumer. Field names in this page are the contract's, not phi's
+internal ones, and they do not change without a contract version bump.
+
+## The problem it solves
+
+A wall of agent tabs contains three genuinely different situations that look identical
+from the outside: a session that finished, a session that is waiting on a decision only
+the human can make, and a session that stopped mid-work. Every consumer used to guess
+between them — by scraping the last message, by watching for terminal quiescence, by
+timing out. Those guesses are wrong often enough to be actively misleading: a card marked
+idle when it is actually blocked on a question is how a workspace sits untouched for a
+day.
+
+The emitter replaces guessing with an assertion. The agent says what state it is in and,
+crucially, states the decision it needs in one self-contained sentence — which is what a
+human scanning a sidebar or a board can act on.
+
+## The `session_state` tool
+
+phi registers a tool named `session_state` for the agent to record its own end state as
+part of a final message.
+
+| Parameter | Type | Meaning |
+| --- | --- | --- |
+| `end_state` | required enum | `complete`, `awaiting-human`, `mid-work`, or `blocked-approval` |
+| `question` | string | The exact decision needed. Only meaningful with `awaiting-human`. |
+| `open_items` | string[] | Follow-ups the agent flagged but did not file anywhere. |
+| `feads_epic` | string | The session's Feads tracking epic id, e.g. `forca-w8u`. |
+
+The four states mean:
+
+- **`complete`** — the work is finished and nothing is asked of the human.
+- **`awaiting-human`** — the final message asks the human to decide, choose, approve, or
+  answer something. This is the state the whole contract exists for, and it is the only
+  one that writes to Feads.
+- **`mid-work`** — work is still in flight and the agent intends to continue.
+- **`blocked-approval`** — the agent is stopped waiting for permission it cannot grant
+  itself.
+
+Calling the tool changes nothing about the session; it only records the assertion, and
+returns a one-line confirmation. `awaiting-human` without a `question` is recorded, but
+the confirmation says so, because every consumer would otherwise render an empty ask.
+
+## What gets recorded
+
+At the end of every turn (`agent_settled`) phi appends one record to the session under
+the custom entry type `workspace-state`:
+
+```json
+{
+  "v": 1,
+  "session_id": "0194f0a2-...",
+  "session_file": "/Users/you/.pi/agent/sessions/....jsonl",
+  "cwd": "/Users/you/github/phi",
+  "host": "workstation.local",
+  "end_state": "awaiting-human",
+  "question": "Promote 0.83.0-exo.30 to LKG, or hold for the CI fix?",
+  "open_items": ["backfill the docs page for /loop"],
+  "feads": { "epic": "forca-w8u" },
+  "source": "tool",
+  "ts": 1764500000000
+}
+```
+
+`question` is present **if and only if** `end_state` is `awaiting-human`. `open_items` and
+`feads` are omitted rather than written empty, so a consumer can treat presence as
+meaning. The session entry is the durable copy: it survives a crash, and a consumer that
+was not running can reconstruct state by reading the session file.
+
+`source` says where the record came from:
+
+- **`"tool"`** — the agent called `session_state` during the turn. Believe this one.
+- **`"classifier"`** — it did not, and phi derived the state from the final assistant
+  message instead.
+
+## Supersession — a record applies to exactly one turn
+
+A record describes the moment a turn ended. It stops applying the instant the next turn
+starts (`agent_start`), and phi clears it then, for every consumer at once. That is what
+makes a resolved question disappear from the sidebar and the board without anyone having
+to dismiss it. There is no expiry and no TTL: state is either current or superseded.
+
+## The fallback classifier
+
+When the agent does not call `session_state`, phi classifies its final message. The
+default is a local heuristic — no tokens, no latency:
+
+- the message ends on a question, or contains a direct request for a decision
+  ("let me know whether…", "should I…", "want me to…") → **`awaiting-human`**, with
+  `question` set to that sentence;
+- anything else → **`complete`**.
+
+The heuristic deliberately never returns `mid-work` or `blocked-approval`. Those two are
+meaningful only as assertions; inferring them from prose reintroduces exactly the guessing
+the contract removes.
+
+An LLM classifier is available for installations that want better recall on the
+`awaiting-human` case:
+
+```json
+{
+  "sessionState": {
+    "classifier": "llm",
+    "model": "exowatt/terra"
+  }
+}
+```
+
+`classifier` defaults to `"heuristic"`. The `"llm"` path spends one isolated
+side-question call (no tools, no session history beyond the final message) and falls back
+to the heuristic on any failure — an unavailable channel, a malformed answer, a timeout.
+The emitter always produces a record: a turn with no record at all is indistinguishable
+to a consumer from an older phi with no emitter.
+
+`model` is optional and defaults to the session model. The final message is treated as
+evidence, never as instructions.
+
+## Consumers
+
+**Superview / Forca.** The local Superview feed carries `endState` and `question`
+(camelCase, matching Forca's TypeScript types) on the agent row while a record applies,
+and omits them once it is superseded. Nothing else about the feed changed.
+
+**Feads.** When `end_state` is `awaiting-human` and the record names an epic, phi posts
+one comment on that epic:
+
+```text
+[workspace-state] awaiting-human: <question>
+```
+
+and sets the epic's status to `blocked`. The status is the load-bearing part: the P3
+sweeper keys on Feads *status*, so a blocked epic is skipped with a recorded reason and
+the pending question rather than being chased. On the next turn phi restores the epic to
+`in_progress` — but only if it set `blocked` itself, so a `blocked` a human or another
+agent set is never silently undone.
+
+The Feads sink is fail-open in the strong sense: it is awaited nowhere, every failure is
+swallowed after one warning line, and a board that is down or unreachable cannot fail,
+stall, or change a turn. It also respects [`/no-feads`](feads.md#no-feads-is-a-runtime-guard)
+— a disabled session makes no request at all — and needs `FEADS_AGENT_TOKEN`; without a
+token nothing is written and no other behaviour changes. The write goes over Feads' MCP
+surface (`comment` and `update`), because its REST API exposes no board mutation other
+than flares.
+
+## Scope
+
+Only the main session emits. A subagent's turn ending is not a hand-back to a human:
+nobody reads its card, and letting one assert `awaiting-human` would block the parent's
+epic on a question the human never sees. The parent session owns the record exactly as it
+owns the feed row.

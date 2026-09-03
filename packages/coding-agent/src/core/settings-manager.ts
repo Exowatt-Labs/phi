@@ -160,6 +160,21 @@ export interface LoopSettings {
 	maxCheckOutputBytes?: number;
 }
 
+/**
+ * Settings for the workspace-state emitter (contract v1).
+ * See https://dev-tools.docs.exowatt.com/proposals/workspace-state-contract/
+ */
+export interface SessionStateSettings {
+	/**
+	 * How the end state is decided when the agent did not call `session_state`.
+	 * "heuristic" (default) inspects the final message locally; "llm" spends an isolated
+	 * side-question call on it and falls back to the heuristic on any failure.
+	 */
+	classifier?: "heuristic" | "llm";
+	/** Model for the "llm" classifier. Format: "provider/modelId". Default: the session model. */
+	model?: string;
+}
+
 export interface TerminalSettings {
 	showImages?: boolean; // default: true (only relevant if terminal supports images)
 	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
@@ -266,6 +281,7 @@ export interface Settings {
 	fullscreenWheelScrollLines?: number;
 	btw?: BtwSettings; // Settings for /btw side-question feature
 	loop?: LoopSettings;
+	sessionState?: SessionStateSettings; // Settings for the workspace-state emitter
 }
 
 /** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
@@ -1008,6 +1024,11 @@ export class SettingsManager {
 	/** Raw subagent watchdog/budget settings (minutes); resolution happens in the subagents extension. */
 	getSubagentsSettings(): SubagentsSettings {
 		return this.settings.subagents ?? {};
+	}
+
+	/** Raw workspace-state emitter settings; the extension resolves the classifier default. */
+	getSessionStateSettings(): SessionStateSettings {
+		return this.settings.sessionState ?? {};
 	}
 
 	/**

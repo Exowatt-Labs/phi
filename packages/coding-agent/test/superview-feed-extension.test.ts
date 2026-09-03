@@ -3,6 +3,7 @@ import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import superviewFeedExtension from "../src/extensions/superview-feed.ts";
 import { SuperviewTransport } from "../src/extensions/superview-transport.ts";
+import { workspaceStateStore } from "../src/extensions/workspace-state/state.ts";
 
 type TestHostIdentity = {
 	hostname?: string;
@@ -33,6 +34,7 @@ describe("superview feed extension", () => {
 		vi.unstubAllEnvs();
 		mockedHostIdentity = undefined;
 		sessionName = undefined;
+		workspaceStateStore.clear();
 	});
 
 	it("registers main and lifecycle/activity handlers", async () => {
@@ -224,6 +226,77 @@ describe("superview feed extension", () => {
 				agent: expect.objectContaining({ displayName: "main" }),
 			}),
 		);
+		invoke("session_shutdown", {});
+	});
+
+	it("publishes the workspace-state end state and question, and drops them once superseded", async () => {
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv("PI_SUBAGENT_NAME", undefined);
+		vi.stubEnv("PI_SUBAGENT_HANDLE", undefined);
+		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
+		const extension = await loadExtensionFromFactory(
+			superviewFeedExtension,
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:superview-feed>",
+		);
+		const handlers = extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
+		const invoke = (name: string, event: unknown): void => {
+			for (const handler of handlers.get(name) ?? []) handler(event, context);
+		};
+
+		invoke("session_start", {});
+		// No record yet: the fields must be absent, not null, so a consumer can read presence.
+		let agent = (publish.mock.calls.at(-1)?.[0] as { agent: Record<string, unknown> }).agent;
+		expect(agent).not.toHaveProperty("endState");
+		expect(agent).not.toHaveProperty("question");
+
+		workspaceStateStore.publish({
+			v: 1,
+			session_id: "session-main",
+			session_file: "/tmp/project/.pi/sessions/session-main.jsonl",
+			cwd: "/tmp/project",
+			host: "workstation",
+			end_state: "awaiting-human",
+			question: "Promote or hold?",
+			source: "tool",
+			ts: 1_700_000_000_000,
+		});
+		invoke("agent_settled", {});
+		expect(publish).toHaveBeenLastCalledWith(
+			expect.objectContaining({
+				agent: expect.objectContaining({
+					endState: "awaiting-human",
+					question: "Promote or hold?",
+					status: "idle",
+				}),
+			}),
+		);
+
+		// The emitter clears the store at agent_start; the feed must stop advertising the question.
+		workspaceStateStore.clear();
+		invoke("agent_start", {});
+		agent = (publish.mock.calls.at(-1)?.[0] as { agent: Record<string, unknown> }).agent;
+		expect(agent.status).toBe("working");
+		expect(agent).not.toHaveProperty("endState");
+		expect(agent).not.toHaveProperty("question");
+
+		// A complete record carries an end state and no question.
+		workspaceStateStore.publish({
+			v: 1,
+			session_id: "session-main",
+			session_file: "",
+			cwd: "/tmp/project",
+			host: "workstation",
+			end_state: "complete",
+			source: "classifier",
+			ts: 1_700_000_000_001,
+		});
+		invoke("agent_settled", {});
+		agent = (publish.mock.calls.at(-1)?.[0] as { agent: Record<string, unknown> }).agent;
+		expect(agent.endState).toBe("complete");
+		expect(agent).not.toHaveProperty("question");
 		invoke("session_shutdown", {});
 	});
 
