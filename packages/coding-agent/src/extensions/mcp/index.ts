@@ -29,6 +29,13 @@ type Reporter = (ctx: ExtensionContext, message: string, level: "info" | "warnin
 
 const MCP_STATUS_KEY = "mcp";
 
+export interface McpProbeResult {
+	name: string;
+	status: "ready" | "failed";
+	toolCount: number;
+	error: string | null;
+}
+
 class ServerState implements McpServerRuntime {
 	readonly serverName: string;
 	readonly entry: ServerEntry;
@@ -70,7 +77,7 @@ export class McpManager implements McpFinderRuntime {
 	private reportContext: ExtensionContext | undefined;
 	private report: Reporter = () => undefined;
 	private announcedReadyEpoch = -1;
-	private readonly pi: ExtensionAPI;
+	private readonly pi: ExtensionAPI | undefined;
 	private readonly listeners = new Set<() => void>();
 	private oauthHost: McpOAuthHostIntegration | undefined;
 	private manifest: readonly ServerManifestEntry[] = [];
@@ -80,7 +87,7 @@ export class McpManager implements McpFinderRuntime {
 	private currentDefaults: BridgeConfig["defaults"] | undefined;
 	private enablementChange: Promise<void> = Promise.resolve();
 
-	constructor(pi: ExtensionAPI, agentDir: string) {
+	constructor(pi: ExtensionAPI | undefined, agentDir: string) {
 		this.pi = pi;
 		this.currentAgentDir = agentDir;
 	}
@@ -109,7 +116,7 @@ export class McpManager implements McpFinderRuntime {
 
 	getServerViews(): readonly McpServerView[] {
 		const active = new Map([...this.states.values()].map((state) => [state.serverName, state]));
-		const activeTools = new Set(this.pi.getActiveTools());
+		const activeTools = new Set(this.pi?.getActiveTools() ?? []);
 		return this.manifest.map((manifest) => {
 			const state = active.get(manifest.name);
 			const tools = state?.catalog ?? [];
@@ -145,6 +152,34 @@ export class McpManager implements McpFinderRuntime {
 
 	get currentEpoch(): number {
 		return this.epoch;
+	}
+
+	/** Connect a bounded, isolated set of entries without creating an agent session. */
+	async probe(entries: readonly ServerEntry[], timeoutMs?: number): Promise<McpProbeResult[]> {
+		await this.stop();
+		this.epoch++;
+		this.closing = false;
+		for (const entry of entries) this.states.set(entry.name, new ServerState(entry, this));
+		const signal = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+		try {
+			return await Promise.all(
+				[...this.states.values()].map(async (state): Promise<McpProbeResult> => {
+					try {
+						const client = await state.ensureConnection(signal);
+						return { name: state.serverName, status: "ready", toolCount: client.tools.length, error: null };
+					} catch (error) {
+						return {
+							name: state.serverName,
+							status: "failed",
+							toolCount: 0,
+							error: safeMcpError(error, state.entry.config),
+						};
+					}
+				}),
+			);
+		} finally {
+			await this.stop();
+		}
 	}
 
 	getServers(): readonly McpServerRuntime[] {
@@ -240,7 +275,7 @@ export class McpManager implements McpFinderRuntime {
 
 		// Register before touching the network or waiting on the cache. The finder
 		// exists while every background handshake is still in flight.
-		if (!this.finderRegistered) {
+		if (!this.finderRegistered && this.pi) {
 			registerToolFinder(this.pi, this);
 			this.finderRegistered = true;
 		}
@@ -392,7 +427,7 @@ export class McpManager implements McpFinderRuntime {
 			lines.push("no MCP servers configured");
 			return lines.join("\n");
 		}
-		const active = new Set(this.pi.getActiveTools());
+		const active = new Set(this.pi?.getActiveTools() ?? []);
 		for (const manifest of this.manifest) {
 			const state = this.states.get(manifest.name);
 			if (manifest.error) {
@@ -501,16 +536,21 @@ export class McpManager implements McpFinderRuntime {
 
 	private reconcile(): void {
 		try {
-			if (this.finderRegistered && this.states.size > 0) registerToolFinder(this.pi, this);
+			const pi = this.pi;
+			if (!pi) {
+				this.emit();
+				return;
+			}
+			if (this.finderRegistered && this.states.size > 0) registerToolFinder(pi, this);
 			const usedNames = new Set(
-				this.pi
+				pi
 					.getAllTools()
 					.map((tool) => tool.name)
 					.filter((name) => !this.owned.has(name)),
 			);
 			usedNames.add(FINDER_TOOL_NAME);
 			for (const state of this.states.values()) {
-				const tools = registerServerTools(this.pi, state, state.catalog, usedNames, this.names);
+				const tools = registerServerTools(pi, state, state.catalog, usedNames, this.names);
 				this.registered.set(state, tools);
 				for (const tool of tools) this.owned.add(tool.name);
 			}
@@ -567,6 +607,8 @@ export class McpManager implements McpFinderRuntime {
 	}
 
 	private applyToolModes(): void {
+		const pi = this.pi;
+		if (!pi) return;
 		const eager = new Set<string>();
 		if (this.finderRegistered && this.states.size > 0) eager.add(FINDER_TOOL_NAME);
 		for (const state of this.states.values()) {
@@ -574,12 +616,11 @@ export class McpManager implements McpFinderRuntime {
 			for (const tool of this.registered.get(state) ?? []) eager.add(tool.name);
 		}
 		const withhold = new Set([...this.owned].filter((name) => !eager.has(name)));
-		const active = this.pi.getActiveTools();
+		const active = pi.getActiveTools();
 		const next = active.filter((name) => !withhold.has(name));
 		if (this.finderRegistered && this.states.size > 0 && !next.includes(FINDER_TOOL_NAME))
 			next.push(FINDER_TOOL_NAME);
-		if (next.length !== active.length || next.some((name, index) => name !== active[index]))
-			this.pi.setActiveTools(next);
+		if (next.length !== active.length || next.some((name, index) => name !== active[index])) pi.setActiveTools(next);
 	}
 
 	private isLive(epoch: number): boolean {

@@ -17,7 +17,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { isSessionInteractive, setSessionInteractive } from "../src/config.ts";
 import { DEFAULT_CONNECT_TIMEOUT_MS, oauthAuthorizerOptions } from "../src/extensions/mcp/client.ts";
-import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
+import {
+	loadBridgeConfig,
+	MCP_BROWSER_AUTH_ENV_VAR,
+	mcpBrowserAuthAllowed,
+	serverConfigFingerprint,
+} from "../src/extensions/mcp/config.ts";
 import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
 import { discoverAuthorizationServer } from "../src/extensions/mcp/oauth/discovery.ts";
 import { registerClient, requestTokens, runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
@@ -57,6 +62,7 @@ let authDir: string;
 let fakes: Fake[];
 
 let previousAuthDir: string | undefined;
+let previousBrowserAuth: string | undefined;
 
 beforeEach(() => {
 	authDir = mkdtempSync(join(tmpdir(), "phi-mcp-oauth-"));
@@ -64,7 +70,10 @@ beforeEach(() => {
 	// Every test in this file must be pinned to the temp dir: an unset override
 	// resolves to the developer's real ~/.mcp-auth, which these tests write to.
 	previousAuthDir = process.env[MCP_AUTH_DIR_ENV_VAR];
+	previousBrowserAuth = process.env[MCP_BROWSER_AUTH_ENV_VAR];
 	process.env[MCP_AUTH_DIR_ENV_VAR] = authDir;
+	delete process.env[MCP_BROWSER_AUTH_ENV_VAR];
+	setSessionInteractive(false);
 });
 
 afterEach(async () => {
@@ -72,6 +81,9 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	if (previousAuthDir === undefined) delete process.env[MCP_AUTH_DIR_ENV_VAR];
 	else process.env[MCP_AUTH_DIR_ENV_VAR] = previousAuthDir;
+	if (previousBrowserAuth === undefined) delete process.env[MCP_BROWSER_AUTH_ENV_VAR];
+	else process.env[MCP_BROWSER_AUTH_ENV_VAR] = previousBrowserAuth;
+	setSessionInteractive(false);
 	rmSync(authDir, { recursive: true, force: true });
 });
 
@@ -1149,6 +1161,36 @@ describe("MCP OAuth configuration", () => {
 		// An explicit setting still wins outright, in either spelling and direction.
 		expect(auth("pinned").browser).toBe(false);
 		expect(auth("forced").browser).toBe(true);
+	});
+
+	it("applies the browser-auth precedence matrix", async () => {
+		const config = await parse({ plain: { type: "http", url: "https://plain.test/mcp" } });
+		const plain = config.servers[0]?.config;
+		if (plain?.type !== "http") throw new Error("plain is not an HTTP server");
+		const host: McpOAuthHostIntegration = {
+			prepareCallback: vi.fn(),
+			presentAuthorization: vi.fn(),
+			close: vi.fn(),
+		};
+
+		expect(oauthAuthorizerOptions("plain", plain, undefined)?.interactive).toBe(false);
+		setSessionInteractive(true);
+		expect(oauthAuthorizerOptions("plain", plain, undefined)?.interactive).toBe(true);
+		setSessionInteractive(false);
+		expect(oauthAuthorizerOptions("plain", plain, { oauthHost: host })?.interactive).toBe(true);
+
+		for (const value of ["1", "true", "TRUE", "yes", "YES"]) {
+			process.env[MCP_BROWSER_AUTH_ENV_VAR] = value;
+			expect(mcpBrowserAuthAllowed()).toBe(true);
+			expect(oauthAuthorizerOptions("plain", plain, undefined)?.interactive).toBe(true);
+		}
+		process.env[MCP_BROWSER_AUTH_ENV_VAR] = "on";
+		expect(mcpBrowserAuthAllowed()).toBe(false);
+
+		const vetoed = { ...plain, auth: { ...plain.auth, browser: false } };
+		setSessionInteractive(true);
+		process.env[MCP_BROWSER_AUTH_ENV_VAR] = "1";
+		expect(oauthAuthorizerOptions("plain", vetoed, { oauthHost: host })?.interactive).toBe(false);
 	});
 
 	it("keeps the MCP network timeout separate from human OAuth consent", async () => {

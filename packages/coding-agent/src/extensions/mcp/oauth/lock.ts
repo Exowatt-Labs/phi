@@ -128,6 +128,26 @@ export async function acquireLoginLock(
 	return (await options.hasTokens()) ? { kind: "tokens" } : { kind: "timeout" };
 }
 
+/**
+ * Read-only lock status for fast control-plane polling. This deliberately avoids
+ * the callback-port probe: `mcp status` must not perform network I/O.
+ */
+export async function isLoginInProgress(paths: CredentialPaths): Promise<boolean> {
+	let raw: string;
+	try {
+		raw = await readFile(paths.lock, "utf8");
+	} catch {
+		return false;
+	}
+	const record = parseLockRecord(raw);
+	// A newly-created lock is briefly empty while its holder writes the record.
+	if (!record) return true;
+	if (record.host && record.host !== hostname()) return true;
+	if (record.pid === process.pid) return record.agent !== undefined && localHolders.has(record.agent);
+	if (!record.pid || !Number.isInteger(record.pid) || record.pid <= 0) return false;
+	return isPidAlive(record.pid);
+}
+
 /** `wx` makes creation the atomic operation, so exactly one process can win. */
 async function tryCreateLock(paths: CredentialPaths): Promise<LoginLockHolder | undefined> {
 	await mkdir(dirname(paths.lock), { recursive: true, mode: 0o700 }).catch(() => undefined);

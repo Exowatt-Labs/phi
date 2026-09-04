@@ -1,0 +1,324 @@
+import { getAgentDir } from "../../config.ts";
+import { loadBridgeConfig, type ManifestAuthMode, type ServerEntry, type ServerManifestEntry } from "./config.ts";
+import { McpManager, type McpProbeResult } from "./index.ts";
+import { errorMessage } from "./json.ts";
+import { isLoginInProgress } from "./oauth/lock.ts";
+import { CredentialStore, type OAuthTokens } from "./oauth/store.ts";
+
+export type McpCredentialStatus = "valid" | "expired" | "absent" | "n/a";
+
+export interface McpCliProbeStatus {
+	status: "ready" | "failed";
+	toolCount: number;
+	error: string | null;
+}
+
+export interface McpCliServerStatus {
+	name: string;
+	transport: "http" | "stdio";
+	enabled: boolean;
+	authMode: ManifestAuthMode;
+	credential: McpCredentialStatus;
+	expiresAt?: string;
+	needsLogin: boolean;
+	loginInProgress: boolean;
+	probe?: McpCliProbeStatus;
+}
+
+export interface McpStatusEnvelope {
+	schema: 1;
+	servers: McpCliServerStatus[];
+}
+
+export interface McpLoginEnvelope {
+	schema: 1;
+	server: string;
+	status: "ready";
+	credential: Exclude<McpCredentialStatus, "n/a">;
+}
+
+export interface McpLogoutEnvelope {
+	schema: 1;
+	server: string;
+	loggedOut: true;
+}
+
+interface StatusOptions {
+	probe?: boolean;
+	timeoutMs?: number;
+	now?: () => number;
+}
+
+interface ParsedOptions {
+	json: boolean;
+	probe: boolean;
+	timeoutMs?: number;
+	positionals: string[];
+}
+
+type McpCommand =
+	| { kind: "help"; json: false }
+	| { kind: "status"; json: boolean; probe: boolean; timeoutMs?: number }
+	| { kind: "login"; json: boolean; server: string; timeoutMs?: number }
+	| { kind: "logout"; json: boolean; server: string };
+
+const MCP_CLI_USAGE = [
+	"Usage:",
+	"  phi mcp status [--json] [--probe] [--timeout-ms N]",
+	"  phi mcp login <server> [--json] [--timeout-ms N]",
+	"  phi mcp logout <server> [--json]",
+].join("\n");
+
+/** Handle the one-shot `phi mcp` control surface before normal session startup. */
+export async function handleMcpCommand(args: string[]): Promise<boolean> {
+	if (args[0] !== "mcp") return false;
+	const jsonRequested = args.includes("--json");
+	try {
+		const command = parseMcpCommand(args.slice(1));
+		if (command.kind === "help") {
+			process.stdout.write(`${MCP_CLI_USAGE}\n`);
+			return true;
+		}
+
+		const agentDir = getAgentDir();
+		if (command.kind === "status") {
+			const envelope = await collectMcpStatus(agentDir, command);
+			writeResult(envelope, command.json, formatHumanStatus(envelope));
+		} else if (command.kind === "login") {
+			const envelope = await loginMcpServer(agentDir, command.server, command.timeoutMs);
+			writeResult(
+				envelope,
+				command.json,
+				`MCP server ${envelope.server} is ready (credential: ${envelope.credential}).`,
+			);
+		} else {
+			const envelope = await logoutMcpServer(agentDir, command.server);
+			writeResult(envelope, command.json, `Logged out of MCP server ${envelope.server}.`);
+		}
+		process.exitCode = 0;
+	} catch (error) {
+		const message = errorMessage(error);
+		process.exitCode = 1;
+		if (jsonRequested) process.stdout.write(`${JSON.stringify({ error: message })}\n`);
+		else process.stderr.write(`Error: ${message}\n`);
+	}
+	return true;
+}
+
+/** Fast status reads only config, credential files, and the login lock unless probe is requested. */
+export async function collectMcpStatus(agentDir: string, options: StatusOptions = {}): Promise<McpStatusEnvelope> {
+	const config = await loadBridgeConfig(agentDir);
+	let probes = new Map<string, McpProbeResult>();
+	if (options.probe && config.servers.length > 0) {
+		const manager = new McpManager(undefined, agentDir);
+		probes = new Map((await manager.probe(config.servers, options.timeoutMs)).map((result) => [result.name, result]));
+	}
+
+	const servers: McpCliServerStatus[] = [];
+	for (const manifest of config.manifest) {
+		if (manifest.transport === "unknown") continue;
+		const credential = await credentialState(manifest, options.now ?? Date.now);
+		const status: McpCliServerStatus = {
+			name: manifest.name,
+			transport: manifest.transport,
+			enabled: manifest.enabled,
+			authMode: manifest.authMode,
+			credential: credential.status,
+			...(credential.expiresAt ? { expiresAt: credential.expiresAt } : {}),
+			needsLogin: manifest.enabled && credential.needsLogin,
+			loginInProgress: credential.loginInProgress,
+		};
+		if (options.probe) status.probe = probeStatus(manifest, probes.get(manifest.name));
+		servers.push(status);
+	}
+	return { schema: 1, servers };
+}
+
+export async function loginMcpServer(
+	agentDir: string,
+	serverName: string,
+	timeoutMs?: number,
+): Promise<McpLoginEnvelope> {
+	const config = await loadBridgeConfig(agentDir);
+	const manifest = findServer(config.manifest, serverName);
+	const entry = runnableOAuthEntry(manifest);
+	if (entry.config.type !== "http") throw new Error(`MCP server "${manifest.name}" does not use OAuth.`);
+	const httpConfig = entry.config;
+	if (httpConfig.auth.mode !== "oauth") throw new Error(`MCP server "${manifest.name}" does not use OAuth.`);
+	const auth = httpConfig.auth;
+
+	const forcedEntry: ServerEntry = {
+		...entry,
+		config: {
+			...httpConfig,
+			...(timeoutMs === undefined ? {} : { timeoutMs }),
+			auth: {
+				...auth,
+				browser: true,
+				...(timeoutMs === undefined ? {} : { browserTimeoutMs: timeoutMs, lockWaitTimeoutMs: timeoutMs }),
+			},
+		},
+	};
+	const manager = new McpManager(undefined, agentDir);
+	const result = (await manager.probe([forcedEntry], timeoutMs))[0];
+	if (!result || result.status !== "ready") {
+		throw new Error(result?.error ?? `MCP server "${manifest.name}" login failed.`);
+	}
+	const state = await credentialState(manifest, Date.now);
+	if (state.status === "n/a") throw new Error(`MCP server "${manifest.name}" does not use OAuth.`);
+	return { schema: 1, server: manifest.name, status: "ready", credential: state.status };
+}
+
+export async function logoutMcpServer(agentDir: string, serverName: string): Promise<McpLogoutEnvelope> {
+	const config = await loadBridgeConfig(agentDir);
+	const manifest = findServer(config.manifest, serverName);
+	const entry = runnableOAuthEntry(manifest);
+	if (entry.config.type !== "http" || entry.config.auth.mode !== "oauth") {
+		throw new Error(`MCP server "${manifest.name}" does not use OAuth.`);
+	}
+	const store = await CredentialStore.open(entry.config.url);
+	await store.discardTokens();
+	return { schema: 1, server: manifest.name, loggedOut: true };
+}
+
+function parseMcpCommand(args: string[]): McpCommand {
+	if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
+		return { kind: "help", json: false };
+	}
+	const verb = args[0];
+	const options = parseOptions(args.slice(1));
+	if (verb === "status") {
+		if (options.positionals.length > 0) throw new Error(MCP_CLI_USAGE);
+		return { kind: "status", json: options.json, probe: options.probe, timeoutMs: options.timeoutMs };
+	}
+	if (verb === "login") {
+		if (options.probe || options.positionals.length !== 1) throw new Error(MCP_CLI_USAGE);
+		return {
+			kind: "login",
+			json: options.json,
+			server: options.positionals[0] as string,
+			timeoutMs: options.timeoutMs,
+		};
+	}
+	if (verb === "logout") {
+		if (options.probe || options.timeoutMs !== undefined || options.positionals.length !== 1) {
+			throw new Error(MCP_CLI_USAGE);
+		}
+		return { kind: "logout", json: options.json, server: options.positionals[0] as string };
+	}
+	throw new Error(MCP_CLI_USAGE);
+}
+
+function parseOptions(args: string[]): ParsedOptions {
+	const parsed: ParsedOptions = { json: false, probe: false, positionals: [] };
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index] as string;
+		if (arg === "--json") {
+			parsed.json = true;
+			continue;
+		}
+		if (arg === "--probe") {
+			parsed.probe = true;
+			continue;
+		}
+		if (arg === "--timeout-ms") {
+			const value = args[++index];
+			if (value === undefined) throw new Error("--timeout-ms requires a positive integer.");
+			parsed.timeoutMs = parseTimeout(value);
+			continue;
+		}
+		if (arg.startsWith("--timeout-ms=")) {
+			parsed.timeoutMs = parseTimeout(arg.slice("--timeout-ms=".length));
+			continue;
+		}
+		if (arg.startsWith("-")) throw new Error(`Unknown mcp option: ${arg}`);
+		parsed.positionals.push(arg);
+	}
+	return parsed;
+}
+
+function parseTimeout(value: string): number {
+	const timeout = Number(value);
+	if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647) {
+		throw new Error("--timeout-ms requires a positive integer no greater than 2147483647.");
+	}
+	return timeout;
+}
+
+function findServer(manifest: readonly ServerManifestEntry[], serverName: string): ServerManifestEntry {
+	const server = manifest.find((entry) => entry.name.toLowerCase() === serverName.toLowerCase());
+	if (!server) throw new Error(`No configured MCP server named "${serverName}".`);
+	return server;
+}
+
+function runnableOAuthEntry(manifest: ServerManifestEntry): ServerEntry {
+	if (!manifest.enabled) throw new Error(`MCP server "${manifest.name}" is disabled.`);
+	if (manifest.error) throw new Error(`MCP server "${manifest.name}" is invalid: ${manifest.error}`);
+	if (!manifest.entry) throw new Error(`MCP server "${manifest.name}" is not runnable.`);
+	if (manifest.entry.config.type !== "http" || manifest.entry.config.auth.mode !== "oauth") {
+		throw new Error(`MCP server "${manifest.name}" does not use OAuth.`);
+	}
+	return manifest.entry;
+}
+
+async function credentialState(
+	manifest: ServerManifestEntry,
+	now: () => number,
+): Promise<{
+	status: McpCredentialStatus;
+	expiresAt?: string;
+	needsLogin: boolean;
+	loginInProgress: boolean;
+}> {
+	if (manifest.authMode !== "oauth") {
+		return { status: "n/a", needsLogin: false, loginInProgress: false };
+	}
+	const config = manifest.entry?.config;
+	if (config?.type !== "http") {
+		return { status: "absent", needsLogin: false, loginInProgress: false };
+	}
+	const store = await CredentialStore.open(config.url);
+	const tokens = await store.readTokens();
+	const expired = tokens?.expires_at !== undefined && tokens.expires_at <= now();
+	const status: McpCredentialStatus = !tokens ? "absent" : expired ? "expired" : "valid";
+	const expiresAt = tokens?.expires_at === undefined ? undefined : formatExpiry(tokens.expires_at);
+	return {
+		status,
+		...(expiresAt ? { expiresAt } : {}),
+		needsLogin: tokens === undefined || (expired && !hasRefreshToken(tokens)),
+		loginInProgress: await isLoginInProgress(store.paths),
+	};
+}
+
+function hasRefreshToken(tokens: OAuthTokens): boolean {
+	return typeof tokens.refresh_token === "string" && tokens.refresh_token.length > 0;
+}
+
+function formatExpiry(expiresAt: number): string | undefined {
+	const date = new Date(expiresAt);
+	if (Number.isNaN(date.getTime())) return undefined;
+	return date.toISOString().replace(".000Z", "Z");
+}
+
+function probeStatus(manifest: ServerManifestEntry, result: McpProbeResult | undefined): McpCliProbeStatus {
+	if (!manifest.enabled) return { status: "failed", toolCount: 0, error: "Server is disabled." };
+	if (manifest.error) return { status: "failed", toolCount: 0, error: manifest.error };
+	return result ?? { status: "failed", toolCount: 0, error: "Server was not probed." };
+}
+
+function writeResult(value: object, json: boolean, human: string): void {
+	process.stdout.write(`${json ? JSON.stringify(value) : human}\n`);
+}
+
+function formatHumanStatus(envelope: McpStatusEnvelope): string {
+	if (envelope.servers.length === 0) return "No MCP servers configured.";
+	return envelope.servers
+		.map((server) => {
+			const login = server.needsLogin ? (server.loginInProgress ? "login in progress" : "needs login") : "ready";
+			const probe = server.probe
+				? `; probe ${server.probe.status}${server.probe.status === "ready" ? ` (${server.probe.toolCount} tools)` : `: ${server.probe.error ?? "unknown error"}`}`
+				: "";
+			return `${server.name}: ${server.transport}, ${server.enabled ? "enabled" : "disabled"}, ${server.authMode}, credential ${server.credential}, ${login}${probe}`;
+		})
+		.join("\n");
+}

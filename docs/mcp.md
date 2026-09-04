@@ -205,9 +205,12 @@ The host controls callback forwarding and workstation-browser presentation;
 phi retains state and PKCE validation, token exchange, token storage, and login
 serialization. Bridge responses and failures are bounded and redacted. An
 explicit `auth.browser: false` always suppresses browser/host login, including
-when the host variable is present. The SSH host already runs phi and owns its
-MCP token store, so the bridge does not add protection from a compromised SSH
-host. Forca's complete wire, lifecycle, compatibility, and redacted-diagnostics
+when the host variable is present. Desktop hosts that can present phi's local
+browser flow may instead set `PHI_MCP_BROWSER_AUTH=1` (also `true` or `yes`).
+The precedence is: per-server `auth.browser`, then interactive TUI, remote OAuth
+host, or `PHI_MCP_BROWSER_AUTH`; explicit `false` is therefore always a veto.
+The SSH host already runs phi and owns its MCP token store, so the bridge does
+not add protection from a compromised SSH host. Forca's complete wire, lifecycle, compatibility, and redacted-diagnostics
 contract is maintained in
 [`docs/forca/remote-mcp-oauth.md`](https://github.com/Exowatt-Labs/forca/blob/main/docs/forca/remote-mcp-oauth.md);
 this page documents only phi's engine boundary.
@@ -223,9 +226,34 @@ relocates the whole store, as it does for `mcp-remote`; `PHI_MCP_AUTH_DIR`
 points phi at one specific directory.
 
 Tokens, authorization codes, and PKCE verifiers are never logged, never written
-to the catalog cache, and never included in an error message. To force a fresh
-login, delete that server's `_tokens.json` (and `_client_info.json` to also
-discard the client) and run `/reload`.
+to the catalog cache, and never included in an error message. `phi mcp logout
+<server>` removes only the selected server's token file; it preserves the OAuth
+client registration and every other server's credentials.
+
+## Host control commands
+
+Desktop hosts and scripts can inspect and control MCP without starting an agent
+session:
+
+```bash
+phi mcp status [--json] [--probe] [--timeout-ms N]
+phi mcp login <server> [--json] [--timeout-ms N]
+phi mcp logout <server> [--json]
+```
+
+`status` is file-only by default: it reads `mcp.json`, the selected server's
+credential file, and the cross-process login lock, but performs no network I/O.
+Its versioned JSON envelope reports effective enablement and auth mode,
+credential validity/expiry, whether user login is needed, and whether another
+login owns the lock. `--probe` additionally performs the MCP handshake and tool
+listing and adds a per-server `probe` result.
+
+`login` is an explicit interactive action. It forces browser authorization even
+outside the TUI and even when the ambient host opt-in is absent, while still
+reusing a valid access token or silently refreshing a usable refresh token. The
+normal cross-process OAuth lock prevents duplicate browser tabs. `logout` is
+server-scoped. Server names are matched case-insensitively and output preserves
+the configured name. JSON failures exit nonzero and print `{"error":"..."}`.
 
 ## Startup and connection lifecycle
 
