@@ -7,7 +7,7 @@
  */
 
 import { isSessionInteractive } from "../../config.ts";
-import type { HttpServerConfig, ServerConfig } from "./config.ts";
+import { type HttpServerConfig, mcpBrowserAuthAllowed, type ServerConfig } from "./config.ts";
 import { createHttpTransport } from "./http-transport.ts";
 import type { McpOAuthHostIntegration } from "./oauth/host.ts";
 import { createOAuthAuthorizer, type McpAuthorizer, type OAuthAuthorizerOptions } from "./oauth/provider.ts";
@@ -133,7 +133,8 @@ export function oauthAuthorizerOptions(
 		authorizationServer: config.auth.authorizationServer,
 		// An explicit `auth.browser` wins; otherwise the run mode decides. A host
 		// can present the workstation browser for an otherwise headless SSH session.
-		interactive: config.auth.browser ?? (isSessionInteractive() || hooks?.oauthHost !== undefined),
+		interactive:
+			config.auth.browser ?? (isSessionInteractive() || hooks?.oauthHost !== undefined || mcpBrowserAuthAllowed()),
 		// Undefined leaves the flow and lock modules on their own defaults.
 		browserTimeoutMs: config.auth.browserTimeoutMs,
 		lockWaitTimeoutMs: config.auth.lockWaitTimeoutMs,

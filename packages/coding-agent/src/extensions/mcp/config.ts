@@ -38,6 +38,16 @@ export const CONFIG_FILE_NAME = "mcp.json";
 /** Set to point the bridge at a different config file, mainly for testing. */
 export const CONFIG_PATH_ENV_VAR = "PHI_MCP_CONFIG";
 
+/** A desktop host sets this when it can present phi's local browser OAuth flow. */
+export const MCP_BROWSER_AUTH_ENV_VAR = "PHI_MCP_BROWSER_AUTH";
+
+/** Browser auth remains opt-in outside the TUI; only the established true spellings count. */
+export function mcpBrowserAuthAllowed(): boolean {
+	const value = process.env[MCP_BROWSER_AUTH_ENV_VAR];
+	if (!value) return false;
+	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes";
+}
+
 /**
  * How an HTTP server is authenticated. `oauth` is the default because it costs
  * nothing until the server actually answers 401: discovery only starts once a
@@ -124,6 +134,7 @@ export interface ServerEntry {
 }
 
 export type ManifestTransport = "http" | "stdio" | "unknown";
+export type ManifestAuthMode = "oauth" | "none" | "static";
 
 /** Safe, non-runnable projection of every configured server name. */
 export interface ServerManifestEntry {
@@ -133,6 +144,8 @@ export interface ServerManifestEntry {
 	rawDisabled: boolean;
 	fingerprint: string;
 	transport: ManifestTransport;
+	/** Safe auth projection used by status surfaces, including for disabled entries. */
+	authMode: ManifestAuthMode;
 	toolMode: ToolMode;
 	injectInstructions: boolean;
 	/** Present only when the entry parsed successfully and is enabled. */
@@ -206,6 +219,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 		const toolMode = parseToolMode(record ?? {}, `Server "${name}"`, defaults.toolMode, warnings);
 		const injectInstructions = readBoolean(record, "injectInstructions") ?? defaults.injectInstructions;
 		const transport = record ? manifestTransport(record) : "unknown";
+		const authMode = manifestAuthMode(record, transport);
 		const override = overrides.find(
 			(entry) =>
 				entry.configKey === enablementConfigKey(path, name, fingerprint) &&
@@ -222,6 +236,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 					rawDisabled,
 					fingerprint,
 					transport,
+					authMode,
 					toolMode,
 					injectInstructions,
 				});
@@ -235,6 +250,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 				rawDisabled,
 				fingerprint,
 				transport,
+				authMode,
 				toolMode,
 				injectInstructions,
 				error,
@@ -249,6 +265,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 				rawDisabled,
 				fingerprint,
 				transport,
+				authMode,
 				toolMode,
 				injectInstructions,
 			});
@@ -270,6 +287,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 				rawDisabled,
 				fingerprint,
 				transport,
+				authMode,
 				toolMode,
 				injectInstructions,
 				entry,
@@ -283,6 +301,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 				rawDisabled,
 				fingerprint,
 				transport,
+				authMode,
 				toolMode,
 				injectInstructions,
 				error: sanitized,
@@ -299,6 +318,21 @@ function manifestTransport(record: Record<string, unknown>): ManifestTransport {
 	if (kind === "stdio") return "stdio";
 	if (kind === "http" || kind === "streamable-http" || kind === "sse") return "http";
 	return "unknown";
+}
+
+function manifestAuthMode(record: Record<string, unknown> | undefined, transport: ManifestTransport): ManifestAuthMode {
+	if (transport !== "http" || !record) return "none";
+	const headers = asRecord(record.headers);
+	if (headers && Object.keys(headers).some((key) => key.toLowerCase() === "authorization")) return "static";
+	const auth = record.auth;
+	if (auth === false) return "none";
+	if (typeof auth === "string" && readAuthMode(auth) === "none") return "none";
+	const nested = asRecord(auth);
+	if (nested) {
+		const declared = readString(nested, "type", "mode");
+		if (declared !== undefined && readAuthMode(declared) === "none") return "none";
+	}
+	return "oauth";
 }
 
 function sanitizeConfigError(error: unknown): string {

@@ -66,6 +66,7 @@ import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { migrateHubPackageLinks } from "./extensions/hub/link-repair.ts";
 import { builtInExtensions } from "./extensions/index.ts";
+import { handleMcpCommand } from "./extensions/mcp/cli.ts";
 import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
@@ -583,6 +584,10 @@ export async function main(args: string[], options?: MainOptions) {
 	// is nothing stale, so running it here and in `runMigrations` costs one extra
 	// state read on the interactive path.
 	const earlyUnlinkedHubBundles = migrateHubPackageLinks(cwd, agentDir);
+
+	if (await handleMcpCommand(args)) {
+		return;
+	}
 
 	if (await handlePackageCommand(args, { extensionFactories })) {
 		const exitCode = process.exitCode ?? 0;
