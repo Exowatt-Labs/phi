@@ -136,8 +136,11 @@ it. That is the shareable counterpart to the per-project memory port above.
 ## 4. MCP servers — separate wiring
 
 MCP servers are configured in `~/.pi/agent/mcp.json`, not `.claude`'s MCP
-config. Port each server there; secrets come from the environment (see the
-launch-secrets pattern in the fork's `phi-op.sh` convention), never inline.
+config. Port each server there; secrets come from the environment, never
+inline. The team pattern: `~/.pi/agent/phi-env-gen.sh` materializes the `op://`
+references in `phi.env.op` into a chmod-600 `~/.pi/agent/phi.env`, and
+`~/.zprofile` sources it, so every login shell (a terminal, Forca's `zsh -l`,
+P3's startup shell) has the variables before phi starts.
 A bridged server's tools are withheld until searched — that's expected phi
 behavior, not a mis-port.
 
@@ -157,10 +160,11 @@ Two practical corollaries:
 - **Keep both paths when both are wanted.** Human-driven sessions should post as
   you (user token / OAuth); autonomous agents should post as a bot. Two entries,
   one `disabled`, beats flip-flopping one.
-- **New env vars need a full relaunch, not a reload.** Secrets are injected at
-  launch (`op run` / `phi-op.sh`); a `/reload` does not re-exec phi, so a token
-  added mid-session is absent and the server is dropped for bad auth. Quit and
-  relaunch.
+- **New env vars need a full relaunch, not a reload.** Secrets are read from the
+  environment at launch (re-run `phi-env-gen.sh` after a rotation, then open a
+  fresh login shell); a `/reload` does not re-exec phi, so a token added
+  mid-session is absent and the server is dropped at load. `phi mcp status`
+  shows this as `config error: missing $VAR`. Quit and relaunch.
 
 ## The one-glance checklist
 

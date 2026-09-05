@@ -152,6 +152,8 @@ export interface ServerManifestEntry {
 	entry?: ServerEntry;
 	/** Sanitized parser/interpolation failure; never resolved secret material. */
 	error?: string;
+	/** Every `$VAR` the entry references that is unset; present only alongside `error`. Names only. */
+	missingEnv?: string[];
 }
 
 export interface BridgeConfig {
@@ -305,6 +307,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 				toolMode,
 				injectInstructions,
 				error: sanitized,
+				missingEnv: collectMissingEnv(record),
 			});
 		}
 	}
@@ -611,6 +614,37 @@ function interpolateMap(map: Record<string, string> | undefined, where: string):
 }
 
 const ENV_REFERENCE = /\$(\$|\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+
+/**
+ * Every environment variable a raw server record references in an interpolated
+ * field (`url`, `headers`, `command`, `args`, `env`, `cwd`, and the string `auth`
+ * fields) that is unset, sorted and deduplicated. `interpolate` stops at the first
+ * missing name; status surfaces want all of them so one relaunch fixes the whole
+ * entry. Reads names only, never values, so the result is safe to print.
+ */
+function collectMissingEnv(record: Record<string, unknown>): string[] {
+	const missing = new Set<string>();
+	const visit = (node: unknown): void => {
+		if (typeof node === "string") {
+			for (const match of node.matchAll(ENV_REFERENCE)) {
+				const name = match[2] ?? match[3];
+				if (name && process.env[name] === undefined) missing.add(name);
+			}
+		} else if (Array.isArray(node)) {
+			node.forEach(visit);
+		} else if (node && typeof node === "object") {
+			Object.values(node).forEach(visit);
+		}
+	};
+	for (const key of ["url", "headers", "command", "args", "env", "cwd"]) visit(record[key]);
+	const auth = asRecord(record.auth);
+	if (auth) {
+		for (const key of Object.keys(auth)) {
+			if (/^(scope|client_?id|client_?secret|authorization_?server|issuer)$/i.test(key)) visit(auth[key]);
+		}
+	}
+	return [...missing].sort();
+}
 
 /**
  * Replace `$NAME` and `${NAME}` with the environment value; `$$` is a literal `$`.

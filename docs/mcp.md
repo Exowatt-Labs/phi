@@ -248,6 +248,19 @@ credential validity/expiry, whether user login is needed, and whether another
 login owns the lock. `--probe` additionally performs the MCP handshake and tool
 listing and adds a per-server `probe` result.
 
+Each server row also carries `configError` and `missingEnv`. `configError` is
+the sanitized reason the entry failed to load — a parse error, or a `$VAR` /
+`${VAR}` reference whose variable is unset — and is `null` when the entry
+loaded. `missingEnv` lists every unset variable the entry references (names
+only, never values; `[]` when none), so a single relaunch can fix all of them.
+The text output replaces the trailing `ready` with
+`config error: missing $SLACK_USER_TOKEN` (comma-joined when several) or
+`config error: <reason>` for a non-environment failure. Because status is
+file-only, a config error means phi **dropped the server at load** — it says
+nothing about whether the remote is up. Fix the environment and relaunch phi:
+`/reload` re-reads `mcp.json` but does not re-exec the process, so a variable
+added mid-session stays invisible to it.
+
 `login` is an explicit interactive action. It forces browser authorization even
 outside the TUI and even when the ambient host opt-in is absent, while still
 reusing a valid access token or silently refreshing a usable refresh token. The

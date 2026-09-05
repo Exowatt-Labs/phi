@@ -22,6 +22,10 @@ export interface McpCliServerStatus {
 	expiresAt?: string;
 	needsLogin: boolean;
 	loginInProgress: boolean;
+	/** Sanitized load-time failure (parse or `$VAR` interpolation); phi dropped the server. Null when the entry loaded. */
+	configError: string | null;
+	/** Every unset environment variable the entry references; empty when none. Names only. */
+	missingEnv: string[];
 	probe?: McpCliProbeStatus;
 }
 
@@ -127,6 +131,8 @@ export async function collectMcpStatus(agentDir: string, options: StatusOptions 
 			...(credential.expiresAt ? { expiresAt: credential.expiresAt } : {}),
 			needsLogin: manifest.enabled && credential.needsLogin,
 			loginInProgress: credential.loginInProgress,
+			configError: manifest.error ?? null,
+			missingEnv: manifest.missingEnv ?? [],
 		};
 		if (options.probe) status.probe = probeStatus(manifest, probes.get(manifest.name));
 		servers.push(status);
@@ -310,11 +316,19 @@ function writeResult(value: object, json: boolean, human: string): void {
 	process.stdout.write(`${json ? JSON.stringify(value) : human}\n`);
 }
 
-function formatHumanStatus(envelope: McpStatusEnvelope): string {
+export function formatHumanStatus(envelope: McpStatusEnvelope): string {
 	if (envelope.servers.length === 0) return "No MCP servers configured.";
 	return envelope.servers
 		.map((server) => {
-			const login = server.needsLogin ? (server.loginInProgress ? "login in progress" : "needs login") : "ready";
+			const login = server.configError
+				? server.missingEnv.length > 0
+					? `config error: missing ${server.missingEnv.map((name) => `$${name}`).join(", ")}`
+					: `config error: ${server.configError}`
+				: server.needsLogin
+					? server.loginInProgress
+						? "login in progress"
+						: "needs login"
+					: "ready";
 			const probe = server.probe
 				? `; probe ${server.probe.status}${server.probe.status === "ready" ? ` (${server.probe.toolCount} tools)` : `: ${server.probe.error ?? "unknown error"}`}`
 				: "";
