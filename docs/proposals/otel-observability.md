@@ -110,9 +110,11 @@ collected across the team by default, so installing the bundle turns it on.
   `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`. Shipped as a sensible default so
   the team lands on the shared collector without per-machine setup.
 - **Auth:** the Cloudflare-Access service token goes in
-  `OTEL_EXPORTER_OTLP_HEADERS`. Supply it via env; an `op://` reference through
-  `phi.env.op` / `phi-op.sh` is the tidiest way to keep it out of committed
-  config, consistent with how we handle the other launch secrets.
+  `OTEL_EXPORTER_OTLP_HEADERS`. Supply it via env; an `op://` reference in
+  `phi.env.op`, materialized by `~/.pi/agent/phi-env-gen.sh` into the chmod-600
+  `~/.pi/agent/phi.env` that `~/.zprofile` sources, is the tidiest way to keep
+  it out of committed config, consistent with how we handle the other launch
+  secrets.
 - **Standard OTel env vars** (`OTEL_SERVICE_NAME`, resource attributes, sampling)
   are honoured directly, so the adapter is just a normal OTLP client to operators.
 

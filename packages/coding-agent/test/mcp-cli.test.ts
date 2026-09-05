@@ -1,10 +1,12 @@
+import dns from "node:dns";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import http, { createServer, type Server } from "node:http";
+import https from "node:https";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { collectMcpStatus, loginMcpServer, logoutMcpServer } from "../src/extensions/mcp/cli.ts";
+import { collectMcpStatus, formatHumanStatus, loginMcpServer, logoutMcpServer } from "../src/extensions/mcp/cli.ts";
 import { CredentialStore, MCP_AUTH_DIR_ENV_VAR } from "../src/extensions/mcp/oauth/store.ts";
 
 let agentDir: string;
@@ -33,6 +35,41 @@ function writeConfig(mcpServers: Record<string, unknown>): void {
 	const path = join(agentDir, "mcp.json");
 	writeFileSync(path, `${JSON.stringify({ mcpServers }, null, 2)}\n`, "utf8");
 	chmodSync(path, 0o600);
+}
+
+/** Every outbound network primitive the transport could reach; status must touch none of them. */
+function spyOnNetwork(): Array<ReturnType<typeof vi.spyOn>> {
+	return [
+		vi.spyOn(globalThis, "fetch"),
+		vi.spyOn(http, "request"),
+		vi.spyOn(https, "request"),
+		vi.spyOn(net, "connect"),
+		vi.spyOn(dns, "lookup"),
+		vi.spyOn(dns.promises, "lookup"),
+	];
+}
+
+function expectNoNetwork(spies: Array<ReturnType<typeof vi.spyOn>>): void {
+	for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+}
+
+/** `${NAME}` as it appears in mcp.json, assembled so the lint does not read it as a template placeholder. */
+function braced(name: string): string {
+	return `$\{${name}}`;
+}
+
+function withEnv(overrides: Record<string, string | undefined>, run: () => Promise<void>): Promise<void> {
+	const previous = new Map(Object.keys(overrides).map((name) => [name, process.env[name]]));
+	for (const [name, value] of Object.entries(overrides)) {
+		if (value === undefined) delete process.env[name];
+		else process.env[name] = value;
+	}
+	return run().finally(() => {
+		for (const [name, value] of previous) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	});
 }
 
 async function startAuthorizedMcpServer(accessToken: string): Promise<{ url: string; requests: string[] }> {
@@ -82,7 +119,7 @@ describe("phi mcp control CLI", () => {
 			token_type: "Bearer",
 			expires_at: Date.UTC(2026, 8, 4, 16, 0, 0),
 		});
-		const fetchSpy = vi.spyOn(globalThis, "fetch");
+		const network = spyOnNetwork();
 
 		await expect(collectMcpStatus(agentDir, { now: () => Date.UTC(2026, 8, 4, 15, 0, 0) })).resolves.toEqual({
 			schema: 1,
@@ -96,10 +133,92 @@ describe("phi mcp control CLI", () => {
 					expiresAt: "2026-09-04T16:00:00Z",
 					needsLogin: false,
 					loginInProgress: false,
+					configError: null,
+					missingEnv: [],
 				},
 			],
 		});
-		expect(fetchSpy).not.toHaveBeenCalled();
+		expectNoNetwork(network);
+	});
+
+	it("reports a static-header server whose token variable is unset as a config error, not ready", async () => {
+		writeConfig({
+			slack: {
+				type: "http",
+				url: "https://slack.example/mcp",
+				headers: { Authorization: `Bearer ${braced("PHI_TEST_MCP_SLACK_TOKEN")}` },
+			},
+		});
+		const network = spyOnNetwork();
+
+		await withEnv({ PHI_TEST_MCP_SLACK_TOKEN: undefined }, async () => {
+			const envelope = await collectMcpStatus(agentDir);
+			expect(envelope.servers).toEqual([
+				{
+					name: "slack",
+					transport: "http",
+					enabled: true,
+					authMode: "static",
+					credential: "n/a",
+					needsLogin: false,
+					loginInProgress: false,
+					configError:
+						"slack.headers.Authorization references $PHI_TEST_MCP_SLACK_TOKEN, which is not set in the environment.",
+					missingEnv: ["PHI_TEST_MCP_SLACK_TOKEN"],
+				},
+			]);
+			const text = formatHumanStatus(envelope);
+			expect(text).toBe(
+				"slack: http, enabled, static, credential n/a, config error: missing $PHI_TEST_MCP_SLACK_TOKEN",
+			);
+			expect(text).not.toContain("ready");
+		});
+		expectNoNetwork(network);
+	});
+
+	it("reports every unset variable, not only the first one interpolation tripped on", async () => {
+		writeConfig({
+			demo: {
+				type: "http",
+				url: `https://${braced("PHI_TEST_MCP_HOST")}/mcp`,
+				headers: { Authorization: "Bearer $PHI_TEST_MCP_TOKEN", "X-Team": braced("PHI_TEST_MCP_PRESENT") },
+			},
+		});
+		const network = spyOnNetwork();
+
+		await withEnv(
+			{ PHI_TEST_MCP_HOST: undefined, PHI_TEST_MCP_TOKEN: undefined, PHI_TEST_MCP_PRESENT: "set-value" },
+			async () => {
+				const envelope = await collectMcpStatus(agentDir);
+				const [demo] = envelope.servers;
+				expect(demo?.missingEnv).toEqual(["PHI_TEST_MCP_HOST", "PHI_TEST_MCP_TOKEN"]);
+				expect(demo?.configError).toMatch(/references \$PHI_TEST_MCP_(HOST|TOKEN), which is not set/);
+				expect(demo?.configError).not.toContain("set-value");
+				expect(formatHumanStatus(envelope)).toBe(
+					"demo: http, enabled, static, credential n/a, config error: missing $PHI_TEST_MCP_HOST, $PHI_TEST_MCP_TOKEN",
+				);
+			},
+		);
+		expectNoNetwork(network);
+	});
+
+	it("reports a healthy static-header server with no config error once its variable is set", async () => {
+		writeConfig({
+			slack: {
+				type: "http",
+				url: "https://slack.example/mcp",
+				headers: { Authorization: `Bearer ${braced("PHI_TEST_MCP_SLACK_TOKEN")}` },
+			},
+		});
+		const network = spyOnNetwork();
+
+		await withEnv({ PHI_TEST_MCP_SLACK_TOKEN: "xoxp-test-value" }, async () => {
+			const envelope = await collectMcpStatus(agentDir);
+			expect(envelope.servers[0]).toMatchObject({ name: "slack", configError: null, missingEnv: [] });
+			expect(formatHumanStatus(envelope)).toBe("slack: http, enabled, static, credential n/a, ready");
+			expect(JSON.stringify(envelope)).not.toContain("xoxp-test-value");
+		});
+		expectNoNetwork(network);
 	});
 
 	it("reuses a valid token for explicit login without starting OAuth", async () => {
