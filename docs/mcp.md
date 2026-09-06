@@ -246,8 +246,9 @@ phi mcp disable <server> [--json]
 `status` is file-only by default: it reads `mcp.json`, the selected server's
 credential file, and the cross-process login lock, but performs no network I/O.
 Its versioned JSON envelope reports effective enablement and auth mode,
-credential validity/expiry, whether user login is needed, and whether another
-login owns the lock. `--probe` additionally performs the MCP handshake and tool
+credential validity/expiry, whether user login is needed, whether another
+login owns the lock, and `capabilities.enablement: true` when the installed Phi
+supports the sidecar-backed `enable` / `disable` control CLI. `--probe` additionally performs the MCP handshake and tool
 listing and adds a per-server `probe` result.
 
 Each server row also carries `configError` and `missingEnv`. `configError` is

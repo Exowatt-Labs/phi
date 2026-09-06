@@ -129,6 +129,7 @@ describe("phi mcp control CLI", () => {
 
 		await expect(collectMcpStatus(agentDir, { now: () => Date.UTC(2026, 8, 4, 15, 0, 0) })).resolves.toEqual({
 			schema: 1,
+			capabilities: { enablement: true },
 			servers: [
 				{
 					name: "monday",

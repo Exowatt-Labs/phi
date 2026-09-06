@@ -32,6 +32,7 @@ export interface McpCliServerStatus {
 
 export interface McpStatusEnvelope {
 	schema: 1;
+	capabilities: { enablement: true };
 	servers: McpCliServerStatus[];
 }
 
@@ -154,7 +155,7 @@ export async function collectMcpStatus(agentDir: string, options: StatusOptions 
 		if (options.probe) status.probe = probeStatus(manifest, probes.get(manifest.name));
 		servers.push(status);
 	}
-	return { schema: 1, servers };
+	return { schema: 1, capabilities: { enablement: true }, servers };
 }
 
 export async function loginMcpServer(
