@@ -32,14 +32,36 @@ export class McpError extends Error {
  * One direction-agnostic request channel. Both transports resolve a request to
  * its JSON-RPC `result` and throw `McpError` for a JSON-RPC `error`.
  */
+export type McpRequestId = string | number;
+export type McpRequestHandler = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+
 export interface McpTransport {
 	/** Human-readable endpoint, used verbatim in error messages. */
 	readonly endpoint: string;
 	request(method: string, params: Record<string, unknown>, options: RequestOptions): Promise<unknown>;
 	notify(method: string, params: Record<string, unknown>, options: RequestOptions): Promise<void>;
+	/** Handle server-initiated JSON-RPC requests received while a client request is in flight. */
+	setRequestHandler(handler: McpRequestHandler): void;
 	/** Record the negotiated protocol version, where the transport needs it (HTTP sends it as a header). */
 	setProtocolVersion?(version: string): void;
 	close(): Promise<void>;
+}
+
+/** Convert a handler result/failure into a JSON-RPC response envelope. */
+export async function handleServerRequest(
+	id: McpRequestId,
+	method: string,
+	params: Record<string, unknown>,
+	handler: McpRequestHandler | undefined,
+): Promise<Record<string, unknown>> {
+	try {
+		if (!handler) throw new McpError(`Unsupported server request: ${method}`, -32601);
+		return { jsonrpc: "2.0", id, result: await handler(method, params) };
+	} catch (error) {
+		const code = error instanceof McpError && error.code !== undefined ? error.code : -32603;
+		const message = error instanceof Error ? error.message : "Internal error";
+		return { jsonrpc: "2.0", id, error: { code, message } };
+	}
 }
 
 export interface RequestOptions {

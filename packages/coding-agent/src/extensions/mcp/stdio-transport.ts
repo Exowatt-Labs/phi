@@ -8,8 +8,15 @@
  */
 
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { errorMessage, safeJsonParse } from "./json.ts";
-import { isResponseTo, McpError, type McpTransport, unwrapJsonRpcResult } from "./protocol.ts";
+import { asRecord, errorMessage, readString, safeJsonParse } from "./json.ts";
+import {
+	handleServerRequest,
+	isResponseTo,
+	McpError,
+	type McpRequestHandler,
+	type McpTransport,
+	unwrapJsonRpcResult,
+} from "./protocol.ts";
 
 const STDERR_TAIL_LINES = 20;
 
@@ -35,6 +42,7 @@ export function createStdioTransport(options: StdioTransportOptions): McpTranspo
 	let stdoutBuffer = "";
 	let nextId = 1;
 	let exitReason: string | undefined;
+	let requestHandler: McpRequestHandler | undefined;
 	let closed = false;
 
 	const failAll = (error: Error): void => {
@@ -59,7 +67,12 @@ export function createStdioTransport(options: StdioTransportOptions): McpTranspo
 			entry.resolve(payload);
 			return;
 		}
-		// Anything else is a server-initiated request or notification; this bridge does not act on them.
+		const record = asRecord(payload);
+		const method = readString(record, "method");
+		const id = record?.id;
+		if (!method || (typeof id !== "string" && typeof id !== "number")) return;
+		const params = asRecord(record?.params) ?? {};
+		void handleServerRequest(id, method, params, requestHandler).then(write);
 	};
 
 	const ensureStarted = (): ChildProcessWithoutNullStreams => {
@@ -180,6 +193,10 @@ export function createStdioTransport(options: StdioTransportOptions): McpTranspo
 		async notify(method, params) {
 			if (closed) return;
 			write({ jsonrpc: "2.0", method, params });
+		},
+
+		setRequestHandler(handler) {
+			requestHandler = handler;
 		},
 
 		async close() {
