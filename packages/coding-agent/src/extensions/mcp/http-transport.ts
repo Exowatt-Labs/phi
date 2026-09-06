@@ -14,13 +14,16 @@
  * the error text.
  */
 
-import { errorMessage, safeJsonParse } from "./json.ts";
+import { asRecord, errorMessage, readString, safeJsonParse } from "./json.ts";
 import type { McpAuthorizer } from "./oauth/provider.ts";
 import {
 	CLIENT_INFO,
+	handleServerRequest,
 	isResponseTo,
 	MCP_PROTOCOL_VERSION,
 	McpError,
+	type McpRequestHandler,
+	type McpRequestId,
 	type McpTransport,
 	parseInitializeResult,
 	type RequestOptions,
@@ -45,6 +48,7 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 	let protocolVersion: string | undefined;
 	let reinitializePromise: Promise<void> | undefined;
 	let lastAuthorization: string | undefined;
+	let requestHandler: McpRequestHandler | undefined;
 	let closed = false;
 
 	const buildHeaders = (authorization?: string): Record<string, string> => {
@@ -121,6 +125,18 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 		return post(message, requestOptions);
 	};
 
+	const dispatchServerRequest = async (
+		id: McpRequestId,
+		method: string,
+		params: Record<string, unknown>,
+		requestOptions: RequestOptions,
+	): Promise<void> => {
+		const envelope = await handleServerRequest(id, method, params, requestHandler);
+		const response = await postAuthorized(envelope, requestOptions);
+		if (!response.ok) throw await httpError(endpoint, response, authorizer);
+		await response.body?.cancel().catch(() => {});
+	};
+
 	const reinitialize = async (requestOptions: RequestOptions): Promise<void> => {
 		if (reinitializePromise) return reinitializePromise;
 
@@ -133,7 +149,7 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 					method: "initialize",
 					params: {
 						protocolVersion: protocolVersion ?? MCP_PROTOCOL_VERSION,
-						capabilities: {},
+						capabilities: { elicitation: {} },
 						clientInfo: CLIENT_INFO,
 					},
 				},
@@ -141,7 +157,14 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			);
 			if (!response.ok) throw await httpError(endpoint, response, authorizer);
 
-			const payload = await readResponsePayload(response, id, endpoint, requestOptions, oauthSafe);
+			const payload = await readResponsePayload(
+				response,
+				id,
+				endpoint,
+				requestOptions,
+				oauthSafe,
+				dispatchServerRequest,
+			);
 			const identity = parseInitializeResult(unwrapJsonRpcResult(payload, "initialize", endpoint, oauthSafe));
 			protocolVersion = identity.protocolVersion;
 
@@ -215,7 +238,14 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			const id = nextId++;
 			const response = await postWithRecovery({ jsonrpc: "2.0", id, method, params }, requestOptions);
 			if (!response.ok) throw await httpError(endpoint, response, authorizer);
-			const payload = await readResponsePayload(response, id, endpoint, requestOptions, oauthSafe);
+			const payload = await readResponsePayload(
+				response,
+				id,
+				endpoint,
+				requestOptions,
+				oauthSafe,
+				dispatchServerRequest,
+			);
 			return unwrapJsonRpcResult(payload, method, endpoint, oauthSafe);
 		},
 
@@ -225,6 +255,10 @@ export function createHttpTransport(options: HttpTransportOptions): McpTransport
 			const response = await postWithRecovery({ jsonrpc: "2.0", method, params }, requestOptions);
 			if (!response.ok) throw await httpError(endpoint, response, authorizer);
 			await response.body?.cancel().catch(() => {});
+		},
+
+		setRequestHandler(handler) {
+			requestHandler = handler;
 		},
 
 		setProtocolVersion(version) {
@@ -256,15 +290,24 @@ async function readResponsePayload(
 	endpoint: string,
 	requestOptions: RequestOptions,
 	safeErrors: boolean,
+	onRequest?: (
+		id: McpRequestId,
+		method: string,
+		params: Record<string, unknown>,
+		options: RequestOptions,
+	) => Promise<void>,
 ): Promise<unknown> {
 	const contentType = response.headers.get("content-type") ?? "";
 	if (contentType.includes("text/event-stream")) {
 		let payload: unknown;
 		try {
-			payload = await readSseResponse(response, id, requestOptions);
-		} catch {
+			payload = await readSseResponse(response, id, requestOptions, onRequest);
+		} catch (error) {
+			if (error instanceof McpError) throw error;
 			throw new McpError(
-				safeErrors ? "The MCP OAuth event stream could not be read." : `${endpoint} event stream failed.`,
+				safeErrors
+					? "The MCP OAuth event stream could not be read."
+					: `${endpoint} event stream failed (${errorMessage(error)}).`,
 			);
 		}
 		if (payload === undefined) {
@@ -316,10 +359,20 @@ async function readResponsePayload(
 
 /**
  * Consume `text/event-stream` frames until the response to `id` arrives, then
- * stop reading. Server-initiated notifications interleaved on the stream are
- * ignored — this bridge does not act on them.
+ * stop reading. Server-initiated requests interleaved on the stream are
+ * dispatched and answered before reading continues; notifications are ignored.
  */
-async function readSseResponse(response: Response, id: number, requestOptions: RequestOptions): Promise<unknown> {
+async function readSseResponse(
+	response: Response,
+	id: number,
+	requestOptions: RequestOptions,
+	onRequest?: (
+		id: McpRequestId,
+		method: string,
+		params: Record<string, unknown>,
+		options: RequestOptions,
+	) => Promise<void>,
+): Promise<unknown> {
 	const body = response.body;
 	if (!body) return undefined;
 
@@ -339,6 +392,7 @@ async function readSseResponse(response: Response, id: number, requestOptions: R
 				buffer = buffer.slice(boundary + 2);
 				const payload = decodeSseFrame(frame);
 				if (payload !== undefined && isResponseTo(payload, id)) return payload;
+				await dispatchSseRequest(payload, requestOptions, onRequest);
 				boundary = buffer.indexOf("\n\n");
 			}
 
@@ -347,10 +401,29 @@ async function readSseResponse(response: Response, id: number, requestOptions: R
 		// A stream that ends without a blank-line terminator still has a usable last frame.
 		const trailing = decodeSseFrame(buffer);
 		if (trailing !== undefined && isResponseTo(trailing, id)) return trailing;
+		await dispatchSseRequest(trailing, requestOptions, onRequest);
 		return undefined;
 	} finally {
 		await reader.cancel().catch(() => {});
 	}
+}
+
+async function dispatchSseRequest(
+	payload: unknown,
+	requestOptions: RequestOptions,
+	onRequest?: (
+		id: McpRequestId,
+		method: string,
+		params: Record<string, unknown>,
+		options: RequestOptions,
+	) => Promise<void>,
+): Promise<void> {
+	if (!onRequest) return;
+	const record = asRecord(payload);
+	const method = readString(record, "method");
+	const id = record?.id;
+	if (!method || (typeof id !== "string" && typeof id !== "number")) return;
+	await onRequest(id, method, asRecord(record?.params) ?? {}, requestOptions);
 }
 
 function decodeSseFrame(frame: string): unknown {

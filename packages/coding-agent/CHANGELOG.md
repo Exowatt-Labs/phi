@@ -5,6 +5,7 @@
 ### Added
 
 - Added an optional `persist` flag to RPC `set_model` and `RpcClient.setModel()`. It defaults to the existing persistent behavior when omitted; `false` switches only the live session without changing the configured default model.
+- Added MCP form-mode elicitation (`elicitation/create`) for stdio and Streamable HTTP servers. Phi now advertises the capability, answers server-initiated JSON-RPC requests while a tool call is in flight, renders flat string/number/boolean/enum schemas through the existing TUI or RPC dialog surface, and returns explicit accept/decline/cancel results; sessions without dialog-capable UI cancel immediately. URL-mode elicitation, sampling, and roots remain unsupported.
 - Added `phi mcp status/login/logout` for host-controlled MCP diagnostics and OAuth lifecycle management, plus the `PHI_MCP_BROWSER_AUTH` opt-in for browser login from non-TUI desktop hosts.
 - Added `configError` and `missingEnv` to every `phi mcp status` server row, so a server whose `$VAR` reference is unset (or whose entry failed to parse) is reported as `config error: missing $VAR` instead of `ready`. Status stays file-only; a config error means phi dropped the server at load, not that the remote is down. See [MCP in phi](docs/mcp.md#host-control-commands).
 

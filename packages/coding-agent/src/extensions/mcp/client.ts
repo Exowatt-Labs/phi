@@ -45,6 +45,8 @@ export interface McpClient {
 export interface ConnectHooks {
 	/** Progress a user needs to see, such as an OAuth login opening a browser. */
 	notice?: (message: string, level: "info" | "warning") => void;
+	/** Prompt the human for MCP form-mode elicitation; absent means cancel immediately. */
+	elicit?: (params: Record<string, unknown>) => Promise<unknown>;
 	/** Host integration scoped to this MCP manager/session, never process-global. */
 	oauthHost?: McpOAuthHostIntegration;
 }
@@ -58,6 +60,14 @@ export async function connectServer(
 	const transport = createTransport(serverName, config, hooks);
 	const connectTimeoutMs = config.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
 	const callTimeoutMs = config.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+	transport.setRequestHandler(async (method, params) => {
+		if (method !== "elicitation/create") throw new McpError(`Unsupported server request: ${method}`, -32601);
+		if (!hooks?.elicit) {
+			hooks?.notice?.("An MCP server requested input, but no interactive UI is available.", "warning");
+			return { action: "cancel" };
+		}
+		return hooks.elicit(params);
+	});
 
 	try {
 		const identity = await initialize(transport, { signal, timeoutMs: connectTimeoutMs });
@@ -153,7 +163,7 @@ async function initialize(
 ): Promise<McpServerIdentity> {
 	const params = (protocolVersion: string): Record<string, unknown> => ({
 		protocolVersion,
-		capabilities: {},
+		capabilities: { elicitation: {} },
 		clientInfo: CLIENT_INFO,
 	});
 

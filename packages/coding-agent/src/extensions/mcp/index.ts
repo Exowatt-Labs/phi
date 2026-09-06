@@ -9,6 +9,7 @@ import {
 	type ServerEntry,
 	type ServerManifestEntry,
 } from "./config.ts";
+import { elicitForm } from "./elicitation.ts";
 import { writeEnablement } from "./enablement.ts";
 import { FINDER_TOOL_NAME, registerToolFinder } from "./finder.ts";
 import { errorMessage } from "./json.ts";
@@ -472,8 +473,22 @@ export class McpManager implements McpFinderRuntime {
 		state.error = undefined;
 		this.emit();
 		const promise = connectServer(state.serverName, state.entry.config, controller.signal, {
-			// An OAuth login has to be visible: the user is being sent to a browser.
+			// OAuth and elicitation both have to be visible to the human.
 			notice: (message, level) => this.report(this.reportContext as ExtensionContext, message, level),
+			elicit: async (params) => {
+				const context = this.reportContext;
+				return elicitForm(
+					params,
+					context
+						? {
+								hasUI: context.hasUI,
+								select: (title, options) => context.ui.select(title, options),
+								input: (title, placeholder) => context.ui.input(title, placeholder),
+								notify: (message, type) => context.ui.notify(message, type),
+							}
+						: undefined,
+				);
+			},
 			oauthHost: this.oauthHost,
 		})
 			.then(async (client) => {
