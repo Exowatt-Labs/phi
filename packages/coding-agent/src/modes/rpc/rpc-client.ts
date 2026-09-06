@@ -239,9 +239,15 @@ export class RpcClient {
 
 	/**
 	 * Set model by provider and ID.
+	 * @param persist - Persist the selection as the default for new sessions. Defaults to true.
 	 */
-	async setModel(provider: string, modelId: string): Promise<{ provider: string; id: string }> {
-		const response = await this.send({ type: "set_model", provider, modelId });
+	async setModel(provider: string, modelId: string, persist?: boolean): Promise<{ provider: string; id: string }> {
+		const response = await this.send({
+			type: "set_model",
+			provider,
+			modelId,
+			...(persist === undefined ? {} : { persist }),
+		});
 		return this.getData(response);
 	}
 

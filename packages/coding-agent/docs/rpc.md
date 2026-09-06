@@ -222,6 +222,14 @@ Switch to a specific model.
 {"type": "set_model", "provider": "anthropic", "modelId": "claude-sonnet-4-20250514"}
 ```
 
+The optional `persist` field controls whether the selection becomes the default model for new sessions. It defaults to `true` when omitted, preserving the existing behavior. Set it to `false` for a session-scoped switch that still updates the live session, session history, and events without changing `defaultProvider` or `defaultModel` in `settings.json`:
+
+```json
+{"type": "set_model", "provider": "anthropic", "modelId": "claude-sonnet-4-20250514", "persist": false}
+```
+
+The TypeScript `RpcClient.setModel(provider, modelId, persist?)` method exposes the same option and omits `persist` from the serialized command when the argument is not provided.
+
 Response contains the full [Model](#model) object:
 ```json
 {

@@ -465,12 +465,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			// =================================================================
 
 			case "set_model": {
+				if (command.persist !== undefined && typeof command.persist !== "boolean") {
+					return error(id, "set_model", "Invalid persist: expected a boolean");
+				}
 				const models = await session.modelRuntime.getAvailable();
 				const model = models.find((m) => m.provider === command.provider && m.id === command.modelId);
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
 				}
-				await session.setModel(model);
+				await session.setModel(model, { persist: command.persist ?? true });
 				return success(id, "set_model", model);
 			}
 
