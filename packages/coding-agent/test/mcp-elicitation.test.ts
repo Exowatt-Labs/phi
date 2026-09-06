@@ -180,7 +180,7 @@ function temporaryScript(source: string): string {
 
 function fakeUi(
 	options: { hasUI?: boolean; select?: Array<string | undefined>; input?: Array<string | undefined> } = {},
-): McpElicitationUi & { notify: ReturnType<typeof vi.fn> } {
+): McpElicitationUi {
 	const selections = [...(options.select ?? ["Accept"])];
 	const inputs = [...(options.input ?? [])];
 	return {
