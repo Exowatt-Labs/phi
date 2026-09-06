@@ -218,9 +218,10 @@ export async function setMcpServerEnabled(
 	if (updated.enabled !== enabled) {
 		throw new Error(`MCP server "${manifest.name}" could not be ${enabled ? "enabled" : "disabled"}.`);
 	}
-	if (enabled && updated.error) {
-		throw new Error(`MCP server "${manifest.name}" is invalid: ${updated.error}`);
-	}
+	// Enablement and configuration validity are separate state. The override has
+	// committed successfully even when the newly enabled entry is invalid; status
+	// reports its sanitized configError. Never report a failed toggle after
+	// persisting it (or attempt an unsafe second-lock rollback).
 	return { schema: 1, server: updated.name, enabled: updated.enabled };
 }
 

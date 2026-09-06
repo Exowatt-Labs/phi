@@ -442,8 +442,10 @@ function redactAuth(value: unknown): unknown {
 
 function redactArgument(value: unknown): string {
 	if (typeof value !== "string") return "<invalid>";
-	const flag = value.match(/^(--?[A-Za-z][A-Za-z0-9_-]*)(?:=.*)?$/);
-	if (flag?.[1]) return value.includes("=") ? `${flag[1]}=<value>` : flag[1];
+	const longFlag = value.match(/^(--[A-Za-z][A-Za-z0-9_-]*)(?:=.*)?$/);
+	if (longFlag?.[1]) return value.includes("=") ? `${longFlag[1]}=<value>` : longFlag[1];
+	const shortFlag = value.match(/^-([A-Za-z])(.*)$/);
+	if (shortFlag?.[1]) return shortFlag[2] ? `-${shortFlag[1]}=<value>` : `-${shortFlag[1]}`;
 	return "<arg>";
 }
 

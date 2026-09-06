@@ -255,6 +255,27 @@ describe("phi mcp control CLI", () => {
 		});
 	});
 
+	it("reports a committed enable even when status exposes a sanitized config error", async () => {
+		writeConfig({
+			demo: { type: "stdio", command: "$PHI_TEST_MCP_MISSING_COMMAND", disabled: true },
+		});
+
+		await withEnv({ PHI_TEST_MCP_MISSING_COMMAND: undefined }, async () => {
+			await expect(setMcpServerEnabled(agentDir, "demo", true)).resolves.toEqual({
+				schema: 1,
+				server: "demo",
+				enabled: true,
+			});
+			const [demo] = (await collectMcpStatus(agentDir)).servers;
+			expect(demo).toMatchObject({
+				name: "demo",
+				enabled: true,
+				missingEnv: ["PHI_TEST_MCP_MISSING_COMMAND"],
+			});
+			expect(demo?.configError).toContain("PHI_TEST_MCP_MISSING_COMMAND");
+		});
+	});
+
 	it("uses the effective PHI_MCP_CONFIG path for enablement identity", async () => {
 		const alternateDir = mkdtempSync(join(tmpdir(), "phi-mcp-cli-alternate-"));
 		const alternatePath = join(alternateDir, "custom-mcp.json");

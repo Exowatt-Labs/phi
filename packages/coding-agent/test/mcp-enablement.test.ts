@@ -111,6 +111,7 @@ describe("MCP enablement sidecar", () => {
 			type: "http",
 			url: "https://mcp.example.test/mcp?token=first",
 			headers: { Authorization: "Bearer first-secret" },
+			args: ["-pfirst-password", "--token=first-token", "first-positional-secret"],
 		};
 		writeConfig({ demo: original });
 		const originalFingerprint = fingerprint("demo", original);
@@ -121,6 +122,7 @@ describe("MCP enablement sidecar", () => {
 			...original,
 			url: "https://mcp.example.test/mcp?token=rotated",
 			headers: { Authorization: "Bearer rotated-secret" },
+			args: ["-protated-password", "--token=rotated-token", "rotated-positional-secret"],
 		};
 		writeConfig({ demo: rotated });
 		const rotatedConfig = await loadBridgeConfig(agentDir);
