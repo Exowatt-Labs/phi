@@ -1,12 +1,18 @@
 import dns from "node:dns";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http, { createServer, type Server } from "node:http";
 import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { collectMcpStatus, formatHumanStatus, loginMcpServer, logoutMcpServer } from "../src/extensions/mcp/cli.ts";
+import {
+	collectMcpStatus,
+	formatHumanStatus,
+	loginMcpServer,
+	logoutMcpServer,
+	setMcpServerEnabled,
+} from "../src/extensions/mcp/cli.ts";
 import { CredentialStore, MCP_AUTH_DIR_ENV_VAR } from "../src/extensions/mcp/oauth/store.ts";
 
 let agentDir: string;
@@ -123,6 +129,7 @@ describe("phi mcp control CLI", () => {
 
 		await expect(collectMcpStatus(agentDir, { now: () => Date.UTC(2026, 8, 4, 15, 0, 0) })).resolves.toEqual({
 			schema: 1,
+			capabilities: { enablement: true },
 			servers: [
 				{
 					name: "monday",
@@ -219,6 +226,81 @@ describe("phi mcp control CLI", () => {
 			expect(JSON.stringify(envelope)).not.toContain("xoxp-test-value");
 		});
 		expectNoNetwork(network);
+	});
+
+	it("persists effective enablement in the sidecar and overrides the raw default", async () => {
+		writeConfig({ demo: { type: "stdio", command: "demo-mcp", disabled: true } });
+		const configBefore = readFileSync(join(agentDir, "mcp.json"), "utf8");
+
+		await expect(setMcpServerEnabled(agentDir, "DEMO", true)).resolves.toEqual({
+			schema: 1,
+			server: "demo",
+			enabled: true,
+		});
+		await expect(collectMcpStatus(agentDir)).resolves.toMatchObject({
+			servers: [{ name: "demo", enabled: true }],
+		});
+		await expect(setMcpServerEnabled(agentDir, "demo", false)).resolves.toEqual({
+			schema: 1,
+			server: "demo",
+			enabled: false,
+		});
+		await expect(collectMcpStatus(agentDir)).resolves.toMatchObject({
+			servers: [{ name: "demo", enabled: false }],
+		});
+
+		expect(readFileSync(join(agentDir, "mcp.json"), "utf8")).toBe(configBefore);
+		expect(JSON.parse(readFileSync(join(agentDir, "mcp-enablement-v1.json"), "utf8"))).toMatchObject({
+			version: 1,
+			entries: [{ serverName: "demo", enabled: false }],
+		});
+	});
+
+	it("reports a committed enable even when status exposes a sanitized config error", async () => {
+		writeConfig({
+			demo: { type: "stdio", command: "$PHI_TEST_MCP_MISSING_COMMAND", disabled: true },
+		});
+
+		await withEnv({ PHI_TEST_MCP_MISSING_COMMAND: undefined }, async () => {
+			await expect(setMcpServerEnabled(agentDir, "demo", true)).resolves.toEqual({
+				schema: 1,
+				server: "demo",
+				enabled: true,
+			});
+			const [demo] = (await collectMcpStatus(agentDir)).servers;
+			expect(demo).toMatchObject({
+				name: "demo",
+				enabled: true,
+				missingEnv: ["PHI_TEST_MCP_MISSING_COMMAND"],
+			});
+			expect(demo?.configError).toContain("PHI_TEST_MCP_MISSING_COMMAND");
+		});
+	});
+
+	it("uses the effective PHI_MCP_CONFIG path for enablement identity", async () => {
+		const alternateDir = mkdtempSync(join(tmpdir(), "phi-mcp-cli-alternate-"));
+		const alternatePath = join(alternateDir, "custom-mcp.json");
+		writeFileSync(
+			alternatePath,
+			`${JSON.stringify({ mcpServers: { custom: { command: "custom-mcp" } } })}\n`,
+			"utf8",
+		);
+		chmodSync(alternatePath, 0o600);
+		try {
+			await withEnv({ PHI_MCP_CONFIG: alternatePath }, async () => {
+				await expect(setMcpServerEnabled(agentDir, "custom", false)).resolves.toMatchObject({
+					server: "custom",
+					enabled: false,
+				});
+				await expect(collectMcpStatus(agentDir)).resolves.toMatchObject({
+					servers: [{ name: "custom", enabled: false }],
+				});
+			});
+			expect(existsSync(join(agentDir, "mcp.json"))).toBe(false);
+			expect(readFileSync(alternatePath, "utf8")).not.toContain("disabled");
+		} finally {
+			rmSync(alternateDir, { recursive: true, force: true });
+		}
 	});
 
 	it("reuses a valid token for explicit login without starting OAuth", async () => {

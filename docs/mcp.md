@@ -239,13 +239,16 @@ session:
 phi mcp status [--json] [--probe] [--timeout-ms N]
 phi mcp login <server> [--json] [--timeout-ms N]
 phi mcp logout <server> [--json]
+phi mcp enable <server> [--json]
+phi mcp disable <server> [--json]
 ```
 
 `status` is file-only by default: it reads `mcp.json`, the selected server's
 credential file, and the cross-process login lock, but performs no network I/O.
 Its versioned JSON envelope reports effective enablement and auth mode,
-credential validity/expiry, whether user login is needed, and whether another
-login owns the lock. `--probe` additionally performs the MCP handshake and tool
+credential validity/expiry, whether user login is needed, whether another
+login owns the lock, and `capabilities.enablement: true` when the installed Phi
+supports the sidecar-backed `enable` / `disable` control CLI. `--probe` additionally performs the MCP handshake and tool
 listing and adds a per-server `probe` result.
 
 Each server row also carries `configError` and `missingEnv`. `configError` is
@@ -265,8 +268,11 @@ added mid-session stays invisible to it.
 outside the TUI and even when the ambient host opt-in is absent, while still
 reusing a valid access token or silently refreshing a usable refresh token. The
 normal cross-process OAuth lock prevents duplicate browser tabs. `logout` is
-server-scoped. Server names are matched case-insensitively and output preserves
-the configured name. JSON failures exit nonzero and print `{"error":"..."}`.
+server-scoped. `enable` and `disable` persist effective state through the same
+locked, fingerprinted sidecar as the interactive manager; they never mutate
+`mcp.json`, and they honor `PHI_MCP_CONFIG`. Server names are matched
+case-insensitively and output preserves the configured name. JSON failures exit
+nonzero and print `{"error":"..."}`.
 
 ## Startup and connection lifecycle
 

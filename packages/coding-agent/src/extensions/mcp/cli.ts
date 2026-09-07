@@ -1,5 +1,6 @@
 import { getAgentDir } from "../../config.ts";
 import { loadBridgeConfig, type ManifestAuthMode, type ServerEntry, type ServerManifestEntry } from "./config.ts";
+import { writeEnablement } from "./enablement.ts";
 import { McpManager, type McpProbeResult } from "./index.ts";
 import { errorMessage } from "./json.ts";
 import { isLoginInProgress } from "./oauth/lock.ts";
@@ -31,6 +32,7 @@ export interface McpCliServerStatus {
 
 export interface McpStatusEnvelope {
 	schema: 1;
+	capabilities: { enablement: true };
 	servers: McpCliServerStatus[];
 }
 
@@ -45,6 +47,12 @@ export interface McpLogoutEnvelope {
 	schema: 1;
 	server: string;
 	loggedOut: true;
+}
+
+export interface McpEnablementEnvelope {
+	schema: 1;
+	server: string;
+	enabled: boolean;
 }
 
 interface StatusOptions {
@@ -64,13 +72,16 @@ type McpCommand =
 	| { kind: "help"; json: false }
 	| { kind: "status"; json: boolean; probe: boolean; timeoutMs?: number }
 	| { kind: "login"; json: boolean; server: string; timeoutMs?: number }
-	| { kind: "logout"; json: boolean; server: string };
+	| { kind: "logout"; json: boolean; server: string }
+	| { kind: "enablement"; json: boolean; server: string; enabled: boolean };
 
 const MCP_CLI_USAGE = [
 	"Usage:",
 	"  phi mcp status [--json] [--probe] [--timeout-ms N]",
 	"  phi mcp login <server> [--json] [--timeout-ms N]",
 	"  phi mcp logout <server> [--json]",
+	"  phi mcp enable <server> [--json]",
+	"  phi mcp disable <server> [--json]",
 ].join("\n");
 
 /** Handle the one-shot `phi mcp` control surface before normal session startup. */
@@ -95,9 +106,16 @@ export async function handleMcpCommand(args: string[]): Promise<boolean> {
 				command.json,
 				`MCP server ${envelope.server} is ready (credential: ${envelope.credential}).`,
 			);
-		} else {
+		} else if (command.kind === "logout") {
 			const envelope = await logoutMcpServer(agentDir, command.server);
 			writeResult(envelope, command.json, `Logged out of MCP server ${envelope.server}.`);
+		} else {
+			const envelope = await setMcpServerEnabled(agentDir, command.server, command.enabled);
+			writeResult(
+				envelope,
+				command.json,
+				`MCP server ${envelope.server} is ${envelope.enabled ? "enabled" : "disabled"}.`,
+			);
 		}
 		process.exitCode = 0;
 	} catch (error) {
@@ -137,7 +155,7 @@ export async function collectMcpStatus(agentDir: string, options: StatusOptions 
 		if (options.probe) status.probe = probeStatus(manifest, probes.get(manifest.name));
 		servers.push(status);
 	}
-	return { schema: 1, servers };
+	return { schema: 1, capabilities: { enablement: true }, servers };
 }
 
 export async function loginMcpServer(
@@ -187,6 +205,27 @@ export async function logoutMcpServer(agentDir: string, serverName: string): Pro
 	return { schema: 1, server: manifest.name, loggedOut: true };
 }
 
+/** Persist effective enablement through Phi's locked sidecar, never by mutating mcp.json. */
+export async function setMcpServerEnabled(
+	agentDir: string,
+	serverName: string,
+	enabled: boolean,
+): Promise<McpEnablementEnvelope> {
+	const config = await loadBridgeConfig(agentDir);
+	const manifest = findServer(config.manifest, serverName);
+	await writeEnablement(agentDir, config.path, manifest.name, manifest.fingerprint, enabled);
+
+	const updated = findServer((await loadBridgeConfig(agentDir)).manifest, manifest.name);
+	if (updated.enabled !== enabled) {
+		throw new Error(`MCP server "${manifest.name}" could not be ${enabled ? "enabled" : "disabled"}.`);
+	}
+	// Enablement and configuration validity are separate state. The override has
+	// committed successfully even when the newly enabled entry is invalid; status
+	// reports its sanitized configError. Never report a failed toggle after
+	// persisting it (or attempt an unsafe second-lock rollback).
+	return { schema: 1, server: updated.name, enabled: updated.enabled };
+}
+
 function parseMcpCommand(args: string[]): McpCommand {
 	if (args.length === 0 || args[0] === "--help" || args[0] === "-h" || args[0] === "help") {
 		return { kind: "help", json: false };
@@ -211,6 +250,17 @@ function parseMcpCommand(args: string[]): McpCommand {
 			throw new Error(MCP_CLI_USAGE);
 		}
 		return { kind: "logout", json: options.json, server: options.positionals[0] as string };
+	}
+	if (verb === "enable" || verb === "disable") {
+		if (options.probe || options.timeoutMs !== undefined || options.positionals.length !== 1) {
+			throw new Error(MCP_CLI_USAGE);
+		}
+		return {
+			kind: "enablement",
+			json: options.json,
+			server: options.positionals[0] as string,
+			enabled: verb === "enable",
+		};
 	}
 	throw new Error(MCP_CLI_USAGE);
 }
