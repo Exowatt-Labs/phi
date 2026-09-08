@@ -34,7 +34,6 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let exitCode = 0;
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
-	let unsubscribeBackpressure: (() => void) | undefined;
 	let lastAssistantMessage: AssistantMessage | undefined;
 	let contextWindowStarted = false;
 	let disposed = false;
