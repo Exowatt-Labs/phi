@@ -24,6 +24,7 @@ import {
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	isEphemeralCustomMessage,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
 } from "./utils.ts";
@@ -80,10 +81,9 @@ function extractFileOperations(
  * Returns undefined for entries that don't contribute to LLM context.
  */
 function getMessageFromEntryForCompaction(entry: SessionEntry): AgentMessage | undefined {
-	if (entry.type === "compaction") {
-		return undefined;
-	}
-	return sessionEntryToContextMessages(entry)[0];
+	if (entry.type === "compaction") return undefined;
+	const message = sessionEntryToContextMessages(entry)[0];
+	return message && isEphemeralCustomMessage(message) ? undefined : message;
 }
 
 /** Result from compact() - SessionManager adds uuid/parentUuid when saving */
@@ -331,6 +331,8 @@ function estimateTextAndImageContentChars(content: string | Array<{ type: string
  * This is conservative (overestimates tokens).
  */
 export function estimateTokens(message: AgentMessage): number {
+	if (isEphemeralCustomMessage(message)) return 0;
+
 	let chars = 0;
 
 	switch (message.role) {
@@ -378,7 +380,9 @@ function isCutPointMessage(message: AgentMessage): boolean {
 		case "user":
 		case "assistant":
 		case "bashExecution":
+			return true;
 		case "custom":
+			return !message.ephemeral;
 		case "branchSummary":
 		case "compactionSummary":
 			return true;
@@ -392,7 +396,9 @@ function isTurnStartMessage(message: AgentMessage): boolean {
 	switch (message.role) {
 		case "user":
 		case "bashExecution":
+			return true;
 		case "custom":
+			return !message.ephemeral;
 		case "branchSummary":
 		case "compactionSummary":
 			return true;
@@ -420,7 +426,7 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
 	const cutPoints: number[] = [];
 	for (let i = startIndex; i < endIndex; i++) {
 		const entry = entries[i];
-		if (entry.type === "compaction") {
+		if (entry.type === "compaction" || (entry.type === "custom_message" && entry.ephemeral)) {
 			continue;
 		}
 		if (sessionEntryToContextMessages(entry).some(isCutPointMessage)) {
@@ -715,7 +721,7 @@ export async function generateSummaryWithUsage(
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
-	const llmMessages = convertToLlm(currentMessages);
+	const llmMessages = convertToLlm(currentMessages.filter((message) => !isEphemeralCustomMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
 
 	// Build the prompt with conversation wrapped in tags
@@ -1112,7 +1118,7 @@ async function generateTurnPrefixSummary(
 		Math.floor(0.5 * reserveTokens),
 		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
 	); // Smaller budget for turn prefix
-	const llmMessages = convertToLlm(messages);
+	const llmMessages = convertToLlm(messages.filter((message) => !isEphemeralCustomMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	const summarizationMessages = [

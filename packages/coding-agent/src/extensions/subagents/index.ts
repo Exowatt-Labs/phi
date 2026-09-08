@@ -81,7 +81,7 @@ const TaskItem = Type.Object({
 		Type.Number({
 			minimum: 0,
 			description:
-				"Wall-clock budget for this subagent in seconds (0 disables). Default: the subagents.maxRunMinutes setting (120 minutes). Raise it for legitimately long tasks.",
+				"Explicit hard wall-clock cap for this subagent in seconds (0 disables). The default subagents.maxRunMinutes budget is soft and only kills an idle child.",
 		}),
 	),
 });
@@ -127,7 +127,7 @@ const SubagentParams = Type.Object({
 	timeoutSeconds: Type.Optional(
 		Type.Number({
 			minimum: 0,
-			description: "Wall-clock budget in seconds for the single-mode task (0 disables; default 120 minutes).",
+			description: "Explicit hard wall-clock cap in seconds (0 disables; default budget is soft at 120 minutes).",
 		}),
 	),
 	action: Type.Optional(
@@ -165,7 +165,7 @@ export function stallNoteText(name: string, verdict: WatchdogVerdict | { kind: "
 	switch (verdict.kind) {
 		case "soft-stall":
 			return (
-				`[subagent watchdog] "${name}" looks stalled: no child events for ${Math.round(verdict.idleMs / 60_000)}m` +
+				`[subagent watchdog] "${name}" looks stalled: no parsed child events for ${Math.round(verdict.idleMs / 60_000)}m` +
 				`${verdict.inTool ? " (a tool execution is still outstanding)" : " while awaiting model output"}. ` +
 				`It will be auto-killed if the silence continues. To act now: {"action":"kill","target":"${name}"} on the subagent tool.`
 			);
@@ -176,11 +176,15 @@ export function stallNoteText(name: string, verdict: WatchdogVerdict | { kind: "
 				`[subagent watchdog] "${name}" was auto-killed after ${Math.round(verdict.idleMs / 60_000)}m of total silence — ` +
 				"it was wedged, not working. Its failure report arrives with the group results; re-launching the task fresh is safe."
 			);
-		case "budget-kill":
+		case "over-budget":
 			return (
-				`[subagent watchdog] "${name}" was killed after exceeding its ${Math.round(verdict.budgetMs / 60_000)}m run budget. ` +
-				"Its failure report arrives with the group results; relaunch with a larger timeoutSeconds if the task legitimately needs longer."
+				`[subagent watchdog] "${name}" is over its ${Math.round(verdict.budgetMs / 60_000)}m soft run budget but is still producing; it will only be killed if it becomes idle. ` +
+				"This notice is shown in the TUI only."
 			);
+		case "budget-kill":
+			return verdict.explicit
+				? `[subagent watchdog] "${name}" hit its explicit timeoutSeconds hard cap; its failure report arrives with the group results.`
+				: `[subagent watchdog] "${name}" was auto-killed because it was over budget and idle; its failure report arrives with the group results.`;
 		default:
 			return undefined;
 	}
@@ -583,7 +587,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			'Each task can use a named agent definition ("agent"), a direct model reference ("model": "provider/modelId[:thinkingLevel]"), or neither to inherit the session model.',
 			"Give every task a short descriptive name so the live dashboard is readable.",
 			"Progress, per-agent token/cost/context usage and a step timeline are shown live and preserved in the result.",
-			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged stalled, then auto-killed and reported as a failure that is safe to relaunch; per-task timeoutSeconds caps wall-clock time (default 120 minutes).",
+			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged and killed only if it stays idle; the default run budget kills only idle children; an explicit timeoutSeconds is a hard cap; a killed run's partial output is returned.",
 			'Manage in-flight runs with action:"status" (live board) and action:"kill" + target (terminate one run) — never hunt subagent PIDs with ps/kill.',
 		].join(" "),
 		promptSnippet: "Delegate independent tasks to parallel subagents with isolated context",
@@ -715,7 +719,11 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			// Liveness watchdog + budgets: thresholds come from settings (read fresh
 			// per launch so settings.json edits apply without a restart); per-task
 			// timeoutSeconds overrides the budget for that run only.
-			const watchdog = resolveWatchdogConfig(SettingsManager.create(ctx.cwd, getAgentDir()).getSubagentsSettings());
+			const settings = SettingsManager.create(ctx.cwd, getAgentDir());
+			const watchdog = resolveWatchdogConfig(
+				settings.getSubagentsSettings(),
+				settings.getStreamIdleTimeoutSeconds(),
+			);
 			for (let i = 0; i < prepared.length; i++) {
 				const timeoutSeconds = items[i]?.timeoutSeconds;
 				if (timeoutSeconds !== undefined) prepared[i].maxRuntimeMs = timeoutSeconds * 1000;
@@ -724,18 +732,32 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				if (verdict.kind === "ok") return;
 				const content = stallNoteText(run.name, verdict);
 				if (!content) return;
+				const statusKey = `subagents:${run.name}`;
+				if (verdict.kind === "soft-stall" || verdict.kind === "recovered" || verdict.kind === "over-budget") {
+					// These are operator notices only; never inject liveness noise into
+					// the parent model's context.
+					if (ctx.hasUI) ctx.ui.setStatus(statusKey, content);
+					if (ctx.hasUI && verdict.kind === "recovered") {
+						setTimeout(() => ctx.ui.setStatus(statusKey, undefined), 10_000).unref?.();
+					}
+					return;
+				}
 				try {
-					pi.sendMessage<SubagentStallNoteDetails>(
-						{
-							customType: SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
-							content,
-							display: true,
-							details: { name: run.name, verdict: verdict.kind },
-						},
-						{ deliverAs: "steer" },
-					);
+					// Persist only kill notes. The result itself is delivered separately
+					// as a follow-up turn; no steer message is sent here.
+					pi.sendMessage<SubagentStallNoteDetails>({
+						customType: SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
+						content,
+						display: true,
+						ephemeral: true,
+						details: { name: run.name, verdict: verdict.kind },
+					});
 				} catch {
 					// Session tearing down; the kill/flag still happened.
+				}
+				if (ctx.hasUI) {
+					ctx.ui.setStatus(statusKey, content);
+					setTimeout(() => ctx.ui.setStatus(statusKey, undefined), 30_000).unref?.();
 				}
 			};
 
@@ -939,7 +961,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				typeof message.content === "string"
 					? message.content
 					: `subagent watchdog: ${message.details?.verdict ?? "note"}`;
-			const color = message.details?.verdict === "recovered" ? "muted" : "warning";
+			const color = "warning";
 			return new Text(theme.fg(color, truncateText(text, 220)), 0, 0);
 		},
 	);

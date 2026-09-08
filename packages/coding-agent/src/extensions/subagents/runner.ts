@@ -28,6 +28,8 @@ const MAX_TIMELINE_ITEMS = 160;
 const MAX_TEXT_SNIPPET_CHARS = 400;
 const MAX_FINAL_TEXT_BYTES = 50 * 1024;
 const MAX_STDERR_TAIL_CHARS = 2000;
+const MAX_IN_FLIGHT_TEXT_BYTES = 4 * 1024;
+export const DEFAULT_SHUTDOWN_GRACE_MS = 20_000;
 
 export interface RunProcessOptions {
 	defaultCwd: string;
@@ -53,10 +55,12 @@ export interface RunProcessOptions {
 	watchdog?: SubagentWatchdogConfig;
 	/** Wall-clock budget for this run (ms). Overrides watchdog.maxRuntimeMs; 0 disables. */
 	maxRuntimeMs?: number;
-	/** Notified on watchdog verdicts (soft stall, recovery, kills) for parent-session surfacing. */
+	/** Notified on watchdog verdicts for TUI/status surfacing and kill-note persistence. */
 	onStall?: (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }) => void;
 	/** Test seam: base command to spawn instead of re-invoking phi. Args are appended. */
 	invocation?: { command: string; args: string[] };
+	/** Grace after SIGTERM before SIGKILL. Defaults to 20 seconds. */
+	shutdownGraceMs?: number;
 }
 
 export function accumulateUsage(target: Usage, source: Usage): void {
@@ -134,6 +138,43 @@ function capFinalText(text: string): string {
 	return capTextBytes(text, MAX_FINAL_TEXT_BYTES, "\n\n[Final output truncated at 50KB]");
 }
 
+function capInFlightText(text: string): string {
+	if (Buffer.byteLength(text, "utf8") <= MAX_IN_FLIGHT_TEXT_BYTES) return text;
+	const marker = "[Earlier in-flight output truncated]\n";
+	let tail = text;
+	while (Buffer.byteLength(marker + tail, "utf8") > MAX_IN_FLIGHT_TEXT_BYTES) tail = tail.slice(1);
+	return marker + tail;
+}
+
+function isSemanticEvent(event: Record<string, unknown>): boolean {
+	return [
+		"agent_start",
+		"agent_end",
+		"turn_start",
+		"turn_end",
+		"message_start",
+		"message_update",
+		"message_end",
+		"text_delta",
+		"thinking_delta",
+		"tool_execution_start",
+		"tool_execution_update",
+		"tool_execution_end",
+	].includes(event.type as string);
+}
+
+function textFromMessage(message: Record<string, unknown> | undefined): string {
+	if (!message || !Array.isArray(message.content)) return "";
+	return message.content
+		.filter((part): part is { type: string; text: string } => {
+			if (!part || typeof part !== "object") return false;
+			const candidate = part as Record<string, unknown>;
+			return candidate.type === "text" && typeof candidate.text === "string";
+		})
+		.map((part) => part.text)
+		.join("");
+}
+
 /**
  * Execute one subagent run. Never throws: failures (including abort) are
  * recorded on the run snapshot.
@@ -154,13 +195,21 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 	// Tool timeline items by child toolCallId, so completion events can flag errors.
 	const pendingToolItems = new Map<string, Extract<SubagentTimelineItem, { kind: "tool" }>>();
+	let unknownToolActive = false;
+	let inFlightText = "";
 	let wasAborted = false;
 
-	// Liveness bookkeeping: any child output counts as proof of life, and a
-	// stalled flag clears the moment the child speaks again.
-	const bumpActivity = (): void => {
-		run.lastEventAt = Date.now();
-		if (run.stalled) {
+	// Only parsed semantic events prove liveness. A stalled flag clears the
+	// moment one arrives; raw stdout/stderr bytes are intentionally excluded.
+	const noteSemanticEvent = (event: Record<string, unknown>): void => {
+		if (!isSemanticEvent(event)) return;
+		const now = Date.now();
+		run.lastEventAt = now;
+		run.firstParsedEventAt ??= now;
+		if (event.type === "message_start" || event.type === "message_update" || event.type === "message_end") {
+			unknownToolActive = false;
+		}
+		if (run.stalled && !run.killedBy) {
 			run.stalled = false;
 			options.onStall?.(run, { kind: "recovered" });
 			onChange();
@@ -168,6 +217,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 	};
 
 	const handleEvent = (event: Record<string, unknown>): void => {
+		noteSemanticEvent(event);
 		switch (event.type) {
 			case "tool_execution_start": {
 				const toolName = (event.toolName as string) || "tool";
@@ -176,6 +226,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				const item: Extract<SubagentTimelineItem, { kind: "tool" }> = { kind: "tool", name: toolName, detail };
 				pushTimeline(run, item);
 				if (typeof event.toolCallId === "string") pendingToolItems.set(event.toolCallId, item);
+				else unknownToolActive = true;
 				run.usage.toolCalls++;
 				run.activity = detail;
 				onChange();
@@ -187,6 +238,37 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 					if (item) item.isError = true;
 				}
 				if (typeof event.toolCallId === "string") pendingToolItems.delete(event.toolCallId);
+				else unknownToolActive = false;
+				if (unknownToolActive && typeof event.toolCallId === "string" && !pendingToolItems.has(event.toolCallId)) {
+					unknownToolActive = false;
+				}
+				onChange();
+				return;
+			}
+			case "message_update": {
+				const assistantEvent = event.assistantMessageEvent as Record<string, unknown> | undefined;
+				const delta =
+					assistantEvent?.type === "text_delta" && typeof assistantEvent.delta === "string"
+						? assistantEvent.delta
+						: typeof event.delta === "string"
+							? event.delta
+							: undefined;
+				if (delta !== undefined) {
+					inFlightText = capInFlightText(`${inFlightText}${delta}`);
+				} else {
+					const snapshot = textFromMessage(event.message as Record<string, unknown> | undefined);
+					if (snapshot) {
+						inFlightText = capInFlightText(
+							snapshot.startsWith(inFlightText)
+								? snapshot
+								: inFlightText.endsWith(snapshot)
+									? inFlightText
+									: `${inFlightText}${snapshot}`,
+						);
+					}
+				}
+				if (inFlightText) run.inFlightText = inFlightText;
+				run.activity = "responding";
 				onChange();
 				return;
 			}
@@ -213,6 +295,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 						run.finalText = capFinalText(part.text.trim());
 					}
 				}
+				inFlightText = "";
+				run.inFlightText = undefined;
 				run.activity = "thinking";
 				onChange();
 				return;
@@ -245,42 +329,65 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				env: spawnEnv,
 			});
 			run.pid = proc.pid;
+			const spawnedAt = Date.now();
 			let buffer = "";
+			let closed = false;
+			let shuttingDown = false;
+			let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+			const shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 
 			const killProcEscalating = (): void => {
+				if (closed || shuttingDown) return;
+				shuttingDown = true;
 				proc.kill("SIGTERM");
-				const escalate = setTimeout(() => {
-					if (!proc.killed) proc.kill("SIGKILL");
-				}, 5000);
-				escalate.unref?.();
+				shutdownTimer = setTimeout(() => {
+					if (!closed) proc.kill("SIGKILL");
+				}, shutdownGraceMs);
+				shutdownTimer.unref?.();
 			};
 
-			// Watchdog tick: evaluates silence and budget, escalating soft → hard.
-			// One interval covers both; it is cleared when the process closes.
+			// Watchdog tick: semantic silence and the soft/hard budget policy share
+			// one interval, which is cleared as soon as the process closes.
 			let watchdogTimer: ReturnType<typeof setInterval> | undefined;
 			if (
 				options.watchdog &&
-				(options.watchdog.enabled || (options.maxRuntimeMs ?? options.watchdog.maxRuntimeMs) > 0)
+				(options.watchdog.enabled || (options.maxRuntimeMs !== undefined && options.maxRuntimeMs > 0))
 			) {
 				const config = options.watchdog;
 				watchdogTimer = setInterval(() => {
 					if (run.status !== "running" || run.killedBy || wasAborted) return;
+					const now = Date.now();
 					const verdict = evaluateWatchdog(
 						config,
 						{
-							startedAt: run.startedAt ?? Date.now(),
+							startedAt: run.startedAt ?? now,
+							spawnedAt,
 							lastEventAt: run.lastEventAt,
-							inTool: pendingToolItems.size > 0,
+							firstParsedEventAt: run.firstParsedEventAt,
+							inTool: pendingToolItems.size > 0 || unknownToolActive,
 							alreadyStalled: run.stalled === true,
 							maxRuntimeMs: options.maxRuntimeMs,
+							explicitMaxRuntimeMs: options.maxRuntimeMs !== undefined,
+							overBudget: run.overBudget === true,
+							budgetLastCheckedAt: run.budgetLastCheckedAt,
 						},
-						Date.now(),
+						now,
 					);
 					if (verdict.kind === "ok") return;
 					if (verdict.kind === "soft-stall") {
 						run.stalled = true;
-						run.activity = `stalled — no events for ${formatIdleMinutes(verdict.idleMs)}`;
+						run.activity = `stalled — no parsed events for ${formatIdleMinutes(verdict.idleMs)}`;
 						options.onStall?.(run, verdict);
+						onChange();
+						return;
+					}
+					if (verdict.kind === "over-budget") {
+						const firstNotice = run.overBudget !== true;
+						run.overBudget = true;
+						run.overBudgetAt ??= now;
+						run.budgetLastCheckedAt = now;
+						run.activity = "over budget — still producing";
+						if (firstNotice) options.onStall?.(run, verdict);
 						onChange();
 						return;
 					}
@@ -294,9 +401,16 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 						);
 					} else {
 						run.killedBy = "budget";
-						run.errorMessage = budgetKillMessage(verdict.elapsedMs, verdict.budgetMs);
+						run.budgetLastCheckedAt = now;
+						run.errorMessage = budgetKillMessage(
+							verdict.elapsedMs,
+							verdict.budgetMs,
+							verdict.idleMs,
+							verdict.inTool,
+							verdict.explicit,
+						);
 					}
-					run.activity = run.killedBy === "watchdog" ? "killed: stalled" : "killed: over budget";
+					run.activity = run.killedBy === "watchdog" ? "killed: stalled" : "killed: over budget and idle";
 					options.onStall?.(run, verdict);
 					onChange();
 					killProcEscalating();
@@ -316,7 +430,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			};
 
 			proc.stdout.on("data", (data) => {
-				bumpActivity();
+				// Raw bytes are not liveness. Parsed semantic lines update lastEventAt
+				// in handleEvent; this prevents stderr retry storms from looking healthy.
 				buffer += data.toString();
 				const lines = buffer.split("\n");
 				buffer = lines.pop() || "";
@@ -324,18 +439,19 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			});
 
 			proc.stderr.on("data", (data) => {
-				bumpActivity();
 				run.stderrTail = ((run.stderrTail ?? "") + data.toString()).slice(-MAX_STDERR_TAIL_CHARS);
 			});
 
 			proc.on("close", (code, signal) => {
+				closed = true;
+				if (shutdownTimer !== undefined) clearTimeout(shutdownTimer);
 				if (watchdogTimer !== undefined) clearInterval(watchdogTimer);
 				if (buffer.trim()) processLine(buffer);
 				// A signal-terminated child reports a null code; map it to the
-				// conventional 128+SIGTERM so kills never masquerade as success.
-				resolve(code ?? (signal ? 143 : 0));
+				// conventional 128+signal so kills never masquerade as success.
+				const signalExitCode = signal === "SIGKILL" ? 137 : signal === "SIGTERM" ? 143 : 1;
+				resolve(code ?? (signal ? signalExitCode : 0));
 			});
-
 			proc.on("error", (error) => {
 				run.errorMessage = run.errorMessage ?? `Failed to spawn subagent process: ${error.message}`;
 				resolve(1);
@@ -344,10 +460,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			if (options.signal) {
 				const killProc = () => {
 					wasAborted = true;
-					proc.kill("SIGTERM");
-					setTimeout(() => {
-						if (!proc.killed) proc.kill("SIGKILL");
-					}, 5000);
+					killProcEscalating();
 				};
 				if (options.signal.aborted) killProc();
 				else options.signal.addEventListener("abort", killProc, { once: true });
@@ -393,6 +506,9 @@ export function runOutputForModel(run: SubagentRunSnapshot): string {
 	const sections = [`## Run failed: ${error}`];
 	if (run.finalText) {
 		sections.push("## Partial output before failure (preserved — the run did real work before dying)", run.finalText);
+	}
+	if (run.inFlightText) {
+		sections.push("## In-flight partial output (turn was killed)", run.inFlightText);
 	}
 	if (run.timeline.length > 0) {
 		const trail = run.timeline.slice(-20).map((item) => {

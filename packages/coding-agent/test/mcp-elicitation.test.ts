@@ -178,7 +178,9 @@ function temporaryScript(source: string): string {
 	return path;
 }
 
-function fakeUi(options: { hasUI?: boolean; select?: Array<string | undefined>; input?: Array<string | undefined> } = {}) {
+function fakeUi(
+	options: { hasUI?: boolean; select?: Array<string | undefined>; input?: Array<string | undefined> } = {},
+) {
 	const selections = [...(options.select ?? ["Accept"])];
 	const inputs = [...(options.input ?? [])];
 	const notify = vi.fn((_message: string, _type?: "info" | "warning" | "error") => undefined);

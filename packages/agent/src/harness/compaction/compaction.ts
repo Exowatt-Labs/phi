@@ -28,6 +28,7 @@ import {
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	isEphemeralCustomMessage,
 	serializeConversation,
 } from "./utils.ts";
 
@@ -81,6 +82,7 @@ function getMessageFromEntry(entry: SessionTreeEntry): AgentMessage | undefined 
 			entry.display,
 			entry.details,
 			entry.timestamp,
+			entry.ephemeral,
 		);
 	}
 	if (entry.type === "branch_summary") {
@@ -93,10 +95,9 @@ function getMessageFromEntry(entry: SessionTreeEntry): AgentMessage | undefined 
 }
 
 function getMessageFromEntryForCompaction(entry: SessionTreeEntry): AgentMessage | undefined {
-	if (entry.type === "compaction") {
-		return undefined;
-	}
-	return getMessageFromEntry(entry);
+	if (entry.type === "compaction") return undefined;
+	const message = getMessageFromEntry(entry);
+	return message && isEphemeralCustomMessage(message) ? undefined : message;
 }
 
 /** Generated compaction data ready to be persisted as a compaction entry. */
@@ -308,6 +309,8 @@ function estimateTextAndImageContentChars(content: string | Array<{ type: string
 
 /** Estimate token count for one message using a conservative character heuristic. */
 export function estimateTokens(message: AgentMessage): number {
+	if (isEphemeralCustomMessage(message)) return 0;
+
 	let chars = 0;
 
 	switch (message.role) {
@@ -358,12 +361,14 @@ function findValidCutPoints(entries: SessionTreeEntry[], startIndex: number, end
 				const role = entry.message.role;
 				switch (role) {
 					case "bashExecution":
-					case "custom":
 					case "branchSummary":
 					case "compactionSummary":
 					case "user":
 					case "assistant":
 						cutPoints.push(i);
+						break;
+					case "custom":
+						if (!entry.message.ephemeral) cutPoints.push(i);
 						break;
 					case "toolResult":
 						break;
@@ -382,7 +387,7 @@ function findValidCutPoints(entries: SessionTreeEntry[], startIndex: number, end
 			case "leaf":
 				break;
 		}
-		if (entry.type === "branch_summary" || entry.type === "custom_message") {
+		if (entry.type === "branch_summary" || (entry.type === "custom_message" && !entry.ephemeral)) {
 			cutPoints.push(i);
 		}
 	}
@@ -393,7 +398,7 @@ function findValidCutPoints(entries: SessionTreeEntry[], startIndex: number, end
 export function findTurnStartIndex(entries: SessionTreeEntry[], entryIndex: number, startIndex: number): number {
 	for (let i = entryIndex; i >= startIndex; i--) {
 		const entry = entries[i];
-		if (entry.type === "branch_summary" || entry.type === "custom_message") {
+		if (entry.type === "branch_summary" || (entry.type === "custom_message" && !entry.ephemeral)) {
 			return i;
 		}
 		if (entry.type === "message") {
@@ -592,7 +597,7 @@ export async function generateSummaryWithUsage(
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
 	}
-	const llmMessages = convertToLlm(currentMessages);
+	const llmMessages = convertToLlm(currentMessages.filter((message) => !isEphemeralCustomMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
 	if (previousSummary) {
@@ -862,7 +867,7 @@ async function generateTurnPrefixSummary(
 		Math.floor(0.5 * reserveTokens),
 		model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY,
 	);
-	const llmMessages = convertToLlm(messages);
+	const llmMessages = convertToLlm(messages.filter((message) => !isEphemeralCustomMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
 	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	const summarizationMessages = [

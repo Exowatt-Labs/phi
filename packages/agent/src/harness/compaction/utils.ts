@@ -11,6 +11,11 @@ export interface FileOperations {
 	edited: Set<string>;
 }
 
+/** Whether a custom message should be omitted from compacted summaries. */
+export function isEphemeralCustomMessage(message: AgentMessage): boolean {
+	return message.role === "custom" && message.ephemeral === true;
+}
+
 /** Create an empty file-operation accumulator. */
 export function createFileOps(): FileOperations {
 	return {

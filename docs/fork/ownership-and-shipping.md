@@ -43,6 +43,8 @@ So:
 - Landing a commit on `main` ships nothing.
 - A hub bundle reaches only people who run `/hub install` — that is opt-in
   config sharing, not distribution.
+- Built-in runtime behavior such as the stall guard and subagent watchdog is
+  in the binary. A settings fragment or hub bundle cannot ship those changes.
 - **Merging to `main` and cutting a build are one task, not two.** After a
   user-visible change lands, build and archive a candidate to the feed so it
   can be tested at its immutable release URL. Main candidate publication does

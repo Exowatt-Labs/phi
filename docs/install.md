@@ -34,6 +34,10 @@ phi --version
 phi --help    # header says phi
 ```
 
+The binary includes the stall guard and subagent watchdog. Their behavior is documented in
+[Stall guard v4](fork/stall-guard.md) and [Subagents and watchdog](fork/subagents.md); updating
+phi updates these runtime safeguards together with the rest of the binary.
+
 ## Updating
 
 When a newer internal build is available, interactive phi shows a yellow footer hint:

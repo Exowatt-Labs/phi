@@ -17,16 +17,15 @@ export const SUBAGENT_RESULTS_MESSAGE_TYPE = "subagent-results";
 export const SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE = "subagent-compaction-note";
 
 /**
- * Custom message surfacing a watchdog verdict on a live run: flagged stalled,
- * recovered, auto-killed for silence, or killed for exceeding its budget.
- * Displayed to the user immediately and steered into the model's next turn.
+ * Custom message persisting a watchdog kill note. Soft-stall, recovery, and
+ * over-budget notices stay in the TUI and are not sent into model context.
  */
 export const SUBAGENT_STALL_NOTE_MESSAGE_TYPE = "subagent-stall-note";
 
 /** Details persisted on stall-note messages. */
 export interface SubagentStallNoteDetails {
 	name: string;
-	verdict: "soft-stall" | "recovered" | "stall-kill" | "budget-kill";
+	verdict: "stall-kill" | "budget-kill";
 }
 
 /**
@@ -93,10 +92,19 @@ export interface SubagentRunSnapshot {
 	stopReason?: string;
 	errorMessage?: string;
 	stderrTail?: string;
-	/** Timestamp of the last child output (any stdout/stderr data). Liveness signal. */
+	/** Timestamp of the last parsed semantic child event (raw bytes do not count). */
 	lastEventAt?: number;
+	/** Timestamp of the first parsed event; used to show spawn grace in status/debugging. */
+	firstParsedEventAt?: number;
 	/** Soft watchdog flag: the child has been silent past the stall threshold. */
 	stalled?: boolean;
+	/** The default budget was exceeded while the child was still producing. */
+	overBudget?: boolean;
+	/** First over-budget notice and last 15-minute recheck timestamps. */
+	overBudgetAt?: number;
+	budgetLastCheckedAt?: number;
+	/** Assistant text accumulated from message_update deltas before a killed turn. */
+	inFlightText?: string;
 	/** Set when the run was terminated by the watchdog, its budget, or a kill action. */
 	killedBy?: "watchdog" | "budget" | "kill-action";
 

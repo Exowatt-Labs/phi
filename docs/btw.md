@@ -152,7 +152,9 @@ This is the only way a `/btw` answer escapes the side panel into a durable sessi
 been part of the conversation.
 
 Claude Code has no equivalent for this. Use it when the side answer is relevant enough to
-influence the ongoing main turn — without spawning a new session.
+influence the ongoing main turn — without spawning a new session. This is a normal
+`nextTurn` custom message; it is different from the stall guard's ephemeral harness reminder,
+which is not replayed into later model requests. See [Stall guard v4](fork/stall-guard.md).
 
 ---
 

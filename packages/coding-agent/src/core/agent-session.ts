@@ -902,6 +902,7 @@ export class AgentSession {
 				message.content,
 				message.display,
 				message.details,
+				message.ephemeral,
 			);
 		} else if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
 			this.sessionManager.appendMessage(message);
@@ -1536,6 +1537,7 @@ export class AgentSession {
 			content: message.content ?? [],
 			display: message.display,
 			details: message.details,
+			...(message.ephemeral ? { ephemeral: true } : {}),
 			timestamp: Date.now(),
 		}));
 		this._systemPromptOverride = result?.systemPrompt;
@@ -1957,7 +1959,7 @@ export class AgentSession {
 	 * @param options.deliverAs Delivery mode: "steer", "followUp", or "nextTurn"
 	 */
 	async sendCustomMessage<T = unknown>(
-		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details">,
+		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "ephemeral">,
 		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
 	): Promise<void> {
 		const appMessage = {
@@ -1967,6 +1969,7 @@ export class AgentSession {
 			content: message.content ?? [],
 			display: message.display,
 			details: message.details,
+			...(message.ephemeral ? { ephemeral: true } : {}),
 			timestamp: Date.now(),
 		} satisfies CustomMessage<T>;
 		if (options?.deliverAs === "nextTurn") {
@@ -1990,10 +1993,11 @@ export class AgentSession {
 		} else {
 			this.agent.state.messages.push(appMessage);
 			this.sessionManager.appendCustomMessageEntry(
-				message.customType,
-				message.content,
-				message.display,
-				message.details,
+				appMessage.customType,
+				appMessage.content,
+				appMessage.display,
+				appMessage.details,
+				appMessage.ephemeral,
 			);
 			this._emit({ type: "message_start", message: appMessage });
 			this._emit({ type: "message_end", message: appMessage });

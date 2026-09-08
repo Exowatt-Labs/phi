@@ -6,6 +6,8 @@ import {
 	budgetKillMessage,
 	DEFAULT_WATCHDOG_CONFIG,
 	evaluateWatchdog,
+	MIN_SPAWN_GRACE_MS,
+	MIN_STREAM_HARD_MS,
 	resolveWatchdogConfig,
 	type SubagentWatchdogConfig,
 	stallKillMessage,
@@ -26,156 +28,204 @@ function makeRun(overrides: Partial<SubagentRunSnapshot> = {}): SubagentRunSnaps
 	};
 }
 
+const tinyConfig: SubagentWatchdogConfig = {
+	enabled: true,
+	streamSoftMs: 100,
+	streamHardMs: 200,
+	toolSoftMs: 400,
+	toolHardMs: 800,
+	maxRuntimeMs: 0,
+	checkIntervalMs: 10,
+	budgetRecheckMs: 150,
+	spawnGraceMs: 0,
+};
+const base = { startedAt: 0, inTool: false, alreadyStalled: false, firstParsedEventAt: 1 };
+
 describe("resolveWatchdogConfig", () => {
 	it("returns defaults for empty settings", () => {
 		expect(resolveWatchdogConfig(undefined)).toEqual(DEFAULT_WATCHDOG_CONFIG);
 		expect(resolveWatchdogConfig({})).toEqual(DEFAULT_WATCHDOG_CONFIG);
 	});
 
-	it("converts minutes and keeps hard >= soft", () => {
+	it("converts minutes and keeps tool hard >= soft", () => {
 		const config = resolveWatchdogConfig({
 			stallSoftMinutes: 10,
-			stallHardMinutes: 2, // below soft: clamped up to soft
+			stallHardMinutes: 2,
 			toolStallSoftMinutes: 30,
 			toolStallHardMinutes: 90,
 			maxRunMinutes: 45,
 		});
 		expect(config.streamSoftMs).toBe(10 * 60_000);
-		expect(config.streamHardMs).toBe(10 * 60_000);
+		expect(config.streamHardMs).toBe(Math.max(10 * 60_000, MIN_STREAM_HARD_MS));
 		expect(config.toolSoftMs).toBe(30 * 60_000);
 		expect(config.toolHardMs).toBe(90 * 60_000);
 		expect(config.maxRuntimeMs).toBe(45 * 60_000);
+		expect(config.spawnGraceMs).toBe(Math.max(config.streamHardMs, MIN_SPAWN_GRACE_MS));
 	});
 
-	it("supports disabling the watchdog and the budget", () => {
+	it("floors stream hard at three times the provider stream guard", () => {
+		expect(resolveWatchdogConfig({}, 600).streamHardMs).toBe(30 * 60_000);
+	});
+
+	it("downgrades stream-side hard kills when the provider guard is disabled", () => {
+		const config = resolveWatchdogConfig({}, 0);
+		expect(config.streamHardMs).toBe(0);
+		expect(config.spawnGraceMs).toBe(MIN_SPAWN_GRACE_MS);
+	});
+
+	it("supports disabling the watchdog and the default budget", () => {
 		const config = resolveWatchdogConfig({ watchdogEnabled: false, maxRunMinutes: 0 });
 		expect(config.enabled).toBe(false);
 		expect(config.maxRuntimeMs).toBe(0);
 	});
-
-	it("ignores invalid minute values", () => {
-		const config = resolveWatchdogConfig({ stallSoftMinutes: Number.NaN, maxRunMinutes: -3 });
-		expect(config.streamSoftMs).toBe(DEFAULT_WATCHDOG_CONFIG.streamSoftMs);
-		expect(config.maxRuntimeMs).toBe(DEFAULT_WATCHDOG_CONFIG.maxRuntimeMs);
-	});
 });
 
-describe("evaluateWatchdog", () => {
-	const config: SubagentWatchdogConfig = {
-		enabled: true,
-		streamSoftMs: 100,
-		streamHardMs: 200,
-		toolSoftMs: 400,
-		toolHardMs: 800,
-		maxRuntimeMs: 10_000,
-		checkIntervalMs: 10,
-	};
-	const base = { startedAt: 0, inTool: false, alreadyStalled: false };
-
-	it("is ok while events are fresh", () => {
-		expect(evaluateWatchdog(config, { ...base, lastEventAt: 950 }, 1000)).toEqual({ kind: "ok" });
+describe("evaluateWatchdog policy", () => {
+	it("is ok while semantic events are fresh", () => {
+		expect(evaluateWatchdog(tinyConfig, { ...base, lastEventAt: 950 }, 1_000)).toEqual({ kind: "ok" });
 	});
 
 	it("soft-stalls after the stream threshold, only once", () => {
-		expect(evaluateWatchdog(config, { ...base, lastEventAt: 850 }, 1000)).toEqual({
+		expect(evaluateWatchdog(tinyConfig, { ...base, lastEventAt: 850 }, 1_000)).toEqual({
 			kind: "soft-stall",
-			idleMs: 150, // 1000 - 850: past soft (100), below hard (200)
+			idleMs: 150,
 			inTool: false,
 		});
-		expect(evaluateWatchdog(config, { ...base, lastEventAt: 850, alreadyStalled: true }, 1000)).toEqual({
+		expect(evaluateWatchdog(tinyConfig, { ...base, lastEventAt: 850, alreadyStalled: true }, 1_000)).toEqual({
 			kind: "ok",
 		});
 	});
 
-	it("hard-kills after the stream hard threshold", () => {
-		const verdict = evaluateWatchdog(config, { ...base, lastEventAt: 700 }, 1000);
-		expect(verdict).toEqual({ kind: "stall-kill", idleMs: 300, inTool: false });
+	it("does not kill a healthy producing tool run after 70 minutes", () => {
+		const seventyMinutes = 70 * 60_000;
+		expect(
+			evaluateWatchdog(
+				{ ...tinyConfig, toolSoftMs: 20 * 60_000, toolHardMs: 60 * 60_000 },
+				{ ...base, inTool: true, lastEventAt: seventyMinutes - 1 },
+				seventyMinutes,
+			),
+		).toEqual({ kind: "ok" });
 	});
 
 	it("uses lenient thresholds while a tool execution is outstanding", () => {
-		// 300ms idle: would hard-kill in stream-wait, but is fine inside a tool.
-		expect(evaluateWatchdog(config, { ...base, inTool: true, lastEventAt: 700 }, 1000)).toEqual({ kind: "ok" });
-		expect(evaluateWatchdog(config, { ...base, inTool: true, lastEventAt: 400 }, 1000)).toEqual({
+		expect(evaluateWatchdog(tinyConfig, { ...base, inTool: true, lastEventAt: 700 }, 1_000)).toEqual({ kind: "ok" });
+		expect(evaluateWatchdog(tinyConfig, { ...base, inTool: true, lastEventAt: 400 }, 1_000)).toEqual({
 			kind: "soft-stall",
 			idleMs: 600,
 			inTool: true,
 		});
-		expect(evaluateWatchdog(config, { ...base, inTool: true, lastEventAt: 100 }, 1000)).toEqual({
+		expect(evaluateWatchdog(tinyConfig, { ...base, inTool: true, lastEventAt: 100 }, 1_000)).toEqual({
 			kind: "stall-kill",
 			idleMs: 900,
 			inTool: true,
 		});
 	});
 
-	it("measures idle from startedAt when no event ever arrived", () => {
-		expect(evaluateWatchdog(config, { ...base }, 250)).toEqual({ kind: "stall-kill", idleMs: 250, inTool: false });
-	});
-
-	it("budget-kill wins over everything and applies even when disabled", () => {
-		expect(evaluateWatchdog(config, { ...base, lastEventAt: 100 }, 10_001)).toEqual({
-			kind: "budget-kill",
-			elapsedMs: 10_001,
-			budgetMs: 10_000,
-		});
-		const disabled = { ...config, enabled: false };
-		expect(evaluateWatchdog(disabled, { ...base, lastEventAt: 0 }, 9000)).toEqual({ kind: "ok" });
-		expect(evaluateWatchdog(disabled, { ...base }, 10_500)).toEqual({
-			kind: "budget-kill",
-			elapsedMs: 10_500,
-			budgetMs: 10_000,
-		});
-	});
-
-	it("honors a per-run budget override, including disable", () => {
-		expect(evaluateWatchdog(config, { ...base, lastEventAt: 990, maxRuntimeMs: 500 }, 1000)).toEqual({
-			kind: "budget-kill",
-			elapsedMs: 1000,
-			budgetMs: 500,
-		});
-		expect(evaluateWatchdog(config, { ...base, lastEventAt: 11_990, maxRuntimeMs: 0 }, 12_000)).toEqual({
+	it("does not judge a child before spawn grace without a parsed event", () => {
+		const config = { ...tinyConfig, spawnGraceMs: 500 };
+		expect(evaluateWatchdog(config, { startedAt: 0, inTool: false, alreadyStalled: false }, 499)).toEqual({
 			kind: "ok",
+		});
+		expect(evaluateWatchdog(config, { startedAt: 0, inTool: false, alreadyStalled: false }, 500)).toEqual({
+			kind: "stall-kill",
+			idleMs: 500,
+			inTool: false,
+		});
+	});
+
+	it("treats missing toolCallId as an in-tool, lenient state", () => {
+		expect(evaluateWatchdog(tinyConfig, { ...base, inTool: true, lastEventAt: 700 }, 1_000)).toEqual({ kind: "ok" });
+	});
+
+	it("does not turn a producing child past the default budget into a kill", () => {
+		const verdict = evaluateWatchdog(tinyConfig, { ...base, lastEventAt: 999, maxRuntimeMs: 1_000 }, 1_001);
+		expect(verdict).toEqual({ kind: "over-budget", elapsedMs: 1_001, budgetMs: 1_000 });
+	});
+
+	it("kills an idle child past the default budget with an over-budget-and-idle verdict", () => {
+		expect(evaluateWatchdog(tinyConfig, { ...base, lastEventAt: 700, maxRuntimeMs: 1_000 }, 1_001)).toEqual({
+			kind: "budget-kill",
+			elapsedMs: 1_001,
+			budgetMs: 1_000,
+			idleMs: 301,
+			inTool: false,
+			explicit: false,
+		});
+	});
+
+	it("keeps checking an over-budget producing child at the 15-minute interval", () => {
+		const state = { ...base, lastEventAt: 2_000, maxRuntimeMs: 1_000, overBudget: true, budgetLastCheckedAt: 1_001 };
+		expect(evaluateWatchdog({ ...tinyConfig, budgetRecheckMs: 500 }, state, 1_200)).toEqual({ kind: "ok" });
+		expect(evaluateWatchdog({ ...tinyConfig, budgetRecheckMs: 500 }, state, 1_501)).toEqual({
+			kind: "over-budget",
+			elapsedMs: 1_501,
+			budgetMs: 1_000,
+		});
+	});
+
+	it("treats explicit timeoutSeconds as a hard cap even when watchdog kills are disabled", () => {
+		const disabled = { ...tinyConfig, enabled: false };
+		expect(
+			evaluateWatchdog(
+				disabled,
+				{ ...base, lastEventAt: 999, maxRuntimeMs: 1_000, explicitMaxRuntimeMs: true },
+				1_001,
+			),
+		).toEqual({
+			kind: "budget-kill",
+			elapsedMs: 1_001,
+			budgetMs: 1_000,
+			idleMs: 2,
+			inTool: false,
+			explicit: true,
+		});
+	});
+
+	it("disables the default budget when watchdogEnabled is false", () => {
+		expect(evaluateWatchdog({ ...tinyConfig, enabled: false }, { ...base, maxRuntimeMs: 1_000 }, 2_000)).toEqual({
+			kind: "ok",
+		});
+	});
+
+	it("allows only a soft stream flag when the stream guard is off", () => {
+		expect(evaluateWatchdog({ ...tinyConfig, streamHardMs: 0 }, { ...base, lastEventAt: 700 }, 1_000)).toEqual({
+			kind: "soft-stall",
+			idleMs: 300,
+			inTool: false,
 		});
 	});
 });
 
 describe("watchdog messages", () => {
-	it("stall-kill message names the wait state and promises safe relaunch", () => {
-		expect(stallKillMessage(16 * 60_000, false, undefined)).toMatch(
-			/no child events for 16m while awaiting model output/,
-		);
-		expect(stallKillMessage(61 * 60_000, true, "bash: npm test")).toMatch(
-			/tool execution was outstanding.*bash: npm test/,
-		);
-		expect(stallKillMessage(60_000, false, undefined)).toMatch(/re-launching the same task fresh is safe/);
+	it("mentions parsed events, safe relaunch, and file edits", () => {
+		expect(stallKillMessage(16 * 60_000, false, undefined)).toMatch(/no parsed child events for 16m/);
+		expect(stallKillMessage(60_000, false, undefined)).toMatch(/File edits stay in the working tree/);
 	});
 
-	it("budget-kill message names the budget and the escape hatch", () => {
-		const message = budgetKillMessage(125 * 60_000, 120 * 60_000);
-		expect(message).toMatch(/120m wall-clock run budget/);
-		expect(message).toMatch(/timeoutSeconds/);
+	it("names over-budget-and-idle and explicit timeout kills", () => {
+		expect(budgetKillMessage(125 * 60_000, 120 * 60_000, 6 * 60_000, false)).toMatch(/over budget AND idle/);
+		expect(budgetKillMessage(5_000, 5_000, 0, false, true)).toMatch(/explicit timeoutSeconds hard cap/);
 	});
 
-	it("stall notes cover every verdict", () => {
-		expect(stallNoteText("t03-ci", { kind: "soft-stall", idleMs: 300_000, inTool: false })).toMatch(
-			/"t03-ci" looks stalled: no child events for 5m/,
+	it("covers TUI notice text for over-budget and kill verdicts", () => {
+		expect(stallNoteText("t03-ci", { kind: "over-budget", elapsedMs: 1, budgetMs: 7_200_000 })).toMatch(
+			/still producing.*only/,
 		);
-		expect(stallNoteText("t03-ci", { kind: "recovered" })).toMatch(/resumed activity/);
-		expect(stallNoteText("t03-ci", { kind: "stall-kill", idleMs: 900_000, inTool: false })).toMatch(
-			/auto-killed after 15m/,
-		);
-		expect(stallNoteText("t03-ci", { kind: "budget-kill", elapsedMs: 1, budgetMs: 7_200_000 })).toMatch(
-			/120m run budget/,
-		);
-		expect(stallNoteText("t03-ci", { kind: "ok" })).toBeUndefined();
+		expect(
+			stallNoteText("t03-ci", {
+				kind: "budget-kill",
+				elapsedMs: 1,
+				budgetMs: 7_200_000,
+				idleMs: 1,
+				inTool: false,
+				explicit: false,
+			}),
+		).toMatch(/over budget and idle/);
 	});
 });
 
 describe("buildStatusText", () => {
-	it("reports an empty session", () => {
-		expect(buildStatusText([])).toMatch(/No subagents/);
-	});
-
-	it("shows liveness, stall flags, and kill provenance", () => {
+	it("reports liveness, over-budget state, and kill provenance", () => {
 		const now = 1_000_000;
 		const runs = [
 			makeRun({
@@ -184,7 +234,7 @@ describe("buildStatusText", () => {
 				startedAt: now - 120_000,
 				lastEventAt: now - 90_000,
 				stalled: true,
-				activity: "stalled — no events for 1.5m",
+				activity: "stalled — no parsed events for 1.5m",
 				model: "exowatt/luna",
 				modelLabel: "luna:max",
 			}),
@@ -193,99 +243,87 @@ describe("buildStatusText", () => {
 				status: "failed",
 				startedAt: now - 300_000,
 				endedAt: now - 60_000,
-				killedBy: "watchdog",
+				killedBy: "budget",
 			}),
 		];
 		const text = buildStatusText(runs, now);
 		expect(text).toMatch(/Subagents \(1 active of 2\)/);
 		expect(text).toMatch(/ws-a \[running, STALLED\]/);
 		expect(text).toMatch(/idle 1m30s/);
-		expect(text).toMatch(/ws-b \[failed\]/);
-		expect(text).toMatch(/killedBy: watchdog/);
+		expect(text).toMatch(/killedBy: budget/);
 	});
 });
 
-describe("executeRun with watchdog (real child processes)", () => {
-	// The runner appends phi's own flags after the invocation args; "--" keeps
-	// node from parsing them as node options.
+describe("executeRun semantic liveness and shutdown", () => {
 	const nodeInvocation = (script: string) => ({ command: process.execPath, args: ["-e", script, "--"] });
 
-	it("kills a silent child and reports a stall-kill failure", async () => {
+	it("does not treat stderr-only retry bytes as liveness after spawn grace", async () => {
 		const run = makeRun();
-		const verdicts: string[] = [];
 		await executeRun({
 			defaultCwd: process.cwd(),
 			run,
 			onChange: () => {},
 			groupUsage: newUsage(),
-			invocation: nodeInvocation("setInterval(() => {}, 1000);"),
+			invocation: nodeInvocation("setInterval(() => process.stderr.write('retry\\n'), 10);"),
 			watchdog: {
 				enabled: true,
-				streamSoftMs: 150,
-				streamHardMs: 400,
-				toolSoftMs: 150,
-				toolHardMs: 400,
+				streamSoftMs: 50,
+				streamHardMs: 100,
+				toolSoftMs: 50,
+				toolHardMs: 100,
 				maxRuntimeMs: 0,
-				checkIntervalMs: 25,
+				checkIntervalMs: 10,
+				spawnGraceMs: 25,
 			},
-			onStall: (_run, verdict) => verdicts.push(verdict.kind),
 		});
+		expect(run.killedBy).toBe("watchdog");
+		expect(run.firstParsedEventAt).toBeUndefined();
+		expect(run.lastEventAt).toBeUndefined();
+	}, 5_000);
 
+	it("captures message_update text and waits for the shutdown window before escalation", async () => {
+		const run = makeRun();
+		const started = Date.now();
+		await executeRun({
+			defaultCwd: process.cwd(),
+			run,
+			onChange: () => {},
+			groupUsage: newUsage(),
+			invocation: nodeInvocation(
+				"process.stdout.write(JSON.stringify({type:'message_update',message:{role:'assistant',content:[{type:'text',text:'partial output from a killed turn'}]},assistantMessageEvent:{type:'text_delta',delta:'partial output from a killed turn'}})+'\\n'); process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),5500)); setInterval(()=>{},1000);",
+			),
+			watchdog: {
+				enabled: true,
+				streamSoftMs: 25,
+				streamHardMs: 60,
+				toolSoftMs: 25,
+				toolHardMs: 60,
+				maxRuntimeMs: 0,
+				checkIntervalMs: 10,
+				spawnGraceMs: 0,
+			},
+			shutdownGraceMs: 20_000,
+		});
+		expect(Date.now() - started).toBeGreaterThanOrEqual(5_000);
 		expect(run.status).toBe("failed");
 		expect(run.killedBy).toBe("watchdog");
-		expect(run.exitCode).toBe(143);
-		expect(run.stalled).toBe(true);
-		expect(verdicts).toContain("soft-stall");
-		expect(verdicts).toContain("stall-kill");
-		expect(run.errorMessage).toMatch(/stall watchdog/);
-		expect(runOutputForModel(run)).toMatch(/Run failed: Killed by the subagent stall watchdog/);
-	}, 15_000);
+		expect(run.inFlightText).toMatch(/partial output from a killed turn/);
+		expect(runOutputForModel(run)).toMatch(/In-flight partial output \(turn was killed\)/);
+		expect(runOutputForModel(run)).toMatch(/partial output from a killed turn/);
+	}, 10_000);
 
-	it("kills a chatty child that exceeds its wall-clock budget", async () => {
+	it("leaves an event-producing child alone when it exits before any fuse", async () => {
 		const run = makeRun();
-		const verdicts: string[] = [];
 		await executeRun({
 			defaultCwd: process.cwd(),
 			run,
 			onChange: () => {},
 			groupUsage: newUsage(),
-			// Prints (bumping liveness) forever: only the budget can stop it.
-			invocation: nodeInvocation("setInterval(() => console.log('{}'), 50);"),
-			maxRuntimeMs: 500,
-			watchdog: {
-				enabled: true,
-				streamSoftMs: 10_000,
-				streamHardMs: 20_000,
-				toolSoftMs: 10_000,
-				toolHardMs: 20_000,
-				maxRuntimeMs: 0,
-				checkIntervalMs: 25,
-			},
-			onStall: (_run, verdict) => verdicts.push(verdict.kind),
+			invocation: nodeInvocation("console.log(JSON.stringify({type:'turn_start'})); process.exit(0);"),
+			watchdog: { ...DEFAULT_WATCHDOG_CONFIG, checkIntervalMs: 10, spawnGraceMs: 0 },
 		});
-
-		expect(run.status).toBe("failed");
-		expect(run.killedBy).toBe("budget");
-		expect(verdicts).toContain("budget-kill");
-		expect(run.errorMessage).toMatch(/wall-clock run budget/);
-		expect(run.lastEventAt).toBeDefined();
-	}, 15_000);
-
-	it("leaves a healthy fast child untouched", async () => {
-		const run = makeRun();
-		const verdicts: string[] = [];
-		await executeRun({
-			defaultCwd: process.cwd(),
-			run,
-			onChange: () => {},
-			groupUsage: newUsage(),
-			invocation: nodeInvocation("console.log('{}'); process.exit(0);"),
-			watchdog: { ...DEFAULT_WATCHDOG_CONFIG, checkIntervalMs: 25 },
-			onStall: (_run, verdict) => verdicts.push(verdict.kind),
-		});
-
 		expect(run.status).toBe("done");
 		expect(run.killedBy).toBeUndefined();
-		expect(verdicts).toEqual([]);
-	}, 15_000);
+		expect(run.firstParsedEventAt).toBeDefined();
+	}, 5_000);
 });

@@ -1442,6 +1442,8 @@ pi.sendMessage({
   content: "Message text",
   display: true,
   details: { ... },
+  // Optional: include only until the next assistant message is added.
+  ephemeral: true,
 }, {
   triggerTurn: true,
   deliverAs: "steer",
@@ -1454,6 +1456,8 @@ pi.sendMessage({
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
   - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
 - `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`).
+
+Set `ephemeral: true` on the message to keep it in the session for display and forensics while excluding it from LLM context after the next assistant message exists. Without `ephemeral`, custom messages remain in context for the rest of the session.
 
 ### pi.sendUserMessage(content, options?)
 

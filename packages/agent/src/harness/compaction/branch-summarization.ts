@@ -16,6 +16,7 @@ import {
 	extractFileOpsFromMessage,
 	type FileOperations,
 	formatFileOperations,
+	isEphemeralCustomMessage,
 	serializeConversation,
 } from "./utils.ts";
 
@@ -101,11 +102,19 @@ export async function collectEntriesForBranchSummary(
 function getMessageFromEntry(entry: SessionTreeEntry): AgentMessage | undefined {
 	switch (entry.type) {
 		case "message":
-			if (entry.message.role === "toolResult") return undefined;
+			if (entry.message.role === "toolResult" || isEphemeralCustomMessage(entry.message)) return undefined;
 			return entry.message;
 
 		case "custom_message":
-			return createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp);
+			if (entry.ephemeral) return undefined;
+			return createCustomMessage(
+				entry.customType,
+				entry.content,
+				entry.display,
+				entry.details,
+				entry.timestamp,
+				entry.ephemeral,
+			);
 
 		case "branch_summary":
 			return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
@@ -222,7 +231,7 @@ export async function generateBranchSummary(
 	if (messages.length === 0) {
 		return ok({ summary: "No content to summarize", readFiles: [], modifiedFiles: [] });
 	}
-	const llmMessages = convertToLlm(messages);
+	const llmMessages = convertToLlm(messages.filter((message) => !isEphemeralCustomMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
 	let instructions: string;
 	if (replaceInstructions && customInstructions) {

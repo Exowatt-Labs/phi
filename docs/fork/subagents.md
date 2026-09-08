@@ -111,25 +111,29 @@ entirely, so spawning a child makes zero built-in Feads requests. See
 
 ## Liveness watchdog and budgets
 
-A child can wedge in ways that produce no error: a silently dead provider stream (connection
-open, no bytes — the 2026-08-28 t03-ci incident: 1h26m of nothing) or a hung tool process
-(a 19h e2e run). Two layers of defense:
+A child can wedge without an error: a dead provider stream or a hung tool process. The v2
+watchdog uses **parsed child events** as liveness, not raw stdout/stderr bytes. It grants spawn
+grace before expecting the first event, and treats a `tool_execution_start` without a
+`toolCallId` as `inTool` (the lenient, tool-side path).
 
-1. **Stream idle timeout (all of phi, not just subagents).** `packages/ai` guards every
-   provider stream: no stream event for `retry.streamIdleTimeoutSeconds` (default 300, `0`
-   disables) aborts the transport and surfaces a *retryable* error, which the normal retry
-   policy restarts. A wedged child therefore usually unwedges itself within minutes.
-2. **Subagent liveness watchdog (the runner).** Any child stdout/stderr counts as proof of
-   life (`--mode json` children emit events constantly when healthy). Total silence past a
-   soft threshold flags the run **stalled** on the board and injects a `subagent-stall-note`
-   into the parent thread; past a hard threshold the child is killed (SIGTERM → SIGKILL) and
-   reported as a failure whose text says it was wedged and is safe to relaunch. Thresholds
-   are tool-aware: quiet is tolerated far longer while a tool execution is outstanding
-   (builds are legitimately silent) than while awaiting model output.
+Two layers apply:
 
-Every run also has a **wall-clock budget** (default 120 minutes): exceeded → killed and
-reported, even if chatty. Raise it per task with `timeoutSeconds` (0 disables) for known-long
-work, or change the default in settings.
+1. **Stream idle timeout (all of phi).** `packages/ai` aborts a provider stream after
+   `retry.streamIdleTimeoutSeconds` (default 300; `0` disables) and lets normal retry policy
+   restart it.
+2. **Subagent watchdog (the runner).** A soft stall is a TUI/footer notice only. A stream-side
+   hard kill is allowed at `max(15 minutes, 3 × retry.streamIdleTimeoutSeconds)`; when the
+   stream idle guard is disabled, this path is soft-only. Tool-side thresholds remain
+   tool-aware so a quiet build is not judged like a quiet model stream.
+
+Soft-stall, recovered, and over-budget notices never enter the parent model's context. A kill
+result does trigger a parent turn. The runner sends `SIGTERM`, waits 20 seconds for the child
+to flush, then sends `SIGKILL`; the failure report includes the killed turn's partial output.
+
+The default **120-minute run budget** kills only an idle child. A producing child that runs over
+budget is flagged and checked again every 15 minutes. An explicit per-task `timeoutSeconds` is
+still a hard cap; `0` disables that cap. `subagents.watchdogEnabled: false` disables every
+watchdog kill, including budget kills.
 
 `settings.json` knobs (all optional, minutes):
 
@@ -138,17 +142,16 @@ work, or change the default in settings.
   "retry": { "streamIdleTimeoutSeconds": 300 },
   "subagents": {
     "watchdogEnabled": true,
-    "stallSoftMinutes": 5,      // silent while awaiting model output → flagged stalled
-    "stallHardMinutes": 15,     // → auto-killed
+    "stallSoftMinutes": 5,      // silent while awaiting model output → TUI/footer flag
+    "stallHardMinutes": 15,     // stream hard floor; see 3× stream-idle rule above
     "toolStallSoftMinutes": 20, // silent while a tool execution is outstanding
     "toolStallHardMinutes": 60,
-    "maxRunMinutes": 120        // wall-clock budget; 0 disables
+    "maxRunMinutes": 120        // default budget; 0 disables
   }
 }
 ```
 
-A watchdog/budget kill unblocks the group delivery too: the finished lanes' results no longer
-wait on a wedged sibling.
+A watchdog kill unblocks group delivery: finished lanes no longer wait on a wedged sibling.
 
 ## Usage accounting
 

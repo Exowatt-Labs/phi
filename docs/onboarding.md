@@ -64,6 +64,11 @@ a hardened, hub-connected internal product:
    the pi.dev model-catalog overlay are all off unless opted in; `/share`
    (which uploaded transcripts to a GitHub gist) is disabled with an
    explanation. Nothing deleted, every switch documented.
+5. **Turn and child-run recovery** — stall guard v4 detects only short,
+   unstructured no-tool stalls and uses a capped ephemeral reminder; the
+   subagent watchdog measures parsed events, preserves producing children, and
+   reports kills with partial output. See [Stall guard v4](fork/stall-guard.md)
+   and [Subagents and watchdog](fork/subagents.md).
 
 Full audit trail: [Exowatt delta](fork/exowatt-delta.md).
 

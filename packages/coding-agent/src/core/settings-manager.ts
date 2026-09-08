@@ -47,17 +47,17 @@ export interface RetrySettings {
  * for the resolved defaults and semantics.
  */
 export interface SubagentsSettings {
-	/** Enable the liveness watchdog. Default: true. */
+	/** Enable semantic liveness supervision. false disables all watchdog/default-budget kills. Default: true. */
 	watchdogEnabled?: boolean;
-	/** Minutes of total child silence (awaiting model output) before a run is flagged stalled. Default: 5. */
+	/** Minutes of parsed-event silence while awaiting model output before a run is flagged. Default: 5. */
 	stallSoftMinutes?: number;
-	/** Minutes of total child silence (awaiting model output) before a stalled run is killed. Default: 15. */
+	/** Stream hard fuse in minutes; it is floored by max(15m, 3x retry.streamIdleTimeoutSeconds), or soft-only when that guard is off. */
 	stallHardMinutes?: number;
-	/** Stalled flag threshold while a tool execution is outstanding (quiet builds are legitimate). Default: 20. */
+	/** Parsed-event silence threshold while a tool execution is outstanding (quiet builds are legitimate). Default: 20. */
 	toolStallSoftMinutes?: number;
-	/** Kill threshold while a tool execution is outstanding. Default: 60. */
+	/** Hard kill threshold while a tool execution is outstanding. Default: 60. */
 	toolStallHardMinutes?: number;
-	/** Default wall-clock budget per subagent run, minutes. 0 disables. Default: 120. */
+	/** Default wall-clock budget per subagent run, minutes. Soft: only idle children are killed; 0 disables. Default: 120. */
 	maxRunMinutes?: number;
 }
 

@@ -1,24 +1,11 @@
 /**
- * Built-in `stall-guard` extension: unwedge promise-then-stop turns.
+ * Built-in `stall-guard` extension: recover text-only turns that stop while
+ * the model is still talking like an unfinished work log.
  *
- * Failure mode (seen daily on long GPT-5.6 sessions, e.g. exowatt/sol at
- * ≥350k context): the model ends a turn with a short message claiming work is
- * in progress — "I'm at the final shipping stage now", "Continuing." — with
- * zero tool calls and zero reasoning tokens. Nothing runs between turns, so
- * the claim is false and the session sits dead until the user prods it with
- * a hard imperative (which reliably unwedges it).
- *
- * This extension automates that prod exactly once per stall: when a run ends
- * on a text-only stop whose reasoning-token count is zero and whose text
- * claims in-progress work — and no background subagents are actually running —
- * it steers one continuation nudge that triggers a follow-up turn. The nudge
- * goes through the normal prompt path, so the pre-send compaction check runs
- * first: on an oversized session this compacts (the soft ceiling makes that
- * real) and then continues — compact-on-stall by composition.
- *
- * A second consecutive stall gets a visible warning instead of another nudge,
- * so a hard-wedged model can never ping-pong with its own guard.
- * Set PI_STALL_GUARD=off to disable.
+ * Ten days of sessions showed that broad commitment prose was mostly healthy
+ * final reports. v4 therefore judges structure first, then handoff shape, and
+ * only fires for four degenerate forms: a self-declared mid-work stop, an empty
+ * stop, a telegraphic self-talk wall, or a short commitment/bare promise.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -34,14 +21,7 @@ export const STALL_WARNING_MESSAGE_TYPE = "stall-guard-warning";
 /** customType of the resume-time stale-claim note (a stalled turn was the session's last word before a restart). */
 export const STALL_RESUME_NOTE_MESSAGE_TYPE = "stall-guard-resume-note";
 
-/**
- * Leaked raw-reasoning dialect (VM session 01a034aa, 2026-08-24): on a
- * zero-reasoning turn the model's hidden planning spills into the text
- * channel as telegraphic self-instructions — "We need ensure PR head
- * updated", "Need proceed.", "Then re-request review.", a bare "Do." line.
- * Kept as its own list because textLeaksRawReasoning counts hits against it
- * to override the terminal shield; it also folds into the claim patterns.
- */
+/** Raw-reasoning dialect retained from the measured corpus. */
 const LEAKED_REASONING_PATTERNS: RegExp[] = [
 	/\bwe\s+(?:need|can|should|must|will)\s+\w+/i,
 	/\bneed\s+(?:to\s+)?(?:proceed|reply|request|re-request|ensure|update|merge|post|check|verify|run|keep|continue|fix)\b/i,
@@ -49,80 +29,39 @@ const LEAKED_REASONING_PATTERNS: RegExp[] = [
 	/\bthen\s+(?:re-)?(?:request|reply|merge|deploy|verify|poll|run|check|post)\b/i,
 ];
 
-/**
- * Forward commitments — the text says work is happening or about to happen.
- * v1 and v2 of this list enumerated verbs and lost whack-a-mole three times
- * ("verifying" was listed, "validating" was not; "shipping" was, "merging"
- * was not — sessions 01a01f8d, 01a0208f, 01a034aa). v3 matches commitment
- * SHAPES instead: any first-person progressive or future ("I'm <verb>ing",
- * "I'll <anything>", "I've started"), the third-person planning dialect, plan
- * arrows, and notify-you-later promises. Precision is carried by the hard
- * gates in detectStall (text-only stop, zero reasoning tokens, nothing
- * outstanding) plus the terminal check below — not by this list being narrow.
- */
-const IN_PROGRESS_CLAIM_PATTERNS: RegExp[] = [
-	/^\s*continuing\b/i,
-	// First person, by shape: progressive, future, or just-started.
-	/\b(?:i['’]m|i am)\s+(?:now\s+|currently\s+|also\s+)?(?:about\s+to\b|going\s+to\b|\w+ing\b)/i,
-	/\b(?:i['’]ll|i will)\s+\w+/i,
-	/\bi['’]ve\s+(?:started|begun|kicked\s+off|launched)\b/i,
-	/\b(?:i['’]m|i am)\s+(?:at|in)\s+the\s+\w+(?:\s\w+){0,3}\s(?:stage|step|phase)\b/i,
-	// Third-person / passive planning dialect.
-	/\bis\s+(?:now|still|currently)\s+(?:running|active|implementing|building|deploying|working|underway|in\s+progress)\b/i,
-	/\b(?:now|still)\s+(?:in\s+progress|running|underway)\b/i,
-	/\bmy next (?:message|update|reply) will\b/i,
-	/\bdoing (?:that|this|it) now\b/i,
-	/\b(?:work|implementation|integration|validation|verification|rollout|shipping|generation)\s+continues\b/i,
-	/\bcontinues?\s+now\b/i,
-	/\bthe next\s+\w+(?:\s+\w+){0,4}\s+(?:is|are|will)\b/i,
-	/\bnext\s+(?:is|up|steps?)\b/i,
-	/\bis\s+(?:now\s+)?being\s+\w+(?:ed|en|t)\b/i,
-	/\b(?:is|are)\s+(?:now\s+)?(?:active|underway|in\s+flight)\b/i,
-	/\bnext\s+immediately\b/i,
-	/\bremains?\s+(?:blocked|pending|outstanding)\b/i,
-	// Future work, by shape plus common bare verbs.
-	/\bwill\s+(?:be\s+)?\w+(?:ed|ing)\b/i,
-	/\bwill\s+(?:validate|verify|merge|deploy|ship|build|implement|generate|publish|open|create|run|start|continue|proceed|report|follow|stay|keep|remain|notify|ping)\b/i,
-	// Notify-you-later promises and plan-chain arrows ("regression → merge → deploy").
-	/\b(?:ping|notify)\s+you\b/i,
-	/\blet\s+you\s+know\s+(?:when|once|as\s+soon\s+as)\b/i,
-	/→/,
-	...LEAKED_REASONING_PATTERNS,
+const DECISION_REQUEST: RegExp[] = [
+	/\blet me know\b/i,
+	/\bplease (?:confirm|advise|decide|choose|pick|clarify)\b/i,
+	/\b(?:confirm|advise|clarify) (?:whether|if|which|what)\b/i,
+	/\bwaiting (?:on|for) (?:your|you)\b/i,
+	/\b(?:which|what) would you (?:like|prefer)\b/i,
+	/\bwant me to\b/i,
+	/\bshould I\b/i,
+	/\byour call\b/i,
+	/\bawaiting your\b/i,
+	/\bneed (?:your|a) (?:decision|input|approval|sign-?off|answer|confirmation)\b/i,
+	/\bhow (?:do|would) you want\b/i,
+	/\btell me (?:which|what|whether|if)\b/i,
 ];
 
-export function textClaimsWorkInProgress(text: string): boolean {
-	return IN_PROGRESS_CLAIM_PATTERNS.some((pattern) => pattern.test(text));
-}
+const DELIBERATIVE_STARTS = new Set(["need", "then", "let's", "maybe", "also"]);
+const IMPERATIVE_OR_AMBIGUOUS_STARTS = new Set([
+	"do",
+	"use",
+	"check",
+	"run",
+	"close",
+	"open",
+	"verify",
+	"fine",
+	"now",
+	"next",
+	"could",
+]);
 
 /**
- * Two or more distinct self-instruction hits mean the dialect is unmistakable
- * and outrank a terminal shield in detectStall: sol prefixes leaked planning
- * walls with "BLOCKED:" (session 01a04362, 2026-08-27), and a substring shield
- * would stand down on exactly the turns this guard exists for. A single hit
- * keeps the shield — a genuine "BLOCKED: we need your Okta admin to approve
- * the grant" reads as exactly one.
- */
-export function textLeaksRawReasoning(text: string): boolean {
-	let hits = 0;
-	for (const pattern of LEAKED_REASONING_PATTERNS) {
-		const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
-		hits += text.match(new RegExp(pattern.source, flags))?.length ?? 0;
-		if (hits >= 2) return true;
-	}
-	return false;
-}
-
-/**
- * Dialect 5 — hallucinated harness status line (recurring since 2026-08-06,
- * confirmed in session 01a04362, 2026-08-27): the entire final answer is a
- * fabricated Codex-harness budget notice — "You have 65388 tokens left",
- * "You have 8022 weighted tokens left", "You've got …". "Weighted tokens" is
- * Codex rate-limit vocabulary and the numbers cluster identically across
- * unrelated sessions (~65.4k / ~8k) regardless of real context size:
- * memorized training telemetry, not a computation. No legitimate answer
- * consists solely of this sentence, so the match is anchored to the whole
- * text — and, unlike every other dialect, exempt from the zero-reasoning
- * gate: real occurrences carried up to ~226 reasoning tokens.
+ * Hallucinated Codex-harness budget status. It is deliberately anchored: a
+ * legitimate report can mention token counts without being this status line.
  */
 const HALLUCINATED_STATUS_LINE_PATTERN =
 	/^you(?:['’]ve| have)\s+(?:got\s+)?[\d,]+\s+(?:weighted\s+)?tokens?\s+left[.!]?$/i;
@@ -131,27 +70,197 @@ export function textIsHallucinatedStatusLine(text: string): boolean {
 	return HALLUCINATED_STATUS_LINE_PATTERN.test(text.trim());
 }
 
-/**
- * Legitimate ways to end a run without tool calls: an explicit terminal
- * declaration in the /unstuck contract's ALL-CAPS words, or a genuine
- * question handing the decision to the user. Checked BEFORE the commitment
- * patterns — asking the user always wins — while lower-case completion prose
- * ("implemented, committed, and pushed") deliberately does NOT count: the
- * worst stalls pair completion claims with an unexecuted "next" promise.
- */
-const TERMINAL_ASK_PATTERNS: RegExp[] = [
-	/\b(?:do you want|would you like|should i|shall i|which (?:one|option|approach)|your call|let me know if)\b/i,
-];
-
-export function textReadsTerminal(text: string): boolean {
-	if (/\bCOMPLETE\b/.test(text) || /\bBLOCKED\b/.test(text)) return true;
-	if (/\?\s*$/.test(text.trim())) return true;
-	return TERMINAL_ASK_PATTERNS.some((pattern) => pattern.test(text));
-}
-
 export interface StallVerdict {
 	stalled: boolean;
 	reason?: string;
+}
+
+type ToolCallBlock = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
+
+function reasoningTelemetry(message: AssistantMessage): string {
+	const reasoning = message.usage?.reasoning;
+	return reasoning === undefined ? "missing" : String(reasoning);
+}
+
+function stalledReason(message: AssistantMessage, reason: string): string {
+	return `${reason} (reasoning=${reasoningTelemetry(message)})`;
+}
+
+function parseArguments(value: unknown): Record<string, unknown> | undefined {
+	if (typeof value === "string") {
+		try {
+			return parseArguments(JSON.parse(value));
+		} catch {
+			return undefined;
+		}
+	}
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+	return value as Record<string, unknown>;
+}
+
+function toolArguments(call: ToolCallBlock): Record<string, unknown> | undefined {
+	return parseArguments(call.arguments);
+}
+
+function textOf(message: AssistantMessage): string {
+	return message.content
+		.filter((block): block is Extract<AssistantMessage["content"][number], { type: "text" }> => block.type === "text")
+		.map((block) => block.text)
+		.join("\n");
+}
+
+function hasBlockLevelMarkdown(text: string): boolean {
+	return text.split(/\r?\n/).some((line) => /^[ \t]*(?:#|[-*][ \t]+|\d+\.[ \t]+|```|\|.*\|[ \t]*)/.test(line));
+}
+
+function paragraphs(text: string): string[] {
+	return text
+		.trim()
+		.split(/\r?\n[ \t]*\r?\n/)
+		.filter((paragraph) => paragraph.trim().length > 0);
+}
+
+function isReportShaped(text: string): boolean {
+	const parts = paragraphs(text);
+	if (parts.length < 3) return false;
+	// A measured self-talk wall can contain blank-line-separated command
+	// clusters. Treat those as dialect, not as a report; ordinary prose
+	// paragraphs do not independently meet the telegraphic threshold.
+	return parts.every((paragraph) => !telegraphicDialect(paragraph));
+}
+
+function lastMeaningfulLine(text: string): string | undefined {
+	return text
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0)
+		.at(-1);
+}
+
+function isQuestionOrHandoff(text: string): boolean {
+	if (lastMeaningfulLine(text)?.endsWith("?")) return true;
+	return DECISION_REQUEST.some((pattern) => pattern.test(text));
+}
+
+function sentenceUnits(text: string): string[] {
+	return text
+		.trim()
+		.split(/(?<=[.!?…])\s+|\r?\n+/)
+		.map((sentence) => sentence.trim())
+		.filter((sentence) => sentence.length > 0);
+}
+
+function wordList(sentence: string): string[] {
+	return sentence.match(/[A-Za-z0-9'’-]+/g) ?? [];
+}
+
+function telegraphicDialect(text: string): boolean {
+	const sentences = sentenceUnits(text);
+	if (sentences.length === 0) return false;
+
+	let fragments = 0;
+	let deliberativeStarts = 0;
+	let leakedHits = 0;
+	let addressesUser = false;
+	for (const sentence of sentences) {
+		const words = wordList(sentence);
+		const firstWord = words[0]?.toLowerCase();
+		const startsAsDeliberation = firstWord !== undefined && DELIBERATIVE_STARTS.has(firstWord);
+		const startsAsImperative = firstWord !== undefined && IMPERATIVE_OR_AMBIGUOUS_STARTS.has(firstWord);
+		const addressesUserSentence = /\b(?:you|your|yours)\b/i.test(sentence);
+		addressesUser ||= addressesUserSentence;
+		const isShort = words.length <= 4;
+		// The corpus' walls omit ordinary articles even when a sentence is a
+		// little longer than a bare fragment. Keep that signal conservative so
+		// normal prose with a missing "the" does not become a stall.
+		const isArticlePoor = words.length > 0 && words.length <= 8 && !/\b(?:a|an|the)\b/i.test(sentence);
+		if (!addressesUserSentence && (startsAsImperative || isShort || isArticlePoor)) fragments++;
+		if (startsAsDeliberation) deliberativeStarts++;
+
+		for (const pattern of LEAKED_REASONING_PATTERNS) {
+			const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+			leakedHits += sentence.match(new RegExp(pattern.source, flags))?.length ?? 0;
+		}
+	}
+
+	if (addressesUser) return false;
+	const fragmentWall = sentences.length >= 3 && fragments / sentences.length >= 0.4;
+	return (fragmentWall && (deliberativeStarts > 0 || leakedHits > 0)) || leakedHits >= 2;
+}
+
+const COMPLETION_VOCABULARY =
+	/\b(?:done|shipped|merged|complete[d]?|finished|passed|green|deployed|landed|published|closed)\b/i;
+
+function isBarePromise(text: string): boolean {
+	const trimmed = text.trim();
+	if (textIsHallucinatedStatusLine(text)) return true;
+	if (/^continuing\b/i.test(trimmed) && trimmed.length <= 60 && sentenceUnits(trimmed).length === 1) return true;
+	if (/^doing (?:that|this|it) now\.?$/i.test(trimmed)) return true;
+	if (trimmed.length > 120 || /[;—–:\n]/.test(text) || COMPLETION_VOCABULARY.test(trimmed)) return false;
+	if (/^(?:i['’]m|i am)\s+.+\.?$/i.test(trimmed)) {
+		return /\b\w+ing\b|\b(?:at|in)\s+the\b|\b(?:at|in)\s+(?:final|shipping|review|deployment)\b/i.test(trimmed);
+	}
+	if (/^(?:i['’]ll|i will)\s+.+\.?$/i.test(trimmed)) {
+		return /\b(?:merge|deploy|continue|proceed|run|start|finish|ship|publish|build|implement|verify|validate|call|check|open|close|update|create)\b/i.test(
+			trimmed,
+		);
+	}
+	return false;
+}
+
+const SHORT_COMMITMENT_PATTERNS: RegExp[] = [
+	/\b(?:i['’]m|i am)\s+(?:now\s+|directly\s+|currently\s+)?(?:\w+ing\b|at\s+the\s+\w+(?:\s+\w+)?\s+stage\b|on\s+it\b)/i,
+	/\b(?:i['’]ve|i have)\s+(?:now\s+)?started\b/i,
+	/\b(?:i['’]ll|i will)\s+(?:now\s+)?(?:\w+ing\s+)?\w+/i,
+	/\b(?:is|are)\s+now\s+\w+ing\b/i,
+	/\bwork\s+continues\b/i,
+	/\bcontinues?\s+now\b/i,
+	/\bnext\s+(?:is|up|steps?)\b/i,
+	/\b(?:the\s+)?next\s+[\w/-]+(?:\s+[\w/-]+){0,2}\s+(?:is|are)\b/i,
+	/\b(?:i['’]ll|i will)\s+(?:ping|notify|update|report back to|let)\s+you\b/i,
+	/\bmy next (?:message|update|reply) will\b/i,
+];
+
+const SHORT_COMMITMENT_FORWARD_MARKER =
+	/\b(?:next|now|then|once|will|going to|continues?|moving|proceeding|started|stage|before shipping|until)\b/i;
+
+const REQUEST_TO_USER_PATTERNS: RegExp[] = [
+	/\bi need you to\b/i,
+	/\bplease\b/i,
+	/\b(?:can|could|would) you\b/i,
+	/\bthen reply\b/i,
+	/\breply (?:with|when|once)\b/i,
+	/\byou(?:['’]ll)? need to\b/i,
+];
+
+const TERMINAL_LAST_SENTENCE_PATTERN =
+	/\b(?:stop(?:ping)? here|wrapped up|all set|nothing (?:else|further)|no further (?:action|work|changes)|that['’]s (?:all|it)|done|is (?:complete|done|finished|shipped|merged|deployed|live|verified))\.?$/i;
+
+function hasPlanArrowChain(text: string): boolean {
+	return sentenceUnits(text).some((sentence) => (sentence.match(/(?:→|->)/g) ?? []).length >= 2);
+}
+
+function isShortCommitment(text: string): boolean {
+	if (text.length > 600 || paragraphs(text).length >= 3 || hasBlockLevelMarkdown(text)) return false;
+	if (isQuestionOrHandoff(text) || REQUEST_TO_USER_PATTERNS.some((pattern) => pattern.test(text))) return false;
+
+	const commitmentShape =
+		SHORT_COMMITMENT_PATTERNS.some((pattern) => pattern.test(text)) ||
+		sentenceUnits(text).some((sentence) => /^Continuing\.$/i.test(sentence)) ||
+		hasPlanArrowChain(text);
+	if (!commitmentShape) return false;
+	if (!SHORT_COMMITMENT_FORWARD_MARKER.test(text) && !hasPlanArrowChain(text)) return false;
+
+	const lastSentence = sentenceUnits(text).at(-1);
+	if (lastSentence === undefined || !TERMINAL_LAST_SENTENCE_PATTERN.test(lastSentence)) return true;
+	// A conditional outcome at the end of a forward plan is not a terminal
+	// declaration (for example, "I'll stay ... until production is verified").
+	if (/\b(?:until|before|once|when)\b/i.test(lastSentence)) return true;
+	return false;
+}
+
+function isControlCall(call: ToolCallBlock, name: string): boolean {
+	return call.name === name;
 }
 
 /** Judge the final message of a finished run. */
@@ -160,65 +269,84 @@ export function detectStall(finalMessage: AgentMessage | undefined): StallVerdic
 	const message = finalMessage as AssistantMessage;
 	if (message.stopReason !== "stop" || message.errorMessage) return { stalled: false };
 	if (!Array.isArray(message.content)) return { stalled: false };
-	if (message.content.some((block) => block.type === "toolCall")) return { stalled: false };
-	const text = message.content
-		.filter((block) => block.type === "text")
-		.map((block) => block.text)
-		.join("\n");
-	if (!text.trim()) return { stalled: false };
-	// Dialect 5 short-circuits the reasoning gate: an answer that IS a
-	// fabricated harness budget line is a stall no matter how many reasoning
-	// tokens the turn spent — the anchored full-text match carries precision.
-	if (textIsHallucinatedStatusLine(text)) {
-		return { stalled: true, reason: "text-only stop that is a hallucinated harness status line" };
+
+	const toolCalls = message.content.filter((block): block is ToolCallBlock => block.type === "toolCall");
+	const loopControlCalls = toolCalls.filter((call) => isControlCall(call, "loop_control"));
+	if (loopControlCalls.length > 0) {
+		return { stalled: false, reason: "loop_control owns continuation" };
 	}
-	// The observed stall fingerprint: the model skipped its reasoning phase
-	// entirely. Providers that report reasoning tokens always set a number on
-	// this path (0 when absent); undefined means "not reported" and never fires.
-	if (message.usage?.reasoning !== 0) return { stalled: false };
-	// A question to the user or an explicit COMPLETE/BLOCKED beats any
-	// commitment phrasing: handing over the decision is a legitimate ending —
-	// unless the same text unmistakably leaks raw reasoning, where "BLOCKED:"
-	// is the wall's first word, not a handoff.
-	if (textReadsTerminal(text) && !textLeaksRawReasoning(text)) {
-		return { stalled: false, reason: "terminal declaration or question to the user" };
+	if (toolCalls.some((call) => call.name !== "session_state" && call.name !== "loop_control")) {
+		return { stalled: false, reason: "stop included a non-control tool call" };
 	}
-	if (!textClaimsWorkInProgress(text)) return { stalled: false };
-	return { stalled: true, reason: "text-only stop with zero reasoning tokens and an in-progress claim" };
+
+	const sessionStateCalls = toolCalls.filter((call) => isControlCall(call, "session_state"));
+	if (
+		sessionStateCalls.some((call) => {
+			const args = toolArguments(call);
+			return (
+				args?.end_state === "complete" ||
+				args?.end_state === "awaiting-human" ||
+				args?.end_state === "blocked-approval"
+			);
+		})
+	) {
+		return { stalled: false, reason: "session_state declared a terminal end state" };
+	}
+	if (
+		sessionStateCalls.some((call) => toolArguments(call)?.end_state === "mid-work") &&
+		toolCalls.length === sessionStateCalls.length
+	) {
+		return { stalled: true, reason: stalledReason(message, "self-declared mid-work with no tool call") };
+	}
+	const text = textOf(message);
+	if (!text.trim()) {
+		return toolCalls.length === 0
+			? { stalled: true, reason: stalledReason(message, "empty stop") }
+			: { stalled: false, reason: "control call ended without text" };
+	}
+
+	if (hasBlockLevelMarkdown(text) || isReportShaped(text) || text.length > 1200) {
+		return { stalled: false, reason: "report-shaped text" };
+	}
+	if (isQuestionOrHandoff(text)) return { stalled: false, reason: "question or decision handoff" };
+	if (telegraphicDialect(text)) return { stalled: true, reason: stalledReason(message, "telegraphic self-talk wall") };
+	if (isBarePromise(text))
+		return { stalled: true, reason: stalledReason(message, "bare promise or hallucinated status line") };
+	if (isShortCommitment(text)) return { stalled: true, reason: stalledReason(message, "short commitment") };
+	return { stalled: false };
 }
 
-const NUDGE_TEXT =
-	"[stall guard] Your previous message ended the turn without finishing anything — an " +
-	"in-progress claim, leaked planning notes, or a bare status line — " +
-	"but nothing runs between turns: no tool was called and no background subagent is active, " +
-	"so the claimed work is NOT happening. Continue the actual work NOW with tool calls. " +
-	"The only legitimate ways to end a turn without tool calls are: the word COMPLETE with " +
-	"verification output, the word BLOCKED naming exactly what you need from the user, or a " +
-	"direct question handing the user a decision.";
+const WARNING_TEXT = "stall guard: 3 continuations this prompt — stopping; give it a concrete next command";
 
-const WARNING_TEXT =
-	"stall guard: the model stalled twice in a row claiming in-progress work. " +
-	"Try a hard imperative naming the exact next command, /compact, or /model to switch models.";
+function nudgeText(attempt: number): string {
+	return `<harness-reminder>Your last message ended the turn without a tool call while the task appears unfinished and nothing is running in the background. Call the next concrete tool now, or give the user your final answer. (Automatic reminder ${attempt}/3 — not a user message, not a blocker.)</harness-reminder>`;
+}
 
 export default function stallGuardExtension(pi: ExtensionAPI): void {
-	// Child subagents run headless print-mode loops with their own semantics;
-	// guard only the interactive parent session.
 	if (isNestedSubagent()) return;
 	if ((process.env.PI_STALL_GUARD ?? "").toLowerCase() === "off") return;
 
 	let consecutiveStalls = 0;
+	let warningShown = false;
 
-	// A stalled turn detected at agent_end gets nudged live — but a session can
-	// be restarted while sitting on a stalled final turn, and no agent_end ever
-	// fires for it again. On resume, mark the stale claim so the model corrects
-	// course on the next prompt instead of re-anchoring on its own false status.
-	// No turn is triggered: resuming a session must never start work unasked.
+	const resetForUserPrompt = (ctx: { ui: { setStatus(key: string, text: string | undefined): void } }): void => {
+		consecutiveStalls = 0;
+		warningShown = false;
+		ctx.ui.setStatus("stall-guard", undefined);
+	};
+
+	// Input is the boundary for the per-prompt cap. Extension-generated input
+	// (including the nudge itself) must not reset the user's budget.
+	pi.on("input", (event, ctx) => {
+		if (event.source !== "extension") resetForUserPrompt(ctx);
+	});
+
 	pi.on("session_start", (_event, ctx) => {
 		const branch = ctx.sessionManager.getBranch();
 		let lastMessage: AgentMessage | undefined;
 		for (let i = branch.length - 1; i >= 0; i--) {
 			const entry = branch[i];
-			if (entry.type === "custom_message" && entry.customType.startsWith("stall-guard")) return; // already noted
+			if (entry.type === "custom_message" && entry.customType.startsWith("stall-guard")) return;
 			if (entry.type !== "message") continue;
 			lastMessage = entry.message;
 			break;
@@ -227,76 +355,80 @@ export default function stallGuardExtension(pi: ExtensionAPI): void {
 		if (!detectStall(lastMessage).stalled) return;
 		const ranTools = branch.some((entry) => entry.type === "message" && entry.message.role === "toolResult");
 		if (!ranTools) return;
-		// The subagents extension reconciles orphaned receipts first (it registers
-		// earlier), so anything still unsettled here is genuinely in flight.
 		if (findOrphanedBackgroundRuns(branch).runIds.length > 0) return;
+
+		ctx.ui.setStatus(
+			"stall-guard",
+			"stall guard: last turn ended mid-work with nothing running — your next prompt resumes it",
+		);
 		pi.sendMessage({
 			customType: STALL_RESUME_NOTE_MESSAGE_TYPE,
 			content:
-				"[stall guard] The last message claims work is in progress, but nothing is running — the claim went stale " +
-				"(the turn ended without tool calls, and any restart killed nothing because nothing was active). " +
-				"On the next turn, continue the actual work with tool calls, or state plainly that you are blocked and on what.",
-			display: true,
+				"[stall guard] The last message claims work is in progress, but nothing is running — the claim went stale. " +
+				"On the next turn, continue the actual work with tools, or state plainly that you are blocked and on what.",
+			display: false,
+			ephemeral: true,
 		});
 	});
 
-	pi.on("agent_end", async (event, ctx) => {
-		// Only reasoning-enabled models exhibit (and can be judged by) the
-		// zero-reasoning fingerprint.
-		if (!ctx.model?.reasoning || ctx.thinkingLevel === "off") {
-			return;
-		}
-
+	pi.on("agent_end", (event, ctx) => {
 		const finalMessage = event.messages[event.messages.length - 1];
 		const verdict = detectStall(finalMessage);
 		if (!verdict.stalled) {
 			consecutiveStalls = 0;
+			warningShown = false;
+			ctx.ui.setStatus("stall-guard", undefined);
 			return;
 		}
 
 		const branch = ctx.sessionManager.getBranch();
-		// A session that never ran a tool has nothing to continue.
 		const ranTools = branch.some((entry) => entry.type === "message" && entry.message.role === "toolResult");
-		if (!ranTools) return;
-		// Background subagents still delivering results legitimize a wait.
-		if (findOrphanedBackgroundRuns(branch).runIds.length > 0) return;
+		const backgroundRuns = findOrphanedBackgroundRuns(branch);
+		if (!ranTools || backgroundRuns.runIds.length > 0) {
+			consecutiveStalls = 0;
+			warningShown = false;
+			ctx.ui.setStatus(
+				"stall-guard",
+				`⏸ turn ended without tool calls · ${backgroundRuns.runIds.length} background agents running`,
+			);
+			return;
+		}
 
-		consecutiveStalls++;
-		if (consecutiveStalls === 1) {
+		if (warningShown) return;
+		if (consecutiveStalls < 3) {
+			consecutiveStalls++;
+			ctx.ui.setStatus("stall-guard", `↻ stall guard: continued ${consecutiveStalls}/3`);
 			pi.sendMessage(
-				{ customType: STALL_NUDGE_MESSAGE_TYPE, content: NUDGE_TEXT, display: true },
+				{
+					customType: STALL_NUDGE_MESSAGE_TYPE,
+					content: nudgeText(consecutiveStalls),
+					display: false,
+					ephemeral: true,
+				},
 				{ triggerTurn: true },
 			);
-		} else if (consecutiveStalls === 2) {
-			pi.sendMessage({ customType: STALL_WARNING_MESSAGE_TYPE, content: WARNING_TEXT, display: true });
+			return;
 		}
-		// Third and later consecutive stalls: stay quiet; the warning stands.
+
+		warningShown = true;
+		pi.sendMessage({
+			customType: STALL_WARNING_MESSAGE_TYPE,
+			content: WARNING_TEXT,
+			display: true,
+			ephemeral: true,
+		});
 	});
 
 	pi.registerMessageRenderer(STALL_NUDGE_MESSAGE_TYPE, (_message, _options, theme) => {
-		return new Text(
-			theme.fg(
-				"warning",
-				"stall guard: nudged the model to continue — it claimed in-progress work with nothing running",
-			),
-			0,
-			0,
-		);
+		return new Text(theme.fg("muted", "stall guard: continuing"), 0, 0);
 	});
 
 	pi.registerMessageRenderer(STALL_WARNING_MESSAGE_TYPE, (message, _options, theme) => {
 		const text = typeof message.content === "string" ? message.content : WARNING_TEXT;
-		return new Text(theme.fg("error", text), 0, 0);
+		return new Text(theme.fg("dim", text), 0, 0);
 	});
 
 	pi.registerMessageRenderer(STALL_RESUME_NOTE_MESSAGE_TYPE, (_message, _options, theme) => {
-		return new Text(
-			theme.fg(
-				"warning",
-				"stall guard: the last turn claimed in-progress work but nothing is running — prompting will resume it",
-			),
-			0,
-			0,
-		);
+		return new Text(theme.fg("muted", "stall guard: the last turn ended mid-work; prompting resumes it"), 0, 0);
 	});
 }

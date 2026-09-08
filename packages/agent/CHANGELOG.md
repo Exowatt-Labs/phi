@@ -9,6 +9,7 @@
 
 ### Added
 
+- Added ephemeral custom-message payloads for harness reminders. An `ephemeral` message is retained in the session for display and forensics, removed from later LLM context once a later assistant message exists, and omitted from compaction summaries.
 - Added bounded `Session.findEntriesOnBranch()` and `findEntryOnBranch()` queries with explicit traversal, filtering, ordering, and limit options.
 
 ## [0.83.0] - 2026-07-29

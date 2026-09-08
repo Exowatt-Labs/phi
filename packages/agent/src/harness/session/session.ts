@@ -120,6 +120,7 @@ export function sessionEntryToContextMessages(
 				entry.display,
 				entry.details,
 				entry.timestamp,
+				entry.ephemeral,
 			),
 		];
 	}
@@ -244,6 +245,7 @@ export interface Session<TMetadata extends SessionMetadata = SessionMetadata> {
 		content: string | (TextContent | ImageContent)[],
 		display: boolean,
 		details?: T,
+		ephemeral?: boolean,
 	): Promise<string>;
 	appendLabel(targetId: string, label: string | undefined): Promise<string>;
 	appendSessionName(name: string): Promise<string>;
@@ -469,6 +471,7 @@ class StoreSession<TMetadata extends SessionMetadata = SessionMetadata> implemen
 		content: string | (TextContent | ImageContent)[],
 		display: boolean,
 		details?: T,
+		ephemeral = false,
 	): Promise<string> {
 		return this.appendTypedEntry(
 			(base) =>
@@ -479,6 +482,7 @@ class StoreSession<TMetadata extends SessionMetadata = SessionMetadata> implemen
 					content,
 					display,
 					details,
+					...(ephemeral ? { ephemeral: true } : {}),
 				}) satisfies CustomMessageEntry<T>,
 		);
 	}

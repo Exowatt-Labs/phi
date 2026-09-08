@@ -19,7 +19,8 @@ through the self-hosted LiteLLM gateway.
 | Connecting MCP servers or diagnosing MCP tools | [Native MCP](mcp.md) |
 | Unsure whether a string says `pi` or `phi` | [Branding](fork/branding.md) |
 | Paying for speed (or saving on batch work) on the GPT-5.6 line | [Service tiers (Fast mode)](fork/service-tiers.md) |
-| Running subagents / swarms from phi | [Subagents](fork/subagents.md) |
+| Running subagents / swarms from phi | [Subagents and watchdog](fork/subagents.md) |
+| Understanding turn-stall recovery | [Stall guard v4](fork/stall-guard.md) |
 | Pulling in upstream changes | [Upstream sync](fork/upstream-sync.md) |
 | After forward-looking design and decision history | [Proposals](proposals/index.md) |
 
