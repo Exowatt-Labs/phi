@@ -2038,6 +2038,8 @@ export class InteractiveMode {
 				this.shutdownRequested = true;
 			},
 			getContextUsage: () => this.session.getContextUsage(),
+			getCompactionSettings: () => this.settingsManager.getCompactionSettings(),
+			newContext: (options) => this.session.newContext(options),
 			compact: (options) => {
 				void (async () => {
 					try {
@@ -3322,7 +3324,7 @@ export class InteractiveMode {
 					this.autoCompactionEscapeHandler = undefined;
 				}
 				this.clearStatusIndicator("compaction");
-				if (event.aborted) {
+				if (event.aborted && !event.contextWindowStarted) {
 					if (event.reason === "manual") {
 						this.showError("Compaction cancelled");
 					} else {
@@ -3355,6 +3357,10 @@ export class InteractiveMode {
 							? `Context compacted: ${formatTokens(event.result.tokensBefore)} → ~${formatTokens(after)} tokens (transcript view unchanged)`
 							: `Context compacted: ${formatTokens(event.result.tokensBefore)} tokens before (transcript view unchanged)`,
 					);
+					for (const message of event.pendingMessages ?? []) this.addMessageToChat(message);
+					this.footer.invalidate();
+				} else if (event.contextWindowStarted) {
+					for (const message of event.pendingMessages ?? []) this.addMessageToChat(message);
 					this.footer.invalidate();
 				} else if (event.errorMessage) {
 					if (event.reason === "manual") {

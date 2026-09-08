@@ -17,10 +17,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import type {
 	Agent,
+	AgentContext,
 	AgentEvent,
 	AgentMessage,
 	AgentState,
 	AgentTool,
+	NewContextRequest,
 	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
@@ -122,6 +124,8 @@ import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
 import { addUsageToTotals, createUsageTotals } from "./usage-totals.ts";
 
+const MAX_CONTEXT_HANDOFF_CHARS = 20_000;
+
 // ============================================================================
 // Skill Block Parsing
 // ============================================================================
@@ -173,6 +177,9 @@ export type AgentSessionEvent =
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
+			contextWindowStarted?: boolean;
+			/** Live inputs to retain when the UI rebuilds before request preparation finishes. */
+			pendingMessages?: AgentMessage[];
 			errorMessage?: string;
 			/** True for LLM-free tool-result pruning: nothing was summarized away — UIs should surface a status line, not a compaction card. */
 			prune?: boolean;
@@ -355,6 +362,13 @@ interface ToolDefinitionEntry {
 	sourceInfo: SourceInfo;
 }
 
+interface ProviderRequestPrefix {
+	provider: string;
+	model: string;
+	systemPrompt: string;
+	tools: readonly AgentTool[];
+}
+
 function estimateMessagesTokens(messages: AgentMessage[]): number {
 	let tokens = 0;
 	for (const message of messages) {
@@ -404,11 +418,17 @@ export class AgentSession {
 	private _followUpMessages: string[] = [];
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
+	/** Provider-bound inputs waiting until request preparation can no longer add a context boundary. */
+	private _pendingProviderMessages: AgentMessage[] = [];
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _overflowRecoveryAttempted = false;
+	private _pendingNewContext: NewContextRequest | undefined;
+	private _reportedUsagePrefix: ProviderRequestPrefix | null | undefined;
+	private _providerRequestPrefix: ProviderRequestPrefix | undefined;
+	private _skipNextProviderRequestPreflight = false;
 	/** Manual /compact issued while a run was active; consumed at the next safe boundary. */
 	private _pendingManualCompaction: { customInstructions?: string } | undefined = undefined;
 	/** In-flight background summarization. Never locks the session — see _startBackgroundCompaction. */
@@ -515,6 +535,8 @@ export class AgentSession {
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
 		this._installAgentToolHooks();
 		this._installAgentNextTurnRefresh();
+		this._installAgentRequestPreflight();
+		this._installAgentContextPersistence();
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -639,6 +661,118 @@ export class AgentSession {
 		};
 	}
 
+	private _consumeNewContext(request?: NewContextRequest): AgentContext | undefined {
+		const next = request ?? this._pendingNewContext;
+		if (!next) return undefined;
+		this._pendingNewContext = undefined;
+
+		const handoff = next.handoff?.trim().slice(0, MAX_CONTEXT_HANDOFF_CHARS) || undefined;
+		const usage = this.getContextUsage();
+		this.sessionManager.appendContextWindow(handoff, usage?.tokens ?? null);
+		this._reportedUsagePrefix = null;
+		const messages = this.sessionManager.buildSessionContext().messages;
+		this.agent.state.messages = messages;
+
+		const marker = messages[0]!;
+		this._emit({ type: "message_start", message: marker });
+		this._emit({ type: "message_end", message: marker });
+
+		return {
+			systemPrompt: this.agent.state.systemPrompt,
+			messages: messages.slice(),
+			tools: this.agent.state.tools.slice(),
+		};
+	}
+
+	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
+		const model = this.model;
+		const settings = this.settingsManager.getCompactionSettings();
+		if (
+			!model ||
+			model.contextWindow <= 0 ||
+			!shouldCompact(
+				this._estimateContextTokens(context).tokens,
+				effectiveContextWindow(model.contextWindow, settings),
+				settings,
+			)
+		) {
+			return context;
+		}
+
+		await this._runAutoCompaction("threshold", false);
+		return { ...context, messages: this.agent.state.messages.slice() };
+	}
+
+	/** Start a fresh model context while preserving the full session transcript. */
+	newContext(options: NewContextRequest = {}): void {
+		const request = { handoff: options.handoff?.trim() || undefined };
+		if (this.isStreaming) {
+			this._pendingNewContext = request;
+			return;
+		}
+		this._consumeNewContext(request);
+	}
+
+	/**
+	 * Best available native estimate of the active context. Exact-prefix usage wins; an unknown
+	 * legacy prefix uses the larger of matching-model usage and the full prompt/tool/message estimate.
+	 */
+	private _estimateContextTokens(context: AgentContext = this.agent.state) {
+		const options = {
+			model: this.model,
+			systemPrompt: context.systemPrompt,
+			tools: context.tools,
+		};
+		if (this._reportedUsageApplies(context)) return estimateContextTokens(context.messages, options);
+
+		const fullEstimate = estimateContextTokens(context.messages, { ...options, useReportedUsage: false });
+		if (this._reportedUsagePrefix !== undefined || !this._hasCurrentModelUsageAfterActiveCompaction()) {
+			return fullEstimate;
+		}
+
+		const historicalEstimate = estimateContextTokens(context.messages, options);
+		return historicalEstimate.tokens > fullEstimate.tokens ? historicalEstimate : fullEstimate;
+	}
+
+	private _reportedUsageApplies(context: AgentContext): boolean {
+		const prefix = this._reportedUsagePrefix;
+		if (!prefix) return false;
+		const model = this.model;
+		const tools = context.tools ?? [];
+		return (
+			!!model &&
+			prefix.provider === model.provider &&
+			prefix.model === model.id &&
+			prefix.systemPrompt === context.systemPrompt &&
+			prefix.tools.length === tools.length &&
+			prefix.tools.every((tool, index) => tool === tools[index])
+		);
+	}
+
+	private _hasCurrentModelUsageAfterActiveCompaction(): boolean {
+		const latestCompaction = this.sessionManager.buildContextEntries()[0];
+		if (latestCompaction?.type !== "compaction") return true;
+		const model = this.model;
+		if (!model) return false;
+
+		const branch = this.sessionManager.getBranch();
+		for (let i = branch.length - 1; i > branch.lastIndexOf(latestCompaction); i--) {
+			const entry = branch[i];
+			if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+			const message = entry.message;
+			if (
+				message.provider === model.provider &&
+				message.model === model.id &&
+				message.stopReason !== "aborted" &&
+				message.stopReason !== "error" &&
+				calculateContextTokens(message.usage) > 0
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	private _installAgentNextTurnRefresh(): void {
 		const previousPrepareNextTurnWithContext =
 			this.agent.prepareNextTurnWithContext ??
@@ -646,8 +780,10 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
-			const previousContext = previousSnapshot?.context ?? turn.context;
+			const startedNewContext = this._consumeNewContext(turn.newContext);
+			const baseContext = startedNewContext ?? turn.context;
+			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context: baseContext }, signal);
+			const previousContext = previousSnapshot?.context ?? baseContext;
 			let nextContext = previousContext;
 			const settings = this.settingsManager.getCompactionSettings();
 			const contextWindow = this.model?.contextWindow ?? 0;
@@ -664,9 +800,10 @@ export class AgentSession {
 			// trailing tool results, which that usage cannot include yet. Without the
 			// trailing estimate a turn that just read huge files still looks "under"
 			// the threshold and the next LLM call overflows instead of compacting here.
-			const contextEstimate = runContinues ? estimateContextTokens(turn.context.messages) : undefined;
+			const contextEstimate = runContinues ? this._estimateContextTokens(previousContext) : undefined;
 			const effectiveWindow = effectiveContextWindow(contextWindow, settings);
 			const canManageContext =
+				!startedNewContext &&
 				settings.enabled &&
 				runContinues &&
 				contextWindow > 0 &&
@@ -735,6 +872,8 @@ export class AgentSession {
 				}
 			}
 
+			nextContext = this._consumeNewContext() ?? nextContext;
+
 			return {
 				...previousSnapshot,
 				context: {
@@ -745,6 +884,63 @@ export class AgentSession {
 				model: this.agent.state.model,
 				thinkingLevel: this.agent.state.thinkingLevel,
 			};
+		};
+	}
+
+	private _restorePendingProviderMessages(context: AgentContext): AgentContext {
+		for (const message of this._pendingProviderMessages) {
+			if (!context.messages.includes(message)) context.messages.push(message);
+			if (!this.agent.state.messages.includes(message)) this.agent.state.messages.push(message);
+		}
+		return context;
+	}
+
+	private _persistMessage(message: AgentMessage): void {
+		if (message.role === "custom") {
+			this.sessionManager.appendCustomMessageEntry(
+				message.customType,
+				message.content,
+				message.display,
+				message.details,
+			);
+		} else if (message.role === "user" || message.role === "assistant" || message.role === "toolResult") {
+			this.sessionManager.appendMessage(message);
+		}
+	}
+
+	private _flushPendingProviderMessages(): void {
+		while (this._pendingProviderMessages.length > 0) {
+			// SessionManager updates its tree before I/O; an I/O error must not append the input twice.
+			this._persistMessage(this._pendingProviderMessages.shift()!);
+		}
+	}
+
+	private _installAgentRequestPreflight(): void {
+		const previousPreparation = this.agent.prepareProviderRequest;
+		this.agent.prepareProviderRequest = async (context, signal) => {
+			let prepared = (await previousPreparation?.(context, signal)) ?? context;
+			if (!this._skipNextProviderRequestPreflight) {
+				prepared = await this._compactBeforeNextAssistantResponse(prepared);
+			}
+			prepared = this._restorePendingProviderMessages(this._consumeNewContext() ?? prepared);
+			const model = this.model;
+			this._providerRequestPrefix = model
+				? {
+						provider: model.provider,
+						model: model.id,
+						systemPrompt: prepared.systemPrompt,
+						tools: prepared.tools?.slice() ?? [],
+					}
+				: undefined;
+			return prepared;
+		};
+	}
+
+	private _installAgentContextPersistence(): void {
+		const previousTransform = this.agent.transformContext;
+		this.agent.transformContext = async (messages, signal) => {
+			this._flushPendingProviderMessages();
+			return previousTransform ? await previousTransform(messages, signal) : messages;
 		};
 	}
 
@@ -801,6 +997,16 @@ export class AgentSession {
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
+		const requestEnded = event.type === "message_end" && event.message.role === "assistant";
+		const requestPrefix = requestEnded ? this._providerRequestPrefix : undefined;
+		if (requestEnded) {
+			this._providerRequestPrefix = undefined;
+			this._skipNextProviderRequestPreflight = false;
+		}
+		if (event.type === "message_start" && event.message.role === "assistant") {
+			this._flushPendingProviderMessages();
+		}
+
 		// When a user message starts, check if it's from either queue and remove it BEFORE emitting
 		// This ensures the UI sees the updated queue state
 		if (event.type === "message_start" && event.message.role === "user") {
@@ -826,27 +1032,28 @@ export class AgentSession {
 		// Emit to extensions first
 		await this._emitExtensionEvent(event);
 
+		if (requestPrefix && event.type === "message_end" && event.message.role === "assistant") {
+			const message = event.message as AssistantMessage;
+			if (
+				requestPrefix.provider === message.provider &&
+				requestPrefix.model === message.model &&
+				message.stopReason !== "error" &&
+				message.stopReason !== "aborted" &&
+				calculateContextTokens(message.usage) > 0
+			) {
+				this._reportedUsagePrefix = requestPrefix;
+			}
+		}
+
 		// Notify all listeners
 		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
 
 		// Handle session persistence
 		if (event.type === "message_end") {
-			// Check if this is a custom message from extensions
-			if (event.message.role === "custom") {
-				// Persist as CustomMessageEntry
-				this.sessionManager.appendCustomMessageEntry(
-					event.message.customType,
-					event.message.content,
-					event.message.display,
-					event.message.details,
-				);
-			} else if (
-				event.message.role === "user" ||
-				event.message.role === "assistant" ||
-				event.message.role === "toolResult"
-			) {
-				// Regular LLM message - persist as SessionMessageEntry
-				this.sessionManager.appendMessage(event.message);
+			if (this._isAgentRunActive && (event.message.role === "user" || event.message.role === "custom")) {
+				this._pendingProviderMessages.push(event.message);
+			} else {
+				this._persistMessage(event.message);
 			}
 			// Other message types (bashExecution, compactionSummary, branchSummary) are persisted elsewhere
 
@@ -1268,13 +1475,16 @@ export class AgentSession {
 
 	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
 		this._isAgentRunActive = true;
+		this._skipNextProviderRequestPreflight = this.agent.state.messages.length === 0;
 		try {
 			await this.agent.prompt(messages);
 			while (await this._handlePostAgentRun()) {
 				await this.agent.continue();
 			}
 		} finally {
+			this._skipNextProviderRequestPreflight = false;
 			this._systemPromptOverride = undefined;
+			this._flushPendingProviderMessages();
 			this._flushPendingBashMessages();
 			await this._finishRefusalFallback();
 			await this._finishErrorFallback();
@@ -1313,11 +1523,39 @@ export class AgentSession {
 		}
 	}
 
+	private async _prepareAgentStart(prompt: string, images?: ImageContent[]): Promise<AgentMessage[]> {
+		const result = await this._extensionRunner.emitBeforeAgentStart(
+			prompt,
+			images,
+			this._baseSystemPrompt,
+			this._baseSystemPromptOptions,
+		);
+		const messages: AgentMessage[] = (result?.messages ?? []).map((message) => ({
+			role: "custom",
+			customType: message.customType,
+			content: message.content ?? [],
+			display: message.display,
+			details: message.details,
+			timestamp: Date.now(),
+		}));
+		this._systemPromptOverride = result?.systemPrompt;
+		this.agent.state.systemPrompt = result?.systemPrompt ?? this._baseSystemPrompt;
+		return messages;
+	}
+
 	private async _handlePostAgentRun(): Promise<boolean> {
 		const msg = this._takeForcedRefusal(this._lastAssistantMessage);
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
 			return false;
+		}
+		if (msg.stopReason === "aborted") {
+			this._pendingNewContext = undefined;
+			return false;
+		}
+
+		if (this._consumeNewContext()) {
+			return msg.stopReason !== "stop" || this.agent.hasQueuedMessages();
 		}
 
 		// Refusals are checked before retries on purpose: a policy decline is
@@ -1355,9 +1593,11 @@ export class AgentSession {
 			this._retryAttempt = 0;
 		}
 
-		if (await this._checkCompaction(msg)) {
-			return true;
+		const compacted = await this._checkCompaction(msg);
+		if (this._consumeNewContext()) {
+			return msg.stopReason !== "stop" || this.agent.hasQueuedMessages();
 		}
+		if (compacted) return true;
 
 		// The agent loop drains both queues before emitting agent_end. Any messages
 		// here were queued by agent_end extension handlers and need a continuation.
@@ -1506,36 +1746,7 @@ export class AgentSession {
 			}
 			this._pendingNextTurnMessages = [];
 
-			// Emit before_agent_start extension event
-			const result = await this._extensionRunner.emitBeforeAgentStart(
-				expandedText,
-				currentImages,
-				this._baseSystemPrompt,
-				this._baseSystemPromptOptions,
-			);
-			// Add all custom messages from extensions
-			if (result?.messages) {
-				for (const msg of result.messages) {
-					messages.push({
-						role: "custom",
-						customType: msg.customType,
-						// Untyped extensions can pass null/missing content; normalize at ingestion.
-						content: msg.content ?? [],
-						display: msg.display,
-						details: msg.details,
-						timestamp: Date.now(),
-					});
-				}
-			}
-			// Apply extension-modified system prompt, or reset to base
-			if (result?.systemPrompt !== undefined) {
-				this._systemPromptOverride = result.systemPrompt;
-				this.agent.state.systemPrompt = result.systemPrompt;
-			} else {
-				// Ensure we're using the base prompt (in case previous turn had modifications)
-				this._systemPromptOverride = undefined;
-				this.agent.state.systemPrompt = this._baseSystemPrompt;
-			}
+			messages.push(...(await this._prepareAgentStart(expandedText, currentImages)));
 		} catch (error) {
 			preflightResult?.(false);
 			throw error;
@@ -1774,7 +1985,7 @@ export class AgentSession {
 				// it; the session flushes the queue when compaction ends.
 				this.agent.followUp(appMessage);
 			} else {
-				await this._runAgentPrompt(appMessage);
+				await this._runAgentPrompt([appMessage, ...(await this._prepareAgentStart(""))]);
 			}
 		} else {
 			this.agent.state.messages.push(appMessage);
@@ -2222,6 +2433,7 @@ export class AgentSession {
 			}
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this._reportedUsagePrefix = null;
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
@@ -2396,27 +2608,14 @@ export class AgentSession {
 		// For error messages or all-zero usage messages, estimate from the last valid response.
 		// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
 		// responses can still compact and do not reset context accounting.
-		let contextTokens: number;
-		const directContextTokens = assistantMessage.usage ? calculateContextTokens(assistantMessage.usage) : 0;
-		if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
-			const messages = this.agent.state.messages;
-			const estimate = estimateContextTokens(messages);
-			if (estimate.lastUsageIndex === null) return false; // No usage data at all
-			// Verify the usage source is post-compaction. Kept pre-compaction messages
-			// have stale usage reflecting the old (larger) context and would falsely
-			// trigger compaction right after one just finished.
-			const usageMsg = messages[estimate.lastUsageIndex];
-			if (
-				compactionEntry &&
-				usageMsg.role === "assistant" &&
-				(usageMsg as AssistantMessage).timestamp <= new Date(compactionEntry.timestamp).getTime()
-			) {
-				return false;
-			}
-			contextTokens = estimate.tokens;
-		} else {
-			contextTokens = directContextTokens;
-		}
+		const directContextTokens =
+			sameModel && this._reportedUsageApplies(this.agent.state) && assistantMessage.usage
+				? calculateContextTokens(assistantMessage.usage)
+				: 0;
+		const contextTokens =
+			assistantMessage.stopReason === "error" || directContextTokens === 0
+				? this._estimateContextTokens().tokens
+				: directContextTokens;
 		if (shouldCompact(contextTokens, effectiveContextWindow(contextWindow, settings), settings)) {
 			return await this._runAutoCompaction("threshold", false);
 		}
@@ -2442,6 +2641,39 @@ export class AgentSession {
 				return false;
 			}
 
+			const pathEntries = this.sessionManager.getBranch();
+			this._autoCompactionAbortController = new AbortController();
+
+			// An extension may claim the automatic trigger with a fresh context window. This runs before
+			// summarization auth and summary preparation, which a summary-free rollover does not need.
+			// A claimed trigger never reaches session_before_compact.
+			if (reason !== "manual" && this._extensionRunner.hasHandlers("session_before_auto_compact")) {
+				const claim = await this._extensionRunner.emit({
+					type: "session_before_auto_compact",
+					branchEntries: pathEntries,
+					pendingMessages: this._pendingProviderMessages.slice(),
+					reason,
+					willRetry,
+					signal: this._autoCompactionAbortController.signal,
+				});
+				if (this._autoCompactionAbortController.signal.aborted) return false;
+				if (claim?.newContext) {
+					started = true;
+					this._emit({ type: "compaction_start", reason });
+					this._consumeNewContext(claim.newContext);
+					this._emit({
+						type: "compaction_end",
+						reason,
+						result: undefined,
+						aborted: true,
+						willRetry,
+						contextWindowStarted: true,
+						pendingMessages: this._pendingProviderMessages.slice(),
+					});
+					return willRetry || this.agent.hasQueuedMessages();
+				}
+			}
+
 			const summarizer = this._resolveSummarizationModel();
 			let apiKey: string | undefined;
 			let headers: Record<string, string> | undefined;
@@ -2452,15 +2684,12 @@ export class AgentSession {
 				({ apiKey, headers, env } = await this._getSummarizationRequestAuth(summarizer.model));
 			}
 
-			const pathEntries = this.sessionManager.getBranch();
-
 			const preparation = prepareCompaction(pathEntries, settings, this.model.contextWindow);
 			if (!preparation) {
 				return false;
 			}
 
 			this._emit({ type: "compaction_start", reason });
-			this._autoCompactionAbortController = new AbortController();
 			started = true;
 
 			let extensionCompaction: CompactionResult | undefined;
@@ -2477,7 +2706,7 @@ export class AgentSession {
 					signal: this._autoCompactionAbortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
 
-				if (extensionResult?.cancel) {
+				if (extensionResult?.cancel || this._autoCompactionAbortController.signal.aborted) {
 					this._emit({
 						type: "compaction_end",
 						reason,
@@ -2486,6 +2715,20 @@ export class AgentSession {
 						willRetry: false,
 					});
 					return false;
+				}
+
+				if (extensionResult?.newContext) {
+					this._consumeNewContext(extensionResult.newContext);
+					this._emit({
+						type: "compaction_end",
+						reason,
+						result: undefined,
+						aborted: true,
+						willRetry,
+						contextWindowStarted: true,
+						pendingMessages: this._pendingProviderMessages.slice(),
+					});
+					return willRetry || this.agent.hasQueuedMessages();
 				}
 
 				if (extensionResult?.compaction) {
@@ -2541,6 +2784,7 @@ export class AgentSession {
 			}
 
 			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this._reportedUsagePrefix = null;
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
@@ -2569,7 +2813,14 @@ export class AgentSession {
 				usage,
 				details,
 			};
-			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
+			this._emit({
+				type: "compaction_end",
+				reason,
+				result,
+				aborted: false,
+				willRetry,
+				pendingMessages: this._pendingProviderMessages.slice(),
+			});
 
 			if (willRetry) {
 				const messages = this.agent.state.messages;
@@ -3040,6 +3291,8 @@ export class AgentSession {
 					this._extensionShutdownHandler?.();
 				},
 				getContextUsage: () => this.getContextUsage(),
+				getCompactionSettings: () => this.settingsManager.getCompactionSettings(),
+				newContext: (options) => this.newContext(options),
 				compact: (options) => {
 					void (async () => {
 						try {
@@ -4000,6 +4253,7 @@ export class AgentSession {
 			// Update agent state
 			const sessionContext = this.sessionManager.buildSessionContext();
 			this.agent.state.messages = sessionContext.messages;
+			this._reportedUsagePrefix = undefined;
 
 			// Emit session_tree event
 			await this._extensionRunner.emit({
@@ -4102,36 +4356,13 @@ export class AgentSession {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 
-		// After compaction, the last assistant usage reflects pre-compaction context size.
-		// We can only trust usage from an assistant that responded after the latest compaction.
-		// If no such assistant exists, context token count is unknown until the next LLM response.
-		const branchEntries = this.sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-
-		if (latestCompaction) {
-			// Check if there's a valid assistant usage after the compaction boundary
-			const compactionIndex = branchEntries.lastIndexOf(latestCompaction);
-			let hasPostCompactionUsage = false;
-			for (let i = branchEntries.length - 1; i > compactionIndex; i--) {
-				const entry = branchEntries[i];
-				if (entry.type === "message" && entry.message.role === "assistant") {
-					const assistant = entry.message;
-					if (assistant.stopReason !== "aborted" && assistant.stopReason !== "error") {
-						const contextTokens = calculateContextTokens(assistant.usage);
-						if (contextTokens > 0) {
-							hasPostCompactionUsage = true;
-							break;
-						}
-					}
-				}
-			}
-
-			if (!hasPostCompactionUsage) {
-				return { tokens: null, contextWindow, percent: null };
-			}
+		// Kept assistant messages precede the active compaction even though they appear after its
+		// summary in the projected context. Their provider usage does not describe the new context.
+		if (!this._hasCurrentModelUsageAfterActiveCompaction()) {
+			return { tokens: null, contextWindow, percent: null };
 		}
 
-		const estimate = estimateContextTokens(this.messages);
+		const estimate = this._estimateContextTokens();
 		const percent = (estimate.tokens / contextWindow) * 100;
 
 		return {

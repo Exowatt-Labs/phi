@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { describe, expect, test, vi } from "vitest";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
@@ -29,6 +30,8 @@ describe("InteractiveMode compaction events", () => {
 				result: { tokensBefore: number; summary: string } | undefined;
 				aborted: boolean;
 				willRetry: boolean;
+				contextWindowStarted?: boolean;
+				pendingMessages?: AgentMessage[];
 				errorMessage?: string;
 			},
 		) => Promise<void>;
@@ -58,6 +61,36 @@ describe("InteractiveMode compaction events", () => {
 		);
 		expect(fakeThis.showStatus).toHaveBeenCalledTimes(1);
 		expect(fakeThis.flushCompactionQueue).toHaveBeenCalledWith({ willRetry: false });
+
+		const pending: AgentMessage = { role: "user", content: "newly submitted request", timestamp: 1 };
+		vi.clearAllMocks();
+		await handleEvent.call(fakeThis, {
+			type: "compaction_end",
+			reason: "threshold",
+			result: { tokensBefore: 123, summary: "summary" },
+			aborted: false,
+			willRetry: false,
+			pendingMessages: [pending],
+		});
+		expect(fakeThis.addMessageToChat.mock.calls.map(([message]) => message)).toEqual([
+			expect.objectContaining({ role: "compactionSummary" }),
+			pending,
+		]);
+
+		vi.clearAllMocks();
+		await handleEvent.call(fakeThis, {
+			type: "compaction_end",
+			reason: "threshold",
+			result: undefined,
+			aborted: true,
+			willRetry: false,
+			contextWindowStarted: true,
+			pendingMessages: [pending],
+		});
+		// The context-window marker is already delivered through normal message events;
+		// compaction_end only appends provider-bound input that has not rendered yet.
+		expect(fakeThis.chatContainer.clear).not.toHaveBeenCalled();
+		expect(fakeThis.addMessageToChat).toHaveBeenCalledExactlyOnceWith(pending);
 	});
 
 	test("renders a prune as a quiet status line, never a compaction card", async () => {
