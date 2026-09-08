@@ -181,10 +181,7 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 export function calculateContextTokens(usage: Usage): number {
 	return usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
-function getAssistantUsage(
-	msg: AgentMessage,
-	model?: Pick<Model<any>, "provider" | "id">,
-): Usage | undefined {
+function getAssistantUsage(msg: AgentMessage, model?: Pick<Model<any>, "provider" | "id">): Usage | undefined {
 	if (msg.role === "assistant" && "usage" in msg) {
 		const assistantMsg = msg as AssistantMessage;
 		if (
@@ -339,6 +336,7 @@ export function estimateTokens(message: AgentMessage): number {
 			return Math.ceil(chars / 4);
 		}
 		case "bashExecution": {
+			if (message.excludeFromContext === true) return 0;
 			chars = message.command.length + message.output.length;
 			return Math.ceil(chars / 4);
 		}

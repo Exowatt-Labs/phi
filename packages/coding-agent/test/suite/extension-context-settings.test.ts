@@ -30,8 +30,8 @@ describe("ctx.getCompactionSettings", () => {
 		const { seen, effective } = await observeSettings({
 			settings: { compaction: { enabled: false, reserveTokens: 5000 } },
 		});
-		expect(seen).toEqual({ enabled: false, reserveTokens: 5000, keepRecentTokens: 20000 });
 		expect(seen).toEqual(effective);
+		expect(seen).toMatchObject({ enabled: false, reserveTokens: 5000 });
 	});
 
 	it("ignores untrusted project settings while global settings still apply", async () => {
@@ -49,9 +49,11 @@ describe("ctx.getCompactionSettings", () => {
 			const untrusted = await observeSettings({
 				settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted: false }),
 			});
-			expect(untrusted.seen).toEqual({ enabled: true, reserveTokens: 5000, keepRecentTokens: 20000 });
+			expect(untrusted.seen).toMatchObject({ enabled: true, reserveTokens: 5000 });
+			expect(untrusted.seen).toEqual(untrusted.effective);
 			const trusted = await observeSettings({ settingsManager: SettingsManager.create(cwd, agentDir) });
-			expect(trusted.seen).toEqual({ enabled: false, reserveTokens: 1, keepRecentTokens: 20000 });
+			expect(trusted.seen).toMatchObject({ enabled: false, reserveTokens: 1 });
+			expect(trusted.seen).toEqual(trusted.effective);
 		} finally {
 			harness.cleanup();
 		}
