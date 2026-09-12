@@ -884,15 +884,34 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 
 /**
  * Map ThinkingLevel to Anthropic effort levels for adaptive thinking.
- * Note: effort "max" is available on all adaptive-thinking Claude models, while native
- * "xhigh" is only available on Opus 4.7/4.8, Sonnet 5, and Fable 5.
+ *
+ * Three cases, in the order they are checked:
+ *
+ * - The catalog maps the level to a string: send that.
+ * - The catalog maps it to an explicit `null`: the model does NOT accept an
+ *   effort value for this level, so return undefined and omit
+ *   `output_config.effort` entirely. `getSupportedThinkingLevels` already reads
+ *   `null` that way; this function used to disagree and fall through to the
+ *   switch below, which invented a plausible-looking value. That is how a turn
+ *   rerouted onto claude-fable-5 — a model whose adaptive effort vocabulary is
+ *   just `"low"` — put `output_config.effort: "medium"` on the wire and got
+ *   `400 invalid_request_error: Invalid effort level` back. Omitting the field
+ *   leaves adaptive thinking at the model's own default, which every
+ *   adaptive-thinking model accepts.
+ * - The level is absent from the map (or there is no map): fall through to the
+ *   standard low/medium/high vocabulary. An absent key means "passes through
+ *   unchanged", which is the catalog convention for the common levels.
+ *
+ * Note: effort "max" is available on most adaptive-thinking Claude models, while native
+ * "xhigh" is only available on Opus 4.7/4.8, Opus 5, and Sonnet 5.
  */
 function mapThinkingLevelToEffort(
 	model: Model<"anthropic-messages">,
 	level: SimpleStreamOptions["reasoning"],
-): AnthropicEffort {
+): AnthropicEffort | undefined {
 	const mapped = level ? model.thinkingLevelMap?.[level] : undefined;
 	if (typeof mapped === "string") return mapped as AnthropicEffort;
+	if (mapped === null) return undefined;
 
 	switch (level) {
 		case "minimal":
@@ -926,7 +945,7 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 		return stream(model, context, {
 			...base,
 			thinkingEnabled: true,
-			effort,
+			...(effort !== undefined ? { effort } : {}),
 		} satisfies AnthropicOptions);
 	}
 

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { stream } from "../src/api/openai-completions.ts";
 import { streamSimple } from "../src/compat.ts";
 import type { Model } from "../src/types.ts";
 
@@ -93,5 +94,50 @@ describe("openai-completions reasoning_effort with thinking off", () => {
 		const payload = await payloadFor(modelWithOffLevel(), "high");
 
 		expect(payload).toHaveProperty("reasoning_effort", "high");
+	});
+});
+
+// `streamSimple` clamps the level to what the model supports before mapping it,
+// so an unsupported level never reaches `buildParams` on that path. `stream()`
+// takes the effort verbatim — SDK callers and any future caller that skips the
+// clamp land here, and this is where an explicit `null` used to leak the raw pi
+// level name onto the wire.
+async function rawPayloadFor(
+	model: Model<"openai-completions">,
+	reasoningEffort: "medium",
+): Promise<Record<string, unknown>> {
+	let payload: unknown;
+	await stream(
+		model,
+		{ messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+		{
+			apiKey: "test",
+			reasoningEffort,
+			onPayload: (params: unknown) => {
+				payload = params;
+			},
+		},
+	).result();
+	return payload as Record<string, unknown>;
+}
+
+describe("openai-completions reasoning_effort for an unsupported level", () => {
+	it("omits reasoning_effort when the catalog maps the level to null", async () => {
+		const model = modelWithOffLevel();
+		const payload = await rawPayloadFor(
+			{ ...model, thinkingLevelMap: { ...model.thinkingLevelMap, medium: null } },
+			"medium",
+		);
+
+		// `?? level` used to fire on the explicit null too, sending the raw pi level
+		// name to a model the catalog had just declared does not accept it.
+		expect(payload).not.toHaveProperty("reasoning_effort");
+	});
+
+	it("passes an unmapped level through unchanged", async () => {
+		const model = modelWithOffLevel();
+		const payload = await rawPayloadFor({ ...model, thinkingLevelMap: { off: "none" } }, "medium");
+
+		expect(payload).toHaveProperty("reasoning_effort", "medium");
 	});
 });
