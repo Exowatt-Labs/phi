@@ -3831,6 +3831,11 @@ export class AgentSession {
 		// Clamped against `model` explicitly rather than relying on the assignment
 		// above having already landed, so the invariant does not depend on statement
 		// order here.
+		//
+		// The cast bridges two structurally identical `ThinkingLevel` unions: the one
+		// pi-ai's clamp returns and the one pi-agent-core's `_applyThinkingLevel` takes.
+		// Same seven members, different declaring package, so TypeScript will not unify
+		// them; the clamp only ever returns a member of the model's supported set.
 		const thinkingLevel = this._applyThinkingLevel(clampThinkingLevel(model, requestedLevel) as ThinkingLevel);
 		await this._emitModelSelect(model, previousModel, "set");
 		return thinkingLevel;

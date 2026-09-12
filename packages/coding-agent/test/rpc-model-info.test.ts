@@ -6,7 +6,7 @@ import { toRpcModelInfo } from "../src/modes/rpc/rpc-types.ts";
 // derive the supported thinking levels from `thinkingLevelMap` — whose semantics
 // are asymmetric (an absent key means supported for off..high but unsupported for
 // xhigh/max, an explicit null means unsupported). A host that did not reimplement
-// that offered levels the provider rejects.
+// them offered levels the provider rejects.
 
 describe("toRpcModelInfo", () => {
 	it("keeps the model fields and adds the resolved thinking levels", () => {

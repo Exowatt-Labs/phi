@@ -494,8 +494,8 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			case "get_available_models": {
 				const models = await session.modelRuntime.getAvailable();
 				// Decorated with the resolved level list rather than leaving every host to
-				// reimplement `thinkingLevelMap` semantics; a host that did not offered
-				// every level in its picker, including ones the provider rejects.
+				// reimplement `thinkingLevelMap` semantics; a host that did not reimplement
+				// them offered every level in its picker, including ones the provider rejects.
 				return success(id, "get_available_models", { models: models.map(toRpcModelInfo) });
 			}
 

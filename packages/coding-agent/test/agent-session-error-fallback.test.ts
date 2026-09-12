@@ -271,8 +271,8 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 	});
 
 	it("does not stay on the fallback model by default", async () => {
-		// sticky defaulted to true, so one blip during an outage silently moved the
-		// rest of the session onto another provider's model (and billing) under the
+		// sticky used to default to true, so one blip during an outage silently moved
+		// the rest of the session onto another provider's model (and billing) under the
 		// label the user had selected. The reroute now covers the failed turn only.
 		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE] });
 
@@ -305,10 +305,15 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 	});
 
 	it("clamps the thinking level to what the fallback model supports", async () => {
-		// The P3 Code failure: a gateway model was running with thinking off, the
-		// reroute replayed that level verbatim onto a model that has no off level,
-		// and the replayed turn died with `400 Invalid effort level` — turning a
-		// survivable outage into a hard failure on the very turn meant to rescue it.
+		// Half of the P3 Code failure: the reroute replayed the failed model's level
+		// verbatim onto a target with a different effort vocabulary, and the replayed
+		// turn died with `400 Invalid effort level` — a hard failure on the very turn
+		// meant to rescue a survivable outage.
+		//
+		// Clamping is only as good as the catalog it clamps against, which is the other
+		// half: in the real incident the target was claude-fable-5 at medium, and the
+		// catalog claimed medium was fine. See the effort-vocabulary fix in
+		// generate-models.ts. This covers the replay side of it.
 		const created = await createSession({ failCount: 1, chain: [HEAD, NO_OFF_LEVEL], sticky: true });
 		created.session.setThinkingLevel("off", { persist: false });
 		expect(created.session.thinkingLevel).toBe("off");

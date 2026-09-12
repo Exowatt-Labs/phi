@@ -853,5 +853,21 @@ describe("SettingsManager", () => {
 				expect(manager.getErrorFallbackSettings().enabled).toBe(false);
 			});
 		});
+
+		it("lets a project settings.json enable rerouting for a host UI", () => {
+			// Project settings out-rank the agent-level file, and "explicit" has to mean
+			// explicit at whichever layer won — otherwise a repo that opts in gets the
+			// host-managed default (off) because the agent-level file said nothing.
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ errorFallback: { enabled: true } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(true);
+		});
+
+		it("lets a project settings.json disable rerouting outside a host UI", () => {
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ errorFallback: { enabled: false } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+		});
 	});
 });

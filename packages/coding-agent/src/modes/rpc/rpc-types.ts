@@ -21,7 +21,7 @@ import type { SourceInfo } from "../../core/source-info.ts";
  * The raw `Model` only carries `thinkingLevelMap`, whose semantics (an absent
  * key means supported for `off`..`high` but unsupported for `xhigh`/`max`, an
  * explicit `null` means unsupported) every host would otherwise have to
- * reimplement. Hosts that did not reimplement it offered every level in their
+ * reimplement. Hosts that did not reimplement them offered every level in their
  * picker, including ones the provider rejects.
  */
 export type RpcModelInfo = Model<any> & { thinkingLevels: ThinkingLevel[] };
