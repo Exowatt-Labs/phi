@@ -1,0 +1,107 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { complete } from "../src/compat.ts";
+import type { Model } from "../src/types.ts";
+
+// A provider error body names whichever model the serving side decided to talk
+// about, which behind a gateway is routinely NOT the model phi asked for. These
+// cover the requested `provider/modelId` being surfaced on the error path, and
+// the serving model being named alongside it when the two differ.
+
+const mockState = vi.hoisted(() => ({
+	chunks: [] as unknown[],
+	failWith: undefined as unknown,
+}));
+
+vi.mock("openai", () => {
+	class FakeOpenAI {
+		chat = {
+			completions: {
+				create: () => {
+					const { chunks, failWith } = mockState;
+					const stream = {
+						async *[Symbol.asyncIterator]() {
+							for (const chunk of chunks) yield chunk;
+							if (failWith !== undefined) throw failWith;
+						},
+					};
+					const promise = Promise.resolve(stream) as Promise<typeof stream> & {
+						withResponse: () => Promise<{
+							data: typeof stream;
+							response: { status: number; headers: Headers };
+						}>;
+					};
+					promise.withResponse = async () => ({
+						data: stream,
+						response: { status: 200, headers: new Headers() },
+					});
+					return promise;
+				},
+			},
+		};
+	}
+	return { default: FakeOpenAI };
+});
+
+function gatewayModel(): Model<"openai-completions"> {
+	return {
+		id: "terra",
+		name: "Terra",
+		api: "openai-completions",
+		provider: "exowatt",
+		baseUrl: "https://llm.example.com/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8192,
+	};
+}
+
+const context = { messages: [{ role: "user" as const, content: "hi", timestamp: Date.now() }] };
+
+describe("openai-completions error attribution", () => {
+	beforeEach(() => {
+		mockState.chunks = [];
+		mockState.failWith = undefined;
+	});
+
+	it("names the requested provider/model on a failure with no serving model", async () => {
+		mockState.failWith = Object.assign(new Error("connection error"), { status: 503 });
+
+		const message = await complete(gatewayModel(), context, { apiKey: "test" });
+
+		expect(message.stopReason).toBe("error");
+		expect(message.errorMessage).toBe("exowatt/terra: connection error");
+		expect(message.responseModel).toBeUndefined();
+	});
+
+	it("names the serving model too when the error body names a different one", async () => {
+		// The P3 Code failure verbatim: the session had selected exowatt/terra, the
+		// gateway served an upstream model, and the 400 named only the upstream — so
+		// the message read as though a model the user never picked had failed.
+		mockState.failWith = Object.assign(new Error("400 Invalid effort level"), {
+			status: 400,
+			error: { type: "invalid_request_error", message: "Invalid effort level", model: "claude-fable-5" },
+		});
+
+		const message = await complete(gatewayModel(), context, { apiKey: "test" });
+
+		expect(message.stopReason).toBe("error");
+		expect(message.responseModel).toBe("claude-fable-5");
+		expect(message.errorMessage).toMatch(/^exowatt\/terra \(gateway served claude-fable-5\): /);
+		// The provider's own body survives the prefix untouched.
+		expect(message.errorMessage).toContain('"message":"Invalid effort level"');
+	});
+
+	it("uses a serving model already seen on the stream when the failure comes later", async () => {
+		mockState.chunks = [
+			{ id: "chatcmpl-1", model: "claude-fable-5", choices: [{ index: 0, delta: { content: "hi" } }] },
+		];
+		mockState.failWith = Object.assign(new Error("stream failed"), { status: 502 });
+
+		const message = await complete(gatewayModel(), context, { apiKey: "test" });
+
+		expect(message.responseModel).toBe("claude-fable-5");
+		expect(message.errorMessage).toBe("exowatt/terra (gateway served claude-fable-5): stream failed");
+	});
+});

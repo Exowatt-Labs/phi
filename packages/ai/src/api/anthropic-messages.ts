@@ -31,6 +31,7 @@ import type {
 	ToolResultMessage,
 } from "../types.ts";
 import { splitDeferredTools } from "../utils/deferred-tools.ts";
+import { attributeProviderError, extractResponseModelFromError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
@@ -649,6 +650,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					const servingModel = (event.message as { model?: string }).model;
 					if (servingModel) {
 						output.model = servingModel;
+						// Recorded separately too, so "who actually answered" survives even
+						// though `model` was overwritten — and so an error raised later in
+						// the stream can be attributed to the requested model AND the
+						// serving one, the way the OpenAI-compatible path already is.
+						if (servingModel !== model.id) output.responseModel ||= servingModel;
 					}
 					// Capture initial token usage from message_start event
 					// This ensures we have input token counts even if the stream is aborted early
@@ -865,6 +871,9 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+			// A failing response can still have named its serving model before it failed.
+			output.responseModel ||= extractResponseModelFromError(error, model.id);
+			output.errorMessage = attributeProviderError(output.errorMessage, model, output.responseModel);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}

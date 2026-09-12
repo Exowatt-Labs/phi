@@ -374,7 +374,8 @@ describe("Anthropic raw SSE parsing", () => {
 
 		expect(result.stopReason).toBe("error");
 		expect(result.rawStopReason).toBe("sensitive");
-		expect(result.errorMessage).toBe("Provider stopped with: sensitive");
+		// Attributed to the requested model; the provider's own wording is kept intact after it.
+		expect(result.errorMessage).toBe(`anthropic/${model.id}: Provider stopped with: sensitive`);
 	});
 
 	it("treats message_delta without usage as a no-op for usage accumulation", async () => {

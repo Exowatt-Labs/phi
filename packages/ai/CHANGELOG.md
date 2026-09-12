@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed provider errors being reported without saying which model was asked. The Chat Completions and Anthropic Messages error paths now prefix the surfaced message with the requested `provider/modelId`, and with the serving model as well when the response named a different one (`exowatt/terra (gateway served claude-fable-5): ...`). A gateway that re-maps a model group onto an upstream model returns a body naming only the upstream, so the error read as though a model the session never selected had rejected the request. The provider body is left byte-for-byte intact after the prefix. `anthropic-messages` also records the serving model on `responseModel` (as the OpenAI-compatible path already did) instead of only overwriting `model`.
 - Fixed `service_tier` being sent to GitHub Copilot, whose API rejects the parameter with HTTP 400 (`unsupported_value`); the tier is now omitted for `github-copilot` models on both Chat Completions and Responses.
 - Updated GPT-5.6 Terra and Luna pricing across OpenAI and passthrough model catalogs.
 - Fixed Fireworks Kimi K3 models to use the OpenAI-compatible API with native reasoning-effort levels and deferred tools ([#7199](https://github.com/earendil-works/pi/issues/7199), [#7230](https://github.com/earendil-works/pi/pull/7230) by [@XBeg9](https://github.com/XBeg9)).
