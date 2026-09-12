@@ -127,6 +127,41 @@ describe("inspectPhiUpdate", () => {
 		});
 	});
 
+	it("reports unavailable, not current, for malformed or inconsistent release metadata", async () => {
+		allowNetwork();
+		await withInstalledRelease(current, async (packageDir) => {
+			// Non-empty strings that pass the manifest shape check but cannot be ordered.
+			const garbageId = { ...latest, releaseId: "not-a-release-id" };
+			await expect(
+				inspectPhiUpdate({
+					packageDir,
+					fetchImpl: manifestFetch({ schemaVersion: 1, channel: "main", latest: garbageId }),
+				}),
+			).resolves.toEqual({
+				status: "unavailable",
+				current,
+				reason: "release feed names an incomparable release: not-a-release-id",
+			});
+			// Release id says one commit, commit field says another.
+			const mismatched = { ...latest, commit: "c".repeat(40) };
+			await expect(
+				inspectPhiUpdate({
+					packageDir,
+					fetchImpl: manifestFetch({ schemaVersion: 1, channel: "main", latest: mismatched }),
+				}),
+			).resolves.toMatchObject({ status: "unavailable" });
+		});
+		// A malformed local phi-version.json is likewise not "up to date".
+		await withInstalledRelease({ ...current, releaseId: "0.83.0-exo.1" }, async (packageDir) => {
+			await expect(
+				inspectPhiUpdate({ packageDir, fetchImpl: manifestFetch({ schemaVersion: 1, channel: "main", latest }) }),
+			).resolves.toMatchObject({
+				status: "unavailable",
+				reason: expect.stringContaining("installed release metadata is incomparable"),
+			});
+		});
+	});
+
 	it("distinguishes a newer feed release from an up-to-date install", async () => {
 		allowNetwork();
 		await withInstalledRelease(current, async (packageDir) => {

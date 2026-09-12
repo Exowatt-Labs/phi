@@ -46,8 +46,8 @@ When a newer internal build is available, interactive phi shows a yellow footer 
 newer phi available (0.83.0-exo.2+abc123def456.r123456789.1) · upgrade with /upgrade or `phi update self`
 ```
 
-Run `/upgrade` inside phi, or `phi update self` from a shell (a bare `phi update` does the same
-plus your extension packages). Both take the same path: before installing, phi verifies that the
+Run `/upgrade` inside phi, or `phi update self` from a shell (a bare `phi update` is the same
+thing; `phi update --all` also refreshes your extension packages). Both take the same path: before installing, phi verifies that the
 flat feed names a strictly newer, consistently ordered release. It then pins the install to that
 release's immutable archive, so a feed change between the check and download cannot move the
 laptop backward. Older, malformed, or incomparable metadata is refused. The currently running

@@ -149,12 +149,16 @@ describe("phi update self on the compiled distribution", () => {
 		expect(process.exitCode).toBe(1);
 	});
 
-	it("also self-updates via the feed for a bare `update` (all targets)", async () => {
+	it("also self-updates via the feed for a bare `update` and for `update --all`", async () => {
 		inspectPhiUpdate.mockResolvedValue({ status: "current", current, latest: current });
 
 		expect(await handlePackageCommand(["update"])).toBe(true);
-
 		expect(inspectPhiUpdate).toHaveBeenCalledOnce();
+
+		// --all updates extension packages first (none installed here) and then self.
+		expect(await handlePackageCommand(["update", "--all"])).toBe(true);
+		expect(inspectPhiUpdate).toHaveBeenCalledTimes(2);
+
 		expect(fetchMock).not.toHaveBeenCalled();
 		expect(process.exitCode).toBeUndefined();
 	});

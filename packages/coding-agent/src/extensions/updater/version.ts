@@ -134,6 +134,16 @@ function compareBuild(left: ParsedPhiReleaseId, right: ParsedPhiReleaseId): numb
 	return runComparison !== 0 ? runComparison : compareNumber(left.attempt, right.attempt);
 }
 
+/**
+ * True when a release carries a well-formed, self-consistent identity (parseable
+ * release id whose version and commit agree with the other fields), i.e. it can
+ * take part in ordering at all.
+ */
+export function isComparablePhiRelease(release: PhiRelease): boolean {
+	const parsed = parsePhiReleaseId(release.releaseId);
+	return parsed !== undefined && isComparableRelease(release, parsed);
+}
+
 /** Return true only when the feed contains a strictly newer, consistently ordered phi release. */
 export function isDifferentRelease(current: PhiRelease | undefined, latest: PhiRelease): boolean {
 	if (!current) return false;
@@ -207,6 +217,22 @@ export async function inspectPhiUpdate(
 	}
 	if (!latest) {
 		return { status: "unavailable", current, reason: `no valid ${VERSION_MANIFEST_NAME} on the release feed` };
+	}
+	// isDifferentRelease() answers "strictly newer?" and says no for malformed
+	// metadata too; that must not read as "up to date" (or be handed to --force).
+	if (!isComparablePhiRelease(latest)) {
+		return {
+			status: "unavailable",
+			current,
+			reason: `release feed names an incomparable release: ${latest.releaseId}`,
+		};
+	}
+	if (!isComparablePhiRelease(current)) {
+		return {
+			status: "unavailable",
+			current,
+			reason: `installed release metadata is incomparable: ${current.releaseId}`,
+		};
 	}
 	return isDifferentRelease(current, latest)
 		? { status: "update", current, latest }
