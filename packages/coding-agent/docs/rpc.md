@@ -272,17 +272,26 @@ List all configured models.
 {"type": "get_available_models"}
 ```
 
-Response contains an array of full [Model](#model) objects:
+Response contains an array of full [Model](#model) objects, each with an extra `thinkingLevels` array:
 ```json
 {
   "type": "response",
   "command": "get_available_models",
   "success": true,
   "data": {
-    "models": [...]
+    "models": [
+      {
+        "provider": "anthropic",
+        "id": "claude-fable-5",
+        "reasoning": true,
+        "thinkingLevels": ["minimal", "low", "medium", "high", "xhigh", "max"]
+      }
+    ]
   }
 }
 ```
+
+`thinkingLevels` is the resolved list of levels the model actually supports — use it directly for a model picker. Deriving it from the raw `thinkingLevelMap` requires reimplementing its asymmetric semantics (an absent key means *supported* for `off`…`high` but *unsupported* for `xhigh`/`max`, an explicit `null` means unsupported), and a host that does not offers levels the provider rejects. A non-reasoning model reports `["off"]`.
 
 ### Thinking
 

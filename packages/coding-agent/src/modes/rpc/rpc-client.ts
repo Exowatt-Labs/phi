@@ -44,6 +44,8 @@ export interface ModelInfo {
 	id: string;
 	contextWindow: number;
 	reasoning: boolean;
+	/** Thinking levels this model actually supports, best offered as-is in a host's picker. */
+	thinkingLevels: ThinkingLevel[];
 }
 
 export type RpcEventListener = (event: AgentSessionEvent) => void;

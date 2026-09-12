@@ -7,11 +7,29 @@
 
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Model } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
+
+/**
+ * A model as `get_available_models` reports it: the full {@link Model} plus the
+ * thinking levels it actually supports.
+ *
+ * The raw `Model` only carries `thinkingLevelMap`, whose semantics (an absent
+ * key means supported for `off`..`high` but unsupported for `xhigh`/`max`, an
+ * explicit `null` means unsupported) every host would otherwise have to
+ * reimplement. Hosts that did not reimplement it offered every level in their
+ * picker, including ones the provider rejects.
+ */
+export type RpcModelInfo = Model<any> & { thinkingLevels: ThinkingLevel[] };
+
+/** Decorate a catalog model for the wire. See {@link RpcModelInfo}. */
+export function toRpcModelInfo(model: Model<any>): RpcModelInfo {
+	return { ...model, thinkingLevels: getSupportedThinkingLevels(model) as ThinkingLevel[] };
+}
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -143,7 +161,7 @@ export type RpcResponse =
 			type: "response";
 			command: "get_available_models";
 			success: true;
-			data: { models: Model<any>[] };
+			data: { models: RpcModelInfo[] };
 	  }
 
 	// Thinking

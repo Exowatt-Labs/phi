@@ -36,12 +36,14 @@ import type {
 	RpcSessionState,
 	RpcSlashCommand,
 } from "./rpc-types.ts";
+import { toRpcModelInfo } from "./rpc-types.ts";
 
 // Re-export types for consumers
 export type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcModelInfo,
 	RpcResponse,
 	RpcSessionState,
 } from "./rpc-types.ts";
@@ -491,7 +493,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 			case "get_available_models": {
 				const models = await session.modelRuntime.getAvailable();
-				return success(id, "get_available_models", { models });
+				// Decorated with the resolved level list rather than leaving every host to
+				// reimplement `thinkingLevelMap` semantics; a host that did not offered
+				// every level in its picker, including ones the provider rejects.
+				return success(id, "get_available_models", { models: models.map(toRpcModelInfo) });
 			}
 
 			// =================================================================
