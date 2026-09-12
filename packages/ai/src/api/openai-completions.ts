@@ -161,10 +161,12 @@ interface OpenAICompatCacheControl {
 
 type ResolvedOpenAICompletionsCompat = Omit<
 	Required<OpenAICompletionsCompat>,
-	"cacheControlFormat" | "deferredToolsMode"
+	"cacheControlFormat" | "deferredToolsMode" | "sendReasoningEffortOff"
 > & {
 	cacheControlFormat?: OpenAICompletionsCompat["cacheControlFormat"];
 	deferredToolsMode?: OpenAICompletionsCompat["deferredToolsMode"];
+	/** Opt-in only, so it stays optional here rather than being detected per provider. */
+	sendReasoningEffortOff?: OpenAICompletionsCompat["sendReasoningEffortOff"];
 };
 
 type ResolvedChatTemplateKwargValue = string | number | boolean | null;
@@ -836,7 +838,16 @@ function buildParams(
 	} else if (options?.reasoningEffort && model.reasoning && compat.supportsReasoningEffort) {
 		// OpenAI-style reasoning_effort
 		(params as any).reasoning_effort = model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
-	} else if (!options?.reasoningEffort && model.reasoning && compat.supportsReasoningEffort) {
+	} else if (
+		!options?.reasoningEffort &&
+		model.reasoning &&
+		compat.supportsReasoningEffort &&
+		compat.sendReasoningEffortOff === true
+	) {
+		// Opt-in only: `thinkingLevelMap.off` is provider-specific vocabulary, and a
+		// gateway model group that re-maps onto an upstream which does not share it
+		// answers `400 Invalid effort level`. Omitting the field instead leaves the
+		// upstream on its own default effort, which is a far cheaper failure mode.
 		const offValue = model.thinkingLevelMap?.off;
 		if (typeof offValue === "string") {
 			(params as any).reasoning_effort = offValue;
@@ -1553,5 +1564,6 @@ function getCompat(model: Model<"openai-completions">): ResolvedOpenAICompletion
 		deferredToolsMode: model.compat.deferredToolsMode ?? detected.deferredToolsMode,
 		sessionAffinityFormat: model.compat.sessionAffinityFormat ?? detected.sessionAffinityFormat,
 		supportsLongCacheRetention: model.compat.supportsLongCacheRetention ?? detected.supportsLongCacheRetention,
+		sendReasoningEffortOff: model.compat.sendReasoningEffortOff,
 	};
 }

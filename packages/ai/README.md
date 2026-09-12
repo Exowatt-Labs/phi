@@ -1092,6 +1092,8 @@ Some OpenAI-compatible servers do not understand the `developer` role used for r
 
 Use model-level `thinkingLevelMap` to describe model-specific thinking controls. Keys are pi thinking levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Missing standard levels through `high` use provider defaults; `xhigh` and `max` are opt-in and require a non-null map entry. String values are sent to the provider, `null` marks a level unsupported, and maps may skip levels.
 
+The `off` entry is the exception: for `openai-completions` it is only sent when `compat.sendReasoningEffortOff` is `true`, and otherwise `reasoning_effort` is omitted. The off value is provider-specific vocabulary (`"none"`, in practice), so a gateway model group that re-maps onto an upstream which does not share it rejects the request; omitting the field leaves the upstream at its own default effort instead.
+
 ```typescript
 const ollamaReasoningModel: Model<'openai-completions'> = {
   id: 'gpt-oss:20b',
@@ -1157,6 +1159,7 @@ interface OpenAICompletionsCompat {
   supportsStore?: boolean;           // Whether provider supports the `store` field (default: true)
   supportsDeveloperRole?: boolean;   // Whether provider supports `developer` role vs `system` (default: true)
   supportsReasoningEffort?: boolean; // Whether provider supports `reasoning_effort` (default: true)
+  sendReasoningEffortOff?: boolean;  // Send `reasoning_effort: <thinkingLevelMap.off>` when thinking is off instead of omitting the field (default: false)
   supportsUsageInStreaming?: boolean; // Whether provider supports `stream_options: { include_usage: true }` (default: true)
   supportsStrictMode?: boolean;      // Whether provider supports `strict` in tool definitions (default: true)
   supportsOpenAIGrammarTools?: boolean; // Whether to emit OpenAI custom Lark/regex grammar tools; false falls back to normal function tools (default: false; the generated catalog enables it for capable models)

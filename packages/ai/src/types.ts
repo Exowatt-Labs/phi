@@ -559,6 +559,19 @@ export interface OpenAICompletionsCompat {
 	supportsDeveloperRole?: boolean;
 	/** Whether the provider supports `reasoning_effort`. Default: auto-detected from URL. */
 	supportsReasoningEffort?: boolean;
+	/**
+	 * Whether to send `reasoning_effort: <thinkingLevelMap.off>` when thinking is
+	 * off, instead of omitting the field. Default: false (omit).
+	 *
+	 * Set this only for a model that genuinely needs an explicit "do not think"
+	 * effort value and whose endpoint is the one that will read it. It is off by
+	 * default because the value is provider-specific vocabulary (`"none"`, in
+	 * practice) and a gateway model group that re-maps onto an upstream with a
+	 * different vocabulary answers `400 invalid_request_error: Invalid effort
+	 * level` — a hard failure, where omitting the field merely leaves the
+	 * upstream at its own default effort.
+	 */
+	sendReasoningEffortOff?: boolean;
 	/** Whether the provider supports `stream_options: { include_usage: true }` for token usage in streaming responses. Default: true. */
 	supportsUsageInStreaming?: boolean;
 	/** Whether streamed responses include `finish_reason`. When false, pi infers `stop` or `toolUse` when the stream ends. Default: true. */

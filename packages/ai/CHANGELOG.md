@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Changed `openai-completions` to omit `reasoning_effort` when thinking is off, instead of sending `thinkingLevelMap.off`. That value is provider-specific vocabulary (`"none"`, in every catalog model that sets it), and a gateway model group re-mapped onto an upstream which does not share it answers `400 invalid_request_error: Invalid effort level` — a hard failure where omitting the field merely leaves the upstream at its own default effort. Set the new `compat.sendReasoningEffortOff: true` to restore the old behaviour for a model that genuinely needs an explicit "do not think" value and whose endpoint is the one that reads it. Twelve catalog models carry a string `thinkingLevelMap.off` and are affected (`cerebras/qwen-3.8-27b`, `fireworks` GLM-5p2, `groq` Qwen3.6/3.8-27b, five `huggingface` models, and two `opencode-go` models); every one of them maps off to `"none"`.
+
 ### Added
 
 - Added opt-in GPT-5.6 explicit prompt caching for OpenAI Responses-compatible gateways, including stable session cache keys, 30-minute cache options, and breakpoints at the end of the stable instruction prefix.

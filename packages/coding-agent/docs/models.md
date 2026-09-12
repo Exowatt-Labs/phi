@@ -454,6 +454,7 @@ For providers with partial OpenAI compatibility, use the `compat` field.
 | `supportsStore` | Provider supports `store` field |
 | `supportsDeveloperRole` | Use `developer` vs `system` role |
 | `supportsReasoningEffort` | Support for `reasoning_effort` parameter |
+| `sendReasoningEffortOff` | Send `reasoning_effort: <thinkingLevelMap.off>` when thinking is off, instead of omitting the field. Default: `false`. The off value is provider-specific vocabulary (`"none"`, in practice), so a gateway model group that re-maps onto an upstream with a different vocabulary rejects the request outright; omitting it just leaves the upstream at its own default effort. Set it only for a model that genuinely needs an explicit "do not think" value and whose endpoint reads it. |
 | `supportsUsageInStreaming` | Supports `stream_options: { include_usage: true }` (default: `true`) |
 | `supportsFinishReason` | Whether streamed responses include `finish_reason`. When `false`, pi infers `stop` or `toolUse` when the stream ends. Default: `true`. |
 | `maxTokensField` | Use `max_completion_tokens` or `max_tokens` |
