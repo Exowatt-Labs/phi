@@ -164,9 +164,10 @@ describe("Anthropic server-side refusal fallback", () => {
 		const message = await drain(anthropicModel, { apiKey: "sk-ant-test" });
 
 		expect(message.stopReason).toBe("stop");
-		expect(message.model).toBe("claude-opus-4-8");
-		// Recorded separately as well, so "who actually answered" is still readable
-		// next to the requested id after `model` has been overwritten.
+		// `model` is who was asked, `responseModel` is who answered — the same split
+		// the OpenAI-compatible path uses. Collapsing them here hid the fallback from
+		// everything downstream.
+		expect(message.model).toBe("claude-test");
 		expect(message.responseModel).toBe("claude-opus-4-8");
 		expect(message.content).toEqual([{ type: "text", text: "Hi" }]);
 	});
@@ -242,7 +243,8 @@ describe("Anthropic server-side refusal fallback", () => {
 		const message = await drain(anthropicModel, { apiKey: "sk-ant-test" });
 
 		expect(message.stopReason).toBe("stop");
-		expect(message.model).toBe("claude-opus-4-8");
+		expect(message.model).toBe("claude-test");
+		expect(message.responseModel).toBe("claude-opus-4-8");
 		expect(message.content).toEqual([
 			{ type: "text", text: "partial " },
 			{ type: "text", text: "continued" },

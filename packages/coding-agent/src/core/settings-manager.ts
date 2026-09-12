@@ -1080,15 +1080,22 @@ export class SettingsManager {
 		if (envChain === "off" || envChain === "none") {
 			return { enabled: false, chain: [], sticky: configured?.sticky ?? false };
 		}
-		const chain =
+		const envRefs =
 			envChain && envChain.length > 0
 				? envChain
 						.split(",")
 						.map((ref) => ref.trim())
 						.filter((ref) => ref.length > 0)
-				: (configured?.chain ?? DEFAULT_ERROR_FALLBACK_CHAIN);
+				: [];
+		const chain = envRefs.length > 0 ? envRefs : (configured?.chain ?? DEFAULT_ERROR_FALLBACK_CHAIN);
+		// Setting a chain in the environment is as explicit as writing one in
+		// settings.json: the same variable spells "off"/"none" to disable, so naming
+		// rungs means asking for them. Without this, an RPC host that exported
+		// PI_ERROR_FALLBACK_CHAIN got the host-managed default (off) and its chain was
+		// read, parsed, and then ignored.
+		const enabled = configured?.enabled ?? (envRefs.length > 0 || !this.hostManagedModelSelection);
 		return {
-			enabled: configured?.enabled ?? !this.hostManagedModelSelection,
+			enabled,
 			chain,
 			sticky: configured?.sticky ?? false,
 		};

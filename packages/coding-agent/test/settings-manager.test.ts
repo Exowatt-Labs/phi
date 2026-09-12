@@ -822,5 +822,36 @@ describe("SettingsManager", () => {
 			manager.setHostManagedModelSelection(true);
 			expect(manager.getErrorFallbackSettings().enabled).toBe(false);
 		});
+
+		describe("PI_ERROR_FALLBACK_CHAIN", () => {
+			afterEach(() => {
+				delete process.env.PI_ERROR_FALLBACK_CHAIN;
+			});
+
+			it("turns rerouting on for a host UI when the env names rungs", () => {
+				// The same variable spells "off", so naming rungs is an explicit request.
+				// It used to be parsed and then ignored in RPC mode, where the default is off.
+				process.env.PI_ERROR_FALLBACK_CHAIN = "anthropic/claude-opus-5, anthropic/claude-sonnet-4-5";
+				const manager = SettingsManager.create(projectDir, agentDir);
+				manager.setHostManagedModelSelection(true);
+				const settings = manager.getErrorFallbackSettings();
+				expect(settings.enabled).toBe(true);
+				expect(settings.chain).toEqual(["anthropic/claude-opus-5", "anthropic/claude-sonnet-4-5"]);
+			});
+
+			it("does not override an explicit settings disable", () => {
+				writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { enabled: false } }));
+				process.env.PI_ERROR_FALLBACK_CHAIN = "anthropic/claude-opus-5";
+				const manager = SettingsManager.create(projectDir, agentDir);
+				expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+			});
+
+			it("leaves the host-managed default alone when the env is empty", () => {
+				process.env.PI_ERROR_FALLBACK_CHAIN = "  ,  ";
+				const manager = SettingsManager.create(projectDir, agentDir);
+				manager.setHostManagedModelSelection(true);
+				expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+			});
+		});
 	});
 });

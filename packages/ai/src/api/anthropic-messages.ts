@@ -648,14 +648,14 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// Server-side fallback (or sticky routing) can serve the turn from a
 					// different model than requested; record who actually answered.
 					const servingModel = (event.message as { model?: string }).model;
-					if (servingModel) {
-						output.model = servingModel;
-						// Recorded separately too, so "who actually answered" survives even
-						// though `model` was overwritten — and so an error raised later in
-						// the stream can be attributed to the requested model AND the
-						// serving one, the way the OpenAI-compatible path already is.
-						if (servingModel !== model.id) output.responseModel ||= servingModel;
-					}
+					// `model` stays the model the request asked for and `responseModel`
+					// names who answered, exactly as the OpenAI-compatible path does.
+					// Overwriting `model` made the two identical on this path, so nothing
+					// downstream could see that a server-side fallback had served the turn
+					// from a different (often weaker) model — a host comparing requested
+					// against served could never fire, and the transcript silently
+					// reattributed the turn.
+					if (servingModel && servingModel !== model.id) output.responseModel ||= servingModel;
 					// Capture initial token usage from message_start event
 					// This ensures we have input token counts even if the stream is aborted early
 					output.usage.input = event.message.usage.input_tokens || 0;
@@ -702,8 +702,10 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						// boundary is remembered so pre-boundary thinking is pruned at the end,
 						// which keeps the next turn's echo valid without the boundary marker.
 						const handoff = event.content_block as unknown as { to?: { model?: string } };
-						if (handoff.to?.model) {
-							output.model = handoff.to.model;
+						// Same split as message_start: the request still went to `model`, and
+						// `responseModel` names the model that finished the turn.
+						if (handoff.to?.model && handoff.to.model !== model.id) {
+							output.responseModel = handoff.to.model;
 						}
 						fallbackBoundary = output.content.length;
 					} else if (event.content_block.type === "tool_use") {

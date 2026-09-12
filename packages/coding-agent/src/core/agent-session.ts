@@ -2134,6 +2134,7 @@ export class AgentSession {
 
 		const persist = options?.persist ?? true;
 		const previousModel = this.model;
+		this._forgetErrorFallbackRestore();
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
@@ -2184,6 +2185,7 @@ export class AgentSession {
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(next.thinkingLevel);
 
 		// Apply model
+		this._forgetErrorFallbackRestore();
 		this.agent.state.model = next.model;
 		this.sessionManager.appendModelChange(next.model.provider, next.model.id);
 		this.settingsManager.setDefaultModelAndProvider(next.model.provider, next.model.id);
@@ -2216,6 +2218,7 @@ export class AgentSession {
 		const nextModel = availableModels[nextIndex];
 
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
+		this._forgetErrorFallbackRestore();
 		this.agent.state.model = nextModel;
 		this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
 		this.settingsManager.setDefaultModelAndProvider(nextModel.provider, nextModel.id);
@@ -3931,6 +3934,24 @@ export class AgentSession {
 			chainLength: chain.length,
 		});
 		return true;
+	}
+
+	/**
+	 * Drop the model a non-sticky reroute was going to restore.
+	 *
+	 * Called from every explicit model change — `setModel` (the user, an extension,
+	 * or an RPC host) and both cycle paths — because the restore is a promise to
+	 * undo phi's *own* switch, not to undo the user's. With `sticky: false` now the
+	 * default, a reroute mid-run followed by an explicit change would otherwise end
+	 * the run by silently putting the pre-reroute model back, overwriting a choice
+	 * the user had just made. Whoever changes the model deliberately owns it from
+	 * that point.
+	 *
+	 * Deliberately does not touch `_errorTriedRefs`: which rungs this run has
+	 * already burned stays true regardless of who is driving.
+	 */
+	private _forgetErrorFallbackRestore(): void {
+		this._errorRestoreModel = undefined;
 	}
 
 	/**

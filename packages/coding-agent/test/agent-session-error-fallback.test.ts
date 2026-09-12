@@ -115,6 +115,8 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		deadOAuthProviders?: string[];
 		/** Providers that get a usable API key alongside any dead OAuth ones. */
 		liveApiKeyProviders?: string[];
+		/** Awaited before the Nth call answers, for driving the session mid-run. */
+		beforeRespond?: (callIndex: number) => Promise<void>;
 	}) {
 		const modelsUsed: string[] = [];
 		let callCount = 0;
@@ -127,8 +129,10 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 				callCount++;
 				modelsUsed.push(`${streamModel.provider}/${streamModel.id}`);
 				const stream = new MockAssistantStream();
-				queueMicrotask(() => {
-					if (callCount <= options.failCount) {
+				const thisCall = callCount;
+				queueMicrotask(async () => {
+					await options.beforeRespond?.(thisCall);
+					if (thisCall <= options.failCount) {
 						const msg = createAssistantMessage("", {
 							stopReason: "error",
 							errorMessage: options.errorMessage ?? PROVIDER_DOWN_ERROR,
@@ -277,6 +281,27 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		expect(created.modelsUsed).toEqual([HEAD, MIDDLE]);
 		expect(`${created.session.model?.provider}/${created.session.model?.id}`).toBe(HEAD);
 		expect(created.events.filter((event) => event.type === "error_fallback_restored")).toHaveLength(1);
+	});
+
+	it("keeps an explicit model change made during a rerouted run", async () => {
+		// sticky:false promises to undo phi's own switch, not the user's. A reroute
+		// followed by an explicit setModel used to end the run by putting the
+		// pre-reroute model back, silently overwriting the choice just made — and in
+		// RPC mode that choice is the host's model picker.
+		const created = await createSession({
+			failCount: 1,
+			chain: [HEAD, MIDDLE],
+			beforeRespond: async (callIndex) => {
+				if (callIndex !== 2) return;
+				const tail = getModel("anthropic", "claude-haiku-4-5")!;
+				await session.setModel(tail, { persist: false });
+			},
+		});
+
+		await created.session.prompt("Test");
+
+		expect(`${created.session.model?.provider}/${created.session.model?.id}`).toBe(TAIL);
+		expect(created.events.filter((event) => event.type === "error_fallback_restored")).toHaveLength(0);
 	});
 
 	it("clamps the thinking level to what the fallback model supports", async () => {
