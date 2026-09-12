@@ -216,6 +216,12 @@ export type AgentSessionEvent =
 			reason: string;
 			from: string;
 			to: string;
+			/**
+			 * Thinking level actually in force on `to`, after clamping to what that
+			 * model supports. A host that mirrors phi's model selection must adopt
+			 * this instead of replaying the level it had for `from`.
+			 */
+			thinkingLevel: ThinkingLevel;
 			/** 1-indexed position of the model being rerouted to, within the resolved chain. */
 			rung: number;
 			chainLength: number;
@@ -230,7 +236,10 @@ export type AgentSessionEvent =
 	| {
 			/** Non-sticky mode only: the original model was restored after a rerouted run. */
 			type: "error_fallback_restored";
+			from: string;
 			to: string;
+			/** Thinking level in force on `to` after the restore, clamped to what it supports. */
+			thinkingLevel: ThinkingLevel;
 	  }
 	| {
 			type: "summarization_retry_scheduled";
@@ -2246,7 +2255,8 @@ export class AgentSession {
 		}
 	}
 
-	private _applyThinkingLevel(level: ThinkingLevel): void {
+	/** @returns the level actually applied, after clamping to the current model's capabilities. */
+	private _applyThinkingLevel(level: ThinkingLevel): ThinkingLevel {
 		const availableLevels = this.getAvailableThinkingLevels();
 		const effectiveLevel = availableLevels.includes(level) ? level : this._clampThinkingLevel(level, availableLevels);
 
@@ -2265,6 +2275,7 @@ export class AgentSession {
 				previousLevel,
 			});
 		}
+		return effectiveLevel;
 	}
 
 	/**
@@ -3799,14 +3810,27 @@ export class AgentSession {
 	 * default provider/model, and a classifier decline is not a preference. The
 	 * session-level model change is recorded (so the transcript and any resumed
 	 * session know which model answered), settings are left alone.
+	 *
+	 * The preferred thinking level is clamped to the TARGET model before it is
+	 * applied. Carrying a level verbatim across an escalation replays a level the
+	 * new model may not have: a gateway model mapping `max` to its own effort
+	 * vocabulary, rerouted onto a first-party model with a different vocabulary,
+	 * turns an outage into a hard `400 invalid_request_error: Invalid effort
+	 * level` on the replayed turn — a failure the fallback existed to prevent.
+	 *
+	 * @returns the thinking level in force on `model` after the switch.
 	 */
-	private async _applyEscalatedModel(model: Model<any>): Promise<void> {
+	private async _applyEscalatedModel(model: Model<any>): Promise<ThinkingLevel> {
 		const previousModel = this.model;
-		const thinkingLevel = this._getThinkingLevelForModelSwitch();
+		const requestedLevel = this._getThinkingLevelForModelSwitch();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
-		this._applyThinkingLevel(thinkingLevel);
+		// Clamped against `model` explicitly rather than relying on the assignment
+		// above having already landed, so the invariant does not depend on statement
+		// order here.
+		const thinkingLevel = this._applyThinkingLevel(clampThinkingLevel(model, requestedLevel) as ThinkingLevel);
 		await this._emitModelSelect(model, previousModel, "set");
+		return thinkingLevel;
 	}
 
 	/**
@@ -3895,13 +3919,14 @@ export class AgentSession {
 			this.agent.state.messages = messages.slice(0, -1);
 		}
 
-		await this._applyEscalatedModel(next.model);
+		const thinkingLevel = await this._applyEscalatedModel(next.model);
 
 		this._emit({
 			type: "error_fallback",
 			reason,
 			from,
 			to: next.ref,
+			thinkingLevel,
 			rung: chain.indexOf(next) + 1,
 			chainLength: chain.length,
 		});
@@ -3919,8 +3944,14 @@ export class AgentSession {
 		const restore = this._errorRestoreModel;
 		this._errorRestoreModel = undefined;
 		if (!restore || modelsAreEqual(restore, this.model)) return;
-		await this._applyEscalatedModel(restore);
-		this._emit({ type: "error_fallback_restored", to: AgentSession._modelRef(restore) });
+		const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(restore);
+		const thinkingLevel = await this._applyEscalatedModel(restore);
+		this._emit({
+			type: "error_fallback_restored",
+			from,
+			to: AgentSession._modelRef(restore),
+			thinkingLevel,
+		});
 	}
 
 	/** Whether auto-retry is currently in progress */

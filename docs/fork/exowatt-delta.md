@@ -132,6 +132,20 @@ auth. A machine with neither resolves the default to nothing and behaves as if t
 absent. Override per run with `PI_ERROR_FALLBACK_CHAIN` (`off` disables), or set `errorFallback`
 in settings; reference in `settings.md#error-fallback`.
 
+The reroute is deliberately conservative about the session it borrows:
+
+- The thinking level is **clamped to the fallback model's supported levels**, not replayed
+  verbatim. A gateway model's effort vocabulary is not its successor's, and replaying one onto
+  the other turns a survivable outage into a hard `400 invalid_request_error: Invalid effort
+  level` on the very turn meant to rescue it. The applied level rides along on the
+  `error_fallback` / `error_fallback_restored` events as `thinkingLevel`.
+- `sticky` defaults to **false**, so the reroute covers the failed turn and the next turn starts
+  from the model the user selected. The old sticky default let one blip move a whole session onto
+  first-party Anthropic billing under a gateway model's label.
+- In **RPC mode the feature is off** unless `errorFallback.enabled` is explicitly `true`. The host
+  (P3 Code, other embedders) owns the model picker; a silent switch leaves it labelling turns with
+  a model phi is no longer using, and applying a thinking level the served model may not have.
+
 ## `/btw` — non-blocking side questions
 
 Reverse-engineered from Claude Code v2.1.220 and re-implemented with deliberate phi-specific

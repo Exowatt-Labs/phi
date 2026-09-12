@@ -315,6 +315,10 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	const rebindSession = async (): Promise<void> => {
 		session = runtimeHost.session;
+		// The RPC host owns the model picker, so phi must not switch models behind
+		// its back on a provider outage unless the settings file asks for it. Set on
+		// every rebind: a reload or session switch brings a fresh SettingsManager.
+		session.settingsManager.setHostManagedModelSelection(true);
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
 			mode: "rpc",

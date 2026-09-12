@@ -785,4 +785,42 @@ describe("SettingsManager", () => {
 			expect(saved.loop.evaluatorModel).toBe("openai/gpt-5");
 		});
 	});
+
+	describe("errorFallback", () => {
+		it("defaults to enabled and non-sticky", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			const settings = manager.getErrorFallbackSettings();
+			expect(settings.enabled).toBe(true);
+			// A reroute covers the failed turn only: the next turn starts from the
+			// model the user selected, not whichever rung answered during an outage.
+			expect(settings.sticky).toBe(false);
+			expect(settings.chain.length).toBeGreaterThan(0);
+		});
+
+		it("honours an explicit sticky", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { sticky: true } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getErrorFallbackSettings().sticky).toBe(true);
+		});
+
+		it("is off by default when a host UI owns model selection", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+		});
+
+		it("stays on for a host UI when settings enable it explicitly", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { enabled: true } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(true);
+		});
+
+		it("stays off for a host UI when settings disable it explicitly", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { enabled: false } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+		});
+	});
 });

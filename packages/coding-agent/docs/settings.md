@@ -228,9 +228,15 @@ The availability sibling of `refusalFallback`: when the provider cannot serve *a
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `errorFallback.enabled` | boolean | `true` | Reroute to the next model in `chain` when the provider is down, unreachable, or out of quota |
+| `errorFallback.enabled` | boolean | `true` (`false` in RPC mode) | Reroute to the next model in `chain` when the provider is down, unreachable, or out of quota |
 | `errorFallback.chain` | string[] | `["anthropic/claude-fable-5", "anthropic/claude-opus-5", "exowatt/claude-opus-5", "exowatt/opus"]` | Ordered `"provider/modelId"` rungs, best model first. Rungs that name an unknown model or a provider with no auth are skipped |
-| `errorFallback.sticky` | boolean | `true` | Stay on the fallback model for the rest of the session. `false` restores the original model after each rerouted turn |
+| `errorFallback.sticky` | boolean | `false` | Stay on the fallback model for the rest of the session. `false` restores the original model after each rerouted turn |
+
+A reroute **clamps the thinking level to what the fallback model supports** instead of replaying the level the failed model was running at. Without that, a model whose `thinkingLevelMap` names an effort vocabulary its successor does not share turns a survivable outage into a hard `400 invalid_request_error` on the replayed turn. The level actually in force is reported on the `error_fallback` and `error_fallback_restored` events (`thinkingLevel`), so a host UI can follow it.
+
+In **RPC mode the feature is off unless `errorFallback.enabled` is `true` in the settings file**: the host owns the model picker, and a silent reroute desyncs it — the host keeps labelling turns with the model it thinks is selected while phi serves them from another. Interactive and print mode are unchanged (the human sees the reroute line in the transcript).
+
+`sticky` defaults to `false`: the reroute covers the turn that failed, and the next turn starts from the model the user actually selected. It used to default to `true`, which let one blip during an outage move the rest of a session onto another provider's model — and billing — under the label the user had picked.
 
 The default chain routes to the Anthropic API directly (Fable 5, then Opus 5), with Bedrock Claude Opus through the Exowatt gateway (the `exowatt` provider in `models.json`) as the tail. Anthropic-direct comes first because most sessions' primary already *is* the gateway — during the 2026-08-26 Bedrock Opus 5 outage the old gateway-only default just re-asked the same sick litellm/Bedrock path; `api.anthropic.com` is an independent serving path. Rungs whose provider has no auth on this machine resolve to nothing and are skipped, so with neither Anthropic auth nor the gateway configured the feature is silently inert — no configuration needed either way. `PI_ERROR_FALLBACK_CHAIN` overrides the chain for one run (`off` disables it), mirroring `PI_REFUSAL_FALLBACK_CHAIN`.
 
