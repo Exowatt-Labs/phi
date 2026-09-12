@@ -12,7 +12,8 @@ type PhiUpdate = NonNullable<Awaited<ReturnType<typeof checkForPhiUpdate>>>;
  * is the installer's (or curl's).
  */
 export const PHI_UPGRADE_SHELL_SCRIPT = [
-	'tmp="$(mktemp "${TMPDIR:-/tmp}/phi-upgrade.XXXXXX")" || exit 1',
+	// Plain mktemp (no template) honours TMPDIR on both BSD and GNU.
+	'tmp="$(mktemp)" || exit 1',
 	"trap 'rm -f \"$tmp\"' EXIT INT TERM",
 	'curl -fsSL "$1" -o "$tmp" || { echo "phi-upgrade: download failed: $1" >&2; exit 1; }',
 	'[ -s "$tmp" ] || { echo "phi-upgrade: downloaded installer is empty: $1" >&2; exit 1; }',
