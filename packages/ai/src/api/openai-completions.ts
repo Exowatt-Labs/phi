@@ -617,7 +617,10 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			}
 			// A failing response can still have named its serving model before it failed.
 			output.responseModel ||= extractResponseModelFromError(error, model.id);
-			output.errorMessage = attributeProviderError(output.errorMessage, model, output.responseModel);
+			const providerErrorMessage = output.errorMessage;
+			output.errorMessage = attributeProviderError(providerErrorMessage, model, output.responseModel);
+			// Classifiers read this, not the prefixed text. See AssistantMessage.providerErrorMessage.
+			if (output.errorMessage !== providerErrorMessage) output.providerErrorMessage = providerErrorMessage;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}

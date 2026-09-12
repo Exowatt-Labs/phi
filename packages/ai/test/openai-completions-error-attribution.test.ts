@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { complete } from "../src/compat.ts";
+import {
+	complete,
+	isContextOverflow,
+	isProviderUnavailableAssistantError,
+	isRetryableAssistantError,
+} from "../src/compat.ts";
 import type { Model } from "../src/types.ts";
 
 // A provider error body names whichever model the serving side decided to talk
@@ -103,5 +108,65 @@ describe("openai-completions error attribution", () => {
 
 		expect(message.responseModel).toBe("claude-fable-5");
 		expect(message.errorMessage).toBe("exowatt/terra (gateway served claude-fable-5): stream failed");
+	});
+});
+
+describe("error attribution and the text classifiers", () => {
+	beforeEach(() => {
+		mockState.chunks = [];
+		mockState.failWith = undefined;
+	});
+
+	it("keeps the provider's own text alongside the attributed message", async () => {
+		mockState.failWith = Object.assign(new Error("connection error"), { status: 503 });
+
+		const message = await complete(gatewayModel(), context, { apiKey: "test" });
+
+		expect(message.errorMessage).toBe("exowatt/terra: connection error");
+		expect(message.providerErrorMessage).toBe("connection error");
+	});
+
+	it("classifies a prompt-too-long error as overflow through the prefix", async () => {
+		mockState.failWith = Object.assign(new Error("prompt is too long: 213462 tokens > 200000 maximum"), {
+			status: 400,
+		});
+
+		const message = await complete(gatewayModel(), context, { apiKey: "test" });
+
+		expect(isContextOverflow(message)).toBe(true);
+	});
+
+	it("classifies a no-body Cerebras error as overflow through the prefix", async () => {
+		// The pattern used to be anchored at ^, so attribution silently stopped it
+		// matching and an overflow turned into a hard failure instead of a compaction.
+		mockState.failWith = Object.assign(new Error("400 status code (no body)"), { status: 400 });
+
+		const message = await complete(gatewayModel(), context, { apiKey: "test" });
+
+		expect(message.errorMessage).toBe("exowatt/terra: 400 status code (no body)");
+		expect(isContextOverflow(message)).toBe(true);
+	});
+
+	it("does not let a model id containing a status code fake a provider outage", async () => {
+		// `us.mistral.pixtral-large-2502-v1:0` is a real catalog id, and `502` is a
+		// bare substring in both the retryable and unavailable patterns. Classifying
+		// the attributed string would turn every error from that model into a reroute.
+		const model = { ...gatewayModel(), id: "us.mistral.pixtral-large-2502-v1:0" };
+		mockState.failWith = Object.assign(new Error("Invalid effort level"), { status: 400 });
+
+		const message = await complete(model, context, { apiKey: "test" });
+
+		expect(message.errorMessage).toContain("2502");
+		expect(isProviderUnavailableAssistantError(message)).toBe(false);
+		expect(isRetryableAssistantError(message)).toBe(false);
+	});
+
+	it("still classifies a genuine 502 from that model as unavailable", async () => {
+		const model = { ...gatewayModel(), id: "us.mistral.pixtral-large-2502-v1:0" };
+		mockState.failWith = Object.assign(new Error("502 Bad Gateway"), { status: 502 });
+
+		const message = await complete(model, context, { apiKey: "test" });
+
+		expect(isProviderUnavailableAssistantError(message)).toBe(true);
 	});
 });

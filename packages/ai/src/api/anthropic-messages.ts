@@ -870,10 +870,12 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				delete (block as { partialJson?: string }).partialJson;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+			const providerErrorMessage = error instanceof Error ? error.message : JSON.stringify(error);
 			// A failing response can still have named its serving model before it failed.
 			output.responseModel ||= extractResponseModelFromError(error, model.id);
-			output.errorMessage = attributeProviderError(output.errorMessage, model, output.responseModel);
+			output.errorMessage = attributeProviderError(providerErrorMessage, model, output.responseModel);
+			// Classifiers read this, not the prefixed text. See AssistantMessage.providerErrorMessage.
+			if (output.errorMessage !== providerErrorMessage) output.providerErrorMessage = providerErrorMessage;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
