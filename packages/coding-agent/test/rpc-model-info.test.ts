@@ -22,14 +22,16 @@ describe("toRpcModelInfo", () => {
 	});
 
 	it("omits a level the model maps to null", () => {
-		// claude-fable-5 cannot be asked not to think: `thinkingLevelMap.off` is null.
+		// claude-fable-5 cannot be asked not to think (`thinkingLevelMap.off` is null)
+		// and rejects every effort above "low", so a host that offered the full range
+		// would be offering two kinds of level the provider 400s on.
 		const model = getModel("anthropic", "claude-fable-5")!;
 
 		const levels = toRpcModelInfo(model).thinkingLevels;
 
 		expect(levels).not.toContain("off");
-		expect(levels).toContain("minimal");
-		expect(levels).toContain("max");
+		expect(levels).not.toContain("max");
+		expect(levels).toEqual(["minimal", "low"]);
 	});
 
 	it("reports only off for a non-reasoning model", () => {
