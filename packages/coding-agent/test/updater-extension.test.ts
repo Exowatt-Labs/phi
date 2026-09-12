@@ -92,6 +92,22 @@ describe("inspectPhiUpdate", () => {
 		});
 	});
 
+	it("reports unavailable, not unmanaged, when phi-version.json exists but is unreadable", async () => {
+		const packageDir = mkdtempSync(join(tmpdir(), "phi-updater-"));
+		try {
+			writeFileSync(join(packageDir, "phi-version.json"), "{ not json");
+			const fetchImpl = manifestFetch({ schemaVersion: 1, channel: "main", latest });
+			await expect(inspectPhiUpdate({ packageDir, fetchImpl })).resolves.toEqual({
+				status: "unavailable",
+				current: undefined,
+				reason: expect.stringContaining("installed release metadata is unreadable"),
+			});
+			expect(fetchImpl).not.toHaveBeenCalled();
+		} finally {
+			rmSync(packageDir, { recursive: true, force: true });
+		}
+	});
+
 	it("reports unavailable under PI_OFFLINE without touching the network", async () => {
 		await withInstalledRelease(current, async (packageDir) => {
 			const fetchImpl = manifestFetch({ schemaVersion: 1, channel: "main", latest });
@@ -181,6 +197,66 @@ describe("inspectPhiUpdate", () => {
 	});
 });
 
+describe("phi upgrade shell", () => {
+	// Runs the real `sh -c` script (no mocks) against URLs curl cannot fetch, to
+	// pin the property Copilot flagged: a failed download must not exit 0.
+	it("exits non-zero when the installer download fails instead of running an empty script", async () => {
+		const { PHI_UPGRADE_SHELL_SCRIPT } = await import("../src/extensions/updater/index.ts");
+		const { spawn } = await import("node:child_process");
+		const run = (url: string) =>
+			new Promise<{ code: number | null; stderr: string }>((resolve) => {
+				const child = spawn(
+					"sh",
+					["-c", PHI_UPGRADE_SHELL_SCRIPT, "phi-upgrade", url, "https://feed.invalid/downloads"],
+					{
+						stdio: ["ignore", "ignore", "pipe"],
+					},
+				);
+				let stderr = "";
+				child.stderr.on("data", (chunk: Buffer) => {
+					stderr += chunk.toString();
+				});
+				child.once("exit", (code) => resolve({ code, stderr }));
+			});
+		// file:// keeps this offline; the path does not exist so curl fails.
+		const missing = await run(`file://${join(tmpdir(), "phi-upgrade-does-not-exist.sh")}`);
+		expect(missing.code).not.toBe(0);
+		expect(missing.stderr).toContain("download failed");
+	});
+
+	it("runs the downloaded installer with PHI_INSTALL_BASE_URL and returns its exit status", async () => {
+		const { PHI_UPGRADE_SHELL_SCRIPT } = await import("../src/extensions/updater/index.ts");
+		const { spawn } = await import("node:child_process");
+		const dir = mkdtempSync(join(tmpdir(), "phi-upgrade-shell-"));
+		try {
+			const installer = join(dir, "phi-install.sh");
+			writeFileSync(installer, 'printf "%s" "$PHI_INSTALL_BASE_URL"; exit 7\n');
+			const result = await new Promise<{ code: number | null; stdout: string }>((resolve) => {
+				const child = spawn(
+					"sh",
+					[
+						"-c",
+						PHI_UPGRADE_SHELL_SCRIPT,
+						"phi-upgrade",
+						`file://${installer}`,
+						"https://feed.example/archive/x/downloads",
+					],
+					{ stdio: ["ignore", "pipe", "ignore"] },
+				);
+				let stdout = "";
+				child.stdout.on("data", (chunk: Buffer) => {
+					stdout += chunk.toString();
+				});
+				child.once("exit", (code) => resolve({ code, stdout }));
+			});
+			expect(result.code).toBe(7);
+			expect(result.stdout).toBe("https://feed.example/archive/x/downloads");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("phi upgrade command", () => {
 	it("runs the published installer URL through curl and sh", async () => {
 		vi.resetModules();
@@ -189,9 +265,11 @@ describe("phi upgrade command", () => {
 		const child = Object.assign(new EventEmitter(), { stdout, stderr });
 		const spawn = vi.fn(() => child);
 		vi.doMock("node:child_process", () => ({ spawn }));
-		const { getPhiArchiveBaseUrl, runPhiUpgrade: runMockedUpgrade } = await import(
-			"../src/extensions/updater/index.ts"
-		);
+		const {
+			getPhiArchiveBaseUrl,
+			PHI_UPGRADE_SHELL_SCRIPT,
+			runPhiUpgrade: runMockedUpgrade,
+		} = await import("../src/extensions/updater/index.ts");
 		expect(getPhiArchiveBaseUrl(latest.releaseId, "https://feed.example/downloads/")).toBe(
 			"https://feed.example/archive/phi/0.83.0-exo.1%2Bbbbbbbbbbbbb.r101.1/downloads",
 		);
@@ -213,7 +291,7 @@ describe("phi upgrade command", () => {
 			"sh",
 			[
 				"-c",
-				'curl -fsSL "$1" | PHI_INSTALL_BASE_URL="$2" sh',
+				PHI_UPGRADE_SHELL_SCRIPT,
 				"phi-upgrade",
 				"https://feed.example/archive/phi/release/downloads/phi-install.sh",
 				"https://feed.example/archive/phi/release/downloads",
@@ -228,9 +306,11 @@ describe("phi upgrade command", () => {
 		const child = Object.assign(new EventEmitter(), { stdout: null, stderr: null });
 		const spawn = vi.fn(() => child);
 		vi.doMock("node:child_process", () => ({ spawn }));
-		const { getPhiInstallerCommand, runPhiUpgrade: runMockedUpgrade } = await import(
-			"../src/extensions/updater/index.ts"
-		);
+		const {
+			getPhiInstallerCommand,
+			PHI_UPGRADE_SHELL_SCRIPT,
+			runPhiUpgrade: runMockedUpgrade,
+		} = await import("../src/extensions/updater/index.ts");
 		expect(getPhiInstallerCommand("phi", "https://feed.example/downloads/")).toBe(
 			"curl -fsSL https://feed.example/downloads/phi-install.sh | sh",
 		);
@@ -251,7 +331,7 @@ describe("phi upgrade command", () => {
 			"sh",
 			[
 				"-c",
-				'curl -fsSL "$1" | PHI_INSTALL_BASE_URL="$2" sh',
+				PHI_UPGRADE_SHELL_SCRIPT,
 				"phi-upgrade",
 				"https://feed.example/archive/phi/release/downloads/phi-install.sh",
 				"https://feed.example/archive/phi/release/downloads",

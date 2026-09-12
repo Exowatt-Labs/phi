@@ -4,6 +4,21 @@ import { checkForPhiUpdate, PHI_UPDATE_BASE_URL, type PhiRelease } from "./versi
 
 type PhiUpdate = NonNullable<Awaited<ReturnType<typeof checkForPhiUpdate>>>;
 
+/**
+ * Shell that fetches the installer and runs it. Deliberately not `curl | sh`:
+ * with a pipe, a failed download leaves `sh` reading empty stdin and exiting 0,
+ * so the upgrade would report success having installed nothing. Download to a
+ * temp file first and run `sh` only once curl has succeeded; the exit status
+ * is the installer's (or curl's).
+ */
+export const PHI_UPGRADE_SHELL_SCRIPT = [
+	'tmp="$(mktemp "${TMPDIR:-/tmp}/phi-upgrade.XXXXXX")" || exit 1',
+	"trap 'rm -f \"$tmp\"' EXIT INT TERM",
+	'curl -fsSL "$1" -o "$tmp" || { echo "phi-upgrade: download failed: $1" >&2; exit 1; }',
+	'[ -s "$tmp" ] || { echo "phi-upgrade: downloaded installer is empty: $1" >&2; exit 1; }',
+	'PHI_INSTALL_BASE_URL="$2" sh "$tmp"',
+].join("\n");
+
 /** The one-liner a human runs when phi cannot upgrade itself. */
 export function getPhiInstallerCommand(
 	appName = "phi",
@@ -53,14 +68,10 @@ export async function runPhiUpgrade(
 	const installerUrl = options.installerUrl ?? process.env.PHI_INSTALLER_URL ?? `${archiveBaseUrl}/phi-install.sh`;
 	const inheritStdio = options.inheritStdio === true;
 	return await new Promise<string>((resolve, reject) => {
-		const child = spawn(
-			"sh",
-			["-c", 'curl -fsSL "$1" | PHI_INSTALL_BASE_URL="$2" sh', "phi-upgrade", installerUrl, archiveBaseUrl],
-			{
-				stdio: inheritStdio ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
-				env: process.env,
-			},
-		);
+		const child = spawn("sh", ["-c", PHI_UPGRADE_SHELL_SCRIPT, "phi-upgrade", installerUrl, archiveBaseUrl], {
+			stdio: inheritStdio ? ["ignore", "inherit", "inherit"] : ["ignore", "pipe", "pipe"],
+			env: process.env,
+		});
 		let output = "";
 		const collect = (chunk: Buffer) => {
 			output = (output + chunk.toString()).slice(-16_384);

@@ -544,8 +544,8 @@ async function runCompiledSelfUpdate(force: boolean): Promise<boolean> {
 			console.error(`Re-run the installer to update: ${installerCommand}`);
 			return false;
 		case "unavailable":
-			console.error(chalk.red(`Could not check the ${APP_NAME} release feed: ${check.reason}`));
-			console.error(chalk.dim(`Current release: ${check.current.releaseId}`));
+			console.error(chalk.red(`Could not check for a ${APP_NAME} update: ${check.reason}`));
+			if (check.current) console.error(chalk.dim(`Current release: ${check.current.releaseId}`));
 			console.error(chalk.dim(`Are you on the Exowatt network? To update without the check: ${installerCommand}`));
 			return false;
 		case "current":

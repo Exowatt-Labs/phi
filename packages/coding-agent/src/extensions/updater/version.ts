@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { compare, parse, type SemVer } from "semver";
@@ -198,14 +199,24 @@ export type PhiUpdateCheck =
 	| { status: "current"; current: PhiRelease; latest: PhiRelease }
 	/** No `phi-version.json` next to the binary: not installed by phi-install.sh. */
 	| { status: "unmanaged" }
-	/** Feed unreachable, malformed, or PI_OFFLINE set. */
-	| { status: "unavailable"; current: PhiRelease; reason: string };
+	/** Feed unreachable or malformed, PI_OFFLINE set, or the local metadata unusable. */
+	| { status: "unavailable"; current: PhiRelease | undefined; reason: string };
 
 export async function inspectPhiUpdate(
 	options: { packageDir?: string; baseUrl?: string; timeoutMs?: number; fetchImpl?: typeof fetch } = {},
 ): Promise<PhiUpdateCheck> {
-	const current = await readCurrentPhiRelease(options.packageDir);
-	if (!current) return { status: "unmanaged" };
+	const packageDir = options.packageDir ?? getPackageDir();
+	const current = await readCurrentPhiRelease(packageDir);
+	if (!current) {
+		// Absent means the installer never put this binary here; present but
+		// unreadable is a different problem and must not be reported as "no metadata".
+		if (!existsSync(join(packageDir, LOCAL_RELEASE_NAME))) return { status: "unmanaged" };
+		return {
+			status: "unavailable",
+			current: undefined,
+			reason: `installed release metadata is unreadable: ${join(packageDir, LOCAL_RELEASE_NAME)}`,
+		};
+	}
 	if (process.env.PI_OFFLINE) return { status: "unavailable", current, reason: "PI_OFFLINE is set" };
 
 	let latest: PhiRelease | undefined;

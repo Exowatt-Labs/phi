@@ -133,7 +133,7 @@ describe("phi update self on the compiled distribution", () => {
 		expect(await handlePackageCommand(["update", "self"])).toBe(true);
 
 		expect(runPhiUpgrade).not.toHaveBeenCalled();
-		expect(stderr()).toContain("Could not check the phi release feed: getaddrinfo ENOTFOUND");
+		expect(stderr()).toContain("Could not check for a phi update: getaddrinfo ENOTFOUND");
 		expect(stderr()).toContain(current.releaseId);
 		expect(process.exitCode).toBe(1);
 	});
