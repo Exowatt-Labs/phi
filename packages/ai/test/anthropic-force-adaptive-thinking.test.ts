@@ -82,8 +82,11 @@ describe("Anthropic forceAdaptiveThinking compat override", () => {
 		expect(payload.output_config).toEqual({ effort: "medium" });
 	});
 
-	it("uses adaptive thinking with native xhigh effort for Claude Fable 5", async () => {
-		const payload = await capturePayload(getModel("anthropic", "claude-fable-5"), { reasoning: "xhigh" });
+	// Was claude-fable-5 until that model was measured against the API: it accepts
+	// only effort "low", so its catalog entry no longer claims xhigh. See
+	// anthropic-adaptive-effort-mapping.test.ts.
+	it("uses adaptive thinking with native xhigh effort for Claude Fable 5.1", async () => {
+		const payload = await capturePayload(getModel("anthropic", "claude-fable-5-1"), { reasoning: "xhigh" });
 
 		expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
 		expect(payload.output_config).toEqual({ effort: "xhigh" });

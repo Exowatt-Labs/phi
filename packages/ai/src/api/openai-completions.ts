@@ -34,7 +34,12 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../types.ts";
-import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
+import {
+	attributeProviderError,
+	extractResponseModelFromError,
+	formatProviderError,
+	normalizeProviderError,
+} from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
@@ -156,10 +161,12 @@ interface OpenAICompatCacheControl {
 
 type ResolvedOpenAICompletionsCompat = Omit<
 	Required<OpenAICompletionsCompat>,
-	"cacheControlFormat" | "deferredToolsMode"
+	"cacheControlFormat" | "deferredToolsMode" | "sendReasoningEffortOff"
 > & {
 	cacheControlFormat?: OpenAICompletionsCompat["cacheControlFormat"];
 	deferredToolsMode?: OpenAICompletionsCompat["deferredToolsMode"];
+	/** Opt-in only, so it stays optional here rather than being detected per provider. */
+	sendReasoningEffortOff?: OpenAICompletionsCompat["sendReasoningEffortOff"];
 };
 
 type ResolvedChatTemplateKwargValue = string | number | boolean | null;
@@ -608,6 +615,12 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			if (rawMetadata && !output.errorMessage.includes(String(rawMetadata))) {
 				output.errorMessage += `\n${rawMetadata}`;
 			}
+			// A failing response can still have named its serving model before it failed.
+			output.responseModel ||= extractResponseModelFromError(error, model.id);
+			const providerErrorMessage = output.errorMessage;
+			output.errorMessage = attributeProviderError(providerErrorMessage, model, output.responseModel);
+			// Classifiers read this, not the prefixed text. See AssistantMessage.providerErrorMessage.
+			if (output.errorMessage !== providerErrorMessage) output.providerErrorMessage = providerErrorMessage;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -679,6 +692,32 @@ function createClient(
 		fetch,
 		defaultHeaders: headers,
 	});
+}
+
+/**
+ * Resolve a pi thinking level into the provider's own effort vocabulary.
+ *
+ * The three `thinkingLevelMap` cases, which `getSupportedThinkingLevels` already
+ * reads this way and which every caller here must agree with:
+ *
+ * - a string: the provider's word for this level.
+ * - an explicit `null`: the provider does NOT accept this level. Return
+ *   undefined so the caller omits the field; sending something anyway is how a
+ *   request ends up carrying an effort value the endpoint rejects with
+ *   `400 invalid_request_error: Invalid effort level`.
+ * - absent: pass the pi level name through unchanged — the catalog convention
+ *   for providers that share pi's `low`/`medium`/`high` vocabulary.
+ *
+ * `?? level` conflates the last two, because `??` fires on null as well as
+ * undefined: an explicit "unsupported" became "send the raw pi level name".
+ */
+function resolveReasoningEffort(
+	model: Model<"openai-completions">,
+	level: NonNullable<OpenAICompletionsOptions["reasoningEffort"]>,
+): string | undefined {
+	const mapped = model.thinkingLevelMap?.[level];
+	if (mapped === null) return undefined;
+	return mapped ?? level;
 }
 
 function buildParams(
@@ -791,16 +830,15 @@ function buildParams(
 			(params as any).thinking = { type: "disabled" };
 		}
 		if (options?.reasoningEffort && compat.supportsReasoningEffort) {
-			(params as any).reasoning_effort =
-				model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
+			const effort = resolveReasoningEffort(model, options.reasoningEffort);
+			if (effort !== undefined) (params as any).reasoning_effort = effort;
 		}
 	} else if (compat.thinkingFormat === "openrouter" && model.reasoning) {
 		// OpenRouter normalizes reasoning across providers via a nested reasoning object.
 		const openRouterParams = params as typeof params & { reasoning?: { effort?: string } };
 		if (options?.reasoningEffort) {
-			openRouterParams.reasoning = {
-				effort: model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort,
-			};
+			const effort = resolveReasoningEffort(model, options.reasoningEffort);
+			if (effort !== undefined) openRouterParams.reasoning = { effort };
 		} else if (model.thinkingLevelMap?.off !== null) {
 			openRouterParams.reasoning = { effort: model.thinkingLevelMap?.off ?? "none" };
 		}
@@ -816,19 +854,31 @@ function buildParams(
 		};
 		togetherParams.reasoning = { enabled: !!options?.reasoningEffort };
 		if (options?.reasoningEffort && compat.supportsReasoningEffort) {
-			togetherParams.reasoning_effort = model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
+			const effort = resolveReasoningEffort(model, options.reasoningEffort);
+			if (effort !== undefined) togetherParams.reasoning_effort = effort;
 		}
 	} else if (compat.thinkingFormat === "string-thinking" && model.reasoning) {
 		const stringThinkingParams = params as typeof params & { thinking?: string };
 		if (options?.reasoningEffort) {
-			stringThinkingParams.thinking = model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
+			const effort = resolveReasoningEffort(model, options.reasoningEffort);
+			if (effort !== undefined) stringThinkingParams.thinking = effort;
 		} else if (model.thinkingLevelMap?.off !== null) {
 			stringThinkingParams.thinking = model.thinkingLevelMap?.off ?? "none";
 		}
 	} else if (options?.reasoningEffort && model.reasoning && compat.supportsReasoningEffort) {
 		// OpenAI-style reasoning_effort
-		(params as any).reasoning_effort = model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
-	} else if (!options?.reasoningEffort && model.reasoning && compat.supportsReasoningEffort) {
+		const effort = resolveReasoningEffort(model, options.reasoningEffort);
+		if (effort !== undefined) (params as any).reasoning_effort = effort;
+	} else if (
+		!options?.reasoningEffort &&
+		model.reasoning &&
+		compat.supportsReasoningEffort &&
+		compat.sendReasoningEffortOff === true
+	) {
+		// Opt-in only: `thinkingLevelMap.off` is provider-specific vocabulary, and a
+		// gateway model group that re-maps onto an upstream which does not share it
+		// answers `400 Invalid effort level`. Omitting the field instead leaves the
+		// upstream on its own default effort, which is a far cheaper failure mode.
 		const offValue = model.thinkingLevelMap?.off;
 		if (typeof offValue === "string") {
 			(params as any).reasoning_effort = offValue;
@@ -1545,5 +1595,6 @@ function getCompat(model: Model<"openai-completions">): ResolvedOpenAICompletion
 		deferredToolsMode: model.compat.deferredToolsMode ?? detected.deferredToolsMode,
 		sessionAffinityFormat: model.compat.sessionAffinityFormat ?? detected.sessionAffinityFormat,
 		supportsLongCacheRetention: model.compat.supportsLongCacheRetention ?? detected.supportsLongCacheRetention,
+		sendReasoningEffortOff: model.compat.sendReasoningEffortOff,
 	};
 }

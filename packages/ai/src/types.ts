@@ -438,6 +438,20 @@ export interface AssistantMessage {
 	stopReason: StopReason;
 	errorMessage?: string;
 	/**
+	 * The provider's own error text, before phi prefixed it with the model the
+	 * request was addressed to (see `attributeProviderError`). Set only when the
+	 * two differ.
+	 *
+	 * Every text classifier in the library — overflow, retryable, unavailable,
+	 * refusal — must key on this when it is present. They match unanchored
+	 * substrings, including bare status codes like `502`, and phi's own prefix is
+	 * attacker-free but not pattern-free: `amazon-bedrock/us.mistral.pixtral-large-2502-v1:0`
+	 * contains `502`, so classifying the prefixed string would read a hard 400 from
+	 * that model as a gateway outage and reroute the session. Attribution is for
+	 * humans reading the message; classification stays on what the provider said.
+	 */
+	providerErrorMessage?: string;
+	/**
 	 * Present when this turn failed because a safety classifier declined it, which
 	 * `stopReason: "error"` alone cannot express. A refusal is not retryable on the
 	 * same model (the decline is deterministic in the request), so consumers use
@@ -559,6 +573,19 @@ export interface OpenAICompletionsCompat {
 	supportsDeveloperRole?: boolean;
 	/** Whether the provider supports `reasoning_effort`. Default: auto-detected from URL. */
 	supportsReasoningEffort?: boolean;
+	/**
+	 * Whether to send `reasoning_effort: <thinkingLevelMap.off>` when thinking is
+	 * off, instead of omitting the field. Default: false (omit).
+	 *
+	 * Set this only for a model that genuinely needs an explicit "do not think"
+	 * effort value and whose endpoint is the one that will read it. It is off by
+	 * default because the value is provider-specific vocabulary (`"none"`, in
+	 * practice) and a gateway model group that re-maps onto an upstream with a
+	 * different vocabulary answers `400 invalid_request_error: Invalid effort
+	 * level` — a hard failure, where omitting the field merely leaves the
+	 * upstream at its own default effort.
+	 */
+	sendReasoningEffortOff?: boolean;
 	/** Whether the provider supports `stream_options: { include_usage: true }` for token usage in streaming responses. Default: true. */
 	supportsUsageInStreaming?: boolean;
 	/** Whether streamed responses include `finish_reason`. When false, pi infers `stop` or `toolUse` when the stream ends. Default: true. */

@@ -742,6 +742,7 @@ interface ProviderModelConfig {
     supportsStore?: boolean;
     supportsDeveloperRole?: boolean;
     supportsReasoningEffort?: boolean;
+    sendReasoningEffortOff?: boolean; // send thinkingLevelMap.off as reasoning_effort when thinking is off (default: false, omit)
     supportsUsageInStreaming?: boolean;
     supportsFinishReason?: boolean;
     supportsStrictMode?: boolean;

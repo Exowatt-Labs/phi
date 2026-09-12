@@ -103,10 +103,20 @@ export interface RefusalFallbackSettings {
  * provider is not configured.
  */
 export interface ErrorFallbackSettings {
-	enabled?: boolean; // default: true
+	/**
+	 * default: true, but false when a host UI owns model selection (RPC mode) —
+	 * see {@link SettingsManager.setHostManagedModelSelection}.
+	 */
+	enabled?: boolean;
 	/** Ordered "provider/modelId" refs, best model first. Default: Anthropic-direct Fable/Opus, then gateway Opus. */
 	chain?: string[];
-	/** default: true — stay on the fallback model for the rest of the session. */
+	/**
+	 * default: false — the reroute covers the turn that failed, and the next turn
+	 * starts from the model the user actually selected. Sticky was the default
+	 * until it was found to move whole sessions onto another provider's billing
+	 * and capabilities, under the original model's label, long after the outage
+	 * that caused the reroute had passed.
+	 */
 	sticky?: boolean;
 }
 
@@ -433,6 +443,8 @@ export class SettingsManager {
 	private projectSettings: Settings;
 	private settings: Settings;
 	private projectTrusted: boolean;
+	/** Set by RPC mode: a host UI owns model selection, so nothing may switch models behind its back. */
+	private hostManagedModelSelection = false;
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
 	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
 	private modifiedProjectFields = new Set<keyof Settings>(); // Track project fields modified during session
@@ -1066,20 +1078,45 @@ export class SettingsManager {
 		const configured = this.settings.errorFallback;
 		const envChain = process.env.PI_ERROR_FALLBACK_CHAIN?.trim();
 		if (envChain === "off" || envChain === "none") {
-			return { enabled: false, chain: [], sticky: configured?.sticky ?? true };
+			return { enabled: false, chain: [], sticky: configured?.sticky ?? false };
 		}
-		const chain =
+		const envRefs =
 			envChain && envChain.length > 0
 				? envChain
 						.split(",")
 						.map((ref) => ref.trim())
 						.filter((ref) => ref.length > 0)
-				: (configured?.chain ?? DEFAULT_ERROR_FALLBACK_CHAIN);
+				: [];
+		const chain = envRefs.length > 0 ? envRefs : (configured?.chain ?? DEFAULT_ERROR_FALLBACK_CHAIN);
+		// Setting a chain in the environment is as explicit as writing one in
+		// settings.json: the same variable spells "off"/"none" to disable, so naming
+		// rungs means asking for them. Without this, an RPC host that exported
+		// PI_ERROR_FALLBACK_CHAIN got the host-managed default (off) and its chain was
+		// read, parsed, and then ignored.
+		const enabled = configured?.enabled ?? (envRefs.length > 0 || !this.hostManagedModelSelection);
 		return {
-			enabled: configured?.enabled ?? true,
+			enabled,
 			chain,
-			sticky: configured?.sticky ?? true,
+			sticky: configured?.sticky ?? false,
 		};
+	}
+
+	/**
+	 * Declare that a host UI owns model selection for this process (RPC mode).
+	 *
+	 * A silent reroute is a defensible default when the human watching the
+	 * transcript is the one who picked the model: they see the reroute line and
+	 * can switch back. A host driving phi over RPC has its own model picker and
+	 * its own idea of the selected model, and nothing in the protocol made it
+	 * re-read that state — so a reroute left the host labelling a turn with one
+	 * model that phi served from another, including the thinking level the
+	 * host's picker still believed applied.
+	 *
+	 * `errorFallback` therefore stays off there unless the settings file turns it
+	 * on explicitly; an explicit `errorFallback.enabled` always wins.
+	 */
+	setHostManagedModelSelection(hostManaged: boolean): void {
+		this.hostManagedModelSelection = hostManaged;
 	}
 
 	getHttpIdleTimeoutMs(): number {

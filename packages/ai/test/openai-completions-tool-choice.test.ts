@@ -510,7 +510,8 @@ describe("openai-completions tool_choice", () => {
 		).result();
 
 		expect(response.stopReason).toBe("error");
-		expect(response.errorMessage).toBe("Provider finish_reason: network_error");
+		// Attributed to the requested model; the original wording follows the prefix.
+		expect(response.errorMessage).toBe("zai/glm-5.2: Provider finish_reason: network_error");
 	});
 
 	it("ignores null stream chunks from openai-compatible providers", async () => {
@@ -584,7 +585,7 @@ describe("openai-completions tool_choice", () => {
 		).result();
 
 		expect(response.stopReason).toBe("error");
-		expect(response.errorMessage).toBe("Stream ended without finish_reason");
+		expect(response.errorMessage).toBe("openai/gpt-4o-mini: Stream ended without finish_reason");
 	});
 
 	it("accepts streams without finish_reason when compat disables it", async () => {

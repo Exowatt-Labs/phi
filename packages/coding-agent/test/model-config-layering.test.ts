@@ -103,3 +103,51 @@ describe("ModelConfig.loadLayered", () => {
 		expect((await ModelConfig.loadLayered([])).getProviderIds()).toEqual([]);
 	});
 });
+
+// The openai-completions compat block is schema-validated, and a key missing from
+// the schema fails the whole file rather than just that field: one undocumented
+// flag and the user loses every custom provider. `sendReasoningEffortOff` is
+// documented in docs/models.md and docs/custom-provider.md, so it has to parse.
+describe("models.json compat schema", () => {
+	it("accepts compat.sendReasoningEffortOff on a custom model", async () => {
+		const local = writeModels("local.json", {
+			providers: {
+				gateway: {
+					baseUrl: "https://gateway.example.com",
+					apiKey: "$K",
+					models: [
+						{
+							id: "thinker",
+							reasoning: true,
+							thinkingLevelMap: { off: "none", low: "low", high: "high" },
+							compat: { supportsReasoningEffort: true, sendReasoningEffortOff: true },
+						},
+					],
+				},
+			},
+		});
+
+		const config = await ModelConfig.load(local);
+
+		expect(config.getError()).toBeUndefined();
+		const model = config.getProvider("gateway")?.models?.[0];
+		expect(model?.compat).toMatchObject({ sendReasoningEffortOff: true });
+	});
+
+	it("does not reject an unknown compat key, which is why the flag worked unschema'd", async () => {
+		// Recorded deliberately: the compat schema does not set additionalProperties,
+		// so an unlisted key parses fine. Adding `sendReasoningEffortOff` above makes
+		// it part of the validated type rather than unblocking it — nothing was broken
+		// at runtime before, and this test is what says so.
+		const local = writeModels("typo.json", {
+			providers: {
+				gateway: {
+					baseUrl: "https://gateway.example.com",
+					models: [{ id: "thinker", compat: { sendReasoningEffortOf: true } }],
+				},
+			},
+		});
+
+		expect((await ModelConfig.load(local)).getError()).toBeUndefined();
+	});
+});

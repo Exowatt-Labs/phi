@@ -61,6 +61,8 @@ const TRANSIENT_ERROR = "500: internal server error";
 const HEAD = "anthropic/claude-sonnet-4-5";
 const MIDDLE = "anthropic/claude-opus-4-5";
 const TAIL = "anthropic/claude-haiku-4-5";
+/** Adaptive-thinking model whose `thinkingLevelMap` maps `off` to null: it cannot be asked not to think. */
+const NO_OFF_LEVEL = "anthropic/claude-fable-5";
 
 /** The 400 `invalid_grant` body a revoked Anthropic refresh token comes back with. */
 function stubDeadRefreshEndpoint(): void {
@@ -113,6 +115,8 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		deadOAuthProviders?: string[];
 		/** Providers that get a usable API key alongside any dead OAuth ones. */
 		liveApiKeyProviders?: string[];
+		/** Awaited before the Nth call answers, for driving the session mid-run. */
+		beforeRespond?: (callIndex: number) => Promise<void>;
 	}) {
 		const modelsUsed: string[] = [];
 		let callCount = 0;
@@ -125,8 +129,10 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 				callCount++;
 				modelsUsed.push(`${streamModel.provider}/${streamModel.id}`);
 				const stream = new MockAssistantStream();
-				queueMicrotask(() => {
-					if (callCount <= options.failCount) {
+				const thisCall = callCount;
+				queueMicrotask(async () => {
+					await options.beforeRespond?.(thisCall);
+					if (thisCall <= options.failCount) {
 						const msg = createAssistantMessage("", {
 							stopReason: "error",
 							errorMessage: options.errorMessage ?? PROVIDER_DOWN_ERROR,
@@ -171,7 +177,8 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 						errorFallback: {
 							enabled: options.enabled ?? true,
 							chain: options.chain,
-							sticky: options.sticky ?? true,
+							// Left unset when the test does not care, so the shipped default applies.
+							...(options.sticky === undefined ? {} : { sticky: options.sticky }),
 						},
 					}
 				: {}),
@@ -195,7 +202,7 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 	}
 
 	it("reroutes a provider-down error to the next model immediately, without spending retries", async () => {
-		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE, TAIL] });
+		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE, TAIL], sticky: true });
 
 		await created.session.prompt("Test");
 
@@ -258,7 +265,68 @@ describe("AgentSession error fallback (provider-outage rerouting)", () => {
 		await created.session.prompt("Test");
 
 		expect(`${created.session.model?.provider}/${created.session.model?.id}`).toBe(HEAD);
+		const restored = created.events.filter((event) => event.type === "error_fallback_restored");
+		expect(restored).toHaveLength(1);
+		expect(restored[0]).toMatchObject({ from: MIDDLE, to: HEAD });
+	});
+
+	it("does not stay on the fallback model by default", async () => {
+		// sticky used to default to true, so one blip during an outage silently moved
+		// the rest of the session onto another provider's model (and billing) under the
+		// label the user had selected. The reroute now covers the failed turn only.
+		const created = await createSession({ failCount: 1, chain: [HEAD, MIDDLE] });
+
+		await created.session.prompt("Test");
+
+		expect(created.modelsUsed).toEqual([HEAD, MIDDLE]);
+		expect(`${created.session.model?.provider}/${created.session.model?.id}`).toBe(HEAD);
 		expect(created.events.filter((event) => event.type === "error_fallback_restored")).toHaveLength(1);
+	});
+
+	it("keeps an explicit model change made during a rerouted run", async () => {
+		// sticky:false promises to undo phi's own switch, not the user's. A reroute
+		// followed by an explicit setModel used to end the run by putting the
+		// pre-reroute model back, silently overwriting the choice just made — and in
+		// RPC mode that choice is the host's model picker.
+		const created = await createSession({
+			failCount: 1,
+			chain: [HEAD, MIDDLE],
+			beforeRespond: async (callIndex) => {
+				if (callIndex !== 2) return;
+				const tail = getModel("anthropic", "claude-haiku-4-5")!;
+				await session.setModel(tail, { persist: false });
+			},
+		});
+
+		await created.session.prompt("Test");
+
+		expect(`${created.session.model?.provider}/${created.session.model?.id}`).toBe(TAIL);
+		expect(created.events.filter((event) => event.type === "error_fallback_restored")).toHaveLength(0);
+	});
+
+	it("clamps the thinking level to what the fallback model supports", async () => {
+		// Half of the P3 Code failure: the reroute replayed the failed model's level
+		// verbatim onto a target with a different effort vocabulary, and the replayed
+		// turn died with `400 Invalid effort level` — a hard failure on the very turn
+		// meant to rescue a survivable outage.
+		//
+		// Clamping is only as good as the catalog it clamps against, which is the other
+		// half: in the real incident the target was claude-fable-5 at medium, and the
+		// catalog claimed medium was fine. See the effort-vocabulary fix in
+		// generate-models.ts. This covers the replay side of it.
+		const created = await createSession({ failCount: 1, chain: [HEAD, NO_OFF_LEVEL], sticky: true });
+		created.session.setThinkingLevel("off", { persist: false });
+		expect(created.session.thinkingLevel).toBe("off");
+
+		await created.session.prompt("Test");
+
+		expect(created.modelsUsed).toEqual([HEAD, NO_OFF_LEVEL]);
+		const reroutes = created.events.filter((event) => event.type === "error_fallback");
+		expect(reroutes).toHaveLength(1);
+		// Clamped up to the nearest level the target model does support, and
+		// reported on the event so an RPC host can follow the change.
+		expect(reroutes[0]).toMatchObject({ from: HEAD, to: NO_OFF_LEVEL, thinkingLevel: "minimal" });
+		expect(created.session.thinkingLevel).toBe("minimal");
 	});
 
 	it("does not overwrite the user's default model or thinking level when rerouting", async () => {

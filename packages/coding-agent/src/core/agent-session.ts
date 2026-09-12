@@ -216,6 +216,12 @@ export type AgentSessionEvent =
 			reason: string;
 			from: string;
 			to: string;
+			/**
+			 * Thinking level actually in force on `to`, after clamping to what that
+			 * model supports. A host that mirrors phi's model selection must adopt
+			 * this instead of replaying the level it had for `from`.
+			 */
+			thinkingLevel: ThinkingLevel;
 			/** 1-indexed position of the model being rerouted to, within the resolved chain. */
 			rung: number;
 			chainLength: number;
@@ -230,7 +236,10 @@ export type AgentSessionEvent =
 	| {
 			/** Non-sticky mode only: the original model was restored after a rerouted run. */
 			type: "error_fallback_restored";
+			from: string;
 			to: string;
+			/** Thinking level in force on `to` after the restore, clamped to what it supports. */
+			thinkingLevel: ThinkingLevel;
 	  }
 	| {
 			type: "summarization_retry_scheduled";
@@ -2125,6 +2134,7 @@ export class AgentSession {
 
 		const persist = options?.persist ?? true;
 		const previousModel = this.model;
+		this._forgetErrorFallbackRestore();
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
@@ -2175,6 +2185,7 @@ export class AgentSession {
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(next.thinkingLevel);
 
 		// Apply model
+		this._forgetErrorFallbackRestore();
 		this.agent.state.model = next.model;
 		this.sessionManager.appendModelChange(next.model.provider, next.model.id);
 		this.settingsManager.setDefaultModelAndProvider(next.model.provider, next.model.id);
@@ -2207,6 +2218,7 @@ export class AgentSession {
 		const nextModel = availableModels[nextIndex];
 
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
+		this._forgetErrorFallbackRestore();
 		this.agent.state.model = nextModel;
 		this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
 		this.settingsManager.setDefaultModelAndProvider(nextModel.provider, nextModel.id);
@@ -2246,7 +2258,8 @@ export class AgentSession {
 		}
 	}
 
-	private _applyThinkingLevel(level: ThinkingLevel): void {
+	/** @returns the level actually applied, after clamping to the current model's capabilities. */
+	private _applyThinkingLevel(level: ThinkingLevel): ThinkingLevel {
 		const availableLevels = this.getAvailableThinkingLevels();
 		const effectiveLevel = availableLevels.includes(level) ? level : this._clampThinkingLevel(level, availableLevels);
 
@@ -2265,6 +2278,7 @@ export class AgentSession {
 				previousLevel,
 			});
 		}
+		return effectiveLevel;
 	}
 
 	/**
@@ -3799,14 +3813,32 @@ export class AgentSession {
 	 * default provider/model, and a classifier decline is not a preference. The
 	 * session-level model change is recorded (so the transcript and any resumed
 	 * session know which model answered), settings are left alone.
+	 *
+	 * The preferred thinking level is clamped to the TARGET model before it is
+	 * applied. Carrying a level verbatim across an escalation replays a level the
+	 * new model may not have: a gateway model mapping `max` to its own effort
+	 * vocabulary, rerouted onto a first-party model with a different vocabulary,
+	 * turns an outage into a hard `400 invalid_request_error: Invalid effort
+	 * level` on the replayed turn — a failure the fallback existed to prevent.
+	 *
+	 * @returns the thinking level in force on `model` after the switch.
 	 */
-	private async _applyEscalatedModel(model: Model<any>): Promise<void> {
+	private async _applyEscalatedModel(model: Model<any>): Promise<ThinkingLevel> {
 		const previousModel = this.model;
-		const thinkingLevel = this._getThinkingLevelForModelSwitch();
+		const requestedLevel = this._getThinkingLevelForModelSwitch();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
-		this._applyThinkingLevel(thinkingLevel);
+		// Clamped against `model` explicitly rather than relying on the assignment
+		// above having already landed, so the invariant does not depend on statement
+		// order here.
+		//
+		// The cast bridges two structurally identical `ThinkingLevel` unions: the one
+		// pi-ai's clamp returns and the one pi-agent-core's `_applyThinkingLevel` takes.
+		// Same seven members, different declaring package, so TypeScript will not unify
+		// them; the clamp only ever returns a member of the model's supported set.
+		const thinkingLevel = this._applyThinkingLevel(clampThinkingLevel(model, requestedLevel) as ThinkingLevel);
 		await this._emitModelSelect(model, previousModel, "set");
+		return thinkingLevel;
 	}
 
 	/**
@@ -3895,17 +3927,36 @@ export class AgentSession {
 			this.agent.state.messages = messages.slice(0, -1);
 		}
 
-		await this._applyEscalatedModel(next.model);
+		const thinkingLevel = await this._applyEscalatedModel(next.model);
 
 		this._emit({
 			type: "error_fallback",
 			reason,
 			from,
 			to: next.ref,
+			thinkingLevel,
 			rung: chain.indexOf(next) + 1,
 			chainLength: chain.length,
 		});
 		return true;
+	}
+
+	/**
+	 * Drop the model a non-sticky reroute was going to restore.
+	 *
+	 * Called from every explicit model change — `setModel` (the user, an extension,
+	 * or an RPC host) and both cycle paths — because the restore is a promise to
+	 * undo phi's *own* switch, not to undo the user's. With `sticky: false` now the
+	 * default, a reroute mid-run followed by an explicit change would otherwise end
+	 * the run by silently putting the pre-reroute model back, overwriting a choice
+	 * the user had just made. Whoever changes the model deliberately owns it from
+	 * that point.
+	 *
+	 * Deliberately does not touch `_errorTriedRefs`: which rungs this run has
+	 * already burned stays true regardless of who is driving.
+	 */
+	private _forgetErrorFallbackRestore(): void {
+		this._errorRestoreModel = undefined;
 	}
 
 	/**
@@ -3919,8 +3970,14 @@ export class AgentSession {
 		const restore = this._errorRestoreModel;
 		this._errorRestoreModel = undefined;
 		if (!restore || modelsAreEqual(restore, this.model)) return;
-		await this._applyEscalatedModel(restore);
-		this._emit({ type: "error_fallback_restored", to: AgentSession._modelRef(restore) });
+		const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(restore);
+		const thinkingLevel = await this._applyEscalatedModel(restore);
+		this._emit({
+			type: "error_fallback_restored",
+			from,
+			to: AgentSession._modelRef(restore),
+			thinkingLevel,
+		});
 	}
 
 	/** Whether auto-retry is currently in progress */

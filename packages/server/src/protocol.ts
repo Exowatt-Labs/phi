@@ -36,6 +36,9 @@ type _ProtocolModelInputsFitAi = Assert<ProtocolModelInput extends AiModelInput 
  *
  * `refusal` is server-side too: it exists so the harness can escalate a declined turn to another
  * model, and clients already receive the decline as `errorMessage` (which names the category).
+ *
+ * `providerErrorMessage` likewise: it is the unprefixed copy the error classifiers match against,
+ * and clients get the same text inside the attributed `errorMessage` they already receive.
  */
 type _AiTextContentFieldsAccountedFor = Assert<ExactKeys<AiTextContent, "type" | "text" | "textSignature">>;
 type _AiThinkingContentFieldsAccountedFor = Assert<
@@ -93,6 +96,7 @@ type _AiAssistantMessageFieldsAccountedFor = Assert<
 		| "usage"
 		| "stopReason"
 		| "errorMessage"
+		| "providerErrorMessage"
 		| "refusal"
 		| "rawStopReason"
 		| "timestamp"

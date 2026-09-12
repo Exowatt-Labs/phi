@@ -134,6 +134,73 @@ export function formatProviderError(norm: NormalizedProviderError, prefix?: stri
 	return prefix !== undefined ? `${prefix} (${norm.status}): ${norm.body}` : `${norm.status}: ${norm.body}`;
 }
 
+/**
+ * The serving model named inside a provider error body, when it differs from
+ * the requested id.
+ *
+ * OpenAI-compatible gateways echo the model they routed to in the error
+ * envelope (`{"error": {..., "model": "..."}}`, or a sibling `model` field),
+ * which is the only place the re-mapping is visible when the stream failed
+ * before a single chunk arrived. Returns undefined when the body names nothing,
+ * names a non-string, or names the model that was requested.
+ */
+export function extractResponseModelFromError(error: unknown, requestedModelId: string): string | undefined {
+	const candidates = [error, (error as { error?: unknown } | null)?.error];
+	for (const candidate of candidates) {
+		if (typeof candidate !== "object" || candidate === null) continue;
+		const named = (candidate as { model?: unknown }).model;
+		if (typeof named === "string" && named.length > 0 && named !== requestedModelId) return named;
+	}
+	return undefined;
+}
+
+/**
+ * Attribute a provider error to the model the request was actually addressed to.
+ *
+ * A provider body names, at best, whatever model the serving side decided to
+ * talk about. Behind a gateway that is routinely not the model phi asked for:
+ * a LiteLLM model group can re-map a request onto an upstream first-party
+ * model, and the 400 that comes back names the upstream. Read literally, the
+ * error says a model the session never selected rejected the request — which
+ * has sent people debugging the wrong model, and made a client-side reroute
+ * look like the cause of a failure it had nothing to do with.
+ *
+ * So the message is prefixed with the requested `provider/modelId`, and with
+ * the serving model too when the response named a genuinely different one:
+ *
+ * - `"exowatt/terra: 400 ..."`
+ * - `"exowatt/terra (gateway served claude-fable-5): 400 ..."`
+ *
+ * "Genuinely different" excludes version pinning, where one id contains the
+ * other (`gpt-4o` served as `gpt-4o-2024-08-06`). That is the normal way a
+ * provider answers, not a re-map worth a second model name in every error.
+ *
+ * The provider body is left byte-for-byte intact after the prefix, so anyone
+ * reading the transcript sees exactly what the provider said. The text
+ * classifiers in `retry.ts` and `overflow.ts` are unanchored substring matches
+ * and must not read this prefix at all — they key on
+ * `AssistantMessage.providerErrorMessage`, which callers set to the text passed
+ * in here.
+ */
+export function attributeProviderError(
+	message: string,
+	model: { provider: string; id: string },
+	responseModel?: string,
+): string {
+	const requested = `${model.provider}/${model.id}`;
+	const servedElsewhere =
+		responseModel !== undefined &&
+		responseModel.length > 0 &&
+		responseModel !== model.id &&
+		!responseModel.includes(model.id) &&
+		!model.id.includes(responseModel);
+	const prefix = servedElsewhere ? `${requested} (gateway served ${responseModel})` : requested;
+	// Re-attributing an already-attributed message (a wrapper that re-throws) would
+	// stack prefixes; one is informative, three are noise.
+	if (message.startsWith(`${requested}:`) || message.startsWith(`${requested} (gateway served `)) return message;
+	return `${prefix}: ${message}`;
+}
+
 export function truncateErrorText(text: string, maxChars: number): string {
 	if (text.length <= maxChars) return text;
 	return `${text.slice(0, maxChars)}... [truncated ${text.length - maxChars} chars]`;

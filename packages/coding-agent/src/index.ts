@@ -365,6 +365,7 @@ export {
 	type RpcEventListener,
 	type RpcExtensionUIRequest,
 	type RpcExtensionUIResponse,
+	type RpcModelInfo,
 	type RpcResponse,
 	type RpcSessionState,
 	runPrintMode,

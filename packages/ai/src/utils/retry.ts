@@ -319,6 +319,23 @@ export async function retryAssistantCall(
 }
 
 /**
+ * The error text a classifier is allowed to match against: what the provider
+ * said, never phi's attribution prefix.
+ *
+ * Every pattern in this file is an unanchored substring match, several of them
+ * bare status codes, so prefixing the message with `provider/modelId` widens
+ * what they match. It is not hypothetical: the catalog ships
+ * `amazon-bedrock/us.mistral.pixtral-large-2502-v1:0`, whose id contains `502`,
+ * so classifying the prefixed text would read any error from that model —
+ * including a deterministic 400 — as a gateway outage and reroute the session
+ * off it. Custom model ids from settings.json are unbounded and can contain
+ * `429`, `timeout`, or `billing` just as easily.
+ */
+function classifiableErrorText(message: AssistantMessage): string {
+	return message.providerErrorMessage ?? message.errorMessage ?? "";
+}
+
+/**
  * Classifies whether a failed assistant message looks like a transient provider
  * or transport error, so callers can decide if the last assistant turn should be
  * restarted.
@@ -334,7 +351,7 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	// refusals never enter the same-model retry budget, whatever else their text
 	// happens to match.
 	if (isRefusalAssistantError(message)) return false;
-	const errorMessage = message.errorMessage;
+	const errorMessage = classifiableErrorText(message);
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	// Dead credentials are deterministic: re-asking the same provider with the same
 	// revoked token just spends the budget before surfacing the identical failure.
@@ -357,7 +374,7 @@ export function isProviderUnavailableAssistantError(message: AssistantMessage): 
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	// A decline is about the request content, not the provider's health.
 	if (isRefusalAssistantError(message)) return false;
-	const errorMessage = message.errorMessage;
+	const errorMessage = classifiableErrorText(message);
 	// Account-level exhaustion: deterministic for this provider until a human
 	// intervenes — the "another model is the only way through" case exactly.
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return true;
@@ -383,7 +400,7 @@ export function isProviderUnavailableAssistantError(message: AssistantMessage): 
 export function isRefusalAssistantError(message: AssistantMessage): boolean {
 	if (message.refusal) return true;
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
-	return REFUSAL_ERROR_PATTERN.test(message.errorMessage);
+	return REFUSAL_ERROR_PATTERN.test(classifiableErrorText(message));
 }
 
 /**

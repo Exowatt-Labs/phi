@@ -37,8 +37,21 @@ describe("getSupportedThinkingLevels", () => {
 		expect(getSupportedThinkingLevels(model!)).toContain("max");
 	});
 
-	it("includes xhigh and max but not off for Anthropic Claude Fable 5 on anthropic-messages API", () => {
+	it("offers only minimal and low for Anthropic Claude Fable 5 on anthropic-messages API", () => {
+		// Fable 5's adaptive effort vocabulary is exactly {"low"}. Verified 2026-09-12
+		// against api.anthropic.com, one 1-token prompt per level: "low" answers 200,
+		// and "medium"/"high"/"xhigh"/"max" all answer 400 "Invalid effort level". The
+		// catalog used to claim native xhigh/max here, so the picker offered levels the
+		// model rejects and a reroute onto it at medium failed the turn.
 		const model = getModel("anthropic", "claude-fable-5");
+		expect(model).toBeDefined();
+		expect(getSupportedThinkingLevels(model!)).toEqual(["minimal", "low"]);
+	});
+
+	it("keeps the full range for the Claude Fable 5.1 refresh", () => {
+		// 5.1 accepts all five efforts (same verification run), so the narrowing above
+		// must not catch it — the id match is what separates them.
+		const model = getModel("anthropic", "claude-fable-5-1");
 		expect(model).toBeDefined();
 		expect(getSupportedThinkingLevels(model!)).toContain("xhigh");
 		expect(getSupportedThinkingLevels(model!)).toContain("max");
@@ -147,11 +160,12 @@ describe("getSupportedThinkingLevels", () => {
 		expect(getSupportedThinkingLevels(model!)).toContain("max");
 	});
 
-	it("includes xhigh and max but not off for Bedrock Claude Fable 5", () => {
+	it("offers only minimal and low for Bedrock Claude Fable 5", () => {
+		// Same model, same vocabulary. Only the first-party endpoint was measured, so
+		// this is an extrapolation — but it errs towards clamping down rather than
+		// sending an effort the model may reject.
 		const model = getModel("amazon-bedrock", "global.anthropic.claude-fable-5");
 		expect(model).toBeDefined();
-		expect(getSupportedThinkingLevels(model!)).toContain("xhigh");
-		expect(getSupportedThinkingLevels(model!)).toContain("max");
-		expect(getSupportedThinkingLevels(model!)).not.toContain("off");
+		expect(getSupportedThinkingLevels(model!)).toEqual(["minimal", "low"]);
 	});
 });

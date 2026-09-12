@@ -31,6 +31,7 @@ import type {
 	ToolResultMessage,
 } from "../types.ts";
 import { splitDeferredTools } from "../utils/deferred-tools.ts";
+import { attributeProviderError, extractResponseModelFromError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
@@ -647,9 +648,14 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// Server-side fallback (or sticky routing) can serve the turn from a
 					// different model than requested; record who actually answered.
 					const servingModel = (event.message as { model?: string }).model;
-					if (servingModel) {
-						output.model = servingModel;
-					}
+					// `model` stays the model the request asked for and `responseModel`
+					// names who answered, exactly as the OpenAI-compatible path does.
+					// Overwriting `model` made the two identical on this path, so nothing
+					// downstream could see that a server-side fallback had served the turn
+					// from a different (often weaker) model — a host comparing requested
+					// against served could never fire, and the transcript silently
+					// reattributed the turn.
+					if (servingModel && servingModel !== model.id) output.responseModel ||= servingModel;
 					// Capture initial token usage from message_start event
 					// This ensures we have input token counts even if the stream is aborted early
 					output.usage.input = event.message.usage.input_tokens || 0;
@@ -696,8 +702,10 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						// boundary is remembered so pre-boundary thinking is pruned at the end,
 						// which keeps the next turn's echo valid without the boundary marker.
 						const handoff = event.content_block as unknown as { to?: { model?: string } };
-						if (handoff.to?.model) {
-							output.model = handoff.to.model;
+						// Same split as message_start: the request still went to `model`, and
+						// `responseModel` names the model that finished the turn.
+						if (handoff.to?.model && handoff.to.model !== model.id) {
+							output.responseModel = handoff.to.model;
 						}
 						fallbackBoundary = output.content.length;
 					} else if (event.content_block.type === "tool_use") {
@@ -864,7 +872,12 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				delete (block as { partialJson?: string }).partialJson;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+			const providerErrorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+			// A failing response can still have named its serving model before it failed.
+			output.responseModel ||= extractResponseModelFromError(error, model.id);
+			output.errorMessage = attributeProviderError(providerErrorMessage, model, output.responseModel);
+			// Classifiers read this, not the prefixed text. See AssistantMessage.providerErrorMessage.
+			if (output.errorMessage !== providerErrorMessage) output.providerErrorMessage = providerErrorMessage;
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -875,15 +888,34 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 
 /**
  * Map ThinkingLevel to Anthropic effort levels for adaptive thinking.
- * Note: effort "max" is available on all adaptive-thinking Claude models, while native
- * "xhigh" is only available on Opus 4.7/4.8, Sonnet 5, and Fable 5.
+ *
+ * Three cases, in the order they are checked:
+ *
+ * - The catalog maps the level to a string: send that.
+ * - The catalog maps it to an explicit `null`: the model does NOT accept an
+ *   effort value for this level, so return undefined and omit
+ *   `output_config.effort` entirely. `getSupportedThinkingLevels` already reads
+ *   `null` that way; this function used to disagree and fall through to the
+ *   switch below, which invented a plausible-looking value. That is how a turn
+ *   rerouted onto claude-fable-5 — a model whose adaptive effort vocabulary is
+ *   just `"low"` — put `output_config.effort: "medium"` on the wire and got
+ *   `400 invalid_request_error: Invalid effort level` back. Omitting the field
+ *   leaves adaptive thinking at the model's own default, which every
+ *   adaptive-thinking model accepts.
+ * - The level is absent from the map (or there is no map): fall through to the
+ *   standard low/medium/high vocabulary. An absent key means "passes through
+ *   unchanged", which is the catalog convention for the common levels.
+ *
+ * Note: effort "max" is available on most adaptive-thinking Claude models, while native
+ * "xhigh" is only available on Opus 4.7/4.8, Opus 5, and Sonnet 5.
  */
 function mapThinkingLevelToEffort(
 	model: Model<"anthropic-messages">,
 	level: SimpleStreamOptions["reasoning"],
-): AnthropicEffort {
+): AnthropicEffort | undefined {
 	const mapped = level ? model.thinkingLevelMap?.[level] : undefined;
 	if (typeof mapped === "string") return mapped as AnthropicEffort;
+	if (mapped === null) return undefined;
 
 	switch (level) {
 		case "minimal":
@@ -917,7 +949,7 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 		return stream(model, context, {
 			...base,
 			thinkingEnabled: true,
-			effort,
+			...(effort !== undefined ? { effort } : {}),
 		} satisfies AnthropicOptions);
 	}
 

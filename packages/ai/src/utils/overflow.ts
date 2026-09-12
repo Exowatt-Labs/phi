@@ -60,7 +60,12 @@ const OVERFLOW_PATTERNS = [
 	/context[_ ]length[_ ]exceeded/i, // Generic fallback
 	/too many tokens/i, // Generic fallback
 	/token limit exceeded/i, // Generic fallback
-	/^4(?:00|13)\s*(?:status code)?\s*\(no body\)/i, // Cerebras: 400/413 with no body
+	// Cerebras: 400/413 with no body. Deliberately unanchored: phi prefixes a
+	// provider error with the model it asked (`exowatt/terra: 400 status code (no
+	// body)`), which an anchored pattern stops matching. `(no body)` is specific
+	// enough on its own — it is the OpenAI SDK's wording for an error response that
+	// carried nothing to parse.
+	/4(?:00|13)\s*(?:status code)?\s*\(no body\)/i,
 	/(?:max_output_tokens|max_tokens|max_completion_tokens)[\s\S]{0,200}integer_below_min_value|integer_below_min_value[\s\S]{0,200}(?:max_output_tokens|max_tokens|max_completion_tokens)/i, // LiteLLM/OpenAI-compatible gateways: a computed below-minimum output budget means the input filled the context window, so compaction is the right recovery
 	/(?:invalid\s+['"\\]*(?:max_output_tokens|max_tokens|max_completion_tokens)['"\\]*\s*:\s*)integer\s+below\s+minimum\s+value/i, // LiteLLM/OpenAI-compatible gateways: human-readable below-minimum output budget is semantically context overflow
 ];
@@ -75,7 +80,11 @@ const OVERFLOW_PATTERNS = [
  * pattern without this exclusion.
  */
 const NON_OVERFLOW_PATTERNS = [
-	/^(Throttling error|Service unavailable):/i, // AWS Bedrock non-overflow errors (human-readable prefixes from formatBedrockError)
+	// AWS Bedrock non-overflow errors (human-readable prefixes from formatBedrockError).
+	// Unanchored for the same reason as the Cerebras pattern above: an attribution
+	// prefix, or any wrapper that quotes the provider message, moves it off the start
+	// of the string. Both phrases are distinctive enough to stand alone.
+	/(Throttling error|Service unavailable):/i,
 	/rate limit/i, // Generic rate limiting
 	/too many requests/i, // Generic HTTP 429 style
 ];
@@ -135,9 +144,13 @@ const NON_OVERFLOW_PATTERNS = [
 export function isContextOverflow(message: AssistantMessage, contextWindow?: number): boolean {
 	// Case 1: Check error message patterns
 	if (message.stopReason === "error" && message.errorMessage) {
+		// The provider's own text when phi attributed the message to a model, so the
+		// patterns below never match against phi's `provider/modelId` prefix. See
+		// AssistantMessage.providerErrorMessage.
+		const errorMessage = message.providerErrorMessage ?? message.errorMessage;
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)
-		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!));
-		if (!isNonOverflow && OVERFLOW_PATTERNS.some((p) => p.test(message.errorMessage!))) {
+		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(errorMessage));
+		if (!isNonOverflow && OVERFLOW_PATTERNS.some((p) => p.test(errorMessage))) {
 			return true;
 		}
 	}

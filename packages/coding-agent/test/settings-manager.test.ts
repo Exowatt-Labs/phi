@@ -785,4 +785,89 @@ describe("SettingsManager", () => {
 			expect(saved.loop.evaluatorModel).toBe("openai/gpt-5");
 		});
 	});
+
+	describe("errorFallback", () => {
+		it("defaults to enabled and non-sticky", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			const settings = manager.getErrorFallbackSettings();
+			expect(settings.enabled).toBe(true);
+			// A reroute covers the failed turn only: the next turn starts from the
+			// model the user selected, not whichever rung answered during an outage.
+			expect(settings.sticky).toBe(false);
+			expect(settings.chain.length).toBeGreaterThan(0);
+		});
+
+		it("honours an explicit sticky", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { sticky: true } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getErrorFallbackSettings().sticky).toBe(true);
+		});
+
+		it("is off by default when a host UI owns model selection", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+		});
+
+		it("stays on for a host UI when settings enable it explicitly", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { enabled: true } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(true);
+		});
+
+		it("stays off for a host UI when settings disable it explicitly", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { enabled: false } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+		});
+
+		describe("PI_ERROR_FALLBACK_CHAIN", () => {
+			afterEach(() => {
+				delete process.env.PI_ERROR_FALLBACK_CHAIN;
+			});
+
+			it("turns rerouting on for a host UI when the env names rungs", () => {
+				// The same variable spells "off", so naming rungs is an explicit request.
+				// It used to be parsed and then ignored in RPC mode, where the default is off.
+				process.env.PI_ERROR_FALLBACK_CHAIN = "anthropic/claude-opus-5, anthropic/claude-sonnet-4-5";
+				const manager = SettingsManager.create(projectDir, agentDir);
+				manager.setHostManagedModelSelection(true);
+				const settings = manager.getErrorFallbackSettings();
+				expect(settings.enabled).toBe(true);
+				expect(settings.chain).toEqual(["anthropic/claude-opus-5", "anthropic/claude-sonnet-4-5"]);
+			});
+
+			it("does not override an explicit settings disable", () => {
+				writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ errorFallback: { enabled: false } }));
+				process.env.PI_ERROR_FALLBACK_CHAIN = "anthropic/claude-opus-5";
+				const manager = SettingsManager.create(projectDir, agentDir);
+				expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+			});
+
+			it("leaves the host-managed default alone when the env is empty", () => {
+				process.env.PI_ERROR_FALLBACK_CHAIN = "  ,  ";
+				const manager = SettingsManager.create(projectDir, agentDir);
+				manager.setHostManagedModelSelection(true);
+				expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+			});
+		});
+
+		it("lets a project settings.json enable rerouting for a host UI", () => {
+			// Project settings out-rank the agent-level file, and "explicit" has to mean
+			// explicit at whichever layer won — otherwise a repo that opts in gets the
+			// host-managed default (off) because the agent-level file said nothing.
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ errorFallback: { enabled: true } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setHostManagedModelSelection(true);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(true);
+		});
+
+		it("lets a project settings.json disable rerouting outside a host UI", () => {
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ errorFallback: { enabled: false } }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getErrorFallbackSettings().enabled).toBe(false);
+		});
+	});
 });

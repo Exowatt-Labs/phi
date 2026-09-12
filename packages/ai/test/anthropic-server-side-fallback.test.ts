@@ -79,6 +79,7 @@ async function drain(model: Model<"anthropic-messages">, options: Record<string,
 	}
 	return final as {
 		model: string;
+		responseModel?: string;
 		stopReason: string;
 		errorMessage?: string;
 		refusal?: { category?: string | null; explanation?: string };
@@ -163,8 +164,33 @@ describe("Anthropic server-side refusal fallback", () => {
 		const message = await drain(anthropicModel, { apiKey: "sk-ant-test" });
 
 		expect(message.stopReason).toBe("stop");
-		expect(message.model).toBe("claude-opus-4-8");
+		// `model` is who was asked, `responseModel` is who answered — the same split
+		// the OpenAI-compatible path uses. Collapsing them here hid the fallback from
+		// everything downstream.
+		expect(message.model).toBe("claude-test");
+		expect(message.responseModel).toBe("claude-opus-4-8");
 		expect(message.content).toEqual([{ type: "text", text: "Hi" }]);
+	});
+
+	it("attributes a mid-stream failure to the requested model and the serving one", async () => {
+		mockState.sseBody = sse([
+			[
+				"message_start",
+				{
+					type: "message_start",
+					message: { id: "msg_fb", model: "claude-opus-4-8", usage: { input_tokens: 1, output_tokens: 0 } },
+				},
+			],
+			["error", { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }],
+		]);
+
+		const message = await drain(anthropicModel, { apiKey: "sk-ant-test" });
+
+		expect(message.stopReason).toBe("error");
+		expect(message.responseModel).toBe("claude-opus-4-8");
+		expect(message.errorMessage).toMatch(/^anthropic\/claude-test \(gateway served claude-opus-4-8\): /);
+		// The provider's own wording is preserved after the attribution prefix.
+		expect(message.errorMessage).toContain("Overloaded");
 	});
 
 	it("prunes the declining model's thinking before a mid-stream fallback boundary, keeps its text", async () => {
@@ -217,7 +243,8 @@ describe("Anthropic server-side refusal fallback", () => {
 		const message = await drain(anthropicModel, { apiKey: "sk-ant-test" });
 
 		expect(message.stopReason).toBe("stop");
-		expect(message.model).toBe("claude-opus-4-8");
+		expect(message.model).toBe("claude-test");
+		expect(message.responseModel).toBe("claude-opus-4-8");
 		expect(message.content).toEqual([
 			{ type: "text", text: "partial " },
 			{ type: "text", text: "continued" },
