@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { compare, parse, type SemVer } from "semver";
@@ -134,6 +135,16 @@ function compareBuild(left: ParsedPhiReleaseId, right: ParsedPhiReleaseId): numb
 	return runComparison !== 0 ? runComparison : compareNumber(left.attempt, right.attempt);
 }
 
+/**
+ * True when a release carries a well-formed, self-consistent identity (parseable
+ * release id whose version and commit agree with the other fields), i.e. it can
+ * take part in ordering at all.
+ */
+export function isComparablePhiRelease(release: PhiRelease): boolean {
+	const parsed = parsePhiReleaseId(release.releaseId);
+	return parsed !== undefined && isComparableRelease(release, parsed);
+}
+
 /** Return true only when the feed contains a strictly newer, consistently ordered phi release. */
 export function isDifferentRelease(current: PhiRelease | undefined, latest: PhiRelease): boolean {
 	if (!current) return false;
@@ -178,11 +189,71 @@ export async function fetchLatestPhiRelease(
 	return parseVersionsManifest(await response.json())?.latest;
 }
 
+/**
+ * Outcome of comparing the installed release against the feed, with enough
+ * detail for a CLI to explain itself. `checkForPhiUpdate` flattens this to
+ * "update or nothing" for the quiet TUI notice.
+ */
+export type PhiUpdateCheck =
+	| { status: "update"; current: PhiRelease; latest: PhiRelease }
+	| { status: "current"; current: PhiRelease; latest: PhiRelease }
+	/** No `phi-version.json` next to the binary: not installed by phi-install.sh. */
+	| { status: "unmanaged" }
+	/** Feed unreachable or malformed, PI_OFFLINE set, or the local metadata unusable. */
+	| { status: "unavailable"; current: PhiRelease | undefined; reason: string };
+
+export async function inspectPhiUpdate(
+	options: { packageDir?: string; baseUrl?: string; timeoutMs?: number; fetchImpl?: typeof fetch } = {},
+): Promise<PhiUpdateCheck> {
+	const packageDir = options.packageDir ?? getPackageDir();
+	const current = await readCurrentPhiRelease(packageDir);
+	if (!current) {
+		// Absent means the installer never put this binary here; present but
+		// unreadable is a different problem and must not be reported as "no metadata".
+		if (!existsSync(join(packageDir, LOCAL_RELEASE_NAME))) return { status: "unmanaged" };
+		return {
+			status: "unavailable",
+			current: undefined,
+			reason: `installed release metadata is unreadable: ${join(packageDir, LOCAL_RELEASE_NAME)}`,
+		};
+	}
+	if (process.env.PI_OFFLINE) return { status: "unavailable", current, reason: "PI_OFFLINE is set" };
+
+	let latest: PhiRelease | undefined;
+	try {
+		latest = await fetchLatestPhiRelease(options);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		return { status: "unavailable", current, reason };
+	}
+	if (!latest) {
+		return { status: "unavailable", current, reason: `no valid ${VERSION_MANIFEST_NAME} on the release feed` };
+	}
+	// isDifferentRelease() answers "strictly newer?" and says no for malformed
+	// metadata too; that must not read as "up to date" (or be handed to --force).
+	if (!isComparablePhiRelease(latest)) {
+		return {
+			status: "unavailable",
+			current,
+			reason: `release feed names an incomparable release: ${latest.releaseId}`,
+		};
+	}
+	if (!isComparablePhiRelease(current)) {
+		return {
+			status: "unavailable",
+			current,
+			reason: `installed release metadata is incomparable: ${current.releaseId}`,
+		};
+	}
+	return isDifferentRelease(current, latest)
+		? { status: "update", current, latest }
+		: { status: "current", current, latest };
+}
+
 export async function checkForPhiUpdate(): Promise<{ current: PhiRelease; latest: PhiRelease } | undefined> {
 	try {
-		const [current, latest] = await Promise.all([readCurrentPhiRelease(), fetchLatestPhiRelease()]);
-		if (!current || !latest || !isDifferentRelease(current, latest)) return undefined;
-		return { current, latest };
+		const check = await inspectPhiUpdate();
+		return check.status === "update" ? { current: check.current, latest: check.latest } : undefined;
 	} catch {
 		return undefined;
 	}

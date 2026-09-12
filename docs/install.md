@@ -43,14 +43,28 @@ phi updates these runtime safeguards together with the rest of the binary.
 When a newer internal build is available, interactive phi shows a yellow footer hint:
 
 ```text
-newer phi available (0.83.0-exo.2+abc123def456.r123456789.1) · upgrade with /upgrade
+newer phi available (0.83.0-exo.2+abc123def456.r123456789.1) · upgrade with /upgrade or `phi update self`
 ```
 
-Run `/upgrade` inside phi. Before installing, it verifies that the flat feed names a strictly newer,
-consistently ordered release. It then pins the install to that release's immutable archive, so a
-feed change between the check and download cannot move the laptop backward. Older, malformed, or
-incomparable metadata is refused. The currently running process keeps using its already-loaded
-binary until restart.
+Run `/upgrade` inside phi, or `phi update self` from a shell (a bare `phi update` is the same
+thing; `phi update --all` also refreshes your extension packages). Both take the same path: before installing, phi verifies that the
+flat feed names a strictly newer, consistently ordered release. It then pins the install to that
+release's immutable archive, so a feed change between the check and download cannot move the
+laptop backward. Older, malformed, or incomparable metadata is refused. The currently running
+process keeps using its already-loaded binary until restart.
+
+```text
+$ phi update self
+Updating phi 0.83.0-exo.38+f1beaa8bff61.r34243445408.1 → 0.83.0-exo.39+4bc6e95d5c3a.r34310000000.1...
+==> Downloading https://forca.apps.exowatt.com/archive/phi/.../phi-darwin-arm64.tar.gz
+...
+Updated phi from 0.83.0-exo.38+… to 0.83.0-exo.39+…. Restart phi to use it.
+```
+
+`phi update self --force` reinstalls whatever the feed currently names, even when you already have
+it. If the feed cannot be reached (off the Exowatt network) the command fails with the reason and
+exit code 1; a binary that was copied into place without the installer (no `phi-version.json`
+beside it) is refused and told to run the one-liner below instead.
 
 You can also re-run the one-liner directly. Unlike `/upgrade`, this is an explicit reinstall of
 whatever the flat LKG currently serves, so maintainers can still use it for an intentional recovery.
@@ -66,8 +80,9 @@ git SHA, workflow run, and attempt. Phi orders the fork's versions as
 `X.Y.Z < X.Y.Z-exo.1 < X.Y.Z-exo.2`, then uses the workflow run and attempt to order builds of the
 same version. Contradictory signals fail closed.
 
-`phi update --self` remains disabled for these builds: that upstream package-manager path would
-fetch public pi rather than the internal compiled fork. Use `/upgrade` or the installer above.
+On compiled builds `phi update self` never consults pi.dev or npm: that upstream package-manager
+path would fetch public pi rather than the internal compiled fork, so the fork routes it to the
+Forca feed instead. (npm/pnpm/bun source installs keep upstream's behaviour.)
 
 Every push to `main` archives a fresh **candidate** under an immutable release URL
 (`.github/workflows/release-binaries.yml`). Candidate publication does not change the flat

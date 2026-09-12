@@ -44,10 +44,12 @@ sessions) untouched. Full details, paths, and uninstall: [Install phi](install.m
 
 Things to know:
 
-- **There is no auto-update.** "Latest" is whatever `main` last built; you get it when you re-run
-  the installer. When someone merges something you need, that one line is the whole upgrade.
-- `phi update --self` deliberately does not work for these builds — it would fetch upstream pi
-  and overwrite the fork. Re-run the installer instead.
+- **There is no auto-update.** Interactive phi shows a footer hint when the feed has a newer
+  release; you take it with `phi update self` (or `/upgrade` inside phi), or by re-running the
+  installer. "Latest" is the promoted LKG, not whatever `main` last built — see
+  [Install phi](install.md#updating) for candidate vs LKG.
+- On compiled builds `phi update self` resolves against the Forca feed, never pi.dev/npm —
+  the upstream path would fetch public pi and overwrite the fork.
 - `npm install -g @earendil-works/pi-coding-agent` installs **upstream pi**, not phi. Never the
   right move for the fork.
 
@@ -122,7 +124,7 @@ phi:
   install_and_update: "curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh"
   promotion_workflow: .github/workflows/promote-lkg.yml
   auto_update: false
-  self_update_command: none    # `phi update --self` is disabled by design
+  self_update_command: "phi update self"   # Forca feed only; never pi.dev/npm on compiled builds
   public_npm: never
 
 forca:

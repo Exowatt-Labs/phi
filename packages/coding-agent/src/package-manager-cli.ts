@@ -23,6 +23,8 @@ import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import { DefaultResourceLoader } from "./core/resource-loader.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
+import { getPhiInstallerCommand, runPhiUpgrade } from "./extensions/updater/index.ts";
+import { inspectPhiUpdate } from "./extensions/updater/version.ts";
 import { spawnProcess } from "./utils/child-process.ts";
 import { getLatestPiRelease, isNewerPackageVersion } from "./utils/version-check.ts";
 import {
@@ -523,6 +525,57 @@ async function runSelfUpdate(command: SelfUpdateCommand): Promise<void> {
 	}
 }
 
+/**
+ * Self-update for the compiled (bun-binary) distribution. Compiled phi is
+ * installed by phi-install.sh from the internal Forca feed, not from npm, so
+ * the upstream package-manager plan does not apply: ask the feed for the
+ * latest release id and re-run the pinned installer for it. Returns whether
+ * the command succeeded; the caller sets the exit code.
+ */
+async function runCompiledSelfUpdate(force: boolean): Promise<boolean> {
+	const installerCommand = getPhiInstallerCommand(APP_NAME);
+	const check = await inspectPhiUpdate();
+	switch (check.status) {
+		case "unmanaged":
+			console.error(`error: ${APP_NAME} cannot self-update this installation.`);
+			console.error(
+				`No release metadata (${APP_NAME}-version.json) sits next to this binary, so it was not installed by the ${APP_NAME} installer.`,
+			);
+			console.error(`Re-run the installer to update: ${installerCommand}`);
+			return false;
+		case "unavailable":
+			console.error(chalk.red(`Could not check for a ${APP_NAME} update: ${check.reason}`));
+			if (check.current) console.error(chalk.dim(`Current release: ${check.current.releaseId}`));
+			console.error(chalk.dim(`Are you on the Exowatt network? To update without the check: ${installerCommand}`));
+			return false;
+		case "current":
+			if (!force) {
+				console.log(chalk.green(`${APP_NAME} is already up to date (v${VERSION}, ${check.current.releaseId})`));
+				return true;
+			}
+			console.log(chalk.dim(`Reinstalling ${APP_NAME} ${check.latest.releaseId} (--force)...`));
+			break;
+		case "update":
+			console.log(chalk.dim(`Updating ${APP_NAME} ${check.current.releaseId} → ${check.latest.releaseId}...`));
+			break;
+	}
+
+	try {
+		await runPhiUpgrade({ release: check.latest, inheritStdio: true });
+	} catch (error: unknown) {
+		const message = error instanceof Error ? error.message : "Unknown installer error";
+		console.error(chalk.red(`Error: ${message}`));
+		console.error(chalk.dim(`If this keeps failing, run the installer yourself: ${installerCommand}`));
+		return false;
+	}
+	console.log(
+		chalk.green(
+			`Updated ${APP_NAME} from ${check.current.releaseId} to ${check.latest.releaseId}. Restart ${APP_NAME} to use it.`,
+		),
+	);
+	return true;
+}
+
 function prepareWindowsNpmSelfUpdate(): void {
 	if (process.platform !== "win32") {
 		return;
@@ -832,6 +885,14 @@ export async function handlePackageCommand(
 					}
 				}
 				if (updateTargetIncludesSelf(target)) {
+					if (detectInstallMethod() === "bun-binary") {
+						// Exowatt compiled build: never consult pi.dev/npm, which would
+						// replace phi with upstream pi. The Forca feed is the only source.
+						if (!(await runCompiledSelfUpdate(options.force))) {
+							process.exitCode = 1;
+						}
+						return true;
+					}
 					const selfUpdatePlan = await getSelfUpdatePlan(options.force);
 					if (!selfUpdatePlan.shouldRun) {
 						return true;

@@ -84,8 +84,9 @@ No sudo, idempotent, atomic. macOS arm64/x64 and Linux x64. It puts the binary
 in `~/.local/share/phi/` and symlinks `phi` (and `pi`) into `~/.local/bin`.
 Check with `phi --version`.
 
-**Updating is the same one-liner.** (`phi update --self` intentionally does
-not work — it would fetch upstream pi and overwrite the fork.)
+**Updating:** `phi update self` (or `/upgrade` inside phi) installs the latest
+internal build from the Forca feed. The one-liner above also works and is an
+explicit reinstall of the current LKG. Neither ever touches upstream pi.
 
 Then point it at the gateway:
 
@@ -217,6 +218,5 @@ else.
 `"org"` (default) | `"all"` | `"off"`.
 
 **Never do:** publish to public npm; run `npm i -g @earendil-works/pi-coding-agent`
-expecting phi (that's upstream pi); use `phi update --self` on compiled builds
-(re-run the installer); export `auth.json` / `mcp.json` / literal tokens
+expecting phi (that's upstream pi); export `auth.json` / `mcp.json` / literal tokens
 through the hub (the guard will refuse, don't route around it).
