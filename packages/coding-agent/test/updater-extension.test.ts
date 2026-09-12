@@ -1,8 +1,12 @@
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
 	fetchLatestPhiRelease,
+	inspectPhiUpdate,
 	isDifferentRelease,
 	type PhiRelease,
 	parseVersionsManifest,
@@ -67,6 +71,81 @@ describe("phi updater manifest", () => {
 	});
 });
 
+describe("inspectPhiUpdate", () => {
+	function manifestFetch(body: unknown, status = 200) {
+		return vi.fn(
+			async () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } }),
+		);
+	}
+
+	function withInstalledRelease(release: PhiRelease | undefined, run: (packageDir: string) => Promise<void>) {
+		const packageDir = mkdtempSync(join(tmpdir(), "phi-updater-"));
+		if (release) writeFileSync(join(packageDir, "phi-version.json"), JSON.stringify(release));
+		return run(packageDir).finally(() => rmSync(packageDir, { recursive: true, force: true }));
+	}
+
+	it("reports unmanaged when no phi-version.json sits next to the binary", async () => {
+		await withInstalledRelease(undefined, async (packageDir) => {
+			const fetchImpl = manifestFetch({ schemaVersion: 1, channel: "main", latest });
+			await expect(inspectPhiUpdate({ packageDir, fetchImpl })).resolves.toEqual({ status: "unmanaged" });
+			expect(fetchImpl).not.toHaveBeenCalled();
+		});
+	});
+
+	it("reports unavailable under PI_OFFLINE without touching the network", async () => {
+		await withInstalledRelease(current, async (packageDir) => {
+			const fetchImpl = manifestFetch({ schemaVersion: 1, channel: "main", latest });
+			await expect(inspectPhiUpdate({ packageDir, fetchImpl })).resolves.toEqual({
+				status: "unavailable",
+				current,
+				reason: "PI_OFFLINE is set",
+			});
+			expect(fetchImpl).not.toHaveBeenCalled();
+		});
+	});
+
+	it("reports unavailable with the reason when the feed fails or is malformed", async () => {
+		allowNetwork();
+		await withInstalledRelease(current, async (packageDir) => {
+			const failing = vi.fn(async () => {
+				throw new Error("getaddrinfo ENOTFOUND forca.apps.exowatt.com");
+			});
+			await expect(inspectPhiUpdate({ packageDir, fetchImpl: failing })).resolves.toEqual({
+				status: "unavailable",
+				current,
+				reason: "getaddrinfo ENOTFOUND forca.apps.exowatt.com",
+			});
+			await expect(
+				inspectPhiUpdate({ packageDir, fetchImpl: manifestFetch({ nope: true }) }),
+			).resolves.toMatchObject({
+				status: "unavailable",
+				reason: expect.stringContaining("versions.json"),
+			});
+			await expect(inspectPhiUpdate({ packageDir, fetchImpl: manifestFetch({}, 503) })).resolves.toMatchObject({
+				status: "unavailable",
+			});
+		});
+	});
+
+	it("distinguishes a newer feed release from an up-to-date install", async () => {
+		allowNetwork();
+		await withInstalledRelease(current, async (packageDir) => {
+			const newer = manifestFetch({ schemaVersion: 1, channel: "main", latest });
+			await expect(inspectPhiUpdate({ packageDir, fetchImpl: newer })).resolves.toEqual({
+				status: "update",
+				current,
+				latest,
+			});
+			const same = manifestFetch({ schemaVersion: 1, channel: "main", latest: current });
+			await expect(inspectPhiUpdate({ packageDir, fetchImpl: same })).resolves.toEqual({
+				status: "current",
+				current,
+				latest: current,
+			});
+		});
+	});
+});
+
 describe("phi upgrade command", () => {
 	it("runs the published installer URL through curl and sh", async () => {
 		vi.resetModules();
@@ -106,6 +185,48 @@ describe("phi upgrade command", () => {
 			],
 			expect.objectContaining({ stdio: ["ignore", "pipe", "pipe"] }),
 		);
+		vi.doUnmock("node:child_process");
+	});
+
+	it("installs an explicit release with inherited stdio for the CLI", async () => {
+		vi.resetModules();
+		const child = Object.assign(new EventEmitter(), { stdout: null, stderr: null });
+		const spawn = vi.fn(() => child);
+		vi.doMock("node:child_process", () => ({ spawn }));
+		const { getPhiInstallerCommand, runPhiUpgrade: runMockedUpgrade } = await import(
+			"../src/extensions/updater/index.ts"
+		);
+		expect(getPhiInstallerCommand("phi", "https://feed.example/downloads/")).toBe(
+			"curl -fsSL https://feed.example/downloads/phi-install.sh | sh",
+		);
+
+		const checkForUpdate = vi.fn(async () => undefined);
+		const result = runMockedUpgrade({
+			release: latest,
+			inheritStdio: true,
+			archiveBaseUrl: "https://feed.example/archive/phi/release/downloads",
+			checkForUpdate,
+		});
+		await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+		// An explicit release skips the newer-release check entirely (CLI --force).
+		expect(checkForUpdate).not.toHaveBeenCalled();
+		child.emit("exit", 0, null);
+		await expect(result).resolves.toBe("");
+		expect(spawn).toHaveBeenCalledWith(
+			"sh",
+			[
+				"-c",
+				'curl -fsSL "$1" | PHI_INSTALL_BASE_URL="$2" sh',
+				"phi-upgrade",
+				"https://feed.example/archive/phi/release/downloads/phi-install.sh",
+				"https://feed.example/archive/phi/release/downloads",
+			],
+			expect.objectContaining({ stdio: ["ignore", "inherit", "inherit"] }),
+		);
+
+		await expect(
+			runMockedUpgrade({ release: { ...latest, installer: "phi.msi" }, inheritStdio: true }),
+		).rejects.toThrow("unsupported phi installer");
 		vi.doUnmock("node:child_process");
 	});
 });

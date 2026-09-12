@@ -335,7 +335,9 @@ export function getSelfUpdateUnavailableInstruction(
 	if (method === "bun-binary") {
 		// Exowatt fork: compiled binaries come from the internal Forca feed, never
 		// from upstream GitHub releases (which would replace phi with upstream pi).
-		return `Re-run the installer to update: curl -fsSL https://forca.apps.exowatt.com/downloads/${APP_NAME}-install.sh | sh`;
+		// `${APP_NAME} update self` drives that feed itself (package-manager-cli);
+		// this text is the fallback for binaries the installer did not put there.
+		return `Run \`${APP_NAME} update self\`, or re-run the installer: curl -fsSL https://forca.apps.exowatt.com/downloads/${APP_NAME}-install.sh | sh`;
 	}
 	const command = getSelfUpdateCommandForMethod(method, packageName, target, npmCommand);
 	if (command) {

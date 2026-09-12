@@ -178,11 +178,45 @@ export async function fetchLatestPhiRelease(
 	return parseVersionsManifest(await response.json())?.latest;
 }
 
+/**
+ * Outcome of comparing the installed release against the feed, with enough
+ * detail for a CLI to explain itself. `checkForPhiUpdate` flattens this to
+ * "update or nothing" for the quiet TUI notice.
+ */
+export type PhiUpdateCheck =
+	| { status: "update"; current: PhiRelease; latest: PhiRelease }
+	| { status: "current"; current: PhiRelease; latest: PhiRelease }
+	/** No `phi-version.json` next to the binary: not installed by phi-install.sh. */
+	| { status: "unmanaged" }
+	/** Feed unreachable, malformed, or PI_OFFLINE set. */
+	| { status: "unavailable"; current: PhiRelease; reason: string };
+
+export async function inspectPhiUpdate(
+	options: { packageDir?: string; baseUrl?: string; timeoutMs?: number; fetchImpl?: typeof fetch } = {},
+): Promise<PhiUpdateCheck> {
+	const current = await readCurrentPhiRelease(options.packageDir);
+	if (!current) return { status: "unmanaged" };
+	if (process.env.PI_OFFLINE) return { status: "unavailable", current, reason: "PI_OFFLINE is set" };
+
+	let latest: PhiRelease | undefined;
+	try {
+		latest = await fetchLatestPhiRelease(options);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		return { status: "unavailable", current, reason };
+	}
+	if (!latest) {
+		return { status: "unavailable", current, reason: `no valid ${VERSION_MANIFEST_NAME} on the release feed` };
+	}
+	return isDifferentRelease(current, latest)
+		? { status: "update", current, latest }
+		: { status: "current", current, latest };
+}
+
 export async function checkForPhiUpdate(): Promise<{ current: PhiRelease; latest: PhiRelease } | undefined> {
 	try {
-		const [current, latest] = await Promise.all([readCurrentPhiRelease(), fetchLatestPhiRelease()]);
-		if (!current || !latest || !isDifferentRelease(current, latest)) return undefined;
-		return { current, latest };
+		const check = await inspectPhiUpdate();
+		return check.status === "update" ? { current: check.current, latest: check.latest } : undefined;
 	} catch {
 		return undefined;
 	}
