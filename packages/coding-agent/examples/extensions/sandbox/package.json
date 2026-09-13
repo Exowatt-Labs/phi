@@ -1,7 +1,7 @@
 {
 	"name": "pi-extension-sandbox",
 	"private": true,
-	"version": "0.83.0-exo.34",
+	"version": "0.83.0-exo.40",
 	"type": "module",
 	"scripts": {
 		"clean": "echo 'nothing to clean'",
