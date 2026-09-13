@@ -20,8 +20,8 @@
  * value reaches this file.
  */
 
-import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { createHmac, randomBytes } from "node:crypto";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -82,10 +82,55 @@ export interface RecordedEvent extends OAuthAuditEvent {
 	pid: number;
 }
 
-/** One-way, truncated: enough to correlate, useless as a credential. */
-export function fingerprint(secret: string | undefined): string | undefined {
+/**
+ * One-way, truncated, and keyed: enough to correlate across processes, useless
+ * as a credential.
+ *
+ * The key matters. A bare truncated SHA-256 of a credential is an offline
+ * verifier: against a low-entropy token — a six-digit code, a short opaque
+ * handle — anyone holding the log could enumerate candidates and recover the
+ * real value. A machine-local secret removes that: without the key file (0600,
+ * beside the credential store) the fingerprints are not checkable against
+ * guesses at all. Correlation is unaffected, because every process on this
+ * machine reads the same key.
+ */
+export function fingerprint(secret: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (!secret) return undefined;
-	return createHash("sha256").update(secret).digest("hex").slice(0, 12);
+	return createHmac("sha256", fingerprintKey(env)).update(secret).digest("hex").slice(0, 12);
+}
+
+let cachedKey: Buffer | undefined;
+let cachedKeyPath: string | undefined;
+
+/** Read, or create once, the machine-local fingerprint key. */
+function fingerprintKey(env: NodeJS.ProcessEnv): Buffer {
+	const path = `${auditLogPath(env) ?? ""}.key`;
+	if (cachedKey && cachedKeyPath === path) return cachedKey;
+	let key: Buffer;
+	try {
+		const directory = path.slice(0, Math.max(path.lastIndexOf("/"), 0)) || ".";
+		mkdirSync(directory, { recursive: true, mode: 0o700 });
+		try {
+			key = readFileSync(path);
+			if (key.length === 0) throw new Error("empty key");
+		} catch {
+			key = randomBytes(32);
+			// `wx` so two processes racing to create it cannot clobber each other; the
+			// loser re-reads the winner's key, which is what keeps fingerprints stable.
+			try {
+				writeFileSync(path, key, { flag: "wx", mode: 0o600 });
+			} catch {
+				key = readFileSync(path);
+			}
+		}
+	} catch {
+		// No usable key file: fall back to a per-process key. Fingerprints then
+		// correlate within this process only, which is degraded but never wrong.
+		key = randomBytes(32);
+	}
+	cachedKey = key;
+	cachedKeyPath = path;
+	return key;
 }
 
 /** Resolve the log path, or undefined when logging is switched off. */
@@ -112,6 +157,9 @@ export function recordOAuthEvent(event: OAuthAuditEvent, env: NodeJS.ProcessEnv 
 		mkdirSync(directory, { recursive: true, mode: 0o700 });
 		rotateIfLarge(path);
 		appendFileSync(path, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+		// `mode` applies only on creation, so a log that already existed with looser
+		// permissions would stay readable by others. Correct it rather than trust it.
+		if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
 	} catch {
 		// Diagnostics are never worth failing a session for.
 	}
@@ -119,6 +167,10 @@ export function recordOAuthEvent(event: OAuthAuditEvent, env: NodeJS.ProcessEnv 
 
 function rotateIfLarge(path: string): void {
 	try {
+		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
+		// Re-check immediately before the rename. Two processes can both see an
+		// oversized file; without this the loser renames the winner's *fresh* file
+		// over the generation it was supposed to preserve.
 		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
 		renameSync(path, `${path}.1`);
 	} catch {
@@ -171,12 +223,19 @@ function parseEvent(line: string): RecordedEvent | undefined {
 	}
 }
 
-/** Strip query and fragment: an authorization URL can carry a code or a verifier. */
+/**
+ * Origin only.
+ *
+ * Query and fragment obviously carry codes and verifiers, but the *path* can
+ * too: a server configured as `https://host/mcp/<token>` puts a bearer in the
+ * URL, and several vendors do exactly that. The origin is all this log needs to
+ * tell servers apart — the credential-store key on every event identifies the
+ * exact entry — so the path is dropped rather than trusted.
+ */
 export function safeUrl(url: string | undefined): string | undefined {
 	if (!url) return undefined;
 	try {
-		const parsed = new URL(url);
-		return `${parsed.origin}${parsed.pathname}`;
+		return new URL(url).origin;
 	} catch {
 		return undefined;
 	}

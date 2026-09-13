@@ -249,6 +249,11 @@ function parseMcpCommand(args: string[]): McpCommand {
 	}
 	const verb = args[0];
 	const options = parseOptions(args.slice(1));
+	// `--limit` / `--since` belong to `events` alone; silently ignoring them
+	// elsewhere would make `phi mcp status --limit 1` look like it did something.
+	if (verb !== "events" && (options.limit !== undefined || options.sinceMs !== undefined)) {
+		throw new Error(MCP_CLI_USAGE);
+	}
 	if (verb === "status") {
 		if (options.positionals.length > 0) throw new Error(MCP_CLI_USAGE);
 		return { kind: "status", json: options.json, probe: options.probe, timeoutMs: options.timeoutMs };
@@ -348,16 +353,29 @@ function parseLimit(value: string): number {
 	return limit;
 }
 
-/** Accepts `90m`, `24h`, `7d`, or an absolute ISO timestamp. */
+const SINCE_USAGE = "--since requires a duration (90m, 24h, 7d) or an ISO 8601 timestamp.";
+
+/**
+ * Accepts `90m`, `24h`, `7d`, or an absolute ISO 8601 timestamp — and nothing
+ * else. `Date.parse` alone would also accept locale-dependent forms like
+ * `09/13/2026`, whose meaning differs by platform, which is not a good property
+ * for the input that decides which evidence you are shown.
+ */
 function parseSince(value: string): number {
-	const duration = /^(\d+)([mhd])$/.exec(value.trim());
+	const trimmed = value.trim();
+	const duration = /^(\d{1,9})([mhd])$/.exec(trimmed);
 	if (duration) {
 		const amount = Number(duration[1]);
 		const unit = { m: 60_000, h: 3_600_000, d: 86_400_000 }[duration[2] as "m" | "h" | "d"];
-		return Date.now() - amount * unit;
+		const since = Date.now() - amount * unit;
+		if (!Number.isFinite(since)) throw new Error(SINCE_USAGE);
+		return since;
 	}
-	const parsed = Date.parse(value);
-	if (Number.isNaN(parsed)) throw new Error("--since requires a duration (90m, 24h, 7d) or an ISO timestamp.");
+	if (!/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) {
+		throw new Error(SINCE_USAGE);
+	}
+	const parsed = Date.parse(trimmed);
+	if (Number.isNaN(parsed)) throw new Error(SINCE_USAGE);
 	return parsed;
 }
 

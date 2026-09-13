@@ -242,8 +242,17 @@ class OAuthAuthorizer implements McpAuthorizer {
 				// "Rejected" does not always mean "dead". On a rotating server it also
 				// means another process got there first, in which case the store now
 				// holds a *working* credential that this session must not delete.
+				// It must also differ from the access token the server just refused:
+				// a peer that rotated only the refresh token leaves the dead bearer in
+				// place, and re-adopting it would retry straight back into the 401.
 				const replacement = await store.readTokens();
-				if (replacement?.refresh_token !== refreshToken && this.adopt(replacement, { requireFresh: true })) {
+				if (
+					replacement?.refresh_token !== refreshToken &&
+					this.adopt(replacement, {
+						requireDifferentFrom: mode === "unauthorized" ? this.sentAccessToken : undefined,
+						requireFresh: true,
+					})
+				) {
 					this.audit({ event: "token.adopted", mode, detail: "after-rejection", ...this.tokenFacts(replacement) });
 					return true;
 				}
@@ -294,7 +303,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 
 		if (acquisition.kind === "tokens") {
 			const tokens = await store.readTokens();
-			if (this.adopt(tokens, { requireFresh: true })) {
+			if (this.adopt(tokens, { requireDifferentFrom: current, requireFresh: true })) {
 				this.audit({ event: "token.adopted", mode, detail: "peer-refresh", ...this.tokenFacts(tokens) });
 				return { kind: "adopted" };
 			}
@@ -307,11 +316,19 @@ class OAuthAuthorizer implements McpAuthorizer {
 
 		// We hold the lock. Re-read once: the winner may have landed between the
 		// last check and the acquisition.
-		const tokens = await store.readTokens().catch(() => undefined);
-		if (tokens?.access_token !== current && this.adopt(tokens, { requireFresh: true })) {
-			this.audit({ event: "token.adopted", mode, detail: "peer-refresh", ...this.tokenFacts(tokens) });
+		// Anything that throws between here and the caller's `finally` would strand
+		// the lock: this process would keep treating an abandoned holder as live for
+		// the rest of its run, and every peer would wait out the timeout.
+		try {
+			const tokens = await store.readTokens().catch(() => undefined);
+			if (this.adopt(tokens, { requireDifferentFrom: current, requireFresh: true })) {
+				this.audit({ event: "token.adopted", mode, detail: "peer-refresh", ...this.tokenFacts(tokens) });
+				await acquisition.holder.release().catch(() => undefined);
+				return { kind: "adopted" };
+			}
+		} catch (error) {
 			await acquisition.holder.release().catch(() => undefined);
-			return { kind: "adopted" };
+			throw error;
 		}
 		// The lock stays held until the refresh has landed on disk; releasing it here
 		// would serialize nothing.
@@ -445,7 +462,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 		return {
 			accessToken: fingerprint(tokens.access_token),
 			expiresIn: tokens.expires_in,
-			expiresAt: tokens.expires_at === undefined ? undefined : new Date(tokens.expires_at).toISOString(),
+			expiresAt: isoTime(tokens.expires_at),
 		};
 	}
 
@@ -512,6 +529,13 @@ class OAuthAuthorizer implements McpAuthorizer {
 
 function describeOAuthFailure(error: unknown): string {
 	return error instanceof OAuthError ? error.message : "OAuth recovery failed.";
+}
+
+/** A hand-edited or hostile `expires_at` must not throw inside a diagnostic. */
+function isoTime(epochMs: number | undefined): string | undefined {
+	if (epochMs === undefined) return undefined;
+	const date = new Date(epochMs);
+	return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
 /** Only the allowlisted OAuth code and HTTP status: an error message can quote a server body. */

@@ -7,12 +7,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+	collectMcpEvents,
 	collectMcpStatus,
+	formatHumanEvents,
 	formatHumanStatus,
+	handleMcpCommand,
 	loginMcpServer,
 	logoutMcpServer,
 	setMcpServerEnabled,
 } from "../src/extensions/mcp/cli.ts";
+import { AUTH_LOG_ENV_VAR, DEFAULT_AUTH_LOG_NAME, recordOAuthEvent } from "../src/extensions/mcp/oauth/audit.ts";
 import { CredentialStore, MCP_AUTH_DIR_ENV_VAR } from "../src/extensions/mcp/oauth/store.ts";
 
 let agentDir: string;
@@ -346,4 +350,63 @@ describe("phi mcp control CLI", () => {
 		await expect(first.readClientInfo()).resolves.toMatchObject({ client_id: "registered-client" });
 		await expect(second.readTokens()).resolves.toMatchObject({ access_token: "second-token" });
 	});
+
+	it("reads back the OAuth event trail, newest last, narrowed by server and window", async () => {
+		recordOAuthEvent({ event: "refresh.failed", server: "monday", errorCode: "token_request_failed", status: 400 });
+		recordOAuthEvent({ event: "login.ok", server: "serval" });
+
+		const all = await collectMcpEvents({ limit: 50 });
+		expect(all.logPath).toBe(join(authDir, DEFAULT_AUTH_LOG_NAME));
+		expect(all.events.map((event) => event.event)).toEqual(["refresh.failed", "login.ok"]);
+
+		const narrowed = await collectMcpEvents({ server: "MONDAY", limit: 50 });
+		expect(narrowed.events).toHaveLength(1);
+		expect(narrowed.events[0]?.server).toBe("monday");
+
+		// The human rendering is what someone diagnosing a re-login actually reads.
+		const text = formatHumanEvents(narrowed);
+		expect(text).toContain("monday refresh.failed");
+		expect(text).toContain("token_request_failed");
+		expect(text).toContain("HTTP 400");
+
+		expect((await collectMcpEvents({ limit: 50, sinceMs: Date.now() + 60_000 })).events).toEqual([]);
+	});
+
+	it("says why the trail is empty when recording is switched off", async () => {
+		const previous = process.env[AUTH_LOG_ENV_VAR];
+		process.env[AUTH_LOG_ENV_VAR] = "off";
+		try {
+			const envelope = await collectMcpEvents({ limit: 50 });
+			expect(envelope).toEqual({ schema: 1, logPath: null, events: [] });
+			expect(formatHumanEvents(envelope)).toContain("PHI_MCP_AUTH_LOG");
+		} finally {
+			if (previous === undefined) delete process.env[AUTH_LOG_ENV_VAR];
+			else process.env[AUTH_LOG_ENV_VAR] = previous;
+		}
+	});
+
+	it("rejects event options on commands that do not take them", async () => {
+		writeConfig({ demo: { type: "http", url: "https://example.com/mcp", auth: "oauth" } });
+		// Silently ignoring these would make `phi mcp status --limit 1` look like it
+		// had filtered something.
+		await expect(handleMcpCommandForTest(["mcp", "status", "--limit", "1"])).resolves.toBe(1);
+		await expect(handleMcpCommandForTest(["mcp", "events", "--since", "09/13/2026"])).resolves.toBe(1);
+		await expect(handleMcpCommandForTest(["mcp", "events", "--since", "24h"])).resolves.toBe(0);
+		await expect(handleMcpCommandForTest(["mcp", "events", "--since", "2026-09-13T09:00:00Z"])).resolves.toBe(0);
+	});
 });
+
+/** Run the argv entry point and return the exit code it set. */
+async function handleMcpCommandForTest(args: string[]): Promise<number> {
+	const previousExitCode = process.exitCode;
+	const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+	const errorWrite = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+	try {
+		await handleMcpCommand(args);
+		return Number(process.exitCode ?? 0);
+	} finally {
+		write.mockRestore();
+		errorWrite.mockRestore();
+		process.exitCode = previousExitCode;
+	}
+}

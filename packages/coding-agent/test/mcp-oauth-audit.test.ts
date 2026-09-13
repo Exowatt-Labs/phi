@@ -1,4 +1,5 @@
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -68,7 +69,7 @@ describe("oauth audit log", () => {
 		expect(statSync(logPath).mode & 0o077).toBe(0);
 	});
 
-	it("filters by server, age, and count", async () => {
+	it("filters by server, and keeps the newest events rather than the oldest", async () => {
 		recordOAuthEvent({ event: "login.ok", server: "monday" });
 		recordOAuthEvent({ event: "login.ok", server: "serval" });
 		recordOAuthEvent({ event: "refresh.ok", server: "serval" });
@@ -77,8 +78,28 @@ describe("oauth audit log", () => {
 			"login.ok",
 			"refresh.ok",
 		]);
-		expect(await readOAuthEvents({ limit: 1 })).toHaveLength(1);
-		expect(await readOAuthEvents({ since: Date.now() + 60_000 })).toHaveLength(0);
+		// A limit keeps the most recent, which is the end of the file: returning the
+		// oldest would pass a bare length check while showing the wrong evidence.
+		const limited = await readOAuthEvents({ limit: 1 });
+		expect(limited).toHaveLength(1);
+		expect(limited[0]?.event).toBe("refresh.ok");
+		expect(limited[0]?.server).toBe("serval");
+	});
+
+	it("drops events older than the cutoff and keeps newer ones", async () => {
+		writeFileSync(
+			logPath,
+			`{"ts":"2026-09-01T00:00:00.000Z","pid":1,"event":"login.ok","server":"old"}\n` +
+				`{"ts":"2026-09-30T00:00:00.000Z","pid":1,"event":"refresh.ok","server":"new"}\n`,
+			"utf8",
+		);
+
+		const cutoff = Date.parse("2026-09-15T00:00:00.000Z");
+		expect((await readOAuthEvents({ since: cutoff })).map((event) => event.server)).toEqual(["new"]);
+		expect((await readOAuthEvents({ since: Date.parse("2026-08-01T00:00:00.000Z") })).map((e) => e.server)).toEqual([
+			"old",
+			"new",
+		]);
 	});
 
 	it("skips a corrupt line rather than losing the whole trail", async () => {
@@ -99,9 +120,32 @@ describe("oauth audit log", () => {
 	it("records nothing when logging is switched off", async () => {
 		process.env[AUTH_LOG_ENV_VAR] = "off";
 		recordOAuthEvent({ event: "login.ok", server: "monday" });
-
 		expect(auditLogPath()).toBeUndefined();
+
+		// Read with logging back on: asserting emptiness while reads are also
+		// disabled would pass even if the event had been written.
+		process.env[AUTH_LOG_ENV_VAR] = logPath;
+		expect(existsSync(logPath)).toBe(false);
 		expect(await readOAuthEvents()).toEqual([]);
+	});
+
+	it("tightens the permissions of a log that already existed world-readable", () => {
+		writeFileSync(logPath, "", { mode: 0o644 });
+		chmodSync(logPath, 0o644);
+		recordOAuthEvent({ event: "login.ok", server: "monday" });
+
+		expect(statSync(logPath).mode & 0o077).toBe(0);
+	});
+
+	it("keys fingerprints with a machine-local secret, so they are not an offline verifier", async () => {
+		// A bare hash of a low-entropy credential could be brute-forced by anyone
+		// holding the log; with a key file they cannot even check a guess.
+		const lowEntropy = "123456";
+		expect(fingerprint(lowEntropy)).not.toBe(createHash("sha256").update(lowEntropy).digest("hex").slice(0, 12));
+		expect(existsSync(`${logPath}.key`)).toBe(true);
+		expect(statSync(`${logPath}.key`).mode & 0o077).toBe(0);
+		// Stable within the machine, which is what cross-process correlation needs.
+		expect(fingerprint(lowEntropy)).toBe(fingerprint(lowEntropy));
 	});
 
 	it("defaults into the credential store directory", () => {
@@ -110,8 +154,9 @@ describe("oauth audit log", () => {
 		expect(auditLogPath()).toBe(join(dir, DEFAULT_AUTH_LOG_NAME));
 	});
 
-	it("strips query and fragment from a recorded URL", () => {
-		expect(safeUrl("https://example.com/mcp?code=abc#state=xyz")).toBe("https://example.com/mcp");
+	it("records only the origin, because a token can sit in the path too", () => {
+		expect(safeUrl("https://example.com/mcp?code=abc#state=xyz")).toBe("https://example.com");
+		expect(safeUrl("https://example.com/mcp/sk-live-SECRET")).toBe("https://example.com");
 		expect(safeUrl("not a url")).toBeUndefined();
 	});
 

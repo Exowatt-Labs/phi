@@ -105,6 +105,12 @@ interface FakeOptions {
 	browserDelayMs?: number;
 	/** Delay inside the token endpoint, to widen the window two refreshes can overlap in. */
 	tokenDelayMs?: number;
+	/**
+	 * Called once the token endpoint has a refresh request in hand and before it
+	 * answers. A barrier rather than a delay: it makes "a peer landed tokens while
+	 * my refresh was in flight" deterministic instead of a race against a timer.
+	 */
+	onRefreshRequest?: () => Promise<void>;
 	/** Authorization-server-controlled text used only by redaction tests. */
 	errorMarker?: string;
 	expiresIn?: number;
@@ -229,6 +235,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 			grants.push(grant);
 			resourceParams.push(form.get("resource"));
 			if (grant === "refresh_token") {
+				if (options.onRefreshRequest) await options.onRefreshRequest();
 				if (options.refreshRejected || form.get("refresh_token") !== refreshToken) {
 					json(response, 400, {
 						error: "invalid_grant",
@@ -753,7 +760,7 @@ describe("MCP native OAuth", () => {
 		for (const transport of transports) await transport.close();
 	});
 
-	it("lets one process refresh a rotating credential while the others adopt its result", async () => {
+	it("lets one session refresh a rotating credential while the others adopt its result", async () => {
 		// The production failure this prevents: a rotating server deletes the old
 		// refresh token on first use, so a second process refreshing concurrently is
 		// told `invalid_grant` and drags everyone through a browser login.
@@ -774,7 +781,9 @@ describe("MCP native OAuth", () => {
 		await Promise.all(transports.map((transport) => transport.request("initialize", {}, REQUEST_OPTIONS)));
 
 		// One refresh for three sessions, and no browser: the losers waited on the
-		// lock and adopted the winner's tokens.
+		// lock and adopted the winner's tokens. (Three sessions in one process; the
+		// lock's pid/port liveness probe for genuinely separate processes is covered
+		// by the lock suite below.)
 		expect(fake.grants).toEqual(["refresh_token"]);
 		expect(peers.some((peer) => peer.openBrowser.mock.calls.length > 0)).toBe(false);
 		expect(fake.authorizeUrls).toEqual([]);
@@ -789,12 +798,21 @@ describe("MCP native OAuth", () => {
 		// A refusal means "this refresh token is dead", which on a rotating server is
 		// also what the loser of a race sees. Deleting the store then would throw away
 		// the working credential the winner had just written.
+		let store: CredentialStore | undefined;
 		const fake = await startFake({
 			accessToken: "peer-access",
 			refreshToken: "live-refresh",
-			tokenDelayMs: 200,
+			// The peer's write happens exactly while this session's doomed refresh is
+			// in flight, which is the moment the old code deleted it.
+			onRefreshRequest: async () => {
+				await store?.writeTokens({
+					access_token: "peer-access",
+					refresh_token: "live-refresh",
+					expires_at: Date.now() + 600_000,
+				});
+			},
 		});
-		const store = storeFor(fake.url);
+		store = storeFor(fake.url);
 		seed(
 			fake.url,
 			{ access_token: "dead-access", refresh_token: "superseded-refresh", expires_at: Date.now() + 600_000 },
@@ -803,22 +821,9 @@ describe("MCP native OAuth", () => {
 		const { authorizer, openBrowser } = authorizerFor(fake, { store });
 		// Prime this session with the superseded credential.
 		await authorizer.authorization(REQUEST_OPTIONS);
-		// The peer's rotated tokens land while this session's doomed refresh is in
-		// flight, which is exactly when the old code deleted them.
-		const peerWrite = setTimeout(() => {
-			void store.writeTokens({
-				access_token: "peer-access",
-				refresh_token: "live-refresh",
-				expires_at: Date.now() + 600_000,
-			});
-		}, 60);
 
 		const transport = createHttpTransport({ url: fake.url, authorizer });
-		try {
-			await transport.request("initialize", {}, REQUEST_OPTIONS);
-		} finally {
-			clearTimeout(peerWrite);
-		}
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
 
 		// The refusal was survived without a browser, and the peer's working
 		// credential is still on disk rather than deleted.

@@ -242,13 +242,22 @@ gone, and with many phi processes sharing one credential store the ordering
 
 Each line carries the timestamp, the pid, the server, the credential-store key
 and directory the process actually resolved to, the OAuth error code and HTTP
-status of a failure, token expiry, and — crucially — 12-hex-character SHA-256
-fingerprints of the access and refresh tokens. A fingerprint is one-way and
-truncated: it cannot reconstruct a credential, but it is stable across
-processes, so `refresh.ok (rotated -> …)` in one pid followed by
-`refresh.failed` in another that presented the superseded fingerprint is
-readable as exactly what it is. No token, code, verifier, or client secret is
-ever written, and recorded URLs are stripped of query and fragment.
+status of a failure, token expiry, and — crucially — 12-hex-character
+fingerprints of the access and refresh tokens. A fingerprint is a truncated
+HMAC-SHA-256 under a machine-local key (`oauth-events.jsonl.key`, mode `600`,
+created once): it cannot reconstruct a credential, and without the key file it
+cannot even be checked against a guessed one, which matters for any issuer whose
+tokens are short enough to enumerate. It is stable across processes on the
+machine, so `refresh.ok (rotated -> …)` in one pid followed by `refresh.failed`
+in another that presented the superseded fingerprint is readable as exactly what
+it is.
+
+No token, code, verifier, or client secret is ever written. Recorded URLs are
+reduced to their **origin** — not merely stripped of query and fragment —
+because a server configured as `https://host/mcp/<token>` carries a bearer in
+its path; the credential-store key on each event identifies the exact entry
+instead. The log's permissions are re-asserted on every write, so a file that
+already existed with looser permissions is tightened rather than trusted.
 
 Read it with `phi mcp events`; set `PHI_MCP_AUTH_LOG` to relocate the file, or
 to `off` to disable recording.
@@ -301,7 +310,10 @@ nonzero and print `{"error":"..."}`.
 `events` reads the OAuth event log described above and performs no network I/O.
 It returns the most recent events last (50 by default), optionally narrowed to
 one server, to a count with `--limit`, or to a window with `--since` — which
-accepts a duration (`90m`, `24h`, `7d`) or an absolute ISO timestamp. Both the
+accepts a duration (`90m`, `24h`, `7d`) or an absolute ISO 8601 timestamp, and
+rejects locale-dependent forms like `09/13/2026` whose meaning varies by
+platform. `--limit` and `--since` are rejected on the other subcommands rather
+than silently ignored. Both the
 current log and one rotated generation are read, so a rotation inside the window
 under investigation does not hide half of it. The JSON envelope reports
 `logPath: null` when recording is switched off, which is itself the answer to
