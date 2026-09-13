@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildBaseOptions } from "../src/api/simple-options.ts";
 import type { AssistantMessage, Model, SimpleStreamOptions } from "../src/types.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
 import { isRetryableAssistantError } from "../src/utils/retry.ts";
@@ -287,6 +288,15 @@ describe("guardStreamIdle", () => {
 
 		expect((await guarded.result()).stopReason).toBe("stop");
 		expect(responseText).toBe("provider error");
+	});
+
+	it("preserves guard activity through the simple-stream adapter boundary", () => {
+		const onStreamActivity = vi.fn();
+		const options = buildBaseOptions(model, { messages: [] }, { idleTimeoutMs: 1234, onStreamActivity });
+
+		expect(options.idleTimeoutMs).toBe(1234);
+		options.onStreamActivity?.();
+		expect(onStreamActivity).toHaveBeenCalledOnce();
 	});
 
 	it("does not arm a watchdog when idleTimeoutMs is zero", async () => {
