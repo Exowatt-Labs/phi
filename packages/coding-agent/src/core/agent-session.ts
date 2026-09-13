@@ -1627,6 +1627,7 @@ export class AgentSession {
 	async prompt(text: string, options?: PromptOptions): Promise<void> {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
+		let preflightAcknowledged = false;
 		let messages: AgentMessage[] | undefined;
 
 		try {
@@ -1730,6 +1731,12 @@ export class AgentSession {
 				throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
 			}
 
+			// Acknowledge after the cheap validations above, before any work that can await.
+			// Both compaction and before_agent_start extension hooks may involve slow LLM or
+			// network work, so RPC clients must not wait for them before receiving the ack.
+			preflightResult?.(true);
+			preflightAcknowledged = true;
+
 			// Check if we need to compact before sending (catches aborted responses).
 			// The user's new prompt is sent below, so do not call agent.continue() here.
 			const lastAssistant = this._findLastAssistantMessage();
@@ -1759,7 +1766,9 @@ export class AgentSession {
 
 			messages.push(...(await this._prepareAgentStart(expandedText, currentImages)));
 		} catch (error) {
-			preflightResult?.(false);
+			if (!preflightAcknowledged) {
+				preflightResult?.(false);
+			}
 			throw error;
 		}
 
@@ -1767,7 +1776,6 @@ export class AgentSession {
 			return;
 		}
 
-		preflightResult?.(true);
 		await this._runAgentPrompt(messages);
 	}
 
