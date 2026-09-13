@@ -117,6 +117,73 @@ describe("AgentSession compaction/turn serialization", () => {
 		expect(session.getFollowUpMessages()).toContain("hello there");
 	});
 
+	it("acknowledges prompts before threshold compaction completes", async () => {
+		const model = session.model!;
+		const contextWindow = model.contextWindow ?? 200_000;
+		const assistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "done" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: contextWindow,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: contextWindow,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		} as unknown as (typeof session.agent.state.messages)[number];
+		session.agent.state.messages.push(assistantMessage);
+		(session as unknown as { _reportedUsagePrefix: unknown })._reportedUsagePrefix = {
+			provider: model.provider,
+			model: model.id,
+			systemPrompt: session.agent.state.systemPrompt,
+			tools: session.agent.state.tools,
+		};
+
+		let releaseCompaction!: () => void;
+		let compactionStarted!: () => void;
+		const compactionComplete = new Promise<boolean>((resolve) => {
+			releaseCompaction = () => resolve(false);
+		});
+		const compactionStartedPromise = new Promise<void>((resolve) => {
+			compactionStarted = resolve;
+		});
+		const runAutoCompactionSpy = vi
+			.spyOn(
+				session as unknown as {
+					_runAutoCompaction: (reason: "overflow" | "threshold", willRetry: boolean) => Promise<boolean>;
+				},
+				"_runAutoCompaction",
+			)
+			.mockImplementation(async () => {
+				compactionStarted();
+				return await compactionComplete;
+			});
+		const runPromptSpy = vi
+			.spyOn(session as unknown as { _runAgentPrompt: (messages: unknown) => Promise<void> }, "_runAgentPrompt")
+			.mockResolvedValue();
+
+		let preflightOk: boolean | undefined;
+		const promptPromise = session.prompt("hello", {
+			preflightResult: (ok) => {
+				preflightOk = ok;
+			},
+		});
+
+		await compactionStartedPromise;
+		expect(runAutoCompactionSpy).toHaveBeenCalledWith("threshold", false);
+		expect(preflightOk).toBe(true);
+
+		releaseCompaction();
+		await promptPromise;
+		expect(runPromptSpy).toHaveBeenCalledTimes(1);
+	});
+
 	it("flushes messages queued during compaction once it ends", async () => {
 		simulateActiveCompaction();
 		await session.sendCustomMessage(
