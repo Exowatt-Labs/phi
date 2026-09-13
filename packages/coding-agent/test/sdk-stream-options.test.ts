@@ -79,6 +79,7 @@ describe("createAgentSession stream options", () => {
 		settings: Partial<Settings>,
 		requestOptions: SimpleStreamOptions = {},
 		extensionSource?: string,
+		streamFactory?: () => ReturnType<typeof createDoneStream>,
 	): Promise<SimpleStreamOptions | undefined> {
 		const model = createModel(api);
 		const settingsManager = SettingsManager.inMemory(settings);
@@ -98,7 +99,7 @@ describe("createAgentSession stream options", () => {
 			headers: { "x-provider": "provider" },
 			streamSimple: (_model, _context, providerOptions) => {
 				capturedOptions = providerOptions;
-				return createDoneStream(api);
+				return streamFactory?.() ?? createDoneStream(api);
 			},
 		});
 
@@ -127,6 +128,14 @@ describe("createAgentSession stream options", () => {
 		const options = await captureStreamOptions("openai-completions", { streamIdleTimeoutMs: 1234 });
 
 		expect(options?.idleTimeoutMs).toBe(1234);
+	});
+
+	it("aborts inactive streams through the session runtime used by RPC mode", async () => {
+		const options = await captureStreamOptions("openai-completions", { streamIdleTimeoutMs: 10 }, {}, undefined, () =>
+			createAssistantMessageEventStream(),
+		);
+
+		expect(options?.signal?.aborted).toBe(true);
 	});
 
 	it("lets a request disable the stream idle timeout", async () => {
