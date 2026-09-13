@@ -663,6 +663,7 @@ async function processStream(
 	options?: OpenAICodexResponsesOptions,
 ): Promise<void> {
 	await processResponsesStream(mapCodexEvents(parseSSE(response, options?.signal)), output, stream, model, {
+		onStreamActivity: options?.onStreamActivity,
 		serviceTier: options?.serviceTier,
 		grammarToolInputProperties,
 		resolveServiceTier: resolveCodexServiceTier,
@@ -1270,6 +1271,7 @@ async function* parseWebSocket(
 	socket: WebSocketLike,
 	signal?: AbortSignal,
 	idleTimeoutMs?: number,
+	onActivity?: () => void,
 ): AsyncGenerator<Record<string, unknown>> {
 	const queue: Record<string, unknown>[] = [];
 	let pending: (() => void) | null = null;
@@ -1285,6 +1287,7 @@ async function* parseWebSocket(
 	};
 
 	const onMessage: WebSocketListener = (event) => {
+		onActivity?.();
 		void (async () => {
 			let text: string | null = null;
 			try {
@@ -1504,13 +1507,14 @@ async function processWebSocketStream(
 		socket.send(JSON.stringify({ type: "response.create", ...requestBody }));
 		await processResponsesStream(
 			startWebSocketOutputOnFirstEvent(
-				mapCodexEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs)),
+				mapCodexEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs, options?.onStreamActivity)),
 				onStart,
 			),
 			output,
 			stream,
 			model,
 			{
+				onStreamActivity: options?.onStreamActivity,
 				serviceTier: options?.serviceTier,
 				grammarToolInputProperties,
 				resolveServiceTier: resolveCodexServiceTier,

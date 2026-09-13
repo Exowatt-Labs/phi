@@ -1,14 +1,30 @@
 import { afterEach, describe, expect, it } from "vitest";
-import type { AssistantMessage } from "../src/types.ts";
+import type { AssistantMessage, Model, SimpleStreamOptions } from "../src/types.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
 import { isRetryableAssistantError } from "../src/utils/retry.ts";
 import {
 	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 	getDefaultStreamIdleTimeoutMs,
 	guardStreamIdle,
+	isStreamIdleTimeoutError,
 	resolveStreamIdleTimeoutMs,
+	StreamIdleTimeoutError,
 	setDefaultStreamIdleTimeoutMs,
+	withStreamIdleGuard,
 } from "../src/utils/stream-idle-guard.ts";
+
+const model: Model<"openai-completions"> = {
+	id: "gpt-test",
+	name: "GPT Test",
+	api: "openai-completions",
+	provider: "openai",
+	baseUrl: "https://example.test/v1",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128_000,
+	maxTokens: 4096,
+};
 
 function assistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
@@ -77,8 +93,8 @@ describe("guardStreamIdle", () => {
 		const result = await guarded.result();
 		expect(aborted).toBe(true);
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toMatch(/idle timeout/i);
-		expect(result.errorMessage).toMatch(/timed out/i);
+		expect(result.errorMessage).toBe("StreamIdleTimeoutError: no data from unknown/unknown for 0.030s");
+		expect(isStreamIdleTimeoutError(result.errorMessage)).toBe(true);
 		expect(isRetryableAssistantError(result)).toBe(true);
 	});
 
@@ -119,7 +135,11 @@ describe("guardStreamIdle", () => {
 				source.push({
 					type: "error",
 					reason: "aborted",
-					error: assistantMessage({ stopReason: "aborted", content: [] }),
+					error: assistantMessage({
+						stopReason: "aborted",
+						content: [],
+						providerErrorMessage: "Request was aborted",
+					}),
 				});
 				source.end();
 			},
@@ -127,7 +147,7 @@ describe("guardStreamIdle", () => {
 
 		const result = await guarded.result();
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toMatch(/idle timeout/i);
+		expect(isStreamIdleTimeoutError(result.errorMessage)).toBe(true);
 		expect(isRetryableAssistantError(result)).toBe(true);
 	});
 
@@ -176,7 +196,7 @@ describe("guardStreamIdle", () => {
 			idleTimeoutMs: 20,
 			settleGraceMs: 20,
 			abortTransport: () => {},
-			model: { provider: "exowatt", id: "luna", api: "openai-completions" } as any,
+			model: { ...model, provider: "exowatt", id: "luna" },
 		});
 
 		const result = await guarded.result();
@@ -199,5 +219,86 @@ describe("guardStreamIdle", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.model).toBe("gpt-test");
 		expect(result.content).toEqual(partial.content);
+	});
+
+	it("resets on raw SSE ping bytes even when no parsed event is emitted", async () => {
+		const source = new AssistantMessageEventStream();
+		const startedAt = Date.now();
+		const fakeFetch: typeof fetch = async (_input, init) => {
+			let interval: ReturnType<typeof setInterval> | undefined;
+			const body = new ReadableStream<Uint8Array>({
+				start(controller): void {
+					let count = 0;
+					interval = setInterval(() => {
+						controller.enqueue(new TextEncoder().encode(": ping\n\n"));
+						count++;
+						if (count === 3 && interval) {
+							clearInterval(interval);
+							interval = undefined;
+						}
+					}, 20);
+					init?.signal?.addEventListener("abort", () => controller.close(), { once: true });
+				},
+				cancel(): void {
+					if (interval) clearInterval(interval);
+				},
+			});
+			return new Response(body);
+		};
+
+		const guarded = withStreamIdleGuard<SimpleStreamOptions>(
+			model,
+			{ idleTimeoutMs: 35, fetch: fakeFetch },
+			(options) => {
+				void (async () => {
+					const response = await options?.fetch?.("https://example.test/stream", {
+						signal: options.signal,
+					});
+					if (!response?.body) return;
+					for await (const _chunk of response.body) {
+						// The SSE parser discards comments, so no assistant event is emitted.
+					}
+				})();
+				return source;
+			},
+		);
+
+		const result = await guarded.result();
+		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(85);
+		expect(result.errorMessage).toBe("StreamIdleTimeoutError: no data from openai/gpt-test for 0.035s");
+		expect(isRetryableAssistantError(result)).toBe(true);
+	});
+
+	it("does not lock non-stream response bodies before an SDK reads them", async () => {
+		const source = new AssistantMessageEventStream();
+		let responseText: string | undefined;
+		const guarded = withStreamIdleGuard<SimpleStreamOptions>(
+			model,
+			{ idleTimeoutMs: 1000, fetch: async () => new Response("provider error", { status: 400 }) },
+			(options) => {
+				void (async () => {
+					const response = await options?.fetch?.("https://example.test/stream");
+					responseText = await response?.text();
+					source.end(assistantMessage());
+				})();
+				return source;
+			},
+		);
+
+		expect((await guarded.result()).stopReason).toBe("stop");
+		expect(responseText).toBe("provider error");
+	});
+
+	it("does not arm a watchdog when idleTimeoutMs is zero", async () => {
+		const source = new AssistantMessageEventStream();
+		const guarded = withStreamIdleGuard(model, { idleTimeoutMs: 0 }, () => source);
+		setTimeout(() => source.end(assistantMessage()), 50);
+
+		const result = await guarded.result();
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it("recognizes the typed timeout directly", () => {
+		expect(isStreamIdleTimeoutError(new StreamIdleTimeoutError("anthropic", "claude-opus-5", 180_000))).toBe(true);
 	});
 });

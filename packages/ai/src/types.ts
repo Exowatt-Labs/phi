@@ -119,13 +119,15 @@ export interface StreamOptions {
 	signal?: AbortSignal;
 	apiKey?: string;
 	/**
-	 * Max silence (ms) between stream events before the request is treated as a
-	 * dead connection: the transport is aborted and the turn ends with a
+	 * Max silence (ms) between raw stream data before the request is treated as
+	 * a dead connection: the transport is aborted and the turn ends with a
 	 * retryable error instead of hanging forever. `undefined` uses the
-	 * process-wide default (300s, see `setDefaultStreamIdleTimeoutMs`); `0`
+	 * process-wide default (180s, see `setDefaultStreamIdleTimeoutMs`); `0`
 	 * disables the watchdog for this call.
 	 */
 	idleTimeoutMs?: number;
+	/** @internal Provider adapters call this for decoded transport activity when raw fetch bytes are unavailable. */
+	onStreamActivity?: () => void;
 	/**
 	 * Optional fetch implementation for provider HTTP requests.
 	 * Defaults to `globalThis.fetch`. Provider adapters that cannot inject a custom implementation may reject it.
@@ -175,7 +177,7 @@ export interface StreamOptions {
 	/**
 	 * WebSocket connect timeout in milliseconds for providers that support
 	 * WebSocket transports. This covers the connection/open handshake only;
-	 * stream idleness after connection uses timeoutMs.
+	 * stream idleness after connection uses `idleTimeoutMs`.
 	 */
 	websocketConnectTimeoutMs?: number;
 	/**

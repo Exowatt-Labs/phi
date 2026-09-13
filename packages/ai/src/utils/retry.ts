@@ -1,4 +1,5 @@
 import type { AssistantMessage, RefusalDetails } from "../types.ts";
+import { isStreamIdleTimeoutError } from "./stream-idle-guard.ts";
 
 function buildProviderErrorPattern(patterns: readonly string[]): RegExp {
 	return new RegExp(patterns.join("|"), "i");
@@ -352,6 +353,7 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	// happens to match.
 	if (isRefusalAssistantError(message)) return false;
 	const errorMessage = classifiableErrorText(message);
+	if (isStreamIdleTimeoutError(errorMessage)) return true;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
 	// Dead credentials are deterministic: re-asking the same provider with the same
 	// revoked token just spends the budget before surfacing the identical failure.

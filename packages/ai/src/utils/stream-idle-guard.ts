@@ -1,41 +1,48 @@
-/**
- * Idle guard for assistant event streams.
- *
- * A provider stream can die silently: the connection stays open, no bytes
- * arrive, and no error is ever thrown. Nothing pushes an event, so consumers
- * of {@link AssistantMessageEventStream.result} await forever — observed in
- * the field as multi-hour wedges of otherwise healthy agent processes.
- *
- * The guard wraps a source stream and watches the gap between events (the
- * window before the first event counts too). When the gap exceeds
- * `idleTimeoutMs` it aborts the underlying transport via `abortTransport`
- * and converts the silence into a **retryable** final error event — the
- * "timed out" wording is matched by `RETRYABLE_PROVIDER_ERROR_PATTERN` in
- * `retry.ts`, so the standard retry machinery restarts the request instead
- * of the caller hanging.
- *
- * Aborts requested by the caller stay terminal: when the caller's own signal
- * aborted, terminal events pass through unchanged (`stopReason: "aborted"`),
- * and the guard never rewrites them.
- */
-
-import type { AssistantMessage, Model } from "../types.ts";
+import type { Api, AssistantMessage, FetchFunction, Model, StreamOptions } from "../types.ts";
 import { AssistantMessageEventStream } from "./event-stream.ts";
 
-/** Default gap between stream events before the request is considered dead. */
-export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
+/** Default raw-transport inactivity window before a stream is considered dead. */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000;
 
-/** How long after an idle abort the source gets to surface its own terminal event. */
-const DEFAULT_SETTLE_GRACE_MS = 10_000;
+/** How long after aborting the transport to wait for its terminal event. */
+const DEFAULT_SETTLE_GRACE_MS = 1_000;
+const STREAM_IDLE_GUARDED = Symbol("streamIdleGuarded");
+const RAW_FETCH_STREAM_APIS = new Set<Api>([
+	"anthropic-messages",
+	"azure-openai-responses",
+	"mistral-conversations",
+	"openai-codex-responses",
+	"openai-completions",
+	"openai-responses",
+	"pi-messages",
+]);
 
 let defaultIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 
-/**
- * Set the process-wide default idle timeout (ms). `undefined` restores the
- * built-in default; `0` (or a negative value) disables the guard by default.
- * Mirrors the `setDefaultStreamFn` pattern: hosts apply their settings once,
- * per-call `StreamOptions.idleTimeoutMs` still wins.
- */
+/** A typed transport failure used when a model stream stops producing raw data. */
+export class StreamIdleTimeoutError extends Error {
+	readonly provider: string;
+	readonly model: string;
+	readonly idleTimeoutMs: number;
+
+	constructor(provider: string, model: string, idleTimeoutMs: number) {
+		const seconds = idleTimeoutMs / 1000;
+		super(`no data from ${provider}/${model} for ${Number.isInteger(seconds) ? seconds : seconds.toFixed(3)}s`);
+		this.name = "StreamIdleTimeoutError";
+		this.provider = provider;
+		this.model = model;
+		this.idleTimeoutMs = idleTimeoutMs;
+	}
+}
+
+export function isStreamIdleTimeoutError(error: unknown): boolean {
+	return (
+		error instanceof StreamIdleTimeoutError ||
+		(typeof error === "string" && error.startsWith(`${StreamIdleTimeoutError.name}:`))
+	);
+}
+
+/** Set the process-wide default. Per-call `StreamOptions.idleTimeoutMs` wins. */
 export function setDefaultStreamIdleTimeoutMs(ms: number | undefined): void {
 	defaultIdleTimeoutMs = ms === undefined ? DEFAULT_STREAM_IDLE_TIMEOUT_MS : ms;
 }
@@ -44,40 +51,88 @@ export function getDefaultStreamIdleTimeoutMs(): number {
 	return defaultIdleTimeoutMs;
 }
 
-/** Resolve the effective timeout for a call: per-call option, else process default. `0` = disabled. */
+/** Resolve the effective timeout for a call. Non-positive and non-finite values disable it. */
 export function resolveStreamIdleTimeoutMs(optionMs: number | undefined): number {
 	const ms = optionMs ?? defaultIdleTimeoutMs;
 	return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
 export interface StreamIdleGuardOptions {
-	/** Gap between events (ms) before the stream is declared dead. Must be > 0. */
 	idleTimeoutMs: number;
-	/** Abort the underlying transport (the guard's own controller, not the caller's). */
 	abortTransport: () => void;
-	/** The caller's own signal. Aborts originating here pass through untouched. */
 	callerSignal?: AbortSignal;
-	/** Model the request targeted, for error text. */
-	model?: Model<any>;
-	/** Grace period (ms) after an idle abort before the guard synthesizes the terminal event itself. */
+	model?: Model<Api>;
 	settleGraceMs?: number;
+}
+
+interface StreamActivity {
+	touch(): void;
+	subscribe(listener: () => void): () => void;
+}
+
+function createStreamActivity(): StreamActivity {
+	const listeners = new Set<() => void>();
+	return {
+		touch(): void {
+			for (const listener of listeners) listener();
+		},
+		subscribe(listener: () => void): () => void {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+	};
+}
+
+function trackResponseBody(response: Response, activity: StreamActivity): Response {
+	if (!response.body) return response;
+	const body = response.body;
+	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+	const trackedBody = new ReadableStream<Uint8Array>({
+		async pull(controller): Promise<void> {
+			reader ??= body.getReader();
+			const { done, value } = await reader.read();
+			if (done) {
+				controller.close();
+				return;
+			}
+			if (value.byteLength > 0) activity.touch();
+			controller.enqueue(value);
+		},
+		async cancel(reason): Promise<void> {
+			if (reader) await reader.cancel(reason);
+			else await body.cancel(reason);
+		},
+	});
+
+	const trackedResponse = new Response(trackedBody, {
+		headers: response.headers,
+		status: response.status,
+		statusText: response.statusText,
+	});
+	Object.defineProperties(trackedResponse, {
+		url: { value: response.url },
+		redirected: { value: response.redirected },
+		type: { value: response.type },
+	});
+	return trackedResponse;
+}
+
+function wrapFetch(fetch: FetchFunction, activity: StreamActivity): FetchFunction {
+	return async (input, init) => trackResponseBody(await fetch(input, init), activity);
 }
 
 function buildIdleTimeoutMessage(
 	base: AssistantMessage | undefined,
 	options: StreamIdleGuardOptions,
+	error: StreamIdleTimeoutError,
 ): AssistantMessage {
-	const seconds = Math.round(options.idleTimeoutMs / 1000);
-	const errorMessage =
-		`Stream idle timeout: no stream events received for ${seconds}s — ` +
-		`the request timed out and was aborted (the connection was silently dead, not slow)`;
 	const skeleton: AssistantMessage = base
 		? { ...base, content: base.content ?? [] }
 		: {
 				role: "assistant",
 				content: [],
-				api: (options.model?.api ?? "openai-completions") as AssistantMessage["api"],
-				provider: (options.model?.provider ?? "unknown") as AssistantMessage["provider"],
+				api: options.model?.api ?? "openai-completions",
+				provider: options.model?.provider ?? "unknown",
 				model: options.model?.id ?? "unknown",
 				usage: {
 					input: 0,
@@ -91,22 +146,23 @@ function buildIdleTimeoutMessage(
 				timestamp: Date.now(),
 			};
 	skeleton.stopReason = "error";
-	skeleton.errorMessage = errorMessage;
+	skeleton.errorMessage = error.toString();
+	skeleton.providerErrorMessage = skeleton.errorMessage;
 	return skeleton;
 }
 
-/**
- * Wrap `source` in an idle watchdog. Returns a stream that forwards every
- * event and terminates with a retryable error when the source goes silent
- * for longer than `idleTimeoutMs`.
- */
-export function guardStreamIdle(
+function guardStreamIdleWithActivity(
 	source: AssistantMessageEventStream,
 	options: StreamIdleGuardOptions,
+	activity: StreamActivity,
 ): AssistantMessageEventStream {
 	const guarded = new AssistantMessageEventStream();
 	const settleGraceMs = options.settleGraceMs ?? DEFAULT_SETTLE_GRACE_MS;
-
+	const timeoutError = new StreamIdleTimeoutError(
+		options.model?.provider ?? "unknown",
+		options.model?.id ?? "unknown",
+		options.idleTimeoutMs,
+	);
 	let idleTripped = false;
 	let finished = false;
 	let lastPartial: AssistantMessage | undefined;
@@ -119,89 +175,164 @@ export function guardStreamIdle(
 		idleTimer = undefined;
 		settleTimer = undefined;
 	};
+	const unsubscribe = activity.subscribe(() => armIdleTimer());
 
 	const finish = (event: Parameters<AssistantMessageEventStream["push"]>[0]): void => {
 		if (finished) return;
 		finished = true;
 		clearTimers();
+		unsubscribe();
 		guarded.push(event);
 		guarded.end();
 	};
 
 	const onIdleTimeout = (): void => {
-		if (finished) return;
+		if (finished || options.callerSignal?.aborted) return;
 		idleTripped = true;
 		try {
 			options.abortTransport();
 		} catch {
-			// Aborting a dead transport must never take the guard down with it.
+			// A dead transport must not prevent the typed timeout from surfacing.
 		}
-		// Give the source a bounded window to observe the abort and surface its
-		// own terminal event (which we rewrite below). If it never does — a
-		// transport wedged beyond even abort delivery — synthesize the terminal
-		// event ourselves and abandon the source.
 		settleTimer = setTimeout(() => {
-			finish({ type: "error", reason: "error", error: buildIdleTimeoutMessage(lastPartial, options) });
+			finish({ type: "error", reason: "error", error: buildIdleTimeoutMessage(lastPartial, options, timeoutError) });
 		}, settleGraceMs);
 		settleTimer.unref?.();
 	};
 
-	const armIdleTimer = (): void => {
-		if (finished || idleTripped) return;
+	function armIdleTimer(): void {
+		if (finished || idleTripped || options.callerSignal?.aborted) return;
 		if (idleTimer !== undefined) clearTimeout(idleTimer);
 		idleTimer = setTimeout(onIdleTimeout, options.idleTimeoutMs);
 		idleTimer.unref?.();
-	};
+	}
 
-	// The window before the first event counts: a request that never produces
-	// anything is exactly the wedge this guard exists for.
 	armIdleTimer();
 
 	void (async () => {
 		try {
 			for await (const event of source) {
-				if (finished) return; // Settled synthetically; abandon the source.
+				if (finished) return;
 				if ("partial" in event && event.partial) lastPartial = event.partial;
 
 				if (event.type === "error" || event.type === "done") {
-					// Terminal. An abort terminal caused by the guard's own idle abort
-					// (not the caller's) is rewritten into a retryable error; genuine
-					// caller aborts and real completions pass through untouched.
-					if (
-						idleTripped &&
-						!options.callerSignal?.aborted &&
-						event.type === "error" &&
-						event.error.stopReason === "aborted"
-					) {
-						finish({ type: "error", reason: "error", error: buildIdleTimeoutMessage(event.error, options) });
+					if (idleTripped && !options.callerSignal?.aborted && event.type === "error") {
+						finish({
+							type: "error",
+							reason: "error",
+							error: buildIdleTimeoutMessage(event.error, options, timeoutError),
+						});
 					} else {
 						finish(event);
 					}
 					return;
 				}
 
-				armIdleTimer();
+				activity.touch();
 				guarded.push(event);
 			}
-			// Source iteration ended without a terminal event (defensive: adapters
-			// always push done/error, but never leave the consumer hanging).
 			if (!finished) {
 				if (idleTripped && !options.callerSignal?.aborted) {
-					finish({ type: "error", reason: "error", error: buildIdleTimeoutMessage(lastPartial, options) });
+					finish({
+						type: "error",
+						reason: "error",
+						error: buildIdleTimeoutMessage(lastPartial, options, timeoutError),
+					});
+					return;
+				}
+
+				// Some programmatic providers resolve result() and close iteration
+				// without enqueuing a terminal event. Preserve that valid stream shape.
+				const result = await source.result();
+				if (finished) return;
+				if (result.stopReason === "error" || result.stopReason === "aborted") {
+					finish({ type: "error", reason: result.stopReason, error: result });
+				} else if (
+					result.stopReason === "stop" ||
+					result.stopReason === "length" ||
+					result.stopReason === "toolUse"
+				) {
+					finish({ type: "done", reason: result.stopReason, message: result });
 				} else {
-					finished = true;
-					clearTimers();
-					guarded.end();
+					finish({
+						type: "error",
+						reason: "error",
+						error: {
+							...result,
+							stopReason: "error",
+							errorMessage: `Stream ended with non-terminal stop reason: ${result.stopReason}`,
+						},
+					});
 				}
 			}
 		} catch (error) {
-			// Iteration itself blew up (source misbehaving). Surface it as an error
-			// event rather than an unhandled rejection.
-			const message = buildIdleTimeoutMessage(lastPartial, options);
-			message.errorMessage = error instanceof Error ? error.message : String(error);
+			const message = buildIdleTimeoutMessage(lastPartial, options, timeoutError);
+			message.errorMessage = idleTripped
+				? timeoutError.toString()
+				: error instanceof Error
+					? error.message
+					: String(error);
+			message.providerErrorMessage = message.errorMessage;
 			finish({ type: "error", reason: "error", error: message });
 		}
 	})();
 
 	return guarded;
+}
+
+/** Wrap an already-created assistant stream with event and external activity tracking. */
+export function guardStreamIdle(
+	source: AssistantMessageEventStream,
+	options: StreamIdleGuardOptions,
+): AssistantMessageEventStream {
+	return guardStreamIdleWithActivity(source, options, createStreamActivity());
+}
+
+/**
+ * Produce a guarded provider stream. Fetch-based APIs are observed at the raw
+ * response-body boundary, so SSE comments, blank frames, and provider ping
+ * events reset the timer even when their parsers intentionally discard them.
+ */
+export function withStreamIdleGuard<TOptions extends StreamOptions>(
+	model: Model<Api>,
+	options: TOptions | undefined,
+	produce: (guardedOptions: TOptions | undefined) => AssistantMessageEventStream,
+): AssistantMessageEventStream {
+	const internalOptions = options as (TOptions & { [STREAM_IDLE_GUARDED]?: boolean }) | undefined;
+	if (internalOptions?.[STREAM_IDLE_GUARDED]) return produce(options);
+
+	const idleTimeoutMs = resolveStreamIdleTimeoutMs(options?.idleTimeoutMs);
+	if (idleTimeoutMs <= 0) return produce(options);
+
+	const idleController = new AbortController();
+	const callerSignal = options?.signal;
+	const signal = callerSignal ? AbortSignal.any([callerSignal, idleController.signal]) : idleController.signal;
+	const activity = createStreamActivity();
+	const previousActivity = options?.onStreamActivity;
+	const reportActivity = (): void => {
+		activity.touch();
+		previousActivity?.();
+	};
+	const fetch = RAW_FETCH_STREAM_APIS.has(model.api)
+		? wrapFetch(options?.fetch ?? globalThis.fetch, activity)
+		: options?.fetch;
+	const guardedOptions = {
+		...(options ?? {}),
+		signal,
+		...(fetch ? { fetch } : {}),
+		onStreamActivity: reportActivity,
+		[STREAM_IDLE_GUARDED]: true,
+	} as TOptions & { [STREAM_IDLE_GUARDED]: true };
+	const source = produce(guardedOptions);
+	return guardStreamIdleWithActivity(
+		source,
+		{
+			idleTimeoutMs,
+			abortTransport: () =>
+				idleController.abort(new StreamIdleTimeoutError(model.provider, model.id, idleTimeoutMs)),
+			callerSignal,
+			model,
+		},
+		activity,
+	);
 }
