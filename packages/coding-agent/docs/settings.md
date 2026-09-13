@@ -249,8 +249,11 @@ Reroutes are visible in the transcript (`exowatt/sol is unavailable — reroutin
 | `steeringMode` | string | `"one-at-a-time"` | How steering messages are sent: `"all"` or `"one-at-a-time"` |
 | `followUpMode` | string | `"one-at-a-time"` | How follow-up messages are sent: `"all"` or `"one-at-a-time"` |
 | `transport` | string | `"auto"` | Preferred transport for providers that support multiple transports: `"sse"`, `"websocket"`, `"websocket-cached"`, or `"auto"` |
-| `httpIdleTimeoutMs` | number | `300000` | HTTP header/body idle timeout in milliseconds, also used by providers with explicit stream idle timeouts. Set to `0` to disable. |
+| `httpIdleTimeoutMs` | number | `300000` | General HTTP header/body idle timeout in milliseconds. Set to `0` to disable. |
+| `streamIdleTimeoutMs` | number | `180000` | Maximum model-stream inactivity before phi aborts the request and retries it as a transient network failure. Set to `0` to disable. |
 | `websocketConnectTimeoutMs` | number | `15000` | WebSocket connect/open handshake timeout in milliseconds for providers that support WebSocket transports. Set to `0` to disable. |
+
+`streamIdleTimeoutMs` measures inter-event transport activity, not total request duration. Fetch-based SSE adapters reset it on every raw response-body chunk, including Anthropic `ping` events and OpenAI-compatible `: ping`/blank comment frames that parsers discard. Google and native Bedrock reset it on every stream item their SDK exposes; the Exowatt Bedrock Mantle gateway uses the raw-byte OpenAI/Anthropic path. The resulting `StreamIdleTimeoutError` names the provider, model, and idle duration, and enters the normal retry budget. This setting applies in interactive, print, JSON, and RPC modes.
 
 ### Terminal & Images
 

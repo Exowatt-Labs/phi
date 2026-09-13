@@ -119,11 +119,12 @@ grace before expecting the first event, and treats a `tool_execution_start` with
 Two layers apply:
 
 1. **Stream idle timeout (all of phi).** `packages/ai` aborts a provider stream after
-   `retry.streamIdleTimeoutSeconds` (default 300; `0` disables) and lets normal retry policy
-   restart it.
+   `streamIdleTimeoutMs` of raw transport inactivity (default `180000`; `0` disables) and lets
+   normal retry policy restart it. Provider ping bytes count as activity even when parsing
+   intentionally discards them.
 2. **Subagent watchdog (the runner).** A soft stall is a TUI/footer notice only. A stream-side
-   hard kill is allowed at `max(15 minutes, 3 × retry.streamIdleTimeoutSeconds)`; when the
-   stream idle guard is disabled, this path is soft-only. Tool-side thresholds remain
+   hard kill is allowed at `max(15 minutes, 3 × streamIdleTimeoutMs)`; when the stream idle
+   guard is disabled, this path is soft-only. Tool-side thresholds remain
    tool-aware so a quiet build is not judged like a quiet model stream.
 
 Soft-stall, recovered, and over-budget notices never enter the parent model's context. A kill
@@ -139,7 +140,7 @@ watchdog kill, including budget kills.
 
 ```jsonc
 {
-  "retry": { "streamIdleTimeoutSeconds": 300 },
+  "streamIdleTimeoutMs": 180000,
   "subagents": {
     "watchdogEnabled": true,
     "stallSoftMinutes": 5,      // silent while awaiting model output → TUI/footer flag
