@@ -3,6 +3,7 @@ import { loadBridgeConfig, type ManifestAuthMode, type ServerEntry, type ServerM
 import { writeEnablement } from "./enablement.ts";
 import { McpManager, type McpProbeResult } from "./index.ts";
 import { errorMessage } from "./json.ts";
+import { auditLogPath, type RecordedEvent, readOAuthEvents } from "./oauth/audit.ts";
 import { isLoginInProgress } from "./oauth/lock.ts";
 import { CredentialStore, type OAuthTokens } from "./oauth/store.ts";
 
@@ -55,6 +56,13 @@ export interface McpEnablementEnvelope {
 	enabled: boolean;
 }
 
+export interface McpEventsEnvelope {
+	schema: 1;
+	/** Null when logging is switched off, which is itself the answer to "why is it empty". */
+	logPath: string | null;
+	events: RecordedEvent[];
+}
+
 interface StatusOptions {
 	probe?: boolean;
 	timeoutMs?: number;
@@ -65,6 +73,8 @@ interface ParsedOptions {
 	json: boolean;
 	probe: boolean;
 	timeoutMs?: number;
+	limit?: number;
+	sinceMs?: number;
 	positionals: string[];
 }
 
@@ -73,7 +83,8 @@ type McpCommand =
 	| { kind: "status"; json: boolean; probe: boolean; timeoutMs?: number }
 	| { kind: "login"; json: boolean; server: string; timeoutMs?: number }
 	| { kind: "logout"; json: boolean; server: string }
-	| { kind: "enablement"; json: boolean; server: string; enabled: boolean };
+	| { kind: "enablement"; json: boolean; server: string; enabled: boolean }
+	| { kind: "events"; json: boolean; server?: string; limit: number; sinceMs?: number };
 
 const MCP_CLI_USAGE = [
 	"Usage:",
@@ -82,7 +93,10 @@ const MCP_CLI_USAGE = [
 	"  phi mcp logout <server> [--json]",
 	"  phi mcp enable <server> [--json]",
 	"  phi mcp disable <server> [--json]",
+	"  phi mcp events [<server>] [--json] [--limit N] [--since 24h|2026-09-13T09:00:00Z]",
 ].join("\n");
+
+const DEFAULT_EVENT_LIMIT = 50;
 
 /** Handle the one-shot `phi mcp` control surface before normal session startup. */
 export async function handleMcpCommand(args: string[]): Promise<boolean> {
@@ -106,6 +120,9 @@ export async function handleMcpCommand(args: string[]): Promise<boolean> {
 				command.json,
 				`MCP server ${envelope.server} is ready (credential: ${envelope.credential}).`,
 			);
+		} else if (command.kind === "events") {
+			const envelope = await collectMcpEvents(command);
+			writeResult(envelope, command.json, formatHumanEvents(envelope));
 		} else if (command.kind === "logout") {
 			const envelope = await logoutMcpServer(agentDir, command.server);
 			writeResult(envelope, command.json, `Logged out of MCP server ${envelope.server}.`);
@@ -251,6 +268,18 @@ function parseMcpCommand(args: string[]): McpCommand {
 		}
 		return { kind: "logout", json: options.json, server: options.positionals[0] as string };
 	}
+	if (verb === "events") {
+		if (options.probe || options.timeoutMs !== undefined || options.positionals.length > 1) {
+			throw new Error(MCP_CLI_USAGE);
+		}
+		return {
+			kind: "events",
+			json: options.json,
+			server: options.positionals[0],
+			limit: options.limit ?? DEFAULT_EVENT_LIMIT,
+			sinceMs: options.sinceMs,
+		};
+	}
 	if (verb === "enable" || verb === "disable") {
 		if (options.probe || options.timeoutMs !== undefined || options.positionals.length !== 1) {
 			throw new Error(MCP_CLI_USAGE);
@@ -287,6 +316,18 @@ function parseOptions(args: string[]): ParsedOptions {
 			parsed.timeoutMs = parseTimeout(arg.slice("--timeout-ms=".length));
 			continue;
 		}
+		if (arg === "--limit" || arg.startsWith("--limit=")) {
+			const value = arg.startsWith("--limit=") ? arg.slice("--limit=".length) : args[++index];
+			if (value === undefined) throw new Error("--limit requires a positive integer.");
+			parsed.limit = parseLimit(value);
+			continue;
+		}
+		if (arg === "--since" || arg.startsWith("--since=")) {
+			const value = arg.startsWith("--since=") ? arg.slice("--since=".length) : args[++index];
+			if (value === undefined) throw new Error("--since requires a duration or an ISO timestamp.");
+			parsed.sinceMs = parseSince(value);
+			continue;
+		}
 		if (arg.startsWith("-")) throw new Error(`Unknown mcp option: ${arg}`);
 		parsed.positionals.push(arg);
 	}
@@ -299,6 +340,25 @@ function parseTimeout(value: string): number {
 		throw new Error("--timeout-ms requires a positive integer no greater than 2147483647.");
 	}
 	return timeout;
+}
+
+function parseLimit(value: string): number {
+	const limit = Number(value);
+	if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error("--limit requires a positive integer.");
+	return limit;
+}
+
+/** Accepts `90m`, `24h`, `7d`, or an absolute ISO timestamp. */
+function parseSince(value: string): number {
+	const duration = /^(\d+)([mhd])$/.exec(value.trim());
+	if (duration) {
+		const amount = Number(duration[1]);
+		const unit = { m: 60_000, h: 3_600_000, d: 86_400_000 }[duration[2] as "m" | "h" | "d"];
+		return Date.now() - amount * unit;
+	}
+	const parsed = Date.parse(value);
+	if (Number.isNaN(parsed)) throw new Error("--since requires a duration (90m, 24h, 7d) or an ISO timestamp.");
+	return parsed;
 }
 
 function findServer(manifest: readonly ServerManifestEntry[], serverName: string): ServerManifestEntry {
@@ -364,6 +424,43 @@ function probeStatus(manifest: ServerManifestEntry, result: McpProbeResult | und
 
 function writeResult(value: object, json: boolean, human: string): void {
 	process.stdout.write(`${json ? JSON.stringify(value) : human}\n`);
+}
+
+/** Read the OAuth audit trail. Pure disk read: it never contacts a server. */
+export async function collectMcpEvents(options: {
+	server?: string;
+	limit: number;
+	sinceMs?: number;
+}): Promise<McpEventsEnvelope> {
+	return {
+		schema: 1,
+		logPath: auditLogPath() ?? null,
+		events: await readOAuthEvents({ server: options.server, limit: options.limit, since: options.sinceMs }),
+	};
+}
+
+export function formatHumanEvents(envelope: McpEventsEnvelope): string {
+	if (envelope.logPath === null) {
+		return `OAuth event logging is disabled; unset $PHI_MCP_AUTH_LOG to re-enable it.`;
+	}
+	if (envelope.events.length === 0) return `No OAuth events recorded yet (${envelope.logPath}).`;
+	return envelope.events
+		.map((event) => {
+			const facts = [
+				event.mode,
+				event.accessToken ? `access ${event.accessToken}` : undefined,
+				event.refreshToken ? `refresh ${event.refreshToken}` : undefined,
+				event.rotated === true ? `rotated -> ${event.newRefreshToken ?? "none"}` : undefined,
+				event.expiresAt ? `expires ${event.expiresAt}` : undefined,
+				event.errorCode,
+				event.status === undefined ? undefined : `HTTP ${event.status}`,
+				event.detail,
+			]
+				.filter((part) => part !== undefined)
+				.join(", ");
+			return `${event.ts} pid ${event.pid} ${event.server} ${event.event}${facts ? ` (${facts})` : ""}`;
+		})
+		.join("\n");
 }
 
 export function formatHumanStatus(envelope: McpStatusEnvelope): string {
