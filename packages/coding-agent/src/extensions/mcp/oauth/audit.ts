@@ -24,7 +24,10 @@ import { createHmac, randomBytes } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
+	closeSync,
+	linkSync,
 	mkdirSync,
+	openSync,
 	readFileSync,
 	renameSync,
 	rmSync,
@@ -158,27 +161,29 @@ function readKey(path: string): Uint8Array | undefined {
 
 /** Create the key, or adopt the one a process that got there first wrote. */
 function claimKey(path: string, candidate: Uint8Array): Uint8Array {
+	const staging = `${path}.${process.pid}.tmp`;
 	try {
-		// Write to a private temporary file and rename it into place: rename is
-		// atomic, so no reader can ever observe a half-written key.
-		const staging = `${path}.${process.pid}.tmp`;
+		// Write to a private temporary file, then publish it with `link`, which is
+		// atomic *and* refuses to replace an existing name. `rename` would satisfy
+		// only the first half: two processes that both saw no key would each rename
+		// over the other, and would then be fingerprinting under different keys
+		// forever — which silently destroys the cross-process correlation this log
+		// exists for.
 		writeFileSync(staging, candidate, { mode: 0o600 });
 		try {
-			// Do not clobber a key another process already published; adopt it instead,
-			// which is what keeps fingerprints comparable across processes.
-			const existing = readKey(path);
-			if (existing) return existing;
-			renameSync(staging, path);
-		} finally {
-			try {
-				rmSync(staging, { force: true });
-			} catch {
-				// Already renamed away.
-			}
+			linkSync(staging, path);
+		} catch {
+			// Somebody published first; theirs is the key everyone must use.
 		}
 		return readKey(path) ?? candidate;
 	} catch {
 		return candidate;
+	} finally {
+		try {
+			rmSync(staging, { force: true });
+		} catch {
+			// Best effort: a leftover temp file is harmless.
+		}
 	}
 }
 
@@ -214,21 +219,54 @@ export function recordOAuthEvent(event: OAuthAuditEvent, env: NodeJS.ProcessEnv 
 	}
 }
 
+/** Stale rotation guards are stolen rather than obeyed: a crash must not wedge the log. */
+const ROTATE_GUARD_STALE_MS = 60_000;
+
 function rotateIfLarge(path: string): void {
 	try {
-		const before = statSync(path);
-		if (before.size < AUTH_LOG_MAX_BYTES) return;
-		// Re-check immediately before the rename, on both size and identity. Two
-		// processes can both see an oversized file; without this the loser renames
-		// the winner's *fresh* file over the generation it was meant to preserve.
-		const now = statSync(path);
-		if (now.size < AUTH_LOG_MAX_BYTES || now.ino !== before.ino) return;
+		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
+	} catch {
+		// Missing file is the normal first-write case.
+		return;
+	}
+	// Rotation is the one part of writing that is not idempotent, so it runs under
+	// an exclusive guard. Re-checking size before the rename is not enough on its
+	// own: two processes can both pass the check, and the second then renames the
+	// first's *fresh* file over the generation it was meant to preserve.
+	const guard = `${path}.rotating`;
+	if (!claimRotateGuard(guard)) return;
+	try {
+		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
 		renameSync(path, `${path}.1`);
 		// The rotated generation holds the same events and needs the same
 		// permissions; a log that predated this code could have arrived loose.
 		if ((statSync(`${path}.1`).mode & 0o077) !== 0) chmodSync(`${path}.1`, 0o600);
 	} catch {
-		// Missing file is the normal first-write case.
+		// Losing a rotation only means the log grows a little further.
+	} finally {
+		try {
+			rmSync(guard, { force: true });
+		} catch {
+			// Next writer will treat it as stale.
+		}
+	}
+}
+
+/** `wx` is an atomic create-if-absent, so exactly one writer rotates. */
+function claimRotateGuard(guard: string): boolean {
+	try {
+		closeSync(openSync(guard, "wx", 0o600));
+		return true;
+	} catch {
+		try {
+			// A guard left behind by a killed process must not stop rotation forever.
+			if (Date.now() - statSync(guard).mtimeMs < ROTATE_GUARD_STALE_MS) return false;
+			rmSync(guard, { force: true });
+			closeSync(openSync(guard, "wx", 0o600));
+			return true;
+		} catch {
+			return false;
+		}
 	}
 }
 

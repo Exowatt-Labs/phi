@@ -1,10 +1,11 @@
-import { createHash, createHmac } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	AUTH_LOG_ENV_VAR,
+	AUTH_LOG_MAX_BYTES,
 	auditLogPath,
 	DEFAULT_AUTH_LOG_NAME,
 	fingerprint,
@@ -141,10 +142,60 @@ describe("oauth audit log", () => {
 		// A racing creator can leave a zero-length or short file behind. Adopting it
 		// would make every fingerprint an HMAC under a key the reader can guess,
 		// which is the offline verifier the key was introduced to remove.
-		writeFileSync(`${logPath}.key`, Buffer.alloc(0), { mode: 0o600 });
-		const withEmpty = fingerprint("123456");
-		expect(withEmpty).not.toBe(createHmac("sha256", Buffer.alloc(0)).update("123456").digest("hex").slice(0, 12));
-		expect(withEmpty).not.toBe(createHash("sha256").update("123456").digest("hex").slice(0, 12));
+		for (const partial of [Buffer.alloc(0), randomBytes(1), randomBytes(31)]) {
+			rmSync(`${logPath}.key`, { force: true });
+			writeFileSync(`${logPath}.key`, partial, { mode: 0o600 });
+			const produced = fingerprint(`123456-${partial.length}`);
+			expect(produced).not.toBe(
+				createHmac("sha256", partial).update(`123456-${partial.length}`).digest("hex").slice(0, 12),
+			);
+			expect(produced).not.toBe(createHash("sha256").update(`123456-${partial.length}`).digest("hex").slice(0, 12));
+		}
+	});
+
+	it("adopts a key another process published instead of overwriting it", () => {
+		// Overwriting would leave the two processes fingerprinting under different
+		// keys, which silently destroys the cross-process correlation the log is for.
+		const published = randomBytes(32);
+		writeFileSync(`${logPath}.key`, published, { mode: 0o600 });
+
+		expect(fingerprint("seeded-refresh")).toBe(
+			createHmac("sha256", published).update("seeded-refresh").digest("hex").slice(0, 12),
+		);
+		expect(readFileSync(`${logPath}.key`).equals(published)).toBe(true);
+	});
+
+	it("rotates an oversized log, leaving the previous generation readable and private", async () => {
+		// One 4MB+ line: rotation is decided on size, and this keeps the fixture to a
+		// single event that must survive into the rotated generation.
+		const filler = "x".repeat(AUTH_LOG_MAX_BYTES);
+		writeFileSync(logPath, `{"ts":"2026-09-01T00:00:00.000Z","pid":1,"event":"login.ok","server":"${filler}"}\n`, {
+			mode: 0o600,
+		});
+		recordOAuthEvent({ event: "refresh.ok", server: "after-rotation" });
+
+		expect(existsSync(`${logPath}.1`)).toBe(true);
+		expect(statSync(`${logPath}.1`).mode & 0o077).toBe(0);
+		// The current file holds only the new event, and the guard is handed back.
+		expect(statSync(logPath).size).toBeLessThan(AUTH_LOG_MAX_BYTES);
+		expect(existsSync(`${logPath}.rotating`)).toBe(false);
+		// And both generations are still readable, newest last.
+		expect((await readOAuthEvents()).map((event) => event.event)).toEqual(["login.ok", "refresh.ok"]);
+	});
+
+	it("leaves rotation to whoever holds the guard, and steals only a stale one", () => {
+		const filler = "x".repeat(AUTH_LOG_MAX_BYTES);
+		writeFileSync(logPath, `{"event":"login.ok","server":"${filler}"}\n`, { mode: 0o600 });
+		// A peer is mid-rotation: this writer must append, not rename its file away.
+		writeFileSync(`${logPath}.rotating`, "", { mode: 0o600 });
+		recordOAuthEvent({ event: "refresh.ok", server: "monday" });
+		expect(existsSync(`${logPath}.1`)).toBe(false);
+
+		// A guard left by a process that died must not wedge rotation forever.
+		const stale = Date.now() - 10 * 60_000;
+		utimesSync(`${logPath}.rotating`, new Date(stale), new Date(stale));
+		recordOAuthEvent({ event: "refresh.ok", server: "monday" });
+		expect(existsSync(`${logPath}.1`)).toBe(true);
 	});
 
 	it("writes no key file at all when recording is switched off", () => {

@@ -393,6 +393,8 @@ describe("phi mcp control CLI", () => {
 		await expect(handleMcpCommandForTest(["mcp", "events", "--since", "09/13/2026"])).resolves.toBe(1);
 		await expect(handleMcpCommandForTest(["mcp", "events", "--since", "24h"])).resolves.toBe(0);
 		await expect(handleMcpCommandForTest(["mcp", "events", "--since", "2026-09-13T09:00:00Z"])).resolves.toBe(0);
+		// The ISO 8601 basic form is as valid as the extended one.
+		await expect(handleMcpCommandForTest(["mcp", "events", "--since", "20260913T090000Z"])).resolves.toBe(0);
 	});
 });
 
