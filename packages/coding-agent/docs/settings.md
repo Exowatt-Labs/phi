@@ -250,10 +250,26 @@ Reroutes are visible in the transcript (`exowatt/sol is unavailable — reroutin
 | `followUpMode` | string | `"one-at-a-time"` | How follow-up messages are sent: `"all"` or `"one-at-a-time"` |
 | `transport` | string | `"auto"` | Preferred transport for providers that support multiple transports: `"sse"`, `"websocket"`, `"websocket-cached"`, or `"auto"` |
 | `httpIdleTimeoutMs` | number | `300000` | General HTTP header/body idle timeout in milliseconds. Set to `0` to disable. |
-| `streamIdleTimeoutMs` | number | `180000` | Maximum model-stream inactivity before phi aborts the request and retries it as a transient network failure. Set to `0` to disable. |
+| `streamIdleTimeoutMs` | number | `180000` | Maximum observable raw model-stream inactivity before phi aborts the request and retries it as a transient network failure. Valid range: `0`–`2147483647`; `0` disables it. |
 | `websocketConnectTimeoutMs` | number | `15000` | WebSocket connect/open handshake timeout in milliseconds for providers that support WebSocket transports. Set to `0` to disable. |
 
-`streamIdleTimeoutMs` measures inter-event transport activity, not total request duration. Fetch-based SSE adapters reset it on every raw response-body chunk, including Anthropic `ping` events and OpenAI-compatible `: ping`/blank comment frames that parsers discard. Google and native Bedrock reset it on every stream item their SDK exposes; the Exowatt Bedrock Mantle gateway uses the raw-byte OpenAI/Anthropic path. The resulting `StreamIdleTimeoutError` names the provider, model, and idle duration, and enters the normal retry budget. This setting applies in interactive, print, JSON, and RPC modes.
+`streamIdleTimeoutMs` measures raw transport activity, not decoded model output or total request duration. The guard is fail-safe: phi arms it only where response-body bytes or WebSocket frames are observable below the provider decoder. This lets Anthropic `ping` events and OpenAI-compatible `: ping` comment frames reset the timer even when the parser discards them. A path whose SDK exposes only decoded items remains unguarded rather than risking a false abort during legitimate hidden keepalive traffic.
+
+| Built-in API | Idle guard | Observed activity |
+|---|---|---|
+| `anthropic-messages` | Enabled | Raw fetch response-body bytes |
+| `azure-openai-responses` | Enabled | Raw fetch response-body bytes |
+| `mistral-conversations` | Enabled | Raw fetch response-body bytes |
+| `openai-completions` | Enabled | Raw fetch response-body bytes |
+| `openai-responses` | Enabled | Raw fetch response-body bytes |
+| `pi-messages` | Enabled | Raw fetch response-body bytes |
+| `openai-codex-responses` | Enabled | Raw fetch response-body bytes or raw WebSocket frames |
+| `google-generative-ai` | Disabled | Pinned Google SDK exposes only decoded stream items |
+| `google-vertex` | Disabled | Pinned Google SDK exposes only decoded stream items |
+| `bedrock-converse-stream` | Disabled | Native AWS event-stream SDK exposes only modeled events |
+| Custom/unrecognized APIs | Disabled | No declared raw-transport capability |
+
+The Exowatt Bedrock Mantle gateway uses the raw-byte OpenAI/Anthropic-compatible path, not native `bedrock-converse-stream`. The resulting `StreamIdleTimeoutError` names the provider, model, and idle duration and enters the normal retry budget. The same resolved setting applies to main turns, `/btw`, `ctx.llm.sideQuestion`, interactive, print, JSON, and RPC calls.
 
 ### Terminal & Images
 
