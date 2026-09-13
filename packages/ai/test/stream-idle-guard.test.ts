@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildBaseOptions } from "../src/api/simple-options.ts";
-import type { AssistantMessage, Model, SimpleStreamOptions } from "../src/types.ts";
+import type { Api, AssistantMessage, Model, SimpleStreamOptions } from "../src/types.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
 import { isRetryableAssistantError } from "../src/utils/retry.ts";
 import {
@@ -8,6 +8,7 @@ import {
 	getDefaultStreamIdleTimeoutMs,
 	guardStreamIdle,
 	isStreamIdleTimeoutError,
+	MAX_STREAM_IDLE_TIMEOUT_MS,
 	resolveStreamIdleTimeoutMs,
 	StreamIdleTimeoutError,
 	setDefaultStreamIdleTimeoutMs,
@@ -55,6 +56,7 @@ async function drain(stream: AssistantMessageEventStream) {
 }
 
 afterEach(() => {
+	vi.useRealTimers();
 	setDefaultStreamIdleTimeoutMs(undefined);
 });
 
@@ -76,6 +78,14 @@ describe("resolveStreamIdleTimeoutMs", () => {
 		expect(resolveStreamIdleTimeoutMs(undefined)).toBe(0);
 		setDefaultStreamIdleTimeoutMs(undefined);
 		expect(getDefaultStreamIdleTimeoutMs()).toBe(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+	});
+
+	it("rejects values that would overflow a Node timer", () => {
+		expect(resolveStreamIdleTimeoutMs(MAX_STREAM_IDLE_TIMEOUT_MS)).toBe(MAX_STREAM_IDLE_TIMEOUT_MS);
+		expect(() => resolveStreamIdleTimeoutMs(MAX_STREAM_IDLE_TIMEOUT_MS + 1)).toThrow(
+			`idleTimeoutMs must be <= ${MAX_STREAM_IDLE_TIMEOUT_MS}`,
+		);
+		expect(() => setDefaultStreamIdleTimeoutMs(MAX_STREAM_IDLE_TIMEOUT_MS + 1)).toThrow(RangeError);
 	});
 });
 
@@ -306,6 +316,92 @@ describe("guardStreamIdle", () => {
 
 		const result = await guarded.result();
 		expect(result.stopReason).toBe("stop");
+	});
+
+	it("does not arm for SDK-only APIs without a raw transport hook", async () => {
+		vi.useFakeTimers();
+		for (const api of ["google-generative-ai", "google-vertex", "bedrock-converse-stream"] as const) {
+			const sdkModel: Model<Api> = { ...model, api, provider: api };
+			const options = { idleTimeoutMs: 10 };
+			let receivedOptions: typeof options | undefined;
+			const guarded = withStreamIdleGuard(sdkModel, options, (received) => {
+				receivedOptions = received;
+				const source = new AssistantMessageEventStream();
+				source.end(assistantMessage({ api, provider: api }));
+				return source;
+			});
+
+			expect((await guarded.result()).stopReason).toBe("stop");
+			expect(receivedOptions).toBe(options);
+			expect(vi.getTimerCount()).toBe(0);
+		}
+	});
+
+	it("clears the watchdog after normal completion, provider error, and caller abort", async () => {
+		vi.useFakeTimers();
+		for (const outcome of ["done", "error", "abort"] as const) {
+			const source = new AssistantMessageEventStream();
+			const caller = new AbortController();
+			const guarded = guardStreamIdle(source, {
+				idleTimeoutMs: 1000,
+				abortTransport: () => {},
+				callerSignal: caller.signal,
+			});
+			expect(vi.getTimerCount()).toBe(1);
+			if (outcome === "done") {
+				source.end(assistantMessage());
+			} else {
+				if (outcome === "abort") caller.abort();
+				source.push({
+					type: "error",
+					reason: outcome === "abort" ? "aborted" : "error",
+					error: assistantMessage({ stopReason: outcome === "abort" ? "aborted" : "error" }),
+				});
+				source.end();
+			}
+			await guarded.result();
+			expect(vi.getTimerCount()).toBe(0);
+		}
+	});
+
+	it("aborts the transport, cancels its reader, and clears timers on timeout", async () => {
+		vi.useFakeTimers();
+		const source = new AssistantMessageEventStream();
+		const cancel = vi.fn();
+		const fetch: typeof globalThis.fetch = async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					cancel,
+				}),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		let transportSignal: AbortSignal | undefined;
+		const guarded = withStreamIdleGuard<SimpleStreamOptions>(model, { idleTimeoutMs: 25, fetch }, (options) => {
+			transportSignal = options?.signal;
+			transportSignal?.addEventListener(
+				"abort",
+				() => {
+					source.push({
+						type: "error",
+						reason: "aborted",
+						error: assistantMessage({ stopReason: "aborted" }),
+					});
+					source.end();
+				},
+				{ once: true },
+			);
+			void options
+				?.fetch?.("https://example.test/stream", { signal: transportSignal })
+				.then((response) => response.body?.getReader().read());
+			return source;
+		});
+
+		await vi.advanceTimersByTimeAsync(25);
+		const result = await guarded.result();
+		expect(result.stopReason).toBe("error");
+		expect(transportSignal?.aborted).toBe(true);
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(vi.getTimerCount()).toBe(0);
 	});
 
 	it("recognizes the typed timeout directly", () => {

@@ -2613,4 +2613,70 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find((content) => content.type === "text")?.text).toBe("Hello");
 		expect(codexRequests).toBe(4);
 	});
+
+	it("resets WebSocket idle timeout on raw ping frames", async () => {
+		vi.useFakeTimers();
+		const token = mockToken();
+
+		class MockWebSocket extends EventTarget {
+			static OPEN = 1;
+			readyState = MockWebSocket.OPEN;
+
+			constructor() {
+				super();
+				queueMicrotask(() => this.dispatchEvent(new Event("open")));
+			}
+
+			send(): void {
+				for (const delay of [40, 80, 120]) {
+					setTimeout(() => {
+						this.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify({ type: "ping" }) }));
+					}, delay);
+				}
+				setTimeout(() => {
+					this.dispatchEvent(
+						Object.assign(new Event("message"), {
+							data: JSON.stringify({
+								type: "response.completed",
+								response: {
+									id: "resp_ping",
+									status: "completed",
+									usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+								},
+							}),
+						}),
+					);
+				}, 160);
+			}
+
+			close(): void {}
+		}
+
+		vi.stubGlobal("WebSocket", MockWebSocket);
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-5.1-codex",
+			name: "GPT-5.1 Codex",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+		};
+		const context: Context = {
+			systemPrompt: "You are a helpful assistant.",
+			messages: [{ role: "user", content: "Say hello", timestamp: 1 }],
+		};
+
+		const resultPromise = streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			transport: "websocket",
+			timeoutMs: 50,
+		}).result();
+		await vi.advanceTimersByTimeAsync(160);
+
+		expect((await resultPromise).stopReason).toBe("stop");
+	});
 });

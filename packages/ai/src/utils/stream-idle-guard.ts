@@ -1,21 +1,41 @@
-import type { Api, AssistantMessage, FetchFunction, Model, StreamOptions } from "../types.ts";
+import type { Api, AssistantMessage, FetchFunction, KnownApi, Model, StreamOptions } from "../types.ts";
 import { AssistantMessageEventStream } from "./event-stream.ts";
 
 /** Default raw-transport inactivity window before a stream is considered dead. */
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000;
 
+/** Largest delay Node timers can represent without overflowing to an immediate timeout. */
+export const MAX_STREAM_IDLE_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Raw-activity capability for every built-in streaming API. The watchdog is
+ * fail-safe: an API is enabled only when phi can observe response-body bytes or
+ * WebSocket frames below the provider's decoder. SDK-decoded items never count
+ * as the transport boundary.
+ */
+export const STREAM_IDLE_GUARD_CAPABILITIES = {
+	"anthropic-messages": { enabled: true, observation: "fetch-body" },
+	"azure-openai-responses": { enabled: true, observation: "fetch-body" },
+	"bedrock-converse-stream": { enabled: false, observation: "unobservable-sdk" },
+	"google-generative-ai": { enabled: false, observation: "unobservable-sdk" },
+	"google-vertex": { enabled: false, observation: "unobservable-sdk" },
+	"mistral-conversations": { enabled: true, observation: "fetch-body" },
+	"openai-codex-responses": { enabled: true, observation: "fetch-body-or-websocket-frame" },
+	"openai-completions": { enabled: true, observation: "fetch-body" },
+	"openai-responses": { enabled: true, observation: "fetch-body" },
+	"pi-messages": { enabled: true, observation: "fetch-body" },
+} as const satisfies Record<
+	KnownApi,
+	{
+		/** False when the pinned SDK exposes only decoded stream items. */
+		enabled: boolean;
+		observation: "fetch-body" | "fetch-body-or-websocket-frame" | "unobservable-sdk";
+	}
+>;
+
 /** How long after aborting the transport to wait for its terminal event. */
 const DEFAULT_SETTLE_GRACE_MS = 1_000;
 const STREAM_IDLE_GUARDED = Symbol("streamIdleGuarded");
-const RAW_FETCH_STREAM_APIS = new Set<Api>([
-	"anthropic-messages",
-	"azure-openai-responses",
-	"mistral-conversations",
-	"openai-codex-responses",
-	"openai-completions",
-	"openai-responses",
-	"pi-messages",
-]);
 
 let defaultIdleTimeoutMs = DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 
@@ -44,7 +64,7 @@ export function isStreamIdleTimeoutError(error: unknown): boolean {
 
 /** Set the process-wide default. Per-call `StreamOptions.idleTimeoutMs` wins. */
 export function setDefaultStreamIdleTimeoutMs(ms: number | undefined): void {
-	defaultIdleTimeoutMs = ms === undefined ? DEFAULT_STREAM_IDLE_TIMEOUT_MS : ms;
+	defaultIdleTimeoutMs = ms === undefined ? DEFAULT_STREAM_IDLE_TIMEOUT_MS : resolveStreamIdleTimeoutMs(ms);
 }
 
 export function getDefaultStreamIdleTimeoutMs(): number {
@@ -54,7 +74,11 @@ export function getDefaultStreamIdleTimeoutMs(): number {
 /** Resolve the effective timeout for a call. Non-positive and non-finite values disable it. */
 export function resolveStreamIdleTimeoutMs(optionMs: number | undefined): number {
 	const ms = optionMs ?? defaultIdleTimeoutMs;
-	return Number.isFinite(ms) && ms > 0 ? ms : 0;
+	if (!Number.isFinite(ms) || ms <= 0) return 0;
+	if (ms > MAX_STREAM_IDLE_TIMEOUT_MS) {
+		throw new RangeError(`idleTimeoutMs must be <= ${MAX_STREAM_IDLE_TIMEOUT_MS}, received ${ms}`);
+	}
+	return Math.floor(ms);
 }
 
 export interface StreamIdleGuardOptions {
@@ -83,24 +107,45 @@ function createStreamActivity(): StreamActivity {
 	};
 }
 
-function trackResponseBody(response: Response, activity: StreamActivity): Response {
+function trackResponseBody(response: Response, activity: StreamActivity, signal?: AbortSignal | null): Response {
 	if (!response.body) return response;
 	const body = response.body;
 	let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+	let cancelled = false;
+	const removeAbortListener = (): void => signal?.removeEventListener("abort", cancelForAbort);
+	const cancelUnderlying = async (reason?: unknown): Promise<void> => {
+		if (cancelled) return;
+		cancelled = true;
+		removeAbortListener();
+		if (reader) await reader.cancel(reason);
+		else if (!body.locked) await body.cancel(reason);
+	};
+	function cancelForAbort(): void {
+		void cancelUnderlying(signal?.reason).catch(() => {
+			// The provider adapter still observes the abort signal; cancellation is best effort.
+		});
+	}
+	if (signal?.aborted) cancelForAbort();
+	else signal?.addEventListener("abort", cancelForAbort, { once: true });
+
 	const trackedBody = new ReadableStream<Uint8Array>({
 		async pull(controller): Promise<void> {
+			if (cancelled) {
+				controller.close();
+				return;
+			}
 			reader ??= body.getReader();
 			const { done, value } = await reader.read();
 			if (done) {
-				controller.close();
+				removeAbortListener();
+				if (!cancelled) controller.close();
 				return;
 			}
 			if (value.byteLength > 0) activity.touch();
 			controller.enqueue(value);
 		},
 		async cancel(reason): Promise<void> {
-			if (reader) await reader.cancel(reason);
-			else await body.cancel(reason);
+			await cancelUnderlying(reason);
 		},
 	});
 
@@ -118,7 +163,7 @@ function trackResponseBody(response: Response, activity: StreamActivity): Respon
 }
 
 function wrapFetch(fetch: FetchFunction, activity: StreamActivity): FetchFunction {
-	return async (input, init) => trackResponseBody(await fetch(input, init), activity);
+	return async (input, init) => trackResponseBody(await fetch(input, init), activity, init?.signal);
 }
 
 function buildIdleTimeoutMessage(
@@ -301,6 +346,11 @@ export function withStreamIdleGuard<TOptions extends StreamOptions>(
 	const internalOptions = options as (TOptions & { [STREAM_IDLE_GUARDED]?: boolean }) | undefined;
 	if (internalOptions?.[STREAM_IDLE_GUARDED]) return produce(options);
 
+	const capability = (STREAM_IDLE_GUARD_CAPABILITIES as Partial<Record<Api, { enabled: boolean }>>)[model.api];
+	// Unknown/custom APIs and SDK-only built-ins are unguarded. Arming from
+	// decoded provider items would turn hidden keepalives into false timeouts.
+	if (!capability?.enabled) return produce(options);
+
 	const idleTimeoutMs = resolveStreamIdleTimeoutMs(options?.idleTimeoutMs);
 	if (idleTimeoutMs <= 0) return produce(options);
 
@@ -313,13 +363,11 @@ export function withStreamIdleGuard<TOptions extends StreamOptions>(
 		activity.touch();
 		previousActivity?.();
 	};
-	const fetch = RAW_FETCH_STREAM_APIS.has(model.api)
-		? wrapFetch(options?.fetch ?? globalThis.fetch, activity)
-		: options?.fetch;
+	const fetch = wrapFetch(options?.fetch ?? globalThis.fetch, activity);
 	const guardedOptions = {
 		...(options ?? {}),
 		signal,
-		...(fetch ? { fetch } : {}),
+		fetch,
 		onStreamActivity: reportActivity,
 		[STREAM_IDLE_GUARDED]: true,
 	} as TOptions & { [STREAM_IDLE_GUARDED]: true };
