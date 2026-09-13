@@ -161,7 +161,10 @@ function readKey(path: string): Uint8Array | undefined {
 
 /** Create the key, or adopt the one a process that got there first wrote. */
 function claimKey(path: string, candidate: Uint8Array): Uint8Array {
-	const staging = `${path}.${process.pid}.tmp`;
+	// The suffix is random, not just the pid: a pid is unique per namespace, and
+	// two processes sharing a directory across namespaces would otherwise truncate
+	// each other's staging file — which, once linked, is the published key.
+	const staging = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	try {
 		// Write to a private temporary file, then publish it with `link`, which is
 		// atomic *and* refuses to replace an existing name. `rename` would satisfy
@@ -169,13 +172,24 @@ function claimKey(path: string, candidate: Uint8Array): Uint8Array {
 		// over the other, and would then be fingerprinting under different keys
 		// forever — which silently destroys the cross-process correlation this log
 		// exists for.
-		writeFileSync(staging, candidate, { mode: 0o600 });
-		try {
-			linkSync(staging, path);
-		} catch {
-			// Somebody published first; theirs is the key everyone must use.
+		writeFileSync(staging, candidate, { flag: "wx", mode: 0o600 });
+		// Two rounds: the first publishes or adopts; the second repairs a file that
+		// exists but is not a usable key (truncated by an older phi, or a filesystem
+		// that cannot hard-link) rather than leaving every process on its own key.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				linkSync(staging, path);
+			} catch {
+				// Somebody published first, or links are unsupported here.
+			}
+			const published = readKey(path);
+			if (published) return published;
+			if (attempt === 0) removeUnusableKey(path);
 		}
-		return readKey(path) ?? candidate;
+		// Links are not available on this filesystem. Publishing non-atomically is
+		// worse than not publishing: it is the overwrite race in a different shape.
+		// A per-process key still correlates this process's own events.
+		return candidate;
 	} catch {
 		return candidate;
 	} finally {
@@ -184,6 +198,16 @@ function claimKey(path: string, candidate: Uint8Array): Uint8Array {
 		} catch {
 			// Best effort: a leftover temp file is harmless.
 		}
+	}
+}
+
+/** Clear a key file that exists but is too short to be one. */
+function removeUnusableKey(path: string): void {
+	try {
+		if (statSync(path).size >= 32) return;
+		rmSync(path, { force: true });
+	} catch {
+		// Nothing there, or not ours to remove.
 	}
 }
 
@@ -234,9 +258,16 @@ function rotateIfLarge(path: string): void {
 	// own: two processes can both pass the check, and the second then renames the
 	// first's *fresh* file over the generation it was meant to preserve.
 	const guard = `${path}.rotating`;
-	if (!claimRotateGuard(guard)) return;
+	const claim = claimRotateGuard(guard);
+	if (!claim) return;
 	try {
-		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
+		const current = statSync(path);
+		if (current.size < AUTH_LOG_MAX_BYTES) return;
+		// Two processes can both decide an abandoned guard is stale and both claim
+		// it. Identity is the backstop: if this is no longer the file that was
+		// oversized, somebody already rotated and this rename would move their fresh
+		// log over the generation it was meant to preserve.
+		if (current.ino !== statSync(path).ino) return;
 		renameSync(path, `${path}.1`);
 		// The rotated generation holds the same events and needs the same
 		// permissions; a log that predated this code could have arrived loose.
@@ -245,7 +276,10 @@ function rotateIfLarge(path: string): void {
 		// Losing a rotation only means the log grows a little further.
 	} finally {
 		try {
-			rmSync(guard, { force: true });
+			// Only if it is still ours: a stale-steal race means the guard sitting
+			// there may belong to a later rotator, and removing it would let a third
+			// writer in behind them.
+			if (statSync(guard).ino === claim.ino) rmSync(guard, { force: true });
 		} catch {
 			// Next writer will treat it as stale.
 		}
@@ -253,19 +287,23 @@ function rotateIfLarge(path: string): void {
 }
 
 /** `wx` is an atomic create-if-absent, so exactly one writer rotates. */
-function claimRotateGuard(guard: string): boolean {
+function claimRotateGuard(guard: string): { ino: number } | undefined {
 	try {
 		closeSync(openSync(guard, "wx", 0o600));
-		return true;
+		return { ino: statSync(guard).ino };
 	} catch {
 		try {
 			// A guard left behind by a killed process must not stop rotation forever.
-			if (Date.now() - statSync(guard).mtimeMs < ROTATE_GUARD_STALE_MS) return false;
+			const abandoned = statSync(guard);
+			if (Date.now() - abandoned.mtimeMs < ROTATE_GUARD_STALE_MS) return undefined;
+			// Remove only the guard actually observed to be stale, so two processes
+			// that both saw it cannot each delete the other's replacement.
+			if (statSync(guard).ino !== abandoned.ino) return undefined;
 			rmSync(guard, { force: true });
 			closeSync(openSync(guard, "wx", 0o600));
-			return true;
+			return { ino: statSync(guard).ino };
 		} catch {
-			return false;
+			return undefined;
 		}
 	}
 }

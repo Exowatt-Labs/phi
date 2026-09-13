@@ -1,7 +1,20 @@
+import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	AUTH_LOG_ENV_VAR,
@@ -35,6 +48,31 @@ afterEach(() => {
 	}
 	rmSync(dir, { recursive: true, force: true });
 });
+
+/**
+ * Fingerprint the same secret from `count` genuinely separate processes started
+ * together, all pointed at `logPath`. Returns what each one produced.
+ */
+async function fingerprintFromProcesses(count: number, logPath: string): Promise<string[]> {
+	const auditModule = join(dirname(fileURLToPath(import.meta.url)), "../src/extensions/mcp/oauth/audit.ts");
+	const script = join(dirname(logPath), "fingerprint-probe.ts");
+	writeFileSync(
+		script,
+		`import { fingerprint } from ${JSON.stringify(auditModule)};\n` +
+			`process.stdout.write(String(fingerprint("shared-secret")));\n`,
+	);
+	// Launched together, so they contend for publication rather than politely
+	// queueing: one writes the key and the rest must adopt it.
+	const runs = await Promise.all(
+		Array.from({ length: count }, () =>
+			promisify(execFile)(process.execPath, ["--experimental-strip-types", "--no-warnings", script], {
+				env: { ...process.env, [AUTH_LOG_ENV_VAR]: logPath },
+				encoding: "utf8",
+			}),
+		),
+	);
+	return runs.map((run) => run.stdout.trim());
+}
 
 describe("oauth audit log", () => {
 	it("appends events as JSON lines with a timestamp and pid", async () => {
@@ -138,13 +176,35 @@ describe("oauth audit log", () => {
 		expect(statSync(logPath).mode & 0o077).toBe(0);
 	});
 
+	it("gives genuinely separate processes the same key, even racing from nothing", async () => {
+		// Correlating events *across* processes is the whole point of the key, so
+		// this is the one property worth real processes to check: a same-process
+		// assertion cannot observe a publication race at all.
+		expect(new Set(await fingerprintFromProcesses(8, logPath)).size).toBe(1);
+		expect(readFileSync(`${logPath}.key`).length).toBe(32);
+		// No staging file survives a clean run.
+		expect(readdirSync(dir).filter((entry) => entry.endsWith(".tmp"))).toEqual([]);
+	});
+
+	it("repairs a truncated key rather than leaving every process on its own", async () => {
+		// An unusable key file used to send each process off with a private key,
+		// silently ending cross-process correlation with nothing reported anywhere.
+		writeFileSync(`${logPath}.key`, randomBytes(1), { mode: 0o600 });
+
+		expect(new Set(await fingerprintFromProcesses(6, logPath)).size).toBe(1);
+		expect(readFileSync(`${logPath}.key`).length).toBe(32);
+	});
+
 	it("never falls back to a known key when the key file is empty or half-written", () => {
 		// A racing creator can leave a zero-length or short file behind. Adopting it
 		// would make every fingerprint an HMAC under a key the reader can guess,
 		// which is the offline verifier the key was introduced to remove.
 		for (const partial of [Buffer.alloc(0), randomBytes(1), randomBytes(31)]) {
-			rmSync(`${logPath}.key`, { force: true });
-			writeFileSync(`${logPath}.key`, partial, { mode: 0o600 });
+			// A distinct path per case: the key is cached per path, so reusing one
+			// would mean only the first case ever reached a file at all.
+			const scoped = join(dir, `partial-${partial.length}.jsonl`);
+			process.env[AUTH_LOG_ENV_VAR] = scoped;
+			writeFileSync(`${scoped}.key`, partial, { mode: 0o600 });
 			const produced = fingerprint(`123456-${partial.length}`);
 			expect(produced).not.toBe(
 				createHmac("sha256", partial).update(`123456-${partial.length}`).digest("hex").slice(0, 12),
