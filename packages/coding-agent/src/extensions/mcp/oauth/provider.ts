@@ -214,8 +214,10 @@ class OAuthAuthorizer implements McpAuthorizer {
 			const slot = await this.refreshUnderLock(store, mode);
 			if (slot.kind === "adopted") return true;
 
-			this.audit({ event: "refresh.start", mode, refreshToken: fingerprint(refreshToken) });
+			// Inside the `try`: this runs with the refresh lock held, so anything that
+			// throws before the `finally` would strand it for the rest of the process.
 			try {
+				this.audit({ event: "refresh.start", mode, refreshToken: fingerprint(refreshToken) });
 				const renewed = await refreshTokens(discovery.metadata, client, refreshToken, discovery.resource, options);
 				await this.persistTokens(store, renewed);
 				this.audit({
@@ -368,8 +370,11 @@ class OAuthAuthorizer implements McpAuthorizer {
 			return false;
 		}
 
-		this.audit({ event: "login.start" });
+		// Inside the `try` for the same reason as the refresh lock above: the login
+		// lock is held from here, and a throw before the `finally` would keep every
+		// other session waiting on a holder nobody owns.
 		try {
+			this.audit({ event: "login.start" });
 			// The winner may have finished between the last check and the lock.
 			if (this.adopt(await store.readTokens(), {})) return true;
 

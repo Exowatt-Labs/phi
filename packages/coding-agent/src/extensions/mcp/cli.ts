@@ -371,10 +371,14 @@ function parseSince(value: string): number {
 		if (!Number.isFinite(since)) throw new Error(SINCE_USAGE);
 		return since;
 	}
-	if (!/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(trimmed)) {
-		throw new Error(SINCE_USAGE);
-	}
-	const parsed = Date.parse(trimmed);
+	const extended = /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+	// ISO 8601 basic form, which `Date.parse` does not accept on its own.
+	const basic = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z|[+-]\d{2}:?\d{2})?$/.exec(trimmed);
+	if (!basic && !extended.test(trimmed)) throw new Error(SINCE_USAGE);
+	const normalized = basic
+		? `${basic[1]}-${basic[2]}-${basic[3]}T${basic[4]}:${basic[5]}:${basic[6]}${basic[7] ?? ""}`
+		: trimmed;
+	const parsed = Date.parse(normalized);
 	if (Number.isNaN(parsed)) throw new Error(SINCE_USAGE);
 	return parsed;
 }

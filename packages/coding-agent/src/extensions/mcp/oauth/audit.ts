@@ -21,7 +21,16 @@
  */
 
 import { createHmac, randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	chmodSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -96,41 +105,81 @@ export interface RecordedEvent extends OAuthAuditEvent {
  */
 export function fingerprint(secret: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
 	if (!secret) return undefined;
-	return createHmac("sha256", fingerprintKey(env)).update(secret).digest("hex").slice(0, 12);
+	try {
+		return createHmac("sha256", fingerprintKey(env)).update(secret).digest("hex").slice(0, 12);
+	} catch {
+		// A diagnostic must never be the thing that fails an operation — and this is
+		// often called while a cross-process lock is held.
+		return undefined;
+	}
 }
 
-let cachedKey: Buffer | undefined;
+let cachedKey: Uint8Array | undefined;
 let cachedKeyPath: string | undefined;
 
 /** Read, or create once, the machine-local fingerprint key. */
-function fingerprintKey(env: NodeJS.ProcessEnv): Buffer {
-	const path = `${auditLogPath(env) ?? ""}.key`;
+function fingerprintKey(env: NodeJS.ProcessEnv): Uint8Array {
+	const logPath = auditLogPath(env);
+	// With recording off there is nowhere a key belongs: writing one would drop a
+	// `.key` file in whatever the process's working directory happens to be.
+	const path = logPath === undefined ? undefined : `${logPath}.key`;
 	if (cachedKey && cachedKeyPath === path) return cachedKey;
-	let key: Buffer;
-	try {
-		const directory = path.slice(0, Math.max(path.lastIndexOf("/"), 0)) || ".";
-		mkdirSync(directory, { recursive: true, mode: 0o700 });
+	let key: Uint8Array = randomBytes(32);
+	if (path !== undefined) {
 		try {
-			key = readFileSync(path);
-			if (key.length === 0) throw new Error("empty key");
+			const directory = path.slice(0, Math.max(path.lastIndexOf("/"), 0)) || ".";
+			mkdirSync(directory, { recursive: true, mode: 0o700 });
+			key = readKey(path) ?? claimKey(path, key);
 		} catch {
-			key = randomBytes(32);
-			// `wx` so two processes racing to create it cannot clobber each other; the
-			// loser re-reads the winner's key, which is what keeps fingerprints stable.
-			try {
-				writeFileSync(path, key, { flag: "wx", mode: 0o600 });
-			} catch {
-				key = readFileSync(path);
-			}
+			// No usable key file: keep the per-process key. Fingerprints then correlate
+			// within this process only, which is degraded but never wrong — and never a
+			// known constant, which an empty or partial key file would be.
 		}
-	} catch {
-		// No usable key file: fall back to a per-process key. Fingerprints then
-		// correlate within this process only, which is degraded but never wrong.
-		key = randomBytes(32);
 	}
 	cachedKey = key;
 	cachedKeyPath = path;
 	return key;
+}
+
+/** An existing key, or undefined if there is nothing trustworthy there yet. */
+function readKey(path: string): Uint8Array | undefined {
+	try {
+		const key = readFileSync(path);
+		// A short read means a racing creator has the file open but has not finished
+		// writing it. Treating that as the key would silently weaken every
+		// fingerprint, so it counts as "not there yet".
+		if (key.length < 32) return undefined;
+		if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
+		return key;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Create the key, or adopt the one a process that got there first wrote. */
+function claimKey(path: string, candidate: Uint8Array): Uint8Array {
+	try {
+		// Write to a private temporary file and rename it into place: rename is
+		// atomic, so no reader can ever observe a half-written key.
+		const staging = `${path}.${process.pid}.tmp`;
+		writeFileSync(staging, candidate, { mode: 0o600 });
+		try {
+			// Do not clobber a key another process already published; adopt it instead,
+			// which is what keeps fingerprints comparable across processes.
+			const existing = readKey(path);
+			if (existing) return existing;
+			renameSync(staging, path);
+		} finally {
+			try {
+				rmSync(staging, { force: true });
+			} catch {
+				// Already renamed away.
+			}
+		}
+		return readKey(path) ?? candidate;
+	} catch {
+		return candidate;
+	}
 }
 
 /** Resolve the log path, or undefined when logging is switched off. */
@@ -167,12 +216,17 @@ export function recordOAuthEvent(event: OAuthAuditEvent, env: NodeJS.ProcessEnv 
 
 function rotateIfLarge(path: string): void {
 	try {
-		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
-		// Re-check immediately before the rename. Two processes can both see an
-		// oversized file; without this the loser renames the winner's *fresh* file
-		// over the generation it was supposed to preserve.
-		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
+		const before = statSync(path);
+		if (before.size < AUTH_LOG_MAX_BYTES) return;
+		// Re-check immediately before the rename, on both size and identity. Two
+		// processes can both see an oversized file; without this the loser renames
+		// the winner's *fresh* file over the generation it was meant to preserve.
+		const now = statSync(path);
+		if (now.size < AUTH_LOG_MAX_BYTES || now.ino !== before.ino) return;
 		renameSync(path, `${path}.1`);
+		// The rotated generation holds the same events and needs the same
+		// permissions; a log that predated this code could have arrived loose.
+		if ((statSync(`${path}.1`).mode & 0o077) !== 0) chmodSync(`${path}.1`, 0o600);
 	} catch {
 		// Missing file is the normal first-write case.
 	}
@@ -200,7 +254,10 @@ export async function readOAuthEvents(options: ReadOAuthEventsOptions = {}): Pro
 		readFile(path, "utf8").catch(() => ""),
 	]);
 	const events: RecordedEvent[] = [];
-	for (const line of contents.join("").split("\n")) {
+	// Split per generation, never across them: if the rotated file was truncated
+	// mid-line, joining first would glue its remnant onto the newer file's first
+	// line and lose a real event along with the damaged one.
+	for (const line of contents.flatMap((generation) => generation.split("\n"))) {
 		if (!line.trim()) continue;
 		const parsed = parseEvent(line);
 		if (!parsed) continue;

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -135,6 +135,36 @@ describe("oauth audit log", () => {
 		recordOAuthEvent({ event: "login.ok", server: "monday" });
 
 		expect(statSync(logPath).mode & 0o077).toBe(0);
+	});
+
+	it("never falls back to a known key when the key file is empty or half-written", () => {
+		// A racing creator can leave a zero-length or short file behind. Adopting it
+		// would make every fingerprint an HMAC under a key the reader can guess,
+		// which is the offline verifier the key was introduced to remove.
+		writeFileSync(`${logPath}.key`, Buffer.alloc(0), { mode: 0o600 });
+		const withEmpty = fingerprint("123456");
+		expect(withEmpty).not.toBe(createHmac("sha256", Buffer.alloc(0)).update("123456").digest("hex").slice(0, 12));
+		expect(withEmpty).not.toBe(createHash("sha256").update("123456").digest("hex").slice(0, 12));
+	});
+
+	it("writes no key file at all when recording is switched off", () => {
+		// Otherwise a `.key` lands in whatever the process's working directory is.
+		const cwdKey = join(process.cwd(), ".key");
+		process.env[AUTH_LOG_ENV_VAR] = "off";
+		expect(fingerprint("123456")).toBeDefined();
+		expect(existsSync(cwdKey)).toBe(false);
+	});
+
+	it("keeps a truncated rotated generation from swallowing the next file's first event", async () => {
+		// Generations are parsed separately: joined, a partial last line would glue
+		// itself onto a good one and take a real event down with it.
+		writeFileSync(
+			`${logPath}.1`,
+			`{"ts":"2026-09-01T00:00:00.000Z","pid":1,"event":"login.ok","server":"old"}\n{"ts":"2026`,
+		);
+		writeFileSync(logPath, `{"ts":"2026-09-02T00:00:00.000Z","pid":1,"event":"refresh.ok","server":"new"}\n`);
+
+		expect((await readOAuthEvents()).map((event) => event.server)).toEqual(["old", "new"]);
 	});
 
 	it("keys fingerprints with a machine-local secret, so they are not an offline verifier", async () => {
