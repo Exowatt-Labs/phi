@@ -171,6 +171,7 @@ export interface SideQuestionResult {
  * - Own AbortController so closing the panel only aborts this call.
  * - Returns the answer text and usage for display.
  * - thinkingLevel is forwarded to the provider as reasoning effort when set.
+ * - idleTimeoutMs uses the owning session's resolved stream watchdog setting.
  */
 export async function runSideQuestion(
 	model: Model<Api>,
@@ -179,6 +180,7 @@ export async function runSideQuestion(
 	systemPrompt: string | undefined,
 	signal?: AbortSignal,
 	thinkingLevel?: ThinkingLevel,
+	idleTimeoutMs?: number,
 ): Promise<SideQuestionResult> {
 	const controller = new AbortController();
 
@@ -202,6 +204,7 @@ export async function runSideQuestion(
 				signal: controller.signal,
 				cacheRetention: "none",
 				...(thinkingLevel !== undefined && { reasoning: thinkingLevel }),
+				...(idleTimeoutMs !== undefined && { idleTimeoutMs }),
 			},
 		);
 	} finally {

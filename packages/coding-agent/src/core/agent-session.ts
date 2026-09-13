@@ -3345,6 +3345,7 @@ export class AgentSession {
 						request.systemPrompt,
 						request.signal,
 						thinkingLevel,
+						this.settingsManager.getStreamIdleTimeoutMs(),
 					);
 				},
 				getSystemPromptOptions: () => this._baseSystemPromptOptions,

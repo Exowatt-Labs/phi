@@ -4026,6 +4026,7 @@ export class InteractiveMode {
 				ownerSession.systemPrompt,
 				panel.signal,
 				thinkingLevel,
+				ownerSession.settingsManager.getStreamIdleTimeoutMs(),
 			);
 
 			// A replaced/closed panel owns an aborted request; never leak its result into

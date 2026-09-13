@@ -247,17 +247,17 @@ describe("buildSideQuestionMessages", () => {
 
 describe("runSideQuestion", () => {
 	let capturedContext: Context | undefined;
-	let capturedSignal: AbortSignal | undefined;
+	let capturedOptions: { signal?: AbortSignal; idleTimeoutMs?: number } | undefined;
 	let mockRuntime: ModelRuntime;
 
 	beforeEach(() => {
 		capturedContext = undefined;
-		capturedSignal = undefined;
+		capturedOptions = undefined;
 
 		mockRuntime = {
 			completeSimple: vi.fn(async (_model: Model<Api>, ctx: Context, opts: unknown) => {
 				capturedContext = ctx;
-				capturedSignal = (opts as { signal?: AbortSignal })?.signal;
+				capturedOptions = opts as { signal?: AbortSignal; idleTimeoutMs?: number };
 				return mockAssistantMessage("answer text");
 			}),
 		} as unknown as ModelRuntime;
@@ -297,6 +297,11 @@ describe("runSideQuestion", () => {
 			expect(result.usage.output).toBe(50);
 		});
 
+		it("forwards the owning session's resolved idle timeout", async () => {
+			await runSideQuestion(MOCK_MODEL, mockRuntime, [], "sys", undefined, undefined, 4321);
+			expect(capturedOptions?.idleTimeoutMs).toBe(4321);
+		});
+
 		it("concatenates multiple text blocks", async () => {
 			(mockRuntime.completeSimple as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
 				...mockAssistantMessage("block1"),
@@ -327,8 +332,8 @@ describe("runSideQuestion", () => {
 			const msgs = buildSideQuestionMessages([], MOCK_MODEL, "q?", []);
 			await runSideQuestion(MOCK_MODEL, mockRuntime, msgs, "sys", externalController.signal);
 			// The signal passed must be its own — it is NOT the external signal directly
-			expect(capturedSignal).toBeDefined();
-			expect(capturedSignal).not.toBe(externalController.signal);
+			expect(capturedOptions?.signal).toBeDefined();
+			expect(capturedOptions?.signal).not.toBe(externalController.signal);
 		});
 
 		it("aborts the internal controller when the external signal fires", async () => {
@@ -336,11 +341,11 @@ describe("runSideQuestion", () => {
 			let resolveCall!: () => void;
 			(mockRuntime.completeSimple as ReturnType<typeof vi.fn>).mockImplementationOnce(
 				async (_m: Model<Api>, _ctx: Context, opts: unknown) => {
-					capturedSignal = (opts as { signal?: AbortSignal })?.signal;
+					capturedOptions = opts as { signal?: AbortSignal; idleTimeoutMs?: number };
 					// Wait until aborted
 					await new Promise<void>((resolve) => {
 						resolveCall = resolve;
-						capturedSignal?.addEventListener("abort", () => resolve());
+						capturedOptions?.signal?.addEventListener("abort", () => resolve());
 					});
 					return mockAssistantMessage("ok");
 				},
@@ -352,7 +357,7 @@ describe("runSideQuestion", () => {
 			externalController.abort();
 			resolveCall?.(); // unblock the mock
 			await runPromise;
-			expect(capturedSignal?.aborted).toBe(true);
+			expect(capturedOptions?.signal?.aborted).toBe(true);
 		});
 	});
 });

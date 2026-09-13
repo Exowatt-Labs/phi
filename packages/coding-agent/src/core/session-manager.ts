@@ -407,6 +407,12 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
 	if (entry.type === "message") {
 		const message = entry.message;
+		// Provider adapters already omit errored/aborted assistant turns. Apply
+		// the same rule at the persisted-session boundary so resume, compaction,
+		// side questions, and custom providers never see partial orphan tool calls.
+		if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
+			return [];
+		}
 		// Session files are parsed without validation; old versions, forks, or
 		// hand-edited files can contain messages with null/missing content.
 		if (

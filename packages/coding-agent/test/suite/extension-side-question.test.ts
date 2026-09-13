@@ -12,7 +12,9 @@ describe("ExtensionContext sideQuestion", () => {
 	it("returns the faux-provider answer and usage without mutating the transcript", async () => {
 		let answer: string | undefined;
 		let usage: unknown;
+		let idleTimeoutMs: number | undefined;
 		const harness = await createHarness({
+			settings: { streamIdleTimeoutMs: 4321 },
 			extensionFactories: [
 				(pi) => {
 					pi.registerCommand("ask", {
@@ -27,13 +29,19 @@ describe("ExtensionContext sideQuestion", () => {
 			],
 		});
 		harnesses.push(harness);
-		harness.setResponses([fauxAssistantMessage("side answer")]);
+		harness.setResponses([
+			(_context, options) => {
+				idleTimeoutMs = options?.idleTimeoutMs;
+				return fauxAssistantMessage("side answer");
+			},
+		]);
 		const before = harness.session.messages.length;
 
 		await harness.session.prompt("/ask");
 
 		expect(answer).toBe("side answer");
 		expect(usage).toBeDefined();
+		expect(idleTimeoutMs).toBe(4321);
 		expect(harness.session.messages).toHaveLength(before);
 	});
 

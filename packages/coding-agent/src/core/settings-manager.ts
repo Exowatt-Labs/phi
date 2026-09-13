@@ -1,5 +1,10 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { DEFAULT_STREAM_IDLE_TIMEOUT_MS, type ServiceTier, type Transport } from "@earendil-works/pi-ai";
+import {
+	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+	MAX_STREAM_IDLE_TIMEOUT_MS,
+	type ServiceTier,
+	type Transport,
+} from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
@@ -320,9 +325,12 @@ function deepMergeSettings(base: Settings, overrides: Settings): Settings {
 	return result;
 }
 
-function parseTimeoutSetting(value: unknown, settingName: string): number | undefined {
+function parseTimeoutSetting(value: unknown, settingName: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
 	const timeoutMs = parseHttpIdleTimeoutMs(value);
 	if (timeoutMs !== undefined) {
+		if (timeoutMs > max) {
+			throw new Error(`Invalid ${settingName} setting: ${timeoutMs} exceeds maximum ${max}`);
+		}
 		return timeoutMs;
 	}
 	if (value !== undefined) {
@@ -1019,7 +1027,8 @@ export class SettingsManager {
 	/** Model-stream raw-data inactivity timeout in milliseconds. Default 180s; 0 disables. */
 	getStreamIdleTimeoutMs(): number {
 		return (
-			parseTimeoutSetting(this.settings.streamIdleTimeoutMs, "streamIdleTimeoutMs") ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+			parseTimeoutSetting(this.settings.streamIdleTimeoutMs, "streamIdleTimeoutMs", MAX_STREAM_IDLE_TIMEOUT_MS) ??
+			DEFAULT_STREAM_IDLE_TIMEOUT_MS
 		);
 	}
 
