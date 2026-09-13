@@ -5,7 +5,6 @@ import {
 	type Message,
 	type Model,
 	type ServiceTier,
-	setDefaultStreamIdleTimeoutMs,
 	streamSimple,
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
@@ -190,13 +189,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir));
 
-	// Arm the model-stream idle watchdog with the configured threshold. A dead
-	// provider stream (open connection, no bytes, no close) then surfaces as a
-	// retryable error instead of hanging the session — or a subagent child —
-	// forever. Child processes run through createAgentSession themselves, so
-	// they arm their own guard from the same settings.
-	setDefaultStreamIdleTimeoutMs(settingsManager.getStreamIdleTimeoutSeconds() * 1000);
-
 	if (!resourceLoader) {
 		resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
 		await resourceLoader.reload();
@@ -326,6 +318,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		streamFn: async (model, context, options) => {
 			const providerRetrySettings = settingsManager.getProviderRetrySettings();
 			const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
+			const streamIdleTimeoutMs = settingsManager.getStreamIdleTimeoutMs();
 			// SDKs treat timeout=0 as 0ms (immediate timeout), not "no timeout".
 			// Use max int32 to effectively disable the timeout.
 			const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
@@ -339,6 +332,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			return modelRuntime.streamSimple(model, context, {
 				...options,
 				serviceTier: resolvedServiceTier === "default" ? undefined : resolvedServiceTier,
+				idleTimeoutMs: options?.idleTimeoutMs ?? streamIdleTimeoutMs,
 				timeoutMs,
 				websocketConnectTimeoutMs,
 				maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,

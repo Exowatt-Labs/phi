@@ -15,7 +15,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "../messages.ts";
-import type { ReadonlySessionManager, SessionEntry } from "../session-manager.ts";
+import { type ReadonlySessionManager, type SessionEntry, sessionEntryToContextMessages } from "../session-manager.ts";
 import { completeSummarization, estimateTokens } from "./compaction.ts";
 import {
 	computeFileLists,
@@ -157,9 +157,11 @@ export function collectEntriesForBranchSummary(
 function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	switch (entry.type) {
 		case "message":
-			// Skip tool results - context is in assistant's tool call
+			// Skip tool results - context is in assistant's tool call. Reuse the
+			// persisted-context projection so failed partial assistants never enter
+			// branch-summary prompts as orphaned tool calls.
 			if (entry.message.role === "toolResult" || isEphemeralCustomMessage(entry.message)) return undefined;
-			return entry.message;
+			return sessionEntryToContextMessages(entry)[0];
 
 		case "custom_message":
 			if (entry.ephemeral) return undefined;

@@ -1,3 +1,4 @@
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS, MAX_STREAM_IDLE_TIMEOUT_MS } from "@earendil-works/pi-ai";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
@@ -351,6 +352,34 @@ describe("SettingsManager", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 
 			expect(() => manager.getHttpIdleTimeoutMs()).toThrow("Invalid httpIdleTimeoutMs setting");
+		});
+	});
+
+	describe("streamIdleTimeoutMs", () => {
+		it("defaults to 420 seconds", () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getStreamIdleTimeoutMs()).toBe(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+		});
+
+		it("supports project overrides and zero to disable", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ streamIdleTimeoutMs: 240000 }));
+			writeFileSync(join(projectDir, ".pi", "settings.json"), JSON.stringify({ streamIdleTimeoutMs: 0 }));
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getStreamIdleTimeoutMs()).toBe(0);
+		});
+
+		it("rejects invalid values and timer-overflow values", () => {
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ streamIdleTimeoutMs: -1 }));
+			let manager = SettingsManager.create(projectDir, agentDir);
+			expect(() => manager.getStreamIdleTimeoutMs()).toThrow("Invalid streamIdleTimeoutMs setting");
+
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({ streamIdleTimeoutMs: MAX_STREAM_IDLE_TIMEOUT_MS + 1 }),
+			);
+			manager = SettingsManager.create(projectDir, agentDir);
+			expect(() => manager.getStreamIdleTimeoutMs()).toThrow(`exceeds maximum ${MAX_STREAM_IDLE_TIMEOUT_MS}`);
 		});
 	});
 

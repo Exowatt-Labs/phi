@@ -400,6 +400,18 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 	return { thinkingLevel, model };
 }
 
+function normalizeSessionMessage(message: AgentMessage): AgentMessage {
+	// Session files are parsed without validation; old versions, forks, or
+	// hand-edited files can contain messages with null/missing content.
+	if (
+		(message.role === "user" || message.role === "assistant" || message.role === "toolResult") &&
+		message.content == null
+	) {
+		return { ...message, content: [] };
+	}
+	return message;
+}
+
 /**
  * Project one selected session entry into LLM/runtime messages.
  * Plain custom entries are display/state entries and do not participate in context.
@@ -407,15 +419,13 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage[] {
 	if (entry.type === "message") {
 		const message = entry.message;
-		// Session files are parsed without validation; old versions, forks, or
-		// hand-edited files can contain messages with null/missing content.
-		if (
-			(message.role === "user" || message.role === "assistant" || message.role === "toolResult") &&
-			message.content == null
-		) {
-			return [{ ...message, content: [] }];
+		// Provider adapters already omit errored/aborted assistant turns. Apply
+		// the same rule at the persisted-session boundary so resume, compaction,
+		// side questions, and custom providers never see partial orphan tool calls.
+		if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
+			return [];
 		}
-		return [message];
+		return [normalizeSessionMessage(message)];
 	}
 	if (entry.type === "custom_message") {
 		return [
@@ -451,6 +461,12 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
 	}
 	return [];
+}
+
+/** Project an entry for transcript display without hiding persisted failed turns. */
+export function sessionEntryToDisplayMessages(entry: SessionEntry): AgentMessage[] {
+	if (entry.type === "message") return [normalizeSessionMessage(entry.message)];
+	return sessionEntryToContextMessages(entry);
 }
 
 // ============================================================================

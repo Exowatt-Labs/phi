@@ -51,9 +51,8 @@ describe("createAgentSession stream options", () => {
 		};
 	}
 
-	function createDoneStream(api: Api) {
-		const stream = createAssistantMessageEventStream();
-		const message: AssistantMessage = {
+	function createMessage(api: Api, stopReason: AssistantMessage["stopReason"] = "stop"): AssistantMessage {
+		return {
 			role: "assistant",
 			content: [{ type: "text", text: "ok" }],
 			api,
@@ -67,10 +66,14 @@ describe("createAgentSession stream options", () => {
 				totalTokens: 0,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			stopReason: "stop",
+			stopReason,
 			timestamp: Date.now(),
 		};
-		stream.end(message);
+	}
+
+	function createDoneStream(api: Api) {
+		const stream = createAssistantMessageEventStream();
+		stream.end(createMessage(api));
 		return stream;
 	}
 
@@ -79,6 +82,7 @@ describe("createAgentSession stream options", () => {
 		settings: Partial<Settings>,
 		requestOptions: SimpleStreamOptions = {},
 		extensionSource?: string,
+		streamFactory?: (options: SimpleStreamOptions | undefined) => ReturnType<typeof createDoneStream>,
 	): Promise<SimpleStreamOptions | undefined> {
 		const model = createModel(api);
 		const settingsManager = SettingsManager.inMemory(settings);
@@ -98,7 +102,7 @@ describe("createAgentSession stream options", () => {
 			headers: { "x-provider": "provider" },
 			streamSimple: (_model, _context, providerOptions) => {
 				capturedOptions = providerOptions;
-				return createDoneStream(api);
+				return streamFactory?.(providerOptions) ?? createDoneStream(api);
 			},
 		});
 
@@ -122,6 +126,53 @@ describe("createAgentSession stream options", () => {
 			modelRegistry.unregisterProvider(model.provider);
 		}
 	}
+
+	it("forwards streamIdleTimeoutMs to the model runtime", async () => {
+		const options = await captureStreamOptions("openai-completions", { streamIdleTimeoutMs: 1234 });
+
+		expect(options?.idleTimeoutMs).toBe(1234);
+	});
+
+	it("aborts inactive streams through the session runtime used by RPC mode", async () => {
+		let rawFetchInvoked = false;
+		const options = await captureStreamOptions(
+			"openai-completions",
+			{ streamIdleTimeoutMs: 10 },
+			{
+				fetch: async () => {
+					rawFetchInvoked = true;
+					return new Response(new ReadableStream());
+				},
+			},
+			undefined,
+			(providerOptions) => {
+				const stream = createAssistantMessageEventStream();
+				providerOptions?.signal?.addEventListener(
+					"abort",
+					() => stream.end(createMessage("openai-completions", "aborted")),
+					{ once: true },
+				);
+				void providerOptions?.fetch?.("https://capture.invalid/v1/stream", {
+					signal: providerOptions.signal,
+				});
+				return stream;
+			},
+		);
+
+		expect(rawFetchInvoked).toBe(true);
+		expect(options?.idleTimeoutMs).toBe(10);
+		expect(options?.signal?.aborted).toBe(true);
+	});
+
+	it("lets a request disable the stream idle timeout", async () => {
+		const options = await captureStreamOptions(
+			"openai-completions",
+			{ streamIdleTimeoutMs: 1234 },
+			{ idleTimeoutMs: 0 },
+		);
+
+		expect(options?.idleTimeoutMs).toBe(0);
+	});
 
 	it("forwards httpIdleTimeoutMs as timeoutMs for OpenAI Codex", async () => {
 		const options = await captureStreamOptions("openai-codex-responses", { httpIdleTimeoutMs: 1234 });

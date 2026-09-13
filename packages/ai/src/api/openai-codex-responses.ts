@@ -1270,6 +1270,8 @@ async function* parseWebSocket(
 	socket: WebSocketLike,
 	signal?: AbortSignal,
 	idleTimeoutMs?: number,
+	onActivity?: () => void,
+	onActivityInstalled?: () => void,
 ): AsyncGenerator<Record<string, unknown>> {
 	const queue: Record<string, unknown>[] = [];
 	let pending: (() => void) | null = null;
@@ -1285,6 +1287,7 @@ async function* parseWebSocket(
 	};
 
 	const onMessage: WebSocketListener = (event) => {
+		onActivity?.();
 		void (async () => {
 			let text: string | null = null;
 			try {
@@ -1339,6 +1342,7 @@ async function* parseWebSocket(
 	socket.addEventListener("error", onError);
 	socket.addEventListener("close", onClose);
 	signal?.addEventListener("abort", onAbort);
+	onActivityInstalled?.();
 
 	try {
 		while (true) {
@@ -1504,7 +1508,15 @@ async function processWebSocketStream(
 		socket.send(JSON.stringify({ type: "response.create", ...requestBody }));
 		await processResponsesStream(
 			startWebSocketOutputOnFirstEvent(
-				mapCodexEvents(parseWebSocket(socket, options?.signal, idleTimeoutMs)),
+				mapCodexEvents(
+					parseWebSocket(
+						socket,
+						options?.signal,
+						idleTimeoutMs,
+						options?.onStreamActivity,
+						options?.onStreamActivityInstalled,
+					),
+				),
 				onStart,
 			),
 			output,

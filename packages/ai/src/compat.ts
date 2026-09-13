@@ -41,7 +41,7 @@ import { piMessagesApi } from "./api/pi-messages.lazy.ts";
 import { getEnvApiKey } from "./env-api-keys.ts";
 import type { ModelsApiStreamOptions } from "./models.ts";
 import { builtinModels, getBuiltinModel, getBuiltinModels, getBuiltinProviders } from "./providers/all.ts";
-import { guardStreamIdle, resolveStreamIdleTimeoutMs } from "./utils/stream-idle-guard.ts";
+import { withStreamIdleGuard } from "./utils/stream-idle-guard.ts";
 
 export type { BuiltinProvider } from "./providers/all.ts";
 
@@ -246,33 +246,6 @@ function resolveApiProvider(api: Api) {
 		throw new Error(`No API provider registered for api: ${api}`);
 	}
 	return provider;
-}
-
-/**
- * Wrap a produced provider stream in the idle watchdog (see
- * `utils/stream-idle-guard.ts`). The guard owns its own AbortController and
- * composes it with the caller's signal, so an idle abort kills the transport
- * without being mistaken for a caller abort: the terminal event is rewritten
- * into a retryable error instead of a terminal "aborted".
- */
-function withStreamIdleGuard<TOptions extends { signal?: AbortSignal; idleTimeoutMs?: number } | undefined>(
-	model: Model<Api>,
-	options: TOptions,
-	produce: (options: TOptions) => AssistantMessageEventStream,
-): AssistantMessageEventStream {
-	const idleTimeoutMs = resolveStreamIdleTimeoutMs(options?.idleTimeoutMs);
-	if (idleTimeoutMs <= 0) return produce(options);
-	const idleController = new AbortController();
-	const callerSignal = options?.signal;
-	const composedSignal = callerSignal ? AbortSignal.any([callerSignal, idleController.signal]) : idleController.signal;
-	const guardedOptions = { ...(options ?? {}), signal: composedSignal } as NonNullable<TOptions>;
-	const source = produce(guardedOptions);
-	return guardStreamIdle(source, {
-		idleTimeoutMs,
-		abortTransport: () => idleController.abort(),
-		callerSignal,
-		model,
-	});
 }
 
 export function stream<TApi extends Api>(

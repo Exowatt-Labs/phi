@@ -9,6 +9,7 @@ import {
 	type ModelChangeEntry,
 	type SessionEntry,
 	type SessionMessageEntry,
+	sessionEntryToDisplayMessages,
 	type ThinkingLevelChangeEntry,
 } from "../../src/core/session-manager.ts";
 
@@ -104,6 +105,31 @@ describe("buildSessionContext", () => {
 			const ctx = buildSessionContext(entries);
 			expect(ctx.messages).toHaveLength(4);
 			expect(ctx.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+		});
+
+		it("does not resume a persisted errored assistant with an orphan tool call", () => {
+			const partial = msg("2", "1", "assistant", "");
+			if (partial.message.role !== "assistant") throw new Error("Expected assistant fixture");
+			partial.message = {
+				...partial.message,
+				content: [{ type: "toolCall", id: "partial-tool", name: "read", arguments: {} }],
+				stopReason: "error",
+				errorMessage: "StreamIdleTimeoutError: timed out",
+			};
+			const ctx = buildSessionContext([
+				msg("1", null, "user", "inspect this"),
+				partial,
+				msg("3", "2", "user", "resume"),
+			]);
+
+			expect(ctx.messages.map((message) => message.role)).toEqual(["user", "user"]);
+			expect(
+				ctx.messages.some(
+					(message) =>
+						message.role === "assistant" && message.content.some((content) => content.type === "toolCall"),
+				),
+			).toBe(false);
+			expect(sessionEntryToDisplayMessages(partial)).toEqual([partial.message]);
 		});
 
 		it("tracks thinking level changes", () => {

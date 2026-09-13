@@ -445,6 +445,7 @@ function consumeLine(text: string): { line: string; rest: string } | null {
 async function* iterateSseMessages(
 	body: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
+	onActivity?: () => void,
 ): AsyncGenerator<ServerSentEvent> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
@@ -462,6 +463,7 @@ async function* iterateSseMessages(
 				break;
 			}
 
+			onActivity?.();
 			buffer += decoder.decode(value, { stream: true });
 			let consumed = consumeLine(buffer);
 			while (consumed) {
@@ -504,6 +506,7 @@ async function* iterateSseMessages(
 async function* iterateAnthropicEvents(
 	response: Response,
 	signal?: AbortSignal,
+	onActivity?: () => void,
 ): AsyncGenerator<RawMessageStreamEvent> {
 	if (!response.body) {
 		throw new Error("Attempted to iterate over an Anthropic response with no body");
@@ -512,7 +515,7 @@ async function* iterateAnthropicEvents(
 	let sawMessageStart = false;
 	let sawMessageEnd = false;
 
-	for await (const sse of iterateSseMessages(response.body, signal)) {
+	for await (const sse of iterateSseMessages(response.body, signal, onActivity)) {
 		if (sse.event === "error") {
 			throw new Error(sse.data);
 		}
@@ -642,7 +645,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			// declining model), while its text carries over.
 			let fallbackBoundary = -1;
 
-			for await (const event of iterateAnthropicEvents(response, options?.signal)) {
+			for await (const event of iterateAnthropicEvents(response, options?.signal, options?.onStreamActivity)) {
 				if (event.type === "message_start") {
 					output.responseId = event.message.id;
 					// Server-side fallback (or sticky routing) can serve the turn from a
