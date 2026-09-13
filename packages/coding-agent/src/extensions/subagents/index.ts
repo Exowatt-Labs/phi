@@ -720,10 +720,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			// per launch so settings.json edits apply without a restart); per-task
 			// timeoutSeconds overrides the budget for that run only.
 			const settings = SettingsManager.create(ctx.cwd, getAgentDir());
-			const watchdog = resolveWatchdogConfig(
-				settings.getSubagentsSettings(),
-				settings.getStreamIdleTimeoutSeconds(),
-			);
+			const watchdog = resolveWatchdogConfig(settings.getSubagentsSettings(), settings.getStreamIdleTimeoutMs());
 			for (let i = 0; i < prepared.length; i++) {
 				const timeoutSeconds = items[i]?.timeoutSeconds;
 				if (timeoutSeconds !== undefined) prepared[i].maxRuntimeMs = timeoutSeconds * 1000;

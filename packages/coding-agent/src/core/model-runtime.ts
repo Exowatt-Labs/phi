@@ -1,7 +1,6 @@
 import { dirname, join } from "node:path";
 import {
 	type Api,
-	type ApiStreamOptions,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type AuthCheck,
@@ -26,7 +25,6 @@ import {
 	type MutableModels,
 	type Provider,
 	type ProviderHeaders,
-	type SimpleStreamOptions,
 	type StreamOptions,
 } from "@earendil-works/pi-ai";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
@@ -494,7 +492,7 @@ export class ModelRuntime implements Models {
 	private async prepareRequest(
 		model: Model<Api>,
 		options: (StreamOptions & ModelsStreamTransforms) | undefined,
-	): Promise<{ provider: Provider; model: Model<Api>; options: StreamOptions }> {
+	): Promise<{ model: Model<Api>; options: StreamOptions }> {
 		const provider = this.models.getProvider(model.provider);
 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
 		const resolution = await this.getAuth(model, { apiKey: options?.apiKey, env: options?.env });
@@ -508,7 +506,6 @@ export class ModelRuntime implements Models {
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }
 				: undefined;
 		return {
-			provider,
 			model: resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model,
 			options: {
 				...providerOptions,
@@ -529,10 +526,10 @@ export class ModelRuntime implements Models {
 				model,
 				options as (StreamOptions & ModelsStreamTransforms) | undefined,
 			);
-			return prepared.provider.stream(
+			return this.models.stream(
 				prepared.model as Model<TApi>,
 				context,
-				prepared.options as ApiStreamOptions<TApi>,
+				prepared.options as ModelsApiStreamOptions<TApi>,
 			);
 		});
 	}
@@ -548,7 +545,7 @@ export class ModelRuntime implements Models {
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
 		return lazyStream(model, async () => {
 			const prepared = await this.prepareRequest(model, options);
-			return prepared.provider.streamSimple(prepared.model, context, prepared.options as SimpleStreamOptions);
+			return this.models.streamSimple(prepared.model, context, prepared.options as ModelsSimpleStreamOptions);
 		});
 	}
 

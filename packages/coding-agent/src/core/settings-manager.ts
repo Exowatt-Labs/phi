@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ServiceTier, Transport } from "@earendil-works/pi-ai";
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS, type ServiceTier, type Transport } from "@earendil-works/pi-ai";
 import type { ScrollViewScrollbar } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
@@ -33,12 +33,6 @@ export interface RetrySettings {
 	maxRetries?: number; // default: 3
 	baseDelayMs?: number; // default: 2000 (exponential backoff: 2s, 4s, 8s)
 	provider?: ProviderRetrySettings;
-	/**
-	 * Max silence (seconds) between model-stream events before the request is
-	 * treated as a silently dead connection, aborted, and retried through the
-	 * normal retry policy. Default: 300. 0 disables the watchdog.
-	 */
-	streamIdleTimeoutSeconds?: number;
 }
 
 /**
@@ -51,7 +45,7 @@ export interface SubagentsSettings {
 	watchdogEnabled?: boolean;
 	/** Minutes of parsed-event silence while awaiting model output before a run is flagged. Default: 5. */
 	stallSoftMinutes?: number;
-	/** Stream hard fuse in minutes; it is floored by max(15m, 3x retry.streamIdleTimeoutSeconds), or soft-only when that guard is off. */
+	/** Stream hard fuse in minutes; it is floored by max(15m, 3x streamIdleTimeoutMs), or soft-only when that guard is off. */
 	stallHardMinutes?: number;
 	/** Parsed-event silence threshold while a tool execution is outstanding (quiet builds are legitimate). Default: 20. */
 	toolStallSoftMinutes?: number;
@@ -284,6 +278,7 @@ export interface Settings {
 	sessionDir?: string; // Custom session storage directory (same format as --session-dir CLI flag)
 	httpProxy?: string; // Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients
 	httpIdleTimeoutMs?: number; // HTTP header/body idle timeout in milliseconds; 0 disables it
+	streamIdleTimeoutMs?: number; // model-stream raw-data inactivity timeout in milliseconds; default 180000; 0 disables it
 	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
 	uiMode?: UiMode; // default: "regular"
 	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular UI mode
@@ -1021,16 +1016,11 @@ export class SettingsManager {
 		};
 	}
 
-	/**
-	 * Stream idle watchdog threshold in seconds (see `RetrySettings.streamIdleTimeoutSeconds`).
-	 * Default 300s; 0 disables. Applied process-wide at session creation via
-	 * `setDefaultStreamIdleTimeoutMs`, so subagent child processes inherit it from
-	 * their own settings read.
-	 */
-	getStreamIdleTimeoutSeconds(): number {
-		const seconds = this.settings.retry?.streamIdleTimeoutSeconds;
-		if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) return 300;
-		return seconds;
+	/** Model-stream raw-data inactivity timeout in milliseconds. Default 180s; 0 disables. */
+	getStreamIdleTimeoutMs(): number {
+		return (
+			parseTimeoutSetting(this.settings.streamIdleTimeoutMs, "streamIdleTimeoutMs") ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
+		);
 	}
 
 	/** Raw subagent watchdog/budget settings (minutes); resolution happens in the subagents extension. */

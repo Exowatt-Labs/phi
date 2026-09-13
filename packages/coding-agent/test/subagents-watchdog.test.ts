@@ -64,7 +64,7 @@ describe("resolveWatchdogConfig", () => {
 	});
 
 	it("floors stream hard at three times the provider stream guard", () => {
-		expect(resolveWatchdogConfig({}, 600).streamHardMs).toBe(30 * 60_000);
+		expect(resolveWatchdogConfig({}, 600_000).streamHardMs).toBe(30 * 60_000);
 	});
 
 	it("downgrades stream-side hard kills when the provider guard is disabled", () => {

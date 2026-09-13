@@ -10,6 +10,8 @@
  * that is also idle; an explicit per-task timeout remains a hard cap.
  */
 
+import { DEFAULT_STREAM_IDLE_TIMEOUT_MS } from "@earendil-works/pi-ai";
+
 /** Minimum stream-side hard fuse when the model stream idle guard is enabled. */
 export const MIN_STREAM_HARD_MS = 15 * 60_000;
 /** Minimum time before a child with no parsed event can receive a stall verdict. */
@@ -75,15 +77,15 @@ function minutesToMs(minutes: number | undefined, fallbackMs: number): number {
  */
 export function resolveWatchdogConfig(
 	settings?: SubagentsWatchdogSettings,
-	streamIdleTimeoutSeconds: number = 300,
+	streamIdleTimeoutMs: number = DEFAULT_STREAM_IDLE_TIMEOUT_MS,
 ): SubagentWatchdogConfig {
 	const defaults = DEFAULT_WATCHDOG_CONFIG;
 	const streamSoftMs = minutesToMs(settings?.stallSoftMinutes, defaults.streamSoftMs);
 	const toolSoftMs = minutesToMs(settings?.toolStallSoftMinutes, defaults.toolSoftMs);
 	const configuredStreamHardMs = minutesToMs(settings?.stallHardMinutes, defaults.streamHardMs);
-	const guardSeconds = Number.isFinite(streamIdleTimeoutSeconds) ? streamIdleTimeoutSeconds : 300;
+	const guardMs = Number.isFinite(streamIdleTimeoutMs) ? streamIdleTimeoutMs : DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 	const streamHardMs =
-		guardSeconds <= 0 ? 0 : Math.max(streamSoftMs, MIN_STREAM_HARD_MS, configuredStreamHardMs, guardSeconds * 3_000);
+		guardMs <= 0 ? 0 : Math.max(streamSoftMs, MIN_STREAM_HARD_MS, configuredStreamHardMs, guardMs * 3);
 	return {
 		enabled: settings?.watchdogEnabled ?? defaults.enabled,
 		streamSoftMs,

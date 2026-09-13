@@ -123,6 +123,22 @@ describe("createAgentSession stream options", () => {
 		}
 	}
 
+	it("forwards streamIdleTimeoutMs to the model runtime", async () => {
+		const options = await captureStreamOptions("openai-completions", { streamIdleTimeoutMs: 1234 });
+
+		expect(options?.idleTimeoutMs).toBe(1234);
+	});
+
+	it("lets a request disable the stream idle timeout", async () => {
+		const options = await captureStreamOptions(
+			"openai-completions",
+			{ streamIdleTimeoutMs: 1234 },
+			{ idleTimeoutMs: 0 },
+		);
+
+		expect(options?.idleTimeoutMs).toBe(0);
+	});
+
 	it("forwards httpIdleTimeoutMs as timeoutMs for OpenAI Codex", async () => {
 		const options = await captureStreamOptions("openai-codex-responses", { httpIdleTimeoutMs: 1234 });
 
