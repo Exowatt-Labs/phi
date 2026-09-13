@@ -879,6 +879,31 @@ describe("MCP native OAuth", () => {
 		}
 	});
 
+	it("keeps the fresher credential when two sessions discard at once", async () => {
+		// Two discarders and a peer: whoever puts a credential back must not bury a
+		// newer one that landed while it was deciding.
+		const fake = await startFake({});
+		const store = storeFor(fake.url);
+
+		for (let attempt = 0; attempt < 15; attempt++) {
+			await store.writeTokens({ access_token: "older", refresh_token: "older", expires_at: Date.now() + 60_000 });
+			await Promise.all([
+				store.discardTokens("condemned-by-one"),
+				store.discardTokens("condemned-by-two"),
+				(async () => {
+					for (let tick = 0; tick < attempt % 5; tick++) await Promise.resolve();
+					await store.writeTokens({
+						access_token: "newer",
+						refresh_token: "newer",
+						expires_at: Date.now() + 600_000,
+					});
+				})(),
+			]);
+
+			await expect(store.readTokens()).resolves.toMatchObject({ access_token: "newer" });
+		}
+	});
+
 	it("records a rotating refresh in the audit log, by fingerprint and never in clear", async () => {
 		// The diagnosis this log exists for: when a server rotates, the refresh token
 		// every other process still holds is dead, and the trail has to make that

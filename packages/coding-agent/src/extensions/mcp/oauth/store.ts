@@ -211,15 +211,35 @@ export class CredentialStore {
 		try {
 			const taken = asRecord(safeJsonParse(await readFile(quarantine, "utf8")));
 			if (taken && taken.access_token !== expectedAccessToken) {
-				// Not the credential this caller condemned: put it back, unless a peer
-				// has already published something in its place — `link` refuses to
-				// replace, so the newer file wins.
-				await link(quarantine, this.paths.tokens).catch(() => undefined);
+				// Not the credential this caller condemned, so it must go back. If that
+				// cannot be done, the file stays in quarantine rather than being deleted:
+				// the costs are not symmetric — keeping a dead token costs one failed
+				// request, deleting a live one costs everybody a browser login.
+				if (!(await this.restoreTokens(quarantine, taken))) return;
 			}
 		} catch {
 			// Unreadable or malformed: it was not usable anyway, so let it go.
-		} finally {
-			await rm(quarantine, { force: true }).catch(() => undefined);
+		}
+		await rm(quarantine, { force: true }).catch(() => undefined);
+	}
+
+	/** Put a quarantined credential back, keeping whichever copy is fresher. */
+	private async restoreTokens(quarantine: string, taken: Record<string, unknown>): Promise<boolean> {
+		try {
+			// `link` refuses to replace, so it only succeeds when the slot is free.
+			await link(quarantine, this.paths.tokens);
+			return true;
+		} catch {
+			// Something is there now. Usually a peer published a newer credential and
+			// theirs should stand — but another discarder may also have put back an
+			// *older* one, so compare rather than assume.
+			const current = await this.readTokens();
+			if (!current) return false;
+			const mine = readNumber(taken, "expires_at");
+			if (mine !== undefined && (current.expires_at ?? 0) < mine) {
+				await rename(quarantine, this.paths.tokens).catch(() => undefined);
+			}
+			return true;
 		}
 	}
 
