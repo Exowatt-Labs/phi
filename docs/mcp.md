@@ -230,6 +230,39 @@ to the catalog cache, and never included in an error message. `phi mcp logout
 <server>` removes only the selected server's token file; it preserves the OAuth
 client registration and every other server's credentials.
 
+### The OAuth event log
+
+Every credential transition is appended as one JSON line to
+`~/.mcp-auth/oauth-events.jsonl` (mode `600`, rotated to `.1` at 4 MB). This is
+the only durable record of *why* a login happened: renewals, adoptions of
+another process's tokens, refusals, discards, lock waits, and browser logins all
+look identical from the outside once the session that emitted the notice is
+gone, and with many phi processes sharing one credential store the ordering
+**across** processes is the diagnosis.
+
+Each line carries the timestamp, the pid, the server, a fingerprint of the
+credential-store key and the directory the process actually resolved to, the OAuth error code and HTTP
+status of a failure, token expiry, and — crucially — 12-hex-character
+fingerprints of the access and refresh tokens. A fingerprint is a truncated
+HMAC-SHA-256 under a machine-local key (`oauth-events.jsonl.key`, mode `600`,
+created once): it cannot reconstruct a credential, and without the key file it
+cannot even be checked against a guessed one, which matters for any issuer whose
+tokens are short enough to enumerate. It is stable across processes on the
+machine, so `refresh.ok (rotated -> …)` in one pid followed by `refresh.failed`
+in another that presented the superseded fingerprint is readable as exactly what
+it is.
+
+No token, code, verifier, or client secret is ever written. Recorded URLs are
+reduced to their **origin** — not merely stripped of query and fragment —
+because a server configured as `https://host/mcp/<token>` carries a bearer in
+its path. The credential-store key is itself a digest of that URL, so it is
+fingerprinted too — it still answers the question it is there for, which is
+whether two processes resolved to the same credential file. The log's permissions are re-asserted on every write, so a file that
+already existed with looser permissions is tightened rather than trusted.
+
+Read it with `phi mcp events`; set `PHI_MCP_AUTH_LOG` to relocate the file, or
+to `off` to disable recording.
+
 ## Host control commands
 
 Desktop hosts and scripts can inspect and control MCP without starting an agent
@@ -241,6 +274,7 @@ phi mcp login <server> [--json] [--timeout-ms N]
 phi mcp logout <server> [--json]
 phi mcp enable <server> [--json]
 phi mcp disable <server> [--json]
+phi mcp events [<server>] [--json] [--limit N] [--since 24h|<ISO timestamp>]
 ```
 
 `status` is file-only by default: it reads `mcp.json`, the selected server's
@@ -273,6 +307,18 @@ locked, fingerprinted sidecar as the interactive manager; they never mutate
 `mcp.json`, and they honor `PHI_MCP_CONFIG`. Server names are matched
 case-insensitively and output preserves the configured name. JSON failures exit
 nonzero and print `{"error":"..."}`.
+
+`events` reads the OAuth event log described above and performs no network I/O.
+It returns the most recent events last (50 by default), optionally narrowed to
+one server, to a count with `--limit`, or to a window with `--since` — which
+accepts a duration (`90m`, `24h`, `7d`) or an absolute ISO 8601 timestamp, and
+rejects locale-dependent forms like `09/13/2026` whose meaning varies by
+platform. `--limit` and `--since` are rejected on the other subcommands rather
+than silently ignored. Both the
+current log and one rotated generation are read, so a rotation inside the window
+under investigation does not hide half of it. The JSON envelope reports
+`logPath: null` when recording is switched off, which is itself the answer to
+"why is it empty".
 
 ## Startup and connection lifecycle
 

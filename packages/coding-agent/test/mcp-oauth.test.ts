@@ -24,6 +24,7 @@ import {
 	serverConfigFingerprint,
 } from "../src/extensions/mcp/config.ts";
 import { createHttpTransport } from "../src/extensions/mcp/http-transport.ts";
+import { DEFAULT_AUTH_LOG_NAME, fingerprint, readOAuthEvents } from "../src/extensions/mcp/oauth/audit.ts";
 import { discoverAuthorizationServer } from "../src/extensions/mcp/oauth/discovery.ts";
 import { registerClient, requestTokens, runAuthorizationCodeFlow } from "../src/extensions/mcp/oauth/flow.ts";
 import type { McpOAuthHostIntegration } from "../src/extensions/mcp/oauth/host.ts";
@@ -102,6 +103,14 @@ interface FakeOptions {
 	noRegistration?: boolean;
 	/** Delay before the simulated browser hits the callback, to widen races. */
 	browserDelayMs?: number;
+	/** Delay inside the token endpoint, to widen the window two refreshes can overlap in. */
+	tokenDelayMs?: number;
+	/**
+	 * Called once the token endpoint has a refresh request in hand and before it
+	 * answers. A barrier rather than a delay: it makes "a peer landed tokens while
+	 * my refresh was in flight" deterministic instead of a race against a timer.
+	 */
+	onRefreshRequest?: () => Promise<void>;
 	/** Authorization-server-controlled text used only by redaction tests. */
 	errorMarker?: string;
 	expiresIn?: number;
@@ -220,11 +229,13 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 			return;
 		}
 		if (url.pathname === "/token") {
+			if (options.tokenDelayMs) await new Promise((resolve) => setTimeout(resolve, options.tokenDelayMs));
 			const form = new URLSearchParams(body);
 			const grant = form.get("grant_type") ?? "";
 			grants.push(grant);
 			resourceParams.push(form.get("resource"));
 			if (grant === "refresh_token") {
+				if (options.onRefreshRequest) await options.onRefreshRequest();
 				if (options.refreshRejected || form.get("refresh_token") !== refreshToken) {
 					json(response, 400, {
 						error: "invalid_grant",
@@ -747,6 +758,219 @@ describe("MCP native OAuth", () => {
 		).toHaveLength(1);
 		expect(readJsonFile(credentialPaths(authDir, serverKey(fake.url)).tokens).access_token).toBe("granted-1");
 		for (const transport of transports) await transport.close();
+	});
+
+	it("lets one session refresh a rotating credential while the others adopt its result", async () => {
+		// The production failure this prevents: a rotating server deletes the old
+		// refresh token on first use, so a second process refreshing concurrently is
+		// told `invalid_grant` and drags everyone through a browser login.
+		const fake = await startFake({
+			accessToken: "stale-access",
+			refreshToken: "seeded-refresh",
+			rotateRefresh: true,
+			tokenDelayMs: 150,
+		});
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "seeded-refresh", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const peers = [authorizerFor(fake), authorizerFor(fake), authorizerFor(fake)];
+		const transports = peers.map((peer) => createHttpTransport({ url: fake.url, authorizer: peer.authorizer }));
+
+		await Promise.all(transports.map((transport) => transport.request("initialize", {}, REQUEST_OPTIONS)));
+
+		// One refresh for three sessions, and no browser: the losers waited on the
+		// lock and adopted the winner's tokens. (Three sessions in one process; the
+		// lock's pid/port liveness probe for genuinely separate processes is covered
+		// by the lock suite below.)
+		expect(fake.grants).toEqual(["refresh_token"]);
+		expect(peers.some((peer) => peer.openBrowser.mock.calls.length > 0)).toBe(false);
+		expect(fake.authorizeUrls).toEqual([]);
+		expect(readJsonFile(credentialPaths(authDir, serverKey(fake.url)).tokens).refresh_token).toBe("rotated-1");
+		// And the lock is handed back, not left for the next session to break.
+		expect(() => statSync(credentialPaths(authDir, serverKey(fake.url)).lock)).toThrow();
+
+		for (const transport of transports) await transport.close();
+	});
+
+	it("adopts a peer's newer tokens instead of deleting them when its own refresh is refused", async () => {
+		// A refusal means "this refresh token is dead", which on a rotating server is
+		// also what the loser of a race sees. Deleting the store then would throw away
+		// the working credential the winner had just written.
+		let store: CredentialStore | undefined;
+		const fake = await startFake({
+			accessToken: "peer-access",
+			refreshToken: "live-refresh",
+			// The peer's write happens exactly while this session's doomed refresh is
+			// in flight, which is the moment the old code deleted it.
+			onRefreshRequest: async () => {
+				await store?.writeTokens({
+					access_token: "peer-access",
+					refresh_token: "live-refresh",
+					expires_at: Date.now() + 600_000,
+				});
+			},
+		});
+		store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "dead-access", refresh_token: "superseded-refresh", expires_at: Date.now() + 600_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake, { store });
+		// Prime this session with the superseded credential.
+		await authorizer.authorization(REQUEST_OPTIONS);
+
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		// The refusal was survived without a browser, and the peer's working
+		// credential is still on disk rather than deleted.
+		expect(fake.grants).toEqual(["refresh_token"]);
+		expect(openBrowser).not.toHaveBeenCalled();
+		expect(fake.authorizeUrls).toEqual([]);
+		const stored = readJsonFile(credentialPaths(authDir, serverKey(fake.url)).tokens);
+		expect(stored.refresh_token).toBe("live-refresh");
+		expect(stored.access_token).toBe("peer-access");
+		await transport.close();
+	});
+
+	it("leaves a peer's tokens alone when the credential it decided was dead is already gone", async () => {
+		// Discarding is a compare-and-delete: an older phi that does not take the
+		// refresh lock can still write working tokens between this session's read and
+		// its delete, and those are the ones worth keeping.
+		const fake = await startFake({ accessToken: "peer-access", refreshToken: "live-refresh", refreshRejected: true });
+		const store = storeFor(fake.url);
+		await store.writeTokens({ access_token: "dead-access", refresh_token: "dead-refresh" });
+		await store.discardTokens("some-other-session's-token");
+
+		await expect(store.readTokens()).resolves.toMatchObject({ access_token: "dead-access" });
+		// Naming the credential it actually read does delete it.
+		await store.discardTokens("dead-access");
+		await expect(store.readTokens()).resolves.toBeUndefined();
+	});
+
+	it("never deletes a credential a peer publishes while the discard is in flight", async () => {
+		// The discard must be atomic with respect to its own decision: a read
+		// followed by a delete would drop whatever landed in between, which is the
+		// working credential by definition. The implementation removes that window by
+		// construction — it renames the file out of the way and judges the object it
+		// took, so a peer's later write is a different file it never touches — which
+		// is why this asserts the invariant across interleavings rather than trying
+		// to hit one window.
+		const fake = await startFake({});
+		const store = storeFor(fake.url);
+
+		for (let attempt = 0; attempt < 25; attempt++) {
+			await store.writeTokens({ access_token: "dead-access", refresh_token: "dead-refresh" });
+			await Promise.all([
+				store.discardTokens("dead-access"),
+				// The peer's write is interleaved at a different point each attempt.
+				(async () => {
+					for (let tick = 0; tick < attempt % 4; tick++) await Promise.resolve();
+					await store.writeTokens({ access_token: `peer-${attempt}`, refresh_token: "live-refresh" });
+				})(),
+			]);
+
+			// Whatever the interleaving, the peer's credential is what survives — never
+			// an empty store the next session has to fix with a browser login.
+			await expect(store.readTokens()).resolves.toMatchObject({ access_token: `peer-${attempt}` });
+		}
+	});
+
+	it("keeps the fresher credential when two sessions discard at once", async () => {
+		// Two discarders and a peer: whoever puts a credential back must not bury a
+		// newer one that landed while it was deciding.
+		const fake = await startFake({});
+		const store = storeFor(fake.url);
+
+		for (let attempt = 0; attempt < 15; attempt++) {
+			await store.writeTokens({ access_token: "older", refresh_token: "older", expires_at: Date.now() + 60_000 });
+			await Promise.all([
+				store.discardTokens("condemned-by-one"),
+				store.discardTokens("condemned-by-two"),
+				(async () => {
+					for (let tick = 0; tick < attempt % 5; tick++) await Promise.resolve();
+					await store.writeTokens({
+						access_token: "newer",
+						refresh_token: "newer",
+						expires_at: Date.now() + 600_000,
+					});
+				})(),
+			]);
+
+			await expect(store.readTokens()).resolves.toMatchObject({ access_token: "newer" });
+		}
+	});
+
+	it("records a rotating refresh in the audit log, by fingerprint and never in clear", async () => {
+		// The diagnosis this log exists for: when a server rotates, the refresh token
+		// every other process still holds is dead, and the trail has to make that
+		// visible after the fact rather than only in a session notice nobody kept.
+		const fake = await startFake({
+			accessToken: "stale-access",
+			refreshToken: "REFRESH_TOKEN_MARKER",
+			rotateRefresh: true,
+		});
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "REFRESH_TOKEN_MARKER", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client", client_secret: "CLIENT_SECRET_MARKER" },
+		);
+		const { authorizer } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		const events = await readOAuthEvents({ env: process.env });
+		const renewed = events.find((event) => event.event === "refresh.ok");
+		expect(events.map((event) => event.event)).toContain("refresh.start");
+		expect(renewed?.rotated).toBe(true);
+		expect(renewed?.refreshToken).toBe(fingerprint("REFRESH_TOKEN_MARKER"));
+		expect(renewed?.newRefreshToken).not.toBe(renewed?.refreshToken);
+		expect(renewed?.server).toBe("demo");
+		// The store the process actually resolved to — fingerprinted, because the key
+		// is a digest of the server URL and a URL can carry a bearer in its path. It
+		// still answers the question it is there for: two processes on the same
+		// credential file report the same value.
+		// Which credential file the process actually resolved to — a recurring bug on
+		// its own.
+		expect(renewed?.key).toBe(fingerprint(serverKey(fake.url)));
+		expectNoOAuthMarkers([readFileSync(join(authDir, DEFAULT_AUTH_LOG_NAME), "utf8")]);
+
+		await transport.close();
+	});
+
+	it("records a refused refresh token with its OAuth code, and the discard that follows", async () => {
+		const fake = await startFake({
+			accessToken: "unknown-to-us",
+			refreshToken: "REFRESH_TOKEN_MARKER",
+			refreshRejected: true,
+		});
+		seed(
+			fake.url,
+			{ access_token: "dead-access", refresh_token: "REFRESH_TOKEN_MARKER", expires_at: Date.now() + 600_000 },
+			{ client_id: "seeded-client", client_secret: "CLIENT_SECRET_MARKER" },
+		);
+		const { authorizer } = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		const events = await readOAuthEvents({ env: process.env });
+		const names = events.map((event) => event.event);
+		// The full story of one forced re-login, in order.
+		expect(names).toContain("unauthorized");
+		expect(names).toContain("refresh.failed");
+		expect(names.indexOf("tokens.discarded")).toBeGreaterThan(names.indexOf("refresh.failed"));
+		expect(names).toContain("login.ok");
+		const failed = events.find((event) => event.event === "refresh.failed");
+		expect(failed?.status).toBe(400);
+		expect(failed?.errorCode).toBeTypeOf("string");
+		expectNoOAuthMarkers([readFileSync(join(authDir, DEFAULT_AUTH_LOG_NAME), "utf8")]);
+
+		await transport.close();
 	});
 
 	it("leaves a statically authenticated server untouched", async () => {

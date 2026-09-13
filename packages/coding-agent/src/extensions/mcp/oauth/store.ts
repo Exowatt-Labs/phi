@@ -13,7 +13,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
+import { chmod, link, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { asRecord, readNumber, readString, safeJsonParse } from "../json.ts";
@@ -184,8 +184,63 @@ export class CredentialStore {
 	}
 
 	/** A rejected refresh token is worse than none: it costs a round trip every session. */
-	async discardTokens(): Promise<void> {
-		await rm(this.paths.tokens, { force: true }).catch(() => undefined);
+	/**
+	 * Delete the stored tokens.
+	 *
+	 * `expectedAccessToken` makes it a compare-and-delete: the file is removed only
+	 * if it still holds the credential the caller decided was dead. Several phi
+	 * processes share this file, so an unconditional delete can destroy tokens a
+	 * peer wrote between the caller's read and this call — and the peer's tokens
+	 * are, by construction, the working ones.
+	 */
+	async discardTokens(expectedAccessToken?: string): Promise<void> {
+		if (expectedAccessToken === undefined) {
+			await rm(this.paths.tokens, { force: true }).catch(() => undefined);
+			return;
+		}
+		// Reading and then deleting would leave a window in which a peer's write
+		// lands and is deleted anyway. Take the file out of the way by name first —
+		// rename is atomic — and then decide about the object actually taken. Anything
+		// a peer writes afterwards is a different file this call never touches.
+		const quarantine = `${this.paths.tokens}.${process.pid}.${randomBytes(6).toString("hex")}.old`;
+		try {
+			await rename(this.paths.tokens, quarantine);
+		} catch {
+			return; // Already gone.
+		}
+		try {
+			const taken = asRecord(safeJsonParse(await readFile(quarantine, "utf8")));
+			if (taken && taken.access_token !== expectedAccessToken) {
+				// Not the credential this caller condemned, so it must go back. If that
+				// cannot be done, the file stays in quarantine rather than being deleted:
+				// the costs are not symmetric — keeping a dead token costs one failed
+				// request, deleting a live one costs everybody a browser login.
+				if (!(await this.restoreTokens(quarantine, taken))) return;
+			}
+		} catch {
+			// Unreadable or malformed: it was not usable anyway, so let it go.
+		}
+		await rm(quarantine, { force: true }).catch(() => undefined);
+	}
+
+	/** Put a quarantined credential back, keeping whichever copy is fresher. */
+	private async restoreTokens(quarantine: string, taken: Record<string, unknown>): Promise<boolean> {
+		try {
+			// `link` refuses to replace, so it only succeeds when the slot is free.
+			await link(quarantine, this.paths.tokens);
+			return true;
+		} catch {
+			// Something is there now. Usually a peer published a newer credential and
+			// theirs should stand — but another discarder may also have put back an
+			// *older* one, so compare rather than assume.
+			const current = await this.readTokens();
+			if (!current) return false;
+			const mine = readNumber(taken, "expires_at");
+			if (mine !== undefined && (current.expires_at ?? 0) < mine) {
+				await rename(quarantine, this.paths.tokens).catch(() => undefined);
+			}
+			return true;
+		}
 	}
 
 	private async readJson(path: string): Promise<Record<string, unknown> | undefined> {
