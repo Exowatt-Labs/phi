@@ -851,6 +851,34 @@ describe("MCP native OAuth", () => {
 		await expect(store.readTokens()).resolves.toBeUndefined();
 	});
 
+	it("never deletes a credential a peer publishes while the discard is in flight", async () => {
+		// The discard must be atomic with respect to its own decision: a read
+		// followed by a delete would drop whatever landed in between, which is the
+		// working credential by definition. The implementation removes that window by
+		// construction — it renames the file out of the way and judges the object it
+		// took, so a peer's later write is a different file it never touches — which
+		// is why this asserts the invariant across interleavings rather than trying
+		// to hit one window.
+		const fake = await startFake({});
+		const store = storeFor(fake.url);
+
+		for (let attempt = 0; attempt < 25; attempt++) {
+			await store.writeTokens({ access_token: "dead-access", refresh_token: "dead-refresh" });
+			await Promise.all([
+				store.discardTokens("dead-access"),
+				// The peer's write is interleaved at a different point each attempt.
+				(async () => {
+					for (let tick = 0; tick < attempt % 4; tick++) await Promise.resolve();
+					await store.writeTokens({ access_token: `peer-${attempt}`, refresh_token: "live-refresh" });
+				})(),
+			]);
+
+			// Whatever the interleaving, the peer's credential is what survives — never
+			// an empty store the next session has to fix with a browser login.
+			await expect(store.readTokens()).resolves.toMatchObject({ access_token: `peer-${attempt}` });
+		}
+	});
+
 	it("records a rotating refresh in the audit log, by fingerprint and never in clear", async () => {
 		// The diagnosis this log exists for: when a server rotates, the refresh token
 		// every other process still holds is dead, and the trail has to make that

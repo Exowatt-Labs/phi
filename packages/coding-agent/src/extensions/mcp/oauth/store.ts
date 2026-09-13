@@ -13,7 +13,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { chmod, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
+import { chmod, link, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { asRecord, readNumber, readString, safeJsonParse } from "../json.ts";
@@ -194,11 +194,33 @@ export class CredentialStore {
 	 * are, by construction, the working ones.
 	 */
 	async discardTokens(expectedAccessToken?: string): Promise<void> {
-		if (expectedAccessToken !== undefined) {
-			const current = await this.readTokens();
-			if (current && current.access_token !== expectedAccessToken) return;
+		if (expectedAccessToken === undefined) {
+			await rm(this.paths.tokens, { force: true }).catch(() => undefined);
+			return;
 		}
-		await rm(this.paths.tokens, { force: true }).catch(() => undefined);
+		// Reading and then deleting would leave a window in which a peer's write
+		// lands and is deleted anyway. Take the file out of the way by name first —
+		// rename is atomic — and then decide about the object actually taken. Anything
+		// a peer writes afterwards is a different file this call never touches.
+		const quarantine = `${this.paths.tokens}.${process.pid}.${randomBytes(6).toString("hex")}.old`;
+		try {
+			await rename(this.paths.tokens, quarantine);
+		} catch {
+			return; // Already gone.
+		}
+		try {
+			const taken = asRecord(safeJsonParse(await readFile(quarantine, "utf8")));
+			if (taken && taken.access_token !== expectedAccessToken) {
+				// Not the credential this caller condemned: put it back, unless a peer
+				// has already published something in its place — `link` refuses to
+				// replace, so the newer file wins.
+				await link(quarantine, this.paths.tokens).catch(() => undefined);
+			}
+		} catch {
+			// Unreadable or malformed: it was not usable anyway, so let it go.
+		} finally {
+			await rm(quarantine, { force: true }).catch(() => undefined);
+		}
 	}
 
 	private async readJson(path: string): Promise<Record<string, unknown> | undefined> {
