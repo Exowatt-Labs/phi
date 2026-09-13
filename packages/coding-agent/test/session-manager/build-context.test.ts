@@ -9,6 +9,7 @@ import {
 	type ModelChangeEntry,
 	type SessionEntry,
 	type SessionMessageEntry,
+	sessionEntryToDisplayMessages,
 	type ThinkingLevelChangeEntry,
 } from "../../src/core/session-manager.ts";
 
@@ -128,6 +129,7 @@ describe("buildSessionContext", () => {
 						message.role === "assistant" && message.content.some((content) => content.type === "toolCall"),
 				),
 			).toBe(false);
+			expect(sessionEntryToDisplayMessages(partial)).toEqual([partial.message]);
 		});
 
 		it("tracks thinking level changes", () => {

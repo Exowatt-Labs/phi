@@ -93,7 +93,7 @@ import {
 import { DefaultPackageManager } from "../../core/package-manager.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
-import { type SessionEntry, SessionManager, sessionEntryToContextMessages } from "../../core/session-manager.ts";
+import { type SessionEntry, SessionManager, sessionEntryToDisplayMessages } from "../../core/session-manager.ts";
 import type { UiMode } from "../../core/settings-manager.ts";
 import {
 	buildSideQuestionContextMessages,
@@ -3747,7 +3747,7 @@ export class InteractiveMode {
 			if (entry.type === "custom") {
 				return [entry];
 			}
-			return sessionEntryToContextMessages(entry);
+			return sessionEntryToDisplayMessages(entry);
 		});
 		this.renderSessionItems(items, options);
 	}

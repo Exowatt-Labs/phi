@@ -1,6 +1,7 @@
 import { dirname, join } from "node:path";
 import {
 	type Api,
+	type ApiStreamOptions,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type AuthCheck,
@@ -25,7 +26,9 @@ import {
 	type MutableModels,
 	type Provider,
 	type ProviderHeaders,
+	type SimpleStreamOptions,
 	type StreamOptions,
+	withStreamIdleGuard,
 } from "@earendil-works/pi-ai";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
 import { getAgentDir } from "../config.ts";
@@ -492,7 +495,7 @@ export class ModelRuntime implements Models {
 	private async prepareRequest(
 		model: Model<Api>,
 		options: (StreamOptions & ModelsStreamTransforms) | undefined,
-	): Promise<{ model: Model<Api>; options: StreamOptions }> {
+	): Promise<{ provider: Provider; model: Model<Api>; options: StreamOptions }> {
 		const provider = this.models.getProvider(model.provider);
 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
 		const resolution = await this.getAuth(model, { apiKey: options?.apiKey, env: options?.env });
@@ -506,6 +509,7 @@ export class ModelRuntime implements Models {
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }
 				: undefined;
 		return {
+			provider,
 			model: resolution.auth.baseUrl ? { ...model, baseUrl: resolution.auth.baseUrl } : model,
 			options: {
 				...providerOptions,
@@ -526,10 +530,8 @@ export class ModelRuntime implements Models {
 				model,
 				options as (StreamOptions & ModelsStreamTransforms) | undefined,
 			);
-			return this.models.stream(
-				prepared.model as Model<TApi>,
-				context,
-				prepared.options as ModelsApiStreamOptions<TApi>,
+			return withStreamIdleGuard(prepared.model as Model<TApi>, prepared.options, (guardedOptions) =>
+				prepared.provider.stream(prepared.model as Model<TApi>, context, guardedOptions as ApiStreamOptions<TApi>),
 			);
 		});
 	}
@@ -545,7 +547,9 @@ export class ModelRuntime implements Models {
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
 		return lazyStream(model, async () => {
 			const prepared = await this.prepareRequest(model, options);
-			return this.models.streamSimple(prepared.model, context, prepared.options as ModelsSimpleStreamOptions);
+			return withStreamIdleGuard(prepared.model, prepared.options, (guardedOptions) =>
+				prepared.provider.streamSimple(prepared.model, context, guardedOptions as SimpleStreamOptions),
+			);
 		});
 	}
 

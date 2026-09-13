@@ -400,6 +400,18 @@ function getSessionContextSettings(path: SessionEntry[]): Pick<SessionContext, "
 	return { thinkingLevel, model };
 }
 
+function normalizeSessionMessage(message: AgentMessage): AgentMessage {
+	// Session files are parsed without validation; old versions, forks, or
+	// hand-edited files can contain messages with null/missing content.
+	if (
+		(message.role === "user" || message.role === "assistant" || message.role === "toolResult") &&
+		message.content == null
+	) {
+		return { ...message, content: [] };
+	}
+	return message;
+}
+
 /**
  * Project one selected session entry into LLM/runtime messages.
  * Plain custom entries are display/state entries and do not participate in context.
@@ -413,15 +425,7 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
 			return [];
 		}
-		// Session files are parsed without validation; old versions, forks, or
-		// hand-edited files can contain messages with null/missing content.
-		if (
-			(message.role === "user" || message.role === "assistant" || message.role === "toolResult") &&
-			message.content == null
-		) {
-			return [{ ...message, content: [] }];
-		}
-		return [message];
+		return [normalizeSessionMessage(message)];
 	}
 	if (entry.type === "custom_message") {
 		return [
@@ -457,6 +461,12 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
 	}
 	return [];
+}
+
+/** Project an entry for transcript display without hiding persisted failed turns. */
+export function sessionEntryToDisplayMessages(entry: SessionEntry): AgentMessage[] {
+	if (entry.type === "message") return [normalizeSessionMessage(entry.message)];
+	return sessionEntryToContextMessages(entry);
 }
 
 // ============================================================================
