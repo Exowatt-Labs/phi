@@ -1,17 +1,26 @@
 import type { Api, AssistantMessage, FetchFunction, KnownApi, Model, StreamOptions } from "../types.ts";
 import { AssistantMessageEventStream } from "./event-stream.ts";
 
-/** Default raw-transport inactivity window before a stream is considered dead. */
-export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000;
+/**
+ * Default raw-transport inactivity window before a stream is considered dead.
+ *
+ * This must exceed LiteLLM's 300s per-attempt `stream_timeout` with margin:
+ * the Exowatt gateway forwards no keepalives while an upstream model reasons.
+ * 420s matches the gateway `request_timeout`. Lowering this below 300s will
+ * abort valid long-reasoning calls on `exowatt/*` models.
+ *
+ * Source: proxmox-management `litellm/config.yaml`.
+ */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 420_000;
 
 /** Largest delay Node timers can represent without overflowing to an immediate timeout. */
 export const MAX_STREAM_IDLE_TIMEOUT_MS = 2_147_483_647;
 
 /**
- * Raw-activity capability for every built-in streaming API. The watchdog is
- * fail-safe: an API is enabled only when phi can observe response-body bytes or
- * WebSocket frames below the provider's decoder. SDK-decoded items never count
- * as the transport boundary.
+ * Raw-activity capability for every built-in streaming API. Enabled entries
+ * receive observation hooks, but the watchdog does not arm until the selected
+ * implementation invokes the wrapped fetch or installs the WebSocket frame
+ * hook. SDK-decoded items never count as the transport boundary.
  */
 export const STREAM_IDLE_GUARD_CAPABILITIES = {
 	"anthropic-messages": { enabled: true, observation: "fetch-body" },
@@ -90,15 +99,31 @@ export interface StreamIdleGuardOptions {
 }
 
 interface StreamActivity {
+	install(): void;
 	touch(): void;
+	subscribeInstalled(listener: () => void): () => void;
 	subscribe(listener: () => void): () => void;
 }
 
 function createStreamActivity(): StreamActivity {
+	let installed = false;
+	const installListeners = new Set<() => void>();
 	const listeners = new Set<() => void>();
 	return {
+		install(): void {
+			if (installed) return;
+			installed = true;
+			for (const listener of installListeners) listener();
+			installListeners.clear();
+		},
 		touch(): void {
+			if (!installed) return;
 			for (const listener of listeners) listener();
+		},
+		subscribeInstalled(listener: () => void): () => void {
+			if (installed) listener();
+			else installListeners.add(listener);
+			return () => installListeners.delete(listener);
 		},
 		subscribe(listener: () => void): () => void {
 			listeners.add(listener);
@@ -163,7 +188,12 @@ function trackResponseBody(response: Response, activity: StreamActivity, signal?
 }
 
 function wrapFetch(fetch: FetchFunction, activity: StreamActivity): FetchFunction {
-	return async (input, init) => trackResponseBody(await fetch(input, init), activity, init?.signal);
+	return async (input, init) => {
+		// Invocation proves that this call installed the raw response-body wrapper.
+		// Merely recognizing an API id is not sufficient to arm the watchdog.
+		activity.install();
+		return trackResponseBody(await fetch(input, init), activity, init?.signal);
+	};
 }
 
 function buildIdleTimeoutMessage(
@@ -220,13 +250,13 @@ function guardStreamIdleWithActivity(
 		idleTimer = undefined;
 		settleTimer = undefined;
 	};
-	const unsubscribe = activity.subscribe(() => armIdleTimer());
 
 	const finish = (event: Parameters<AssistantMessageEventStream["push"]>[0]): void => {
 		if (finished) return;
 		finished = true;
 		clearTimers();
-		unsubscribe();
+		unsubscribeActivity();
+		unsubscribeInstalled();
 		guarded.push(event);
 		guarded.end();
 	};
@@ -252,7 +282,8 @@ function guardStreamIdleWithActivity(
 		idleTimer.unref?.();
 	}
 
-	armIdleTimer();
+	const unsubscribeActivity = activity.subscribe(() => armIdleTimer());
+	const unsubscribeInstalled = activity.subscribeInstalled(() => armIdleTimer());
 
 	void (async () => {
 		try {
@@ -273,7 +304,6 @@ function guardStreamIdleWithActivity(
 					return;
 				}
 
-				activity.touch();
 				guarded.push(event);
 			}
 			if (!finished) {
@@ -330,7 +360,9 @@ export function guardStreamIdle(
 	source: AssistantMessageEventStream,
 	options: StreamIdleGuardOptions,
 ): AssistantMessageEventStream {
-	return guardStreamIdleWithActivity(source, options, createStreamActivity());
+	const activity = createStreamActivity();
+	activity.install();
+	return guardStreamIdleWithActivity(source, options, activity);
 }
 
 /**
@@ -347,8 +379,9 @@ export function withStreamIdleGuard<TOptions extends StreamOptions>(
 	if (internalOptions?.[STREAM_IDLE_GUARDED]) return produce(options);
 
 	const capability = (STREAM_IDLE_GUARD_CAPABILITIES as Partial<Record<Api, { enabled: boolean }>>)[model.api];
-	// Unknown/custom APIs and SDK-only built-ins are unguarded. Arming from
-	// decoded provider items would turn hidden keepalives into false timeouts.
+	// Unknown API ids and SDK-only built-ins receive no raw hook. Enabled ids are
+	// only candidates: the timer still waits for the selected implementation to
+	// positively install a wrapped fetch or WebSocket frame observer.
 	if (!capability?.enabled) return produce(options);
 
 	const idleTimeoutMs = resolveStreamIdleTimeoutMs(options?.idleTimeoutMs);
@@ -359,9 +392,14 @@ export function withStreamIdleGuard<TOptions extends StreamOptions>(
 	const signal = callerSignal ? AbortSignal.any([callerSignal, idleController.signal]) : idleController.signal;
 	const activity = createStreamActivity();
 	const previousActivity = options?.onStreamActivity;
+	const previousActivityInstalled = options?.onStreamActivityInstalled;
 	const reportActivity = (): void => {
 		activity.touch();
 		previousActivity?.();
+	};
+	const reportActivityInstalled = (): void => {
+		activity.install();
+		previousActivityInstalled?.();
 	};
 	const fetch = wrapFetch(options?.fetch ?? globalThis.fetch, activity);
 	const guardedOptions = {
@@ -369,6 +407,7 @@ export function withStreamIdleGuard<TOptions extends StreamOptions>(
 		signal,
 		fetch,
 		onStreamActivity: reportActivity,
+		onStreamActivityInstalled: reportActivityInstalled,
 		[STREAM_IDLE_GUARDED]: true,
 	} as TOptions & { [STREAM_IDLE_GUARDED]: true };
 	const source = produce(guardedOptions);

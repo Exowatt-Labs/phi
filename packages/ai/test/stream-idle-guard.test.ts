@@ -109,11 +109,11 @@ describe("guardStreamIdle", () => {
 		expect(isRetryableAssistantError(result)).toBe(true);
 	});
 
-	it("passes a healthy stream through untouched, resetting the timer on every event", async () => {
+	it("passes a stream that completes before the raw-activity deadline through untouched", async () => {
 		const source = new AssistantMessageEventStream();
 		let aborted = false;
 		const guarded = guardStreamIdle(source, {
-			idleTimeoutMs: 60,
+			idleTimeoutMs: 100,
 			abortTransport: () => {
 				aborted = true;
 			},
@@ -122,7 +122,7 @@ describe("guardStreamIdle", () => {
 		const partial = assistantMessage({ stopReason: "stop" });
 		const pushSlowly = async () => {
 			for (let i = 0; i < 5; i++) {
-				await new Promise((resolve) => setTimeout(resolve, 25)); // each gap < timeout, total > timeout
+				await new Promise((resolve) => setTimeout(resolve, 10));
 				source.push({ type: "text_delta", contentIndex: 0, delta: `d${i}`, partial });
 			}
 			source.push({ type: "done", reason: "stop", message: partial });
@@ -405,6 +405,6 @@ describe("guardStreamIdle", () => {
 	});
 
 	it("recognizes the typed timeout directly", () => {
-		expect(isStreamIdleTimeoutError(new StreamIdleTimeoutError("anthropic", "claude-opus-5", 180_000))).toBe(true);
+		expect(isStreamIdleTimeoutError(new StreamIdleTimeoutError("anthropic", "claude-opus-5", 420_000))).toBe(true);
 	});
 });

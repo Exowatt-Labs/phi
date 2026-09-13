@@ -127,7 +127,6 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 			stream.push({ type: "start", partial: output });
 
 			await processResponsesStream(openaiStream, output, stream, model, {
-				onStreamActivity: options?.onStreamActivity,
 				grammarToolInputProperties,
 			});
 

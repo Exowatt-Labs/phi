@@ -37,6 +37,7 @@ export function buildBaseOptions(
 		onPayload: options?.onPayload,
 		onResponse: options?.onResponse,
 		onStreamActivity: options?.onStreamActivity,
+		onStreamActivityInstalled: options?.onStreamActivityInstalled,
 		idleTimeoutMs: options?.idleTimeoutMs,
 		timeoutMs: options?.timeoutMs,
 		websocketConnectTimeoutMs: options?.websocketConnectTimeoutMs,

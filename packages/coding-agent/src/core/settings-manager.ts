@@ -283,7 +283,7 @@ export interface Settings {
 	sessionDir?: string; // Custom session storage directory (same format as --session-dir CLI flag)
 	httpProxy?: string; // Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients
 	httpIdleTimeoutMs?: number; // HTTP header/body idle timeout in milliseconds; 0 disables it
-	streamIdleTimeoutMs?: number; // model-stream raw-data inactivity timeout in milliseconds; default 180000; 0 disables it
+	streamIdleTimeoutMs?: number; // model-stream raw-data inactivity timeout in milliseconds; default 420000; 0 disables it
 	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
 	uiMode?: UiMode; // default: "regular"
 	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular UI mode
@@ -1024,7 +1024,7 @@ export class SettingsManager {
 		};
 	}
 
-	/** Model-stream raw-data inactivity timeout in milliseconds. Default 180s; 0 disables. */
+	/** Model-stream raw-data inactivity timeout in milliseconds. Default 420s; 0 disables. */
 	getStreamIdleTimeoutMs(): number {
 		return (
 			parseTimeoutSetting(this.settings.streamIdleTimeoutMs, "streamIdleTimeoutMs", MAX_STREAM_IDLE_TIMEOUT_MS) ??

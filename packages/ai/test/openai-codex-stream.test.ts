@@ -12,6 +12,7 @@ import {
 	streamSimple as streamSimpleOpenAICodexResponses,
 } from "../src/api/openai-codex-responses.ts";
 import type { Context, Model } from "../src/types.ts";
+import { isStreamIdleTimeoutError, withStreamIdleGuard } from "../src/utils/stream-idle-guard.ts";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 
@@ -2614,9 +2615,10 @@ describe("openai-codex streaming", () => {
 		expect(codexRequests).toBe(4);
 	});
 
-	it("resets WebSocket idle timeout on raw ping frames", async () => {
+	it("resets the shared idle guard on raw WebSocket ping frames and closes after the final stall", async () => {
 		vi.useFakeTimers();
 		const token = mockToken();
+		const close = vi.fn();
 
 		class MockWebSocket extends EventTarget {
 			static OPEN = 1;
@@ -2633,23 +2635,11 @@ describe("openai-codex streaming", () => {
 						this.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify({ type: "ping" }) }));
 					}, delay);
 				}
-				setTimeout(() => {
-					this.dispatchEvent(
-						Object.assign(new Event("message"), {
-							data: JSON.stringify({
-								type: "response.completed",
-								response: {
-									id: "resp_ping",
-									status: "completed",
-									usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
-								},
-							}),
-						}),
-					);
-				}, 160);
 			}
 
-			close(): void {}
+			close(code?: number, reason?: string): void {
+				close(code, reason);
+			}
 		}
 
 		vi.stubGlobal("WebSocket", MockWebSocket);
@@ -2670,13 +2660,18 @@ describe("openai-codex streaming", () => {
 			messages: [{ role: "user", content: "Say hello", timestamp: 1 }],
 		};
 
-		const resultPromise = streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			transport: "websocket",
-			timeoutMs: 50,
-		}).result();
-		await vi.advanceTimersByTimeAsync(160);
+		const resultPromise = withStreamIdleGuard(
+			model,
+			{ apiKey: token, transport: "websocket", idleTimeoutMs: 50 },
+			(options) => streamOpenAICodexResponses(model, context, options),
+		).result();
+		await vi.advanceTimersByTimeAsync(169);
+		expect(close).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
 
-		expect((await resultPromise).stopReason).toBe("stop");
+		const result = await resultPromise;
+		expect(result.stopReason).toBe("error");
+		expect(isStreamIdleTimeoutError(result.errorMessage)).toBe(true);
+		expect(close).toHaveBeenCalled();
 	});
 });

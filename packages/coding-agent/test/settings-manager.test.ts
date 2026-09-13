@@ -356,7 +356,7 @@ describe("SettingsManager", () => {
 	});
 
 	describe("streamIdleTimeoutMs", () => {
-		it("defaults to 180 seconds", () => {
+		it("defaults to 420 seconds", () => {
 			const manager = SettingsManager.create(projectDir, agentDir);
 			expect(manager.getStreamIdleTimeoutMs()).toBe(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
 		});

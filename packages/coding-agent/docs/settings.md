@@ -250,10 +250,12 @@ Reroutes are visible in the transcript (`exowatt/sol is unavailable — reroutin
 | `followUpMode` | string | `"one-at-a-time"` | How follow-up messages are sent: `"all"` or `"one-at-a-time"` |
 | `transport` | string | `"auto"` | Preferred transport for providers that support multiple transports: `"sse"`, `"websocket"`, `"websocket-cached"`, or `"auto"` |
 | `httpIdleTimeoutMs` | number | `300000` | General HTTP header/body idle timeout in milliseconds. Set to `0` to disable. |
-| `streamIdleTimeoutMs` | number | `180000` | Maximum observable raw model-stream inactivity before phi aborts the request and retries it as a transient network failure. Valid range: `0`–`2147483647`; `0` disables it. |
+| `streamIdleTimeoutMs` | number | `420000` | Maximum observable raw model-stream inactivity before phi aborts the request and retries it as a transient network failure. Valid range: `0`–`2147483647`; `0` disables it. |
 | `websocketConnectTimeoutMs` | number | `15000` | WebSocket connect/open handshake timeout in milliseconds for providers that support WebSocket transports. Set to `0` to disable. |
 
-`streamIdleTimeoutMs` measures raw transport activity, not decoded model output or total request duration. The guard is fail-safe: phi arms it only where response-body bytes or WebSocket frames are observable below the provider decoder. This lets Anthropic `ping` events and OpenAI-compatible `: ping` comment frames reset the timer even when the parser discards them. A path whose SDK exposes only decoded items remains unguarded rather than risking a false abort during legitimate hidden keepalive traffic.
+`streamIdleTimeoutMs` measures raw transport activity, not decoded model output or total request duration. The 420-second default must exceed the LiteLLM gateway's per-attempt `stream_timeout` of 300 seconds (from `proxmox-management`'s `litellm/config.yaml`) with margin because the gateway forwards no keepalives while an upstream model reasons; 420 seconds matches the gateway's `request_timeout`. Lowering it below 300 seconds **will abort valid long-reasoning calls on `exowatt/*` models**. A real `exowatt/terra` probe measured 91.729 seconds to first byte with complete wire silence.
+
+The guard is fail-safe: phi arms it only after a wrapped fetch is invoked or a WebSocket frame hook is installed for that call, rather than from the API id alone. This lets Anthropic `ping` events and OpenAI-compatible `: ping` comment frames reset the timer even when the parser discards them, while custom implementations that ignore the raw wrapper stay unguarded. A path whose SDK exposes only decoded items remains unguarded rather than risking a false abort during legitimate hidden keepalive traffic.
 
 | Built-in API | Idle guard | Observed activity |
 |---|---|---|
@@ -267,9 +269,10 @@ Reroutes are visible in the transcript (`exowatt/sol is unavailable — reroutin
 | `google-generative-ai` | Disabled | Pinned Google SDK exposes only decoded stream items |
 | `google-vertex` | Disabled | Pinned Google SDK exposes only decoded stream items |
 | `bedrock-converse-stream` | Disabled | Native AWS event-stream SDK exposes only modeled events |
-| Custom/unrecognized APIs | Disabled | No declared raw-transport capability |
+| Custom/unrecognized API ids | Disabled | No declared raw-transport capability |
+| Custom implementation under a built-in API id | Conditional | Arms only after that call invokes the wrapped fetch or installs the raw WebSocket frame hook |
 
-The Exowatt Bedrock Mantle gateway uses the raw-byte OpenAI/Anthropic-compatible path, not native `bedrock-converse-stream`. The resulting `StreamIdleTimeoutError` names the provider, model, and idle duration and enters the normal retry budget. The same resolved setting applies to main turns, `/btw`, `ctx.llm.sideQuestion`, interactive, print, JSON, and RPC calls.
+The Exowatt Bedrock Mantle gateway uses the raw-byte OpenAI/Anthropic-compatible path, not native `bedrock-converse-stream`. The resulting `StreamIdleTimeoutError` names the provider, model, and idle duration and enters the normal retry budget. The same resolved setting applies to main turns, `/btw`, `ctx.llm.sideQuestion`, interactive, print, JSON, and RPC calls. The subagent stall watchdog's stream hard-kill threshold is `max(15m, 3× streamIdleTimeoutMs)`, so the 420-second stream guard fires before the default 21-minute subagent threshold.
 
 ### Terminal & Images
 

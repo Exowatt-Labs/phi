@@ -7,7 +7,6 @@ import {
 	DEFAULT_WATCHDOG_CONFIG,
 	evaluateWatchdog,
 	MIN_SPAWN_GRACE_MS,
-	MIN_STREAM_HARD_MS,
 	resolveWatchdogConfig,
 	type SubagentWatchdogConfig,
 	stallKillMessage,
@@ -56,7 +55,7 @@ describe("resolveWatchdogConfig", () => {
 			maxRunMinutes: 45,
 		});
 		expect(config.streamSoftMs).toBe(10 * 60_000);
-		expect(config.streamHardMs).toBe(Math.max(10 * 60_000, MIN_STREAM_HARD_MS));
+		expect(config.streamHardMs).toBe(Math.max(10 * 60_000, DEFAULT_WATCHDOG_CONFIG.streamHardMs));
 		expect(config.toolSoftMs).toBe(30 * 60_000);
 		expect(config.toolHardMs).toBe(90 * 60_000);
 		expect(config.maxRuntimeMs).toBe(45 * 60_000);

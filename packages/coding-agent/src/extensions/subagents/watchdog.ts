@@ -44,13 +44,14 @@ export interface SubagentWatchdogConfig {
 export const DEFAULT_WATCHDOG_CONFIG: SubagentWatchdogConfig = {
 	enabled: true,
 	streamSoftMs: 5 * 60_000,
-	streamHardMs: MIN_STREAM_HARD_MS,
+	// Keep the process-level watchdog outside the default 7m transport guard.
+	streamHardMs: Math.max(MIN_STREAM_HARD_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS * 3),
 	toolSoftMs: 20 * 60_000,
 	toolHardMs: 60 * 60_000,
 	maxRuntimeMs: 120 * 60_000,
 	checkIntervalMs: 5_000,
 	budgetRecheckMs: DEFAULT_BUDGET_RECHECK_MS,
-	spawnGraceMs: Math.max(MIN_STREAM_HARD_MS, MIN_SPAWN_GRACE_MS),
+	spawnGraceMs: Math.max(MIN_STREAM_HARD_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS * 3, MIN_SPAWN_GRACE_MS),
 };
 
 /** Raw settings shape (minutes, human-edited settings.json). */
