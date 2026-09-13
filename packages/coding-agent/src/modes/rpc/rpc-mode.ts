@@ -415,7 +415,17 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					.catch((e) => {
 						if (!preflightSucceeded) {
 							output(error(id, "prompt", e.message));
+							return;
 						}
+						// The prompt was already acknowledged (before pre-prompt compaction and
+						// before_agent_start hooks); a failure after that point must still reach
+						// the client rather than vanish, so report it as an extension error event.
+						output({
+							type: "extension_error",
+							extensionPath: "prompt",
+							event: "prompt",
+							error: e instanceof Error ? e.message : String(e),
+						});
 					});
 				return undefined;
 			}
