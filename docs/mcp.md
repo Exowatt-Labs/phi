@@ -240,8 +240,8 @@ look identical from the outside once the session that emitted the notice is
 gone, and with many phi processes sharing one credential store the ordering
 **across** processes is the diagnosis.
 
-Each line carries the timestamp, the pid, the server, the credential-store key
-and directory the process actually resolved to, the OAuth error code and HTTP
+Each line carries the timestamp, the pid, the server, a fingerprint of the
+credential-store key and the directory the process actually resolved to, the OAuth error code and HTTP
 status of a failure, token expiry, and — crucially — 12-hex-character
 fingerprints of the access and refresh tokens. A fingerprint is a truncated
 HMAC-SHA-256 under a machine-local key (`oauth-events.jsonl.key`, mode `600`,
@@ -255,8 +255,9 @@ it is.
 No token, code, verifier, or client secret is ever written. Recorded URLs are
 reduced to their **origin** — not merely stripped of query and fragment —
 because a server configured as `https://host/mcp/<token>` carries a bearer in
-its path; the credential-store key on each event identifies the exact entry
-instead. The log's permissions are re-asserted on every write, so a file that
+its path. The credential-store key is itself a digest of that URL, so it is
+fingerprinted too — it still answers the question it is there for, which is
+whether two processes resolved to the same credential file. The log's permissions are re-asserted on every write, so a file that
 already existed with looser permissions is tightened rather than trusted.
 
 Read it with `phi mcp events`; set `PHI_MCP_AUTH_LOG` to relocate the file, or

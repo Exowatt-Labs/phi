@@ -836,6 +836,21 @@ describe("MCP native OAuth", () => {
 		await transport.close();
 	});
 
+	it("leaves a peer's tokens alone when the credential it decided was dead is already gone", async () => {
+		// Discarding is a compare-and-delete: an older phi that does not take the
+		// refresh lock can still write working tokens between this session's read and
+		// its delete, and those are the ones worth keeping.
+		const fake = await startFake({ accessToken: "peer-access", refreshToken: "live-refresh", refreshRejected: true });
+		const store = storeFor(fake.url);
+		await store.writeTokens({ access_token: "dead-access", refresh_token: "dead-refresh" });
+		await store.discardTokens("some-other-session's-token");
+
+		await expect(store.readTokens()).resolves.toMatchObject({ access_token: "dead-access" });
+		// Naming the credential it actually read does delete it.
+		await store.discardTokens("dead-access");
+		await expect(store.readTokens()).resolves.toBeUndefined();
+	});
+
 	it("records a rotating refresh in the audit log, by fingerprint and never in clear", async () => {
 		// The diagnosis this log exists for: when a server rotates, the refresh token
 		// every other process still holds is dead, and the trail has to make that
@@ -862,8 +877,13 @@ describe("MCP native OAuth", () => {
 		expect(renewed?.refreshToken).toBe(fingerprint("REFRESH_TOKEN_MARKER"));
 		expect(renewed?.newRefreshToken).not.toBe(renewed?.refreshToken);
 		expect(renewed?.server).toBe("demo");
-		// The store the process actually resolved to, which is itself a recurring bug.
-		expect(renewed?.key).toBe(serverKey(fake.url));
+		// The store the process actually resolved to — fingerprinted, because the key
+		// is a digest of the server URL and a URL can carry a bearer in its path. It
+		// still answers the question it is there for: two processes on the same
+		// credential file report the same value.
+		// Which credential file the process actually resolved to — a recurring bug on
+		// its own.
+		expect(renewed?.key).toBe(fingerprint(serverKey(fake.url)));
 		expectNoOAuthMarkers([readFileSync(join(authDir, DEFAULT_AUTH_LOG_NAME), "utf8")]);
 
 		await transport.close();

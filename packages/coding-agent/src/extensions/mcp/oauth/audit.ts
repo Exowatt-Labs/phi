@@ -201,13 +201,34 @@ function claimKey(path: string, candidate: Uint8Array): Uint8Array {
 	}
 }
 
-/** Clear a key file that exists but is too short to be one. */
+/**
+ * Clear a key file that exists but is too short to be one.
+ *
+ * Checking the size and then unlinking would be a race of its own: a peer can
+ * publish a real key in between, and this would delete it. Move it aside first
+ * and judge what was actually moved — if it turns out to be a usable key, put it
+ * straight back.
+ */
 function removeUnusableKey(path: string): void {
+	const quarantine = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.old`;
 	try {
 		if (statSync(path).size >= 32) return;
-		rmSync(path, { force: true });
+		renameSync(path, quarantine);
+		if (statSync(quarantine).size >= 32) {
+			try {
+				linkSync(quarantine, path);
+			} catch {
+				// Somebody published in the meantime; theirs wins either way.
+			}
+		}
 	} catch {
-		// Nothing there, or not ours to remove.
+		// Nothing there, or not ours to move.
+	} finally {
+		try {
+			rmSync(quarantine, { force: true });
+		} catch {
+			// Best effort.
+		}
 	}
 }
 
@@ -247,8 +268,11 @@ export function recordOAuthEvent(event: OAuthAuditEvent, env: NodeJS.ProcessEnv 
 const ROTATE_GUARD_STALE_MS = 60_000;
 
 function rotateIfLarge(path: string): void {
+	let oversized: number;
 	try {
-		if (statSync(path).size < AUTH_LOG_MAX_BYTES) return;
+		const before = statSync(path);
+		if (before.size < AUTH_LOG_MAX_BYTES) return;
+		oversized = before.ino;
 	} catch {
 		// Missing file is the normal first-write case.
 		return;
@@ -264,10 +288,11 @@ function rotateIfLarge(path: string): void {
 		const current = statSync(path);
 		if (current.size < AUTH_LOG_MAX_BYTES) return;
 		// Two processes can both decide an abandoned guard is stale and both claim
-		// it. Identity is the backstop: if this is no longer the file that was
-		// oversized, somebody already rotated and this rename would move their fresh
-		// log over the generation it was meant to preserve.
-		if (current.ino !== statSync(path).ino) return;
+		// it. Identity measured *before* the guard is the backstop: if this is no
+		// longer the file this writer found oversized, somebody has already rotated,
+		// and renaming now would move their fresh log over the generation it was
+		// meant to preserve.
+		if (current.ino !== oversized) return;
 		renameSync(path, `${path}.1`);
 		// The rotated generation holds the same events and needs the same
 		// permissions; a log that predated this code could have arrived loose.

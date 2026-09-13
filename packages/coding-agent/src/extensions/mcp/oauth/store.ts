@@ -184,7 +184,20 @@ export class CredentialStore {
 	}
 
 	/** A rejected refresh token is worse than none: it costs a round trip every session. */
-	async discardTokens(): Promise<void> {
+	/**
+	 * Delete the stored tokens.
+	 *
+	 * `expectedAccessToken` makes it a compare-and-delete: the file is removed only
+	 * if it still holds the credential the caller decided was dead. Several phi
+	 * processes share this file, so an unconditional delete can destroy tokens a
+	 * peer wrote between the caller's read and this call — and the peer's tokens
+	 * are, by construction, the working ones.
+	 */
+	async discardTokens(expectedAccessToken?: string): Promise<void> {
+		if (expectedAccessToken !== undefined) {
+			const current = await this.readTokens();
+			if (current && current.access_token !== expectedAccessToken) return;
+		}
 		await rm(this.paths.tokens, { force: true }).catch(() => undefined);
 	}
 

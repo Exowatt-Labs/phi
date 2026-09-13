@@ -458,7 +458,11 @@ class OAuthAuthorizer implements McpAuthorizer {
 
 	/** Which directory a login resolved to is itself a recurring bug source, so name it on every event. */
 	private noteStore(store: CredentialStore): void {
-		this.auditPaths = { key: store.paths.key, dir: store.paths.dir };
+		// The store key is an MD5 of the server URL, and a URL can carry a bearer in
+		// its path, so it is fingerprinted like any other credential-derived value.
+		// Its diagnostic job — telling whether two processes resolved to the same
+		// credential file — survives intact, because the fingerprint is stable.
+		this.auditPaths = { key: fingerprint(store.paths.key) ?? "unknown", dir: store.paths.dir };
 	}
 
 	/** Expiry and identity of a token, with no part of the token itself. */
@@ -501,11 +505,15 @@ class OAuthAuthorizer implements McpAuthorizer {
 	}
 
 	private async discardTokens(store: CredentialStore): Promise<void> {
-		this.audit({ event: "tokens.discarded", accessToken: fingerprint(this.tokens?.access_token) });
+		const dead = this.tokens?.access_token;
+		this.audit({ event: "tokens.discarded", accessToken: fingerprint(dead) });
 		if (this.tokens) this.rejected.add(this.tokens.access_token);
 		this.tokens = undefined;
 		this.tokensPromise = Promise.resolve(undefined);
-		await store.discardTokens();
+		// Compare-and-delete: a peer — or an older phi that does not take the refresh
+		// lock — may have written working tokens since this session read them, and
+		// those are precisely the ones worth keeping.
+		await store.discardTokens(dead);
 	}
 
 	/** Take tokens found on disk when they are usable and not the ones just refused. */

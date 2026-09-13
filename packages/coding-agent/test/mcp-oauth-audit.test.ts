@@ -63,15 +63,22 @@ async function fingerprintFromProcesses(count: number, logPath: string): Promise
 	);
 	// Launched together, so they contend for publication rather than politely
 	// queueing: one writes the key and the rest must adopt it.
-	const runs = await Promise.all(
+	// `allSettled` plus an explicit timeout: one child failing must not leave its
+	// siblings running past the end of the test, and a wedged child must not hang
+	// CI waiting for the suite timeout to notice.
+	const runs = await Promise.allSettled(
 		Array.from({ length: count }, () =>
 			promisify(execFile)(process.execPath, ["--experimental-strip-types", "--no-warnings", script], {
 				env: { ...process.env, [AUTH_LOG_ENV_VAR]: logPath },
 				encoding: "utf8",
+				timeout: 30_000,
+				killSignal: "SIGKILL",
 			}),
 		),
 	);
-	return runs.map((run) => run.stdout.trim());
+	const failed = runs.find((run) => run.status === "rejected");
+	if (failed?.status === "rejected") throw failed.reason;
+	return runs.map((run) => (run.status === "fulfilled" ? run.value.stdout.trim() : ""));
 }
 
 describe("oauth audit log", () => {
