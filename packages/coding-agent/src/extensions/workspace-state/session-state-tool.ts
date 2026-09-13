@@ -33,7 +33,9 @@ export function registerSessionStateTool(pi: ExtensionAPI, hooks: Hooks): void {
 		label: "Session state",
 		description:
 			"Record how this turn ends, when you are handing control back to the human. " +
-			"Call it as part of your final message, not mid-work. " +
+			"Call it as your last tool call, immediately before you write the final message — never after it or " +
+			"between its paragraphs, and not mid-work. Chat UIs show only the text that follows your final tool call; " +
+			"anything written before it is folded away as work. " +
 			"Use end_state 'awaiting-human' with `question` set to the exact decision you need whenever your final " +
 			"message asks the human to decide, choose, approve, or answer something — that question is what their " +
 			"workspace card and the work tracker will show, so write it as one self-contained sentence. " +

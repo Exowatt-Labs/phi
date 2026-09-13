@@ -19,7 +19,9 @@ export function registerLoopControlTool(pi: ExtensionAPI, hooks: Hooks): void {
 		name: "loop_control",
 		label: "Loop control",
 		description:
-			"Record the bounded loop decision for this iteration. It cannot change loop limits or configuration.",
+			"Record the bounded loop decision for this iteration. It cannot change loop limits or configuration. " +
+			"Call it as your last tool call, immediately before you write the iteration's final message — never after " +
+			"it or between its paragraphs; chat UIs fold away any text written before your final tool call.",
 		parameters: Params,
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const active = hooks.isIterationActive();
