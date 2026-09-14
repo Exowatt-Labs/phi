@@ -657,8 +657,10 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// downstream could see that a server-side fallback had served the turn
 					// from a different (often weaker) model — a host comparing requested
 					// against served could never fire, and the transcript silently
-					// reattributed the turn.
-					if (servingModel && servingModel !== model.id) output.responseModel ||= servingModel;
+					// reattributed the turn. Recorded even when it equals the requested
+					// id: behind a gateway that is a confirmation, and an absent value
+					// means the server never said, which hosts (P3 Code) show differently.
+					if (servingModel) output.responseModel ||= servingModel;
 					// Capture initial token usage from message_start event
 					// This ensures we have input token counts even if the stream is aborted early
 					output.usage.input = event.message.usage.input_tokens || 0;

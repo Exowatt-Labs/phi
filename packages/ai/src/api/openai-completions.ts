@@ -449,7 +449,9 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 				// OpenAI documents ChatCompletionChunk.id as the unique chat completion identifier,
 				// and each chunk in a streamed completion carries the same id.
 				output.responseId ||= chunk.id;
-				if (typeof chunk.model === "string" && chunk.model.length > 0 && chunk.model !== model.id) {
+				// Recorded even when it equals the requested id, so a host can tell a
+				// confirmed model apart from a server that never named one.
+				if (typeof chunk.model === "string" && chunk.model.length > 0) {
 					output.responseModel ||= chunk.model;
 				}
 				if (chunk.service_tier !== undefined && chunk.service_tier !== null) {
