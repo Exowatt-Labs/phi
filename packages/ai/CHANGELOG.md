@@ -10,6 +10,8 @@
 
 ### Changed
 
+- `AssistantMessage.responseModel` is now recorded whenever the server names the model that answered, including when it equals the requested `model`, on both the Anthropic Messages and Chat Completions paths. An absent value now means the server never named one, so hosts can tell a confirmed model from silence.
+
 - Changed `openai-completions` to omit `reasoning_effort` when thinking is off, instead of sending `thinkingLevelMap.off` unconditionally. That value is provider-specific vocabulary (`"none"`, in every catalog model that sets it), and a gateway model group re-mapped onto an upstream which does not share it answers `400 invalid_request_error: Invalid effort level` — a hard failure where omitting the field merely leaves the upstream at its own default effort. The twelve catalog models that spell their own off value out (`cerebras/qwen-3.8-27b`, `fireworks` GLM-5p2 ×2, `groq` Qwen3.6/3.8-27b, five `huggingface` models, two `opencode-go` models) keep sending it: the generator now emits the new `compat.sendReasoningEffortOff: true` for every `openai-completions` model with a string `thinkingLevelMap.off`, so the change is scoped to models whose off vocabulary is unknown — including custom and gateway entries. Set the flag by hand on a custom model that needs an explicit "do not think" value.
 
 ### Fixed
