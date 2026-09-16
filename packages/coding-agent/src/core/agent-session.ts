@@ -55,6 +55,7 @@ import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { collectImageAttachmentsFromText, hasImagePathCandidates } from "../utils/image-path-attach.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
+import { agentSessionRegistry } from "./agent-session-registry.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import {
@@ -551,6 +552,7 @@ export class AgentSession {
 			activeToolNames: this._initialActiveToolNames,
 			includeAllExtensionTools: true,
 		});
+		agentSessionRegistry.created(this);
 	}
 
 	get modelRuntime(): ModelRuntime {
@@ -1276,6 +1278,7 @@ export class AgentSession {
 		this._disconnectFromAgent();
 		this._eventListeners = [];
 		cleanupSessionResources(this.sessionId);
+		agentSessionRegistry.disposed(this);
 	}
 
 	// =========================================================================
