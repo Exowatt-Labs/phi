@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSession } from "../src/core/agent-session.ts";
+import { agentSessionRegistry } from "../src/core/agent-session-registry.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import superviewFeedExtension from "../src/extensions/superview-feed.ts";
@@ -330,5 +332,70 @@ describe("superview feed extension", () => {
 			}),
 		);
 		invoke("session_shutdown", {});
+	});
+
+	it("publishes in-process child sessions as subagents and ends them on dispose", async () => {
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		const publish = vi.spyOn(SuperviewTransport.prototype, "publish").mockImplementation(() => undefined);
+		const extension = await loadExtensionFromFactory(
+			superviewFeedExtension,
+			process.cwd(),
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:superview-feed>",
+		);
+		const handlers = extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
+		for (const handler of handlers.get("session_start") ?? []) handler({}, context);
+
+		let listener: ((event: unknown) => void) | undefined;
+		const child = {
+			sessionId: "session-child",
+			sessionManager: { getSessionName: () => undefined },
+			model: { id: "model-2" },
+			messages: [{ role: "user", content: "Review the auth module\nthen report" }],
+			getContextUsage: () => undefined,
+			subscribe: (fn: (event: unknown) => void) => {
+				listener = fn;
+				return () => undefined;
+			},
+		} as unknown as AgentSession;
+		agentSessionRegistry.created(child);
+		listener?.({ type: "tool_execution_start", toolName: "read", args: { path: "a.ts" } });
+		expect(publish).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "subagent_update",
+				agent: expect.objectContaining({
+					kind: "subagent",
+					runId: "session-child",
+					parentSessionId: "session-main",
+					displayName: "Review the auth module",
+					model: "model-2",
+					status: "working",
+					safeActivity: { kind: "tool", name: "read" },
+				}),
+			}),
+		);
+		agentSessionRegistry.disposed(child);
+		expect(publish).toHaveBeenCalledWith(
+			expect.objectContaining({
+				event: "subagent_end",
+				agent: expect.objectContaining({ runId: "session-child", status: "done" }),
+			}),
+		);
+		// A replacement main session must not be mistaken for a child.
+		publish.mockClear();
+		const nextMain = { ...child, sessionId: "session-next" } as unknown as AgentSession;
+		agentSessionRegistry.created(nextMain);
+		for (const handler of handlers.get("session_start") ?? []) {
+			handler(
+				{},
+				{
+					...(context as object),
+					sessionManager: { getSessionId: () => "session-next", getSessionName: () => undefined },
+				},
+			);
+		}
+		expect(publish).not.toHaveBeenCalledWith(expect.objectContaining({ event: "subagent_end" }));
+		for (const handler of handlers.get("session_shutdown") ?? []) handler({}, context);
 	});
 });
