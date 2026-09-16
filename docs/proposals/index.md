@@ -23,6 +23,7 @@ Proposals carry a `status` frontmatter field:
 <!-- Active proposals (draft / under-review / accepted) get listed here by the manage-proposal skill -->
 
 - [phi as the Exowatt agent harness — beyond the fork](phi-agent-harness.md) — `draft`
+- [Phi as the FluxBots agent harness on AWS AgentCore](fluxbots-phi-agent-harness.md) — `draft`
 - [OTel/OTLP observability for phi → Grafana](otel-observability.md) — `draft`
 - [Composing dependent tool calls in one turn](tool-call-composition.md) — `draft` — exploratory snapshot: prior art and phi's seams for chained/code-mode tool calls, no design
 

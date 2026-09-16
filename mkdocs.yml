@@ -39,5 +39,6 @@ nav:
   - Proposals:
       - Overview: proposals/index.md
       - phi as the Exowatt agent harness: proposals/phi-agent-harness.md
+      - Phi as the FluxBots agent harness on AWS AgentCore: proposals/fluxbots-phi-agent-harness.md
       - OTel/OTLP observability → Grafana: proposals/otel-observability.md
       - Composing dependent tool calls in one turn: proposals/tool-call-composition.md
