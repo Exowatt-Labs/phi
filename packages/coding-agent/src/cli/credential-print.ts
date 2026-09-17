@@ -24,10 +24,18 @@ export function isCredentialPrintHelp(args: string[]): boolean {
 
 export function printCredentialPrintHelp(): void {
 	console.log(`Usage:
+  ${APP_NAME} auth token [--json] [--force]
   ${APP_NAME} auth print-api-key --model <model> [--provider <provider>]
   ${APP_NAME} auth print-bearer-token --model <model> [--provider <provider>] [--min-expiry <duration>]
 
-Prints the configured credential alone on stdout. Provider inference uses configured credentials; specify --provider to select explicitly. Bearer tokens have a 30-minute minimum expiry by default. --min-expiry accepts ms, s, m, or h (for example, 30m).`);
+Prints a configured credential alone on stdout. "auth token" exports the Exowatt
+gateway key without starting phi; its detailed help is available with
+"${APP_NAME} auth token --help". Provider inference for the print commands uses
+configured credentials; specify --provider to select explicitly. Bearer tokens
+have a 30-minute minimum expiry by default. --min-expiry accepts ms, s, m, or h
+(for example, 30m).
+
+Use "${APP_NAME} auth --help" to show this help without starting phi.`);
 }
 
 /** Parse the small, extensible `pi auth` command surface before normal startup. */

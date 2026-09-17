@@ -265,7 +265,8 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} update [source|self|phi]  Update ${APP_NAME}, extensions, or model catalogs
   ${APP_NAME} list                      List installed extensions from settings
   ${APP_NAME} config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
-  ${APP_NAME} auth <command>            Print credentials for external clients
+  ${APP_NAME} auth token [options]      Print the Exowatt gateway key for external clients
+  ${APP_NAME} auth print-*              Print configured provider credentials
   ${APP_NAME} <command> --help          Show help for install/remove/uninstall/update/list/config/auth
 
 ${chalk.bold("Options:")}
@@ -316,6 +317,9 @@ ${chalk.bold("Options:")}
 Extensions can register additional flags (e.g., --plan from plan-mode extension).${extensionFlagsText}
 
 ${chalk.bold("Examples:")}
+  # Print the Exowatt gateway key for an external client
+  ${APP_NAME} auth token
+
   # Print a provider API key for an external client
   ${APP_NAME} auth print-api-key --provider openai --model gpt-5.5
 

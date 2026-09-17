@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { type ImageContent, modelsAreEqual } from "@earendil-works/pi-ai";
 import chalk from "chalk";
 import { type Args, type Mode, parseArgs, printHelp } from "./cli/args.ts";
+import { runAuthTokenCommand } from "./cli/auth-token.ts";
 import {
 	type CredentialPrintCommand,
 	CredentialPrintError,
@@ -560,6 +561,23 @@ export interface MainOptions {
 
 export async function main(args: string[], options?: MainOptions) {
 	resetTimings();
+
+	// Keep the external-tool credential contract strictly read-only: dispatch it
+	// before migrations, settings initialization, or any other startup work that
+	// may write to the agent directory.
+	const authTokenExitCode = runAuthTokenCommand(args, {
+		stdoutIsTTY: process.stdout.isTTY === true,
+	});
+	if (authTokenExitCode !== undefined) {
+		process.exitCode = authTokenExitCode;
+		return;
+	}
+	if (isCredentialPrintHelp(args)) {
+		printCredentialPrintHelp();
+		process.exitCode = 0;
+		return;
+	}
+
 	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.PI_OFFLINE);
 	if (offlineMode) {

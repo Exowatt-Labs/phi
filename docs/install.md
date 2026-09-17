@@ -154,9 +154,9 @@ recipient-local auth; the hub never distributes API keys. An existing
 **Manual path:** edit the files under `~/.pi/agent/`:
 
 - `models.json` — provider/model definitions (point them at the internal LiteLLM gateway)
-- `auth.json` — the gateway API key
+- [`auth.json`](auth-token.md#credential-store-boundary) — the gateway API key
 
-Both are plain JSON read straight from the agent directory. `phi --help` lists the env-var
+Both are plain JSON files in the agent directory for human setup and backup. External tools must not read `auth.json` directly; use [`phi auth token`](auth-token.md) instead. `phi --help` lists the env-var
 overrides, including `PHI_CODING_AGENT_DIR` (and the still-supported `PI_CODING_AGENT_DIR`) if you
 want a non-default agent directory.
 
