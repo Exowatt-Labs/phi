@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `AssistantMessage.routing` (`RoutingInfo`): for the Exowatt gateway's `auto` model group, the openai-completions API captures the served model group, upstream model, call id, gateway-reported cost and optional Jev tier/intent/confidence from response headers.
 - Added typed `AssistantMessage.authRequired` recovery metadata for terminal OAuth failures, including the provider, reason, safe login instructions, and whether the stale credential was invalidated.
 - Added `AssistantMessage.providerErrorMessage`, carrying the provider's own error text when phi prefixed `errorMessage` with the model the request was addressed to. Every text classifier in the library (`isContextOverflow`, `isRetryableAssistantError`, `isProviderUnavailableAssistantError`, `isRefusalAssistantError`) now keys on it, so attribution stays a presentation concern and cannot widen or narrow what a pattern matches.
 - Added opt-in GPT-5.6 explicit prompt caching for OpenAI Responses-compatible gateways, including stable session cache keys, 30-minute cache options, and breakpoints at the end of the stable instruction prefix.

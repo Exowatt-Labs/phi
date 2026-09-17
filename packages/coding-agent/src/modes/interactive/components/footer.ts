@@ -1,8 +1,10 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
+import { isAutoRouted } from "../../../core/routing.ts";
 import { addUsageToTotals, createUsageTotals } from "../../../core/usage-totals.ts";
 import { theme } from "../theme/theme.ts";
 
@@ -87,10 +89,14 @@ export class FooterComponent implements Component {
 		// Calculate cumulative usage from ALL session entries (not just post-compaction messages)
 		const usageTotals = createUsageTotals();
 		let latestCacheHitRate: number | undefined;
+		let lastRouting: AssistantMessage["routing"] | undefined;
 
 		for (const entry of this.session.sessionManager.getEntries()) {
 			if (entry.type === "message" && entry.message.role === "assistant") {
 				addUsageToTotals(usageTotals, entry.message.usage);
+				if (isAutoRouted(entry.message)) {
+					lastRouting = entry.message.routing;
+				}
 
 				const latestPromptTokens =
 					entry.message.usage.input + entry.message.usage.cacheRead + entry.message.usage.cacheWrite;
@@ -167,6 +173,7 @@ export class FooterComponent implements Component {
 
 		// Add model name on the right side, plus thinking level if model supports it
 		const modelName = state.model?.id || "no-model";
+		const isAutoModel = state.model?.provider === "exowatt" && state.model.id === "auto";
 
 		let statsLeftWidth = visibleWidth(statsLeft);
 
@@ -181,30 +188,43 @@ export class FooterComponent implements Component {
 
 		// Add thinking level indicator if model supports reasoning
 		const serviceTier = this.session.settingsManager.getServiceTierForModel(state.model?.id);
-		let rightSideWithoutProvider = `${modelName} • ${serviceTier}`;
+		const autoModelPrefix = "auto → ";
+		const servedModel = isAutoModel ? lastRouting?.servedModel : undefined;
+		const autoModelName = `${autoModelPrefix}${servedModel ?? "?"}`;
+		const autoModelHighlight = servedModel ? theme.bold(theme.fg("accent", servedModel)) : undefined;
+		const autoModelStyled = autoModelHighlight ? `${autoModelPrefix}${autoModelHighlight}` : autoModelName;
+		let rightSideWithoutProvider = `${isAutoModel ? autoModelName : modelName} • ${serviceTier}`;
+		let styledRightSideWithoutProvider = `${isAutoModel ? autoModelStyled : modelName} • ${serviceTier}`;
 		if (state.model?.reasoning) {
 			const thinkingLevel = state.thinkingLevel || "off";
-			rightSideWithoutProvider = `${rightSideWithoutProvider} • ${thinkingLevel === "off" ? "thinking off" : thinkingLevel}`;
+			const thinkingText = ` • ${thinkingLevel === "off" ? "thinking off" : thinkingLevel}`;
+			rightSideWithoutProvider = `${rightSideWithoutProvider}${thinkingText}`;
+			styledRightSideWithoutProvider = `${styledRightSideWithoutProvider}${thinkingText}`;
 		}
 
 		// Prepend the provider in parentheses if there are multiple providers and there's enough room
 		let rightSide = rightSideWithoutProvider;
+		let styledRightSide = styledRightSideWithoutProvider;
 		if (this.footerData.getAvailableProviderCount() > 1 && state.model) {
-			rightSide = `(${state.model!.provider}) ${rightSideWithoutProvider}`;
+			rightSide = `(${state.model.provider}) ${rightSideWithoutProvider}`;
+			styledRightSide = `(${state.model.provider}) ${styledRightSideWithoutProvider}`;
 			if (statsLeftWidth + minPadding + visibleWidth(rightSide) > width) {
 				// Too wide, fall back
 				rightSide = rightSideWithoutProvider;
+				styledRightSide = styledRightSideWithoutProvider;
 			}
 		}
 
 		const rightSideWidth = visibleWidth(rightSide);
 		const totalNeeded = statsLeftWidth + minPadding + rightSideWidth;
+		let highlightedRightSide = false;
 
 		let statsLine: string;
 		if (totalNeeded <= width) {
 			// Both fit - add padding to right-align model
 			const padding = " ".repeat(width - statsLeftWidth - rightSideWidth);
-			statsLine = statsLeft + padding + rightSide;
+			statsLine = statsLeft + padding + (isAutoModel ? styledRightSide : rightSide);
+			highlightedRightSide = isAutoModel && autoModelHighlight !== undefined;
 		} else {
 			// Need to truncate right side
 			const availableForRight = width - statsLeftWidth - minPadding;
@@ -224,7 +244,15 @@ export class FooterComponent implements Component {
 		// before and after the colored section independently.
 		const dimStatsLeft = theme.fg("dim", statsLeft);
 		const remainder = statsLine.slice(statsLeft.length); // padding + rightSide
-		const dimRemainder = theme.fg("dim", remainder);
+		let dimRemainder = theme.fg("dim", remainder);
+		if (highlightedRightSide && autoModelHighlight) {
+			const highlightIndex = remainder.indexOf(autoModelHighlight);
+			if (highlightIndex >= 0) {
+				const beforeHighlight = remainder.slice(0, highlightIndex);
+				const afterHighlight = remainder.slice(highlightIndex + autoModelHighlight.length);
+				dimRemainder = theme.fg("dim", beforeHighlight) + autoModelHighlight + theme.fg("dim", afterHighlight);
+			}
+		}
 
 		const pwdLine = truncateToWidth(theme.fg("dim", pwd), width, theme.fg("dim", "..."));
 		const lines = [pwdLine, dimStatsLeft + dimRemainder];
