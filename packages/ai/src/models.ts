@@ -296,7 +296,7 @@ class ModelsImpl implements MutableModels {
 				try {
 					stored = await this.readCredential(provider.id);
 					const credential = await this.resolveRefreshCredential(provider, stored, allowNetwork, options.signal);
-					if (!credential) return;
+					if (!credential || options.signal?.aborted) return;
 					await provider.refreshModels({
 						credential,
 						store,
@@ -346,7 +346,6 @@ class ModelsImpl implements MutableModels {
 				provider.id,
 				oauth,
 				(credential) => Date.now() >= credential.expires,
-				signal,
 			);
 			return post?.type === "oauth" ? post : undefined;
 		}

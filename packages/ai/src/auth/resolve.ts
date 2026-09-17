@@ -109,13 +109,12 @@ function overlayEnvAuthContext(base: AuthContext, env: ProviderEnv): AuthContext
 const DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
 const oauthRefreshFlights = new WeakMap<CredentialStore, Map<string, Promise<Credential | undefined>>>();
 
-function authRequiredError(providerId: string, credentialInvalidated: boolean, cause: unknown): ModelsError {
+function authRequiredError(providerId: string, credentialInvalidated: boolean): ModelsError {
 	const interactiveCommand = `/login ${providerId}`;
 	return new ModelsError(
 		"auth_required",
 		`Authentication required for ${providerId}: the stored OAuth refresh token is no longer valid. Run \`phi\`, enter \`${interactiveCommand}\`, then retry this turn.`,
 		{
-			cause,
 			includeCauseInMessage: false,
 			authRequired: {
 				provider: providerId,
@@ -128,13 +127,16 @@ function authRequiredError(providerId: string, credentialInvalidated: boolean, c
 	);
 }
 
-/** Share one refresh result per store/provider inside a process. */
+/**
+ * Share one refresh result per store/provider inside a process. Caller abort
+ * signals are intentionally not forwarded: one waiter must not cancel the
+ * credential rotation for unrelated concurrent waiters.
+ */
 export function refreshStoredOAuth(
 	credentials: CredentialStore,
 	providerId: string,
 	oauth: OAuthAuth,
 	expiresSoon: (credential: OAuthCredential) => boolean,
-	signal?: AbortSignal,
 ): Promise<Credential | undefined> {
 	let flights = oauthRefreshFlights.get(credentials);
 	if (!flights) {
@@ -152,7 +154,7 @@ export function refreshStoredOAuth(
 				if (current?.type !== "oauth") return undefined; // logged out meanwhile
 				if (!expiresSoon(current)) return undefined; // another process/request refreshed
 				try {
-					return await oauth.refresh(current, signal);
+					return await oauth.refresh(current);
 				} catch (error) {
 					if (isInvalidGrantError(error)) {
 						invalidGrant = error;
@@ -165,7 +167,7 @@ export function refreshStoredOAuth(
 			if (error instanceof ModelsError) throw error;
 			throw new ModelsError("auth", `Credential store modify failed for ${providerId}`, { cause: error });
 		}
-		if (invalidGrant) throw authRequiredError(providerId, true, invalidGrant);
+		if (invalidGrant) throw authRequiredError(providerId, true);
 		return post;
 	})();
 	flights.set(providerId, flight);
@@ -196,7 +198,7 @@ async function resolveStoredOAuth(
 		const post = await refreshStoredOAuth(credentials, providerId, oauth, expiresSoon);
 		if (post?.type !== "oauth") {
 			const current = await readCredential(credentials, providerId);
-			if (!current) throw authRequiredError(providerId, false, undefined);
+			if (!current) throw authRequiredError(providerId, false);
 			return undefined; // credential type changed meanwhile; let the caller retry
 		}
 		credential = post;

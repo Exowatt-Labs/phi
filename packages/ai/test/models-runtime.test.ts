@@ -350,6 +350,70 @@ describe("Models runtime", () => {
 		expect(await credentials.read("oauth-dynamic")).toMatchObject({ access: "fresh", refresh: "rotated" });
 	});
 
+	it("does not let one model-catalog caller's abort suppress another caller's real catalog refresh", async () => {
+		const credentials = new InMemoryCredentialStore();
+		let releaseRefresh: () => void = () => {};
+		const refreshGate = new Promise<void>((resolve) => {
+			releaseRefresh = resolve;
+		});
+		let notifyStarted: () => void = () => {};
+		const started = new Promise<void>((resolve) => {
+			notifyStarted = resolve;
+		});
+		await credentials.modify("oauth-dynamic", async () => ({
+			type: "oauth",
+			access: "expired",
+			refresh: "refresh",
+			expires: 0,
+		}));
+		const models = createModels({ credentials });
+		let catalogFetches = 0;
+		models.setProvider(
+			createProvider({
+				id: "oauth-dynamic",
+				auth: {
+					oauth: testOAuth({
+						refresh: async (_credential, signal) => {
+							expect(signal).toBeUndefined();
+							notifyStarted();
+							await refreshGate;
+							return {
+								type: "oauth",
+								access: "fresh",
+								refresh: "rotated",
+								expires: Date.now() + 60_000,
+							};
+						},
+					}),
+				},
+				models: [],
+				fetchModels: async ({ signal }) => {
+					expect(signal?.aborted).not.toBe(true);
+					catalogFetches++;
+					return [testModel("oauth-dynamic", "fresh-catalog-model")];
+				},
+				api: {
+					stream: () => new AssistantMessageEventStream(),
+					streamSimple: () => new AssistantMessageEventStream(),
+				},
+			}),
+		);
+		const firstController = new AbortController();
+		const first = models.refresh({ signal: firstController.signal });
+		await started;
+		const second = models.refresh();
+		firstController.abort();
+		releaseRefresh();
+
+		const [firstResult, secondResult] = await Promise.all([first, second]);
+		expect(firstResult.aborted).toBe(true);
+		expect(secondResult).toMatchObject({ aborted: false });
+		expect(secondResult.errors.size).toBe(0);
+		expect(catalogFetches).toBe(1);
+		expect(models.getModel("oauth-dynamic", "fresh-catalog-model")).toBeDefined();
+		expect(await credentials.read("oauth-dynamic")).toMatchObject({ access: "fresh" });
+	});
+
 	it("atomically invalidates invalid_grant during model-catalog refresh", async () => {
 		const credentials = new InMemoryCredentialStore();
 		let refreshes = 0;
@@ -566,6 +630,39 @@ describe("Models runtime", () => {
 
 		await expect(models.getAuth("p1")).rejects.toMatchObject({ code: "oauth" });
 		expect(((await credentials.read("p1")) as { access: string }).access).toBe("old");
+	});
+
+	it("does not attach a provider's raw invalid_grant error as an auth_required cause", async () => {
+		const credentials = new InMemoryCredentialStore();
+		const models = createModels({ credentials });
+		models.setProvider(
+			testProvider({
+				id: "anthropic",
+				auth: {
+					oauth: testOAuth({
+						refresh: async () => {
+							throw new Error("invalid_grant sentinel-provider-secret");
+						},
+					}),
+				},
+			}),
+		);
+		await credentials.modify("anthropic", async () => ({
+			type: "oauth",
+			access: "old",
+			refresh: "stale",
+			expires: 0,
+		}));
+
+		let thrown: unknown;
+		try {
+			await models.getAuth("anthropic");
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toMatchObject({ code: "auth_required" });
+		expect(thrown).not.toHaveProperty("cause");
+		expect((thrown as Error).message).not.toContain("sentinel-provider-secret");
 	});
 
 	it("invalidates an invalid_grant credential once and emits typed login guidance", async () => {
