@@ -34,7 +34,14 @@ import type { SessionEntry } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { type AgentConfig, discoverAgents } from "./agents.ts";
 import { SubagentDashboard } from "./dashboard.ts";
-import { aggregateUsage, formatDuration, formatUsageSummary, shortModelLabel, truncateText } from "./format.ts";
+import {
+	aggregateUsage,
+	formatDuration,
+	formatUsageSummary,
+	shortModelLabel,
+	subagentDiagnostics,
+	truncateText,
+} from "./format.ts";
 import { SubagentStatusPublisher } from "./publisher.ts";
 import {
 	buildBoardLines,
@@ -205,6 +212,7 @@ export function buildStatusText(runs: SubagentRunSnapshot[], now: number = Date.
 			`up ${elapsed}`,
 			idle,
 			`${run.usage.turns} turns · ${run.usage.toolCalls} tools`,
+			subagentDiagnostics(run),
 			run.activity ? `now: ${truncateText(run.activity, 80)}` : undefined,
 			run.killedBy ? `killedBy: ${run.killedBy}` : undefined,
 		];

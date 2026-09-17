@@ -75,6 +75,29 @@ export function shortModelLabel(model: string | undefined, thinkingLevel?: strin
 	return base;
 }
 
+function modelIdentifiersMatch(requested: string | undefined, served: string): boolean {
+	if (!requested) return false;
+	return requested === served || requested.endsWith(`/${served}`);
+}
+
+/** Safe, compact diagnostics for model routing and child recovery. */
+export function subagentDiagnostics(run: SubagentRunSnapshot): string | undefined {
+	const parts: string[] = [];
+	if (run.servedModel && !modelIdentifiersMatch(run.model, run.servedModel)) parts.push(`served ${run.servedModel}`);
+
+	const recovery = run.recovery;
+	if (recovery?.retryCount) {
+		parts.push(`retry ×${recovery.retryCount}${recovery.retryRecovered ? " recovered" : ""}`);
+	}
+	if (recovery && recovery.fallbackTransitions.length > 0) {
+		const last = recovery.fallbackTransitions[recovery.fallbackTransitions.length - 1];
+		parts.push(`fallback ${last.from} → ${last.to}`);
+	}
+	if (recovery?.fallbackRestored) parts.push("fallback restored");
+	if (recovery?.fallbackExhausted) parts.push("fallback exhausted");
+	return parts.length > 0 ? parts.join(" · ") : undefined;
+}
+
 export function shortenHomePath(p: string): string {
 	const home = os.homedir();
 	return p.startsWith(home) ? `~${p.slice(home.length)}` : p;

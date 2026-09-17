@@ -59,6 +59,20 @@ export type SubagentTimelineItem =
 	| { kind: "text"; text: string }
 	| { kind: "tool"; name: string; detail: string; isError?: boolean };
 
+/** Safe diagnostics distilled from the child JSON event stream. */
+export interface SubagentRecoveryMetadata {
+	/** Number of same-model auto_retry_start events observed. */
+	retryCount: number;
+	/** True when at least one auto-retry ended successfully. */
+	retryRecovered: boolean;
+	/** Safe model transitions observed in error_fallback events. */
+	fallbackTransitions: Array<{ from: string; to: string }>;
+	/** The error-fallback chain restored a prior model. */
+	fallbackRestored: boolean;
+	/** The error-fallback chain had no usable model left. */
+	fallbackExhausted: boolean;
+}
+
 export interface SubagentRunSnapshot {
 	/** UUID-v7 identity for this run. */
 	runId?: string;
@@ -74,8 +88,12 @@ export interface SubagentRunSnapshot {
 	agentName?: string;
 	agentSource: "user" | "project" | "none";
 	task: string;
-	/** Resolved provider/modelId the child runs (undefined = child default). */
+	/** Resolved provider/modelId requested for the child (undefined = child default). */
 	model?: string;
+	/** Concrete provider/modelId named by the child response, when available. */
+	servedModel?: string;
+	/** Safe recovery diagnostics from auto-retry and provider-fallback events. */
+	recovery?: SubagentRecoveryMetadata;
 	/** Short display label, e.g. "luna:max" or "opus-4-5". */
 	modelLabel?: string;
 	thinkingLevel?: string;

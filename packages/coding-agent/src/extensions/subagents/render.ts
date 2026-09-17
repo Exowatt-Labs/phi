@@ -17,6 +17,7 @@ import {
 	formatUsageSummary,
 	runElapsedMs,
 	statusGlyph,
+	subagentDiagnostics,
 	truncateText,
 } from "./format.ts";
 import { isRunActive, isRunFailed, type SubagentRunSnapshot, type SubagentToolDetails } from "./types.ts";
@@ -65,6 +66,8 @@ export function buildRunRow(
 	if (run.usage.cost > 0) stats.push(formatCost(run.usage.cost));
 	const ctx = contextPercent(run);
 	if (ctx !== undefined) stats.push(`ctx ${ctx}%`);
+	const diagnostics = subagentDiagnostics(run);
+	if (diagnostics) stats.push(diagnostics);
 
 	let line = `${glyph} ${stepPrefix}${name}  ${theme.fg("muted", stats.join(" · "))}`;
 
@@ -219,6 +222,8 @@ function renderRunSection(run: SubagentRunSnapshot, theme: Theme, now: number, c
 	if (run.startedAt !== undefined) meta.push(formatDuration(runElapsedMs(run, now)));
 	if (meta.length > 0) header += theme.fg("muted", ` ${meta.join(" · ")}`);
 	container.addChild(new Text(header, 0, 0));
+	const diagnostics = subagentDiagnostics(run);
+	if (diagnostics) container.addChild(new Text(theme.fg("dim", `Diagnostics: ${diagnostics}`), 0, 0));
 	container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", run.task), 0, 0));
 	if (run.errorMessage) container.addChild(new Text(theme.fg("error", `Error: ${run.errorMessage}`), 0, 0));
 
