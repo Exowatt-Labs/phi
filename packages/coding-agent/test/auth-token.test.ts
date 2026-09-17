@@ -7,10 +7,12 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import lockfile from "proper-lockfile";
 import { afterEach, describe, expect, test } from "vitest";
 import {
 	type AuthTokenCommandIo,
@@ -156,7 +158,7 @@ describe("auth token command", () => {
 		});
 
 		expect(resolution).toEqual({ status: "not_logged_in" });
-		expect(reads).toBe(1);
+		expect(reads).toBe(2);
 
 		expect(
 			resolveAuthToken({
@@ -211,7 +213,117 @@ describe("auth token command", () => {
 		});
 
 		expect(resolution).toEqual({ status: "success", token: "gateway-api-key" });
+		expect(reads).toBe(4);
+	});
+
+	test("does not read while the auth store is locked", () => {
+		let checks = 0;
+		let reads = 0;
+		const resolution = resolveAuthToken({
+			authPath: "/tmp/auth-token-test/auth.json",
+			checkLock: () => {
+				checks++;
+				return checks === 1;
+			},
+			readFile: () => {
+				reads++;
+				return JSON.stringify({ exowatt: { type: "api_key", key: "gateway-api-key" } });
+			},
+		});
+
+		expect(resolution).toEqual({ status: "success", token: "gateway-api-key" });
 		expect(reads).toBe(2);
+	});
+
+	test("retries until two stable reads agree", () => {
+		let reads = 0;
+		const snapshots = [
+			JSON.stringify({ exowatt: { type: "api_key", key: "old-key" } }),
+			JSON.stringify({ exowatt: { type: "api_key", key: "new-key" } }),
+			JSON.stringify({ exowatt: { type: "api_key", key: "new-key" } }),
+			JSON.stringify({ exowatt: { type: "api_key", key: "new-key" } }),
+		];
+		const resolution = resolveAuthToken({
+			checkLock: () => false,
+			readFile: () => snapshots[reads++] ?? snapshots[snapshots.length - 1],
+		});
+
+		expect(resolution).toEqual({ status: "success", token: "new-key" });
+		expect(reads).toBe(4);
+	});
+
+	test("never accepts a partial snapshot observed while a writer holds the lock", () => {
+		let checks = 0;
+		let reads = 0;
+		const partial = '{"exowatt":{"type":"api_key","key":"partial"';
+		const complete = JSON.stringify({ exowatt: { type: "api_key", key: "complete-key" } });
+		const resolution = resolveAuthToken({
+			checkLock: () => {
+				checks++;
+				return checks === 2;
+			},
+			readFile: () => {
+				reads++;
+				return reads === 1 ? partial : complete;
+			},
+		});
+
+		expect(resolution).toEqual({ status: "success", token: "complete-key" });
+		expect(reads).toBe(3);
+	});
+
+	test("returns malformed without output when the auth store stays locked", () => {
+		let reads = 0;
+		const result = runCommand(["auth", "token"], {
+			stdoutIsTTY: false,
+			checkLock: () => true,
+			readFile: () => {
+				reads++;
+				return JSON.stringify({ exowatt: { type: "api_key", key: "must-not-print" } });
+			},
+		});
+
+		expect(result).toEqual({
+			exitCode: 3,
+			stdout: "",
+			stderr: "Error: auth store is malformed or unreadable\n",
+		});
+		expect(reads).toBe(0);
+	});
+
+	test("honors the real auth writer lock without creating or changing files", () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "phi-auth-token-lock-"));
+		subprocessTempDirs.push(agentDir);
+		const authPath = join(agentDir, "auth.json");
+		writeFileSync(authPath, JSON.stringify({ exowatt: { type: "api_key", key: "must-not-print" } }));
+		const release = lockfile.lockSync(authPath, { realpath: false });
+		const before = readFileSync(authPath, "utf8");
+
+		try {
+			expect(resolveAuthToken({ authPath })).toEqual({ status: "malformed" });
+			expect(readFileSync(authPath, "utf8")).toBe(before);
+		} finally {
+			release();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("honors realpath locks through a symlinked agent directory", () => {
+		const tempRoot = mkdtempSync(join(tmpdir(), "phi-auth-token-symlink-lock-"));
+		subprocessTempDirs.push(tempRoot);
+		const realAgentDir = join(tempRoot, "real-agent");
+		const linkedAgentDir = join(tempRoot, "linked-agent");
+		mkdirSync(realAgentDir);
+		symlinkSync(realAgentDir, linkedAgentDir, "dir");
+		const realAuthPath = join(realAgentDir, "auth.json");
+		const linkedAuthPath = join(linkedAgentDir, "auth.json");
+		writeFileSync(realAuthPath, JSON.stringify({ exowatt: { type: "api_key", key: "must-not-print" } }));
+		const release = lockfile.lockSync(linkedAuthPath);
+
+		try {
+			expect(resolveAuthToken({ authPath: linkedAuthPath })).toEqual({ status: "malformed" });
+		} finally {
+			release();
+		}
 	});
 
 	test("refuses to print to a TTY without exposing the token", () => {

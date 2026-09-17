@@ -66,16 +66,17 @@ The stable exit statuses are:
 
 ## Safe subprocess use
 
-Capture the output directly into a protected pipe or process variable, pass it
-only to the request that needs it, and avoid shell tracing. For example:
+Capture the output directly into a protected pipe, pass it only to the request
+that needs it, and avoid shell tracing. Do not put the token in a subprocess's
+arguments. For example, curl can read the header from standard input:
 
 ```sh
 set +x
-token="$(phi auth token)" || exit $?
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" \
-  https://llm.dev.exowatt.com/v1/models
-unset token
+set -o pipefail
+{ printf 'Authorization: Bearer '; phi auth token; } |
+  curl --fail --silent --show-error \
+    --header @- \
+    https://llm.dev.exowatt.com/v1/models
 ```
 
 Do not log the command's output, include it in diagnostics, write it to a

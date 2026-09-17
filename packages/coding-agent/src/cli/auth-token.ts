@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import lockfile from "proper-lockfile";
 import { APP_NAME, getAuthPath } from "../config.ts";
 
 export const EXOWATT_PROVIDER_ID = "exowatt";
@@ -19,11 +20,13 @@ export type AuthTokenResolution =
 
 type Environment = Record<string, string | undefined>;
 type ReadAuthFile = (path: string) => string;
+type CheckAuthFileLock = (path: string) => boolean;
 
 export interface AuthTokenResolutionOptions {
 	authPath?: string;
 	env?: Environment;
 	readFile?: ReadAuthFile;
+	checkLock?: CheckAuthFileLock;
 }
 
 export interface AuthTokenCommandIo extends AuthTokenResolutionOptions {
@@ -32,9 +35,10 @@ export interface AuthTokenCommandIo extends AuthTokenResolutionOptions {
 	writeStderr?: (output: string) => void;
 }
 
-const AUTH_FILE_PARSE_RETRY_ATTEMPTS = 5;
-const AUTH_FILE_PARSE_RETRY_DELAY_MS = 20;
-const AUTH_FILE_PARSE_RETRY_SLEEP = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+const AUTH_FILE_STABILITY_TIMEOUT_MS = 1_000;
+const AUTH_FILE_STABILITY_RETRY_DELAY_MS = 20;
+const AUTH_FILE_STABILITY_SLEEP = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+const AUTH_FILE_LOCK_STALE_MS = Number.POSITIVE_INFINITY;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -48,32 +52,120 @@ function isMissingFileError(error: unknown): boolean {
 	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
-function isSyntaxError(error: unknown): error is SyntaxError {
-	return error instanceof SyntaxError;
-}
+const DEFAULT_CHECK_AUTH_FILE_LOCK: CheckAuthFileLock = (path) => {
+	try {
+		// Sync auth writes lock the configured path directly; async writes use
+		// proper-lockfile's realpath default. Check both so symlinked agent dirs
+		// cannot bypass snapshot coordination.
+		return (
+			lockfile.checkSync(path, { realpath: false, stale: AUTH_FILE_LOCK_STALE_MS }) ||
+			lockfile.checkSync(path, { realpath: true, stale: AUTH_FILE_LOCK_STALE_MS })
+		);
+	} catch (error) {
+		if (isMissingFileError(error)) return false;
+		throw error;
+	}
+};
 
 function sleepSync(delayMs: number): void {
 	// Keep the pre-startup command path synchronous without burning CPU while a
 	// concurrent auth-store writer finishes its in-place update.
-	Atomics.wait(AUTH_FILE_PARSE_RETRY_SLEEP, 0, 0, delayMs);
+	Atomics.wait(AUTH_FILE_STABILITY_SLEEP, 0, 0, delayMs);
 }
 
 type ReadAuthDataResult = { status: "ok"; data: unknown } | AuthTokenResolution;
+type ReadAuthSnapshotResult = { status: "ok"; content: string } | AuthTokenResolution;
 
-function readAuthData(authPath: string, readFile: ReadAuthFile): ReadAuthDataResult {
-	for (let attempt = 1; attempt <= AUTH_FILE_PARSE_RETRY_ATTEMPTS; attempt++) {
+function retryUntilStable(deadline: number): boolean {
+	const remaining = deadline - Date.now();
+	if (remaining <= 0) return false;
+	sleepSync(Math.min(AUTH_FILE_STABILITY_RETRY_DELAY_MS, remaining));
+	return true;
+}
+
+function readAuthSnapshot(
+	authPath: string,
+	readFile: ReadAuthFile,
+	checkLock: CheckAuthFileLock,
+): ReadAuthSnapshotResult {
+	const deadline = Date.now() + AUTH_FILE_STABILITY_TIMEOUT_MS;
+
+	for (;;) {
+		let locked: boolean;
 		try {
-			return { status: "ok", data: JSON.parse(readFile(authPath)) as unknown };
+			locked = checkLock(authPath);
+		} catch {
+			return { status: "malformed" };
+		}
+		if (locked) {
+			if (!retryUntilStable(deadline)) return { status: "malformed" };
+			continue;
+		}
+
+		let first: string;
+		try {
+			first = readFile(authPath);
 		} catch (error) {
-			if (isMissingFileError(error)) return { status: "not_logged_in" };
-			if (!isSyntaxError(error) || attempt === AUTH_FILE_PARSE_RETRY_ATTEMPTS) {
+			try {
+				locked = checkLock(authPath);
+			} catch {
 				return { status: "malformed" };
 			}
-			sleepSync(AUTH_FILE_PARSE_RETRY_DELAY_MS);
+			if (locked) {
+				if (!retryUntilStable(deadline)) return { status: "malformed" };
+				continue;
+			}
+			return isMissingFileError(error) ? { status: "not_logged_in" } : { status: "malformed" };
 		}
-	}
 
-	return { status: "malformed" };
+		try {
+			locked = checkLock(authPath);
+		} catch {
+			return { status: "malformed" };
+		}
+		if (locked) {
+			if (!retryUntilStable(deadline)) return { status: "malformed" };
+			continue;
+		}
+
+		let second: string;
+		try {
+			second = readFile(authPath);
+		} catch (error) {
+			try {
+				locked = checkLock(authPath);
+			} catch {
+				return { status: "malformed" };
+			}
+			if (locked) {
+				if (!retryUntilStable(deadline)) return { status: "malformed" };
+				continue;
+			}
+			return isMissingFileError(error) ? { status: "not_logged_in" } : { status: "malformed" };
+		}
+
+		try {
+			locked = checkLock(authPath);
+		} catch {
+			return { status: "malformed" };
+		}
+		if (locked || first !== second) {
+			if (!retryUntilStable(deadline)) return { status: "malformed" };
+			continue;
+		}
+
+		return { status: "ok", content: second };
+	}
+}
+
+function readAuthData(authPath: string, readFile: ReadAuthFile, checkLock: CheckAuthFileLock): ReadAuthDataResult {
+	const snapshot = readAuthSnapshot(authPath, readFile, checkLock);
+	if (snapshot.status !== "ok") return snapshot;
+	try {
+		return { status: "ok", data: JSON.parse(snapshot.content) as unknown };
+	} catch {
+		return { status: "malformed" };
+	}
 }
 
 function resolveConfiguredApiKey(
@@ -173,9 +265,10 @@ response. Output to a TTY is refused unless --force is supplied.
 export function resolveAuthToken(options: AuthTokenResolutionOptions = {}): AuthTokenResolution {
 	const authPath = options.authPath ?? getAuthPath();
 	const readFile = options.readFile ?? ((path: string) => readFileSync(path, "utf8"));
+	const checkLock = options.checkLock ?? DEFAULT_CHECK_AUTH_FILE_LOCK;
 	const ambientEnv = options.env ?? process.env;
 
-	const readResult = readAuthData(authPath, readFile);
+	const readResult = readAuthData(authPath, readFile, checkLock);
 	if (readResult.status !== "ok") return readResult;
 	const data = readResult.data;
 
