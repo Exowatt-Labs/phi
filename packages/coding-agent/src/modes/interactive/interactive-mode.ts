@@ -92,6 +92,7 @@ import {
 } from "../../core/model-resolver.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
 import type { ResourceDiagnostic } from "../../core/resource-loader.ts";
+import { formatUsd, getRoutingBreakdown } from "../../core/routing.ts";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.ts";
 import { type SessionEntry, SessionManager, sessionEntryToDisplayMessages } from "../../core/session-manager.ts";
 import type { UiMode } from "../../core/settings-manager.ts";
@@ -2922,6 +2923,11 @@ export class InteractiveMode {
 			}
 			if (text === "/session") {
 				this.handleSessionCommand();
+				this.editor.setText("");
+				return;
+			}
+			if (text === "/routing") {
+				this.handleRoutingCommand();
 				this.editor.setText("");
 				return;
 			}
@@ -6360,6 +6366,66 @@ export class InteractiveMode {
 						: `\n${theme.fg("dim", "Cache Re-billed:")} ${detail}`;
 			}
 		}
+
+		this.chatContainer.addChild(new Spacer(1));
+		this.chatContainer.addChild(new Text(info, 1, 0));
+		this.ui.requestRender();
+	}
+
+	private handleRoutingCommand(): void {
+		const breakdown = getRoutingBreakdown(this.sessionManager.getEntries(), (provider, id) =>
+			this.session.modelRuntime.getModel(provider, id),
+		);
+		if (breakdown.requests === 0) {
+			this.chatContainer.addChild(new Spacer(1));
+			this.chatContainer.addChild(
+				new Text(
+					theme.fg(
+						"dim",
+						"No exowatt/auto requests in this session yet. Ctrl+P → exowatt/auto, then send a prompt.",
+					),
+					1,
+					0,
+				),
+			);
+			this.ui.requestRender();
+			return;
+		}
+
+		const estimatedCost = `~${formatUsd(breakdown.totalCostUsd)}`;
+		const unpriced = breakdown.unpriced > 0 ? ` (${breakdown.unpriced} unpriced)` : "";
+		let info = `${theme.bold("Routing (exowatt/auto)")}\n`;
+		info += `${theme.fg("dim", "Requests:")} ${breakdown.requests}   ${theme.fg("dim", "Cost:")} ${estimatedCost}${unpriced}\n`;
+		info += `${theme.fg("dim", "By served model:")}\n`;
+
+		const modelWidth = Math.max("model".length, ...breakdown.buckets.map((bucket) => bucket.servedModel.length));
+		const requestWidth = Math.max(
+			"requests".length,
+			...breakdown.buckets.map((bucket) => `${bucket.count} req`.length),
+		);
+		const costWidth = Math.max(
+			"cost".length,
+			...breakdown.buckets.map((bucket) => `~${formatUsd(bucket.costUsd)}`.length),
+		);
+		for (const bucket of breakdown.buckets) {
+			const model = `  ${bucket.servedModel.padEnd(modelWidth)}`;
+			const requests = `${bucket.count} req`.padStart(requestWidth);
+			const cost = `~${formatUsd(bucket.costUsd)}`.padStart(costWidth);
+			const tokens = `↑${formatTokens(bucket.input)} ↓${formatTokens(bucket.output)}`;
+			info += `${theme.fg("dim", `${model}${requests}   ${cost}   ${tokens}`)}\n`;
+		}
+
+		for (const counterfactual of breakdown.counterfactuals) {
+			if (!counterfactual.available) {
+				info += `${theme.fg("dim", `Saved vs all-${counterfactual.model}:`)} n/a (exowatt/${counterfactual.model} not in catalog)\n`;
+				continue;
+			}
+			const savings = formatUsd(Math.abs(counterfactual.savedUsd));
+			const savingsText = counterfactual.savedUsd < 0 ? `-${savings}` : savings;
+			const savingsColor = counterfactual.savedUsd < 0 ? "warning" : "success";
+			info += `${theme.fg("dim", `Saved vs all-${counterfactual.model}:`)} ${theme.fg(savingsColor, savingsText)} ${theme.fg("dim", `(would have cost ${formatUsd(counterfactual.costUsd)})`)}\n`;
+		}
+		info += theme.fg("dim", "Costs are estimates from catalog prices × actual tokens.");
 
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new Text(info, 1, 0));

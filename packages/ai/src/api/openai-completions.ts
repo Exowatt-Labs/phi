@@ -41,6 +41,7 @@ import {
 	normalizeProviderError,
 } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
+import { extractGatewayRouting } from "../utils/gateway-routing.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { parseStreamingJson } from "../utils/json-parse.ts";
@@ -256,7 +257,10 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 					signal: options?.signal,
 				},
 			);
-			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
+			const responseHeaders = headersToRecord(response.headers);
+			await options?.onResponse?.({ status: response.status, headers: responseHeaders }, model);
+			const routing = extractGatewayRouting(model, responseHeaders);
+			if (routing) output.routing = routing;
 			stream.push({ type: "start", partial: output });
 
 			interface StreamingToolCallBlock extends ToolCall {

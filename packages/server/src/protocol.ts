@@ -39,6 +39,9 @@ type _ProtocolModelInputsFitAi = Assert<ProtocolModelInput extends AiModelInput 
  *
  * `providerErrorMessage` likewise: it is the unprefixed copy the error classifiers match against,
  * and clients get the same text inside the attributed `errorMessage` they already receive.
+ *
+ * `routing` (Exowatt gateway `auto` served-model/cost metadata) stays server-side for now: the
+ * TUI renders it from the session transcript, and no remote client consumes it yet.
  */
 type _AiTextContentFieldsAccountedFor = Assert<ExactKeys<AiTextContent, "type" | "text" | "textSignature">>;
 type _AiThinkingContentFieldsAccountedFor = Assert<
@@ -90,6 +93,7 @@ type _AiAssistantMessageFieldsAccountedFor = Assert<
 		| "api"
 		| "provider"
 		| "model"
+		| "routing"
 		| "responseModel"
 		| "responseId"
 		| "diagnostics"

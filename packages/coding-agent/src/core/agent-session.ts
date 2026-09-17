@@ -108,6 +108,7 @@ import { ModelRegistry } from "./model-registry.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
+import { applyRoutedCost } from "./routing.ts";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
 import {
 	CURRENT_SESSION_VERSION,
@@ -1056,6 +1057,11 @@ export class AgentSession {
 					}
 				}
 			}
+		}
+
+		// Gateway-routed (exowatt/auto) turns are billed at the served model's price, not auto's placeholder.
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			applyRoutedCost(event.message, (provider, id) => this._modelRuntime.getModel(provider, id));
 		}
 
 		// Emit to extensions first

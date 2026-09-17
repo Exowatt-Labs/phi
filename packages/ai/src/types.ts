@@ -430,12 +430,45 @@ export interface RefusalDetails {
 	explanation?: string;
 }
 
+/**
+ * Where a gateway-routed request actually went. Populated only for the
+ * Exowatt gateway's Jev-routed `auto` model group (provider `exowatt`,
+ * model `auto`), from LiteLLM's `x-litellm-*` response headers and the
+ * router hook's optional `x-auto-*` headers. Absent for every other model,
+ * even when the same gateway headers are present on the response.
+ */
+export interface RoutingInfo {
+	/** Model id the client asked for (`auto`). */
+	requestedModel: string;
+	/** Gateway model group that served the request (`x-litellm-model-group`, e.g. `luna`). */
+	servedModel: string;
+	/** Upstream provider model id (`x-litellm-model-name`, e.g. `bedrock_mantle/openai.gpt-5.6-luna`). */
+	upstreamModel?: string;
+	/**
+	 * Cost of this response in USD. `gateway` = `x-litellm-response-cost` as billed by
+	 * LiteLLM (non-streaming only; streams end before the gateway knows the cost);
+	 * `estimate` = served model's catalog price applied to the actual token usage.
+	 */
+	costUsd?: number;
+	costSource?: "gateway" | "estimate";
+	/** LiteLLM call id (`x-litellm-call-id`) for cross-referencing gateway logs. */
+	callId?: string;
+	/** Jev tier decision (`x-auto-tier`), when the router hook exposes it. */
+	tier?: string;
+	/** Jev intent classification (`x-auto-intent`), when exposed. */
+	intent?: string;
+	/** Jev tier confidence 0..1 (`x-auto-confidence`), when exposed. */
+	confidence?: number;
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (TextContent | ThinkingContent | ToolCall)[];
 	api: Api;
 	provider: ProviderId;
 	model: string;
+	/** Gateway routing decision for `exowatt/auto`; see RoutingInfo. Persisted with the message. */
+	routing?: RoutingInfo;
 	responseModel?: string; // Concrete model the server said it served (e.g. OpenRouter `auto` -> `anthropic/...`); equals `model` when confirmed, absent when the server never named one
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	diagnostics?: AssistantMessageDiagnostic[]; // Redacted provider/runtime diagnostics for failures and recoveries.

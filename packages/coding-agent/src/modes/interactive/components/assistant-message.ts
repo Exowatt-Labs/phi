@@ -1,6 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { Container, Markdown, type MarkdownTheme, Spacer, Text } from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
+import { formatRoutingTrailer, isAutoRouted } from "../../../core/routing.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
 import { createMarkdownTransform } from "./markdown-transform.ts";
 
@@ -205,6 +206,19 @@ export class AssistantMessageComponent extends Container {
 				this.contentContainer.addChild(new Spacer(1));
 				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
 			}
+		}
+
+		if (isAutoRouted(message) && message.stopReason !== "error" && message.stopReason !== "aborted") {
+			const routing = message.routing;
+			const trailer = formatRoutingTrailer(routing);
+			// Split the plain helper text around the served model so only that token is highlighted.
+			const head = `${routing.requestedModel} routed to `;
+			const rest = trailer.startsWith(head + routing.servedModel)
+				? trailer.slice(head.length + routing.servedModel.length)
+				: ` · ${trailer}`;
+			const themedTrailer =
+				theme.fg("dim", `⇢ ${head}`) + theme.bold(theme.fg("accent", routing.servedModel)) + theme.fg("dim", rest);
+			this.contentContainer.addChild(new Text(themedTrailer, this.outputPad, 0));
 		}
 	}
 }
