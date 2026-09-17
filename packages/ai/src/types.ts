@@ -8,6 +8,7 @@ import type { OpenAICodexResponsesOptions } from "./api/openai-codex-responses.t
 import type { OpenAICompletionsOptions } from "./api/openai-completions.ts";
 import type { OpenAIResponsesOptions } from "./api/openai-responses.ts";
 import type { PiMessagesOptions } from "./api/pi-messages.ts";
+import type { AuthRequiredDetails } from "./auth/errors.ts";
 import type { AssistantMessageDiagnostic } from "./utils/diagnostics.ts";
 import type { AssistantMessageEventStream } from "./utils/event-stream.ts";
 
@@ -441,6 +442,8 @@ export interface AssistantMessage {
 	usage: Usage;
 	stopReason: StopReason;
 	errorMessage?: string;
+	/** Structured recovery metadata for terminal OAuth failures. */
+	authRequired?: AuthRequiredDetails;
 	/**
 	 * The provider's own error text, before phi prefixed it with the model the
 	 * request was addressed to (see `attributeProviderError`). Set only when the

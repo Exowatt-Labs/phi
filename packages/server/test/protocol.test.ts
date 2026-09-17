@@ -258,6 +258,20 @@ describe("pi-ai protocol bridge", () => {
 		);
 		expect(resultWithMessage).toMatchObject({ status: "error", stopReason: "error", errorMessage: "failed" });
 		assertValidServerPayload(resultWithMessage);
+
+		const authRequired = {
+			provider: "anthropic",
+			reason: "invalid_grant" as const,
+			loginCommand: "phi" as const,
+			interactiveCommand: "/login anthropic",
+			credentialInvalidated: true,
+		};
+		const resultWithAuth = toProtocolAssistantMessage(
+			{ ...message, errorMessage: "login required", authRequired },
+			{ id: "message-auth-required" },
+		);
+		expect(resultWithAuth).toMatchObject({ status: "error", authRequired });
+		assertValidServerPayload(resultWithAuth);
 	});
 
 	test("rejects invalid source identifiers and timestamps", () => {

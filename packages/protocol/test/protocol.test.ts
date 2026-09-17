@@ -137,6 +137,17 @@ describe("protocol validation", () => {
 		{ status: "complete", stopReason: "stop" },
 		{ status: "error", stopReason: "error" },
 		{ status: "error", stopReason: "error", errorMessage: "failed" },
+		{
+			status: "error",
+			stopReason: "error",
+			authRequired: {
+				provider: "anthropic",
+				reason: "invalid_grant",
+				loginCommand: "phi",
+				interactiveCommand: "/login anthropic",
+				credentialInvalidated: true,
+			},
+		},
 		{ status: "aborted", stopReason: "aborted" },
 	])("accepts a consistent $status assistant item", (state) => {
 		const message = itemMessage(

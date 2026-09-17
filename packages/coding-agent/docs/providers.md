@@ -5,6 +5,7 @@ Pi supports subscription-based providers via OAuth and API key providers via env
 ## Table of Contents
 
 - [Subscriptions](#subscriptions)
+- [OAuth Troubleshooting](#oauth-troubleshooting)
 - [API Keys](#api-keys)
 - [Auth File](#auth-file)
 - [Cloud Providers](#cloud-providers)
@@ -54,6 +55,20 @@ Anthropic subscription auth is active for Claude Pro/Max accounts. Third-party h
 ### Radius
 
 Radius is a dynamic `pi-messages` gateway. `/login radius` stores OAuth tokens in `auth.json`; the gateway catalog is refreshed independently and cached in `models-store.json`. Custom Radius gateways can be declared in `models.json` with `"oauth": "radius"` and a gateway `baseUrl`.
+
+## OAuth Troubleshooting
+
+An `invalid_grant` response means the provider no longer accepts the stored refresh token. Phi removes the rejected credential inside the same locked refresh transaction, stops automatic retries, and reports an authentication-required error. A login queued by another process runs after that transaction and is preserved. The session and failed turn remain available to retry after login.
+
+For Anthropic, recover from a terminal:
+
+1. Run `phi` interactively.
+2. Enter `/login anthropic` and complete the browser flow.
+3. Return to the original client and retry the failed turn.
+
+`/login` is an interactive command; `phi "/login anthropic"` would submit text as an initial model prompt instead of running the login flow.
+
+Concurrent phi processes that use the same `auth.json` serialize rotating refreshes with a cross-process lock and reread the credential before writing. Treat OAuth credentials as machine-local: do not copy or synchronize `auth.json` between a Mac and a devbox. Independent machines have independent stores and cannot coordinate token rotation, so run the login flow separately on each machine. Whether a provider permits multiple simultaneous machine logins is provider policy, not a guarantee phi can make.
 
 ## API Keys
 

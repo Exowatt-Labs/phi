@@ -123,6 +123,14 @@ export const UserTranscriptItemSchema = StrictObject({
 	content: Type.Array(UserContentSchema),
 	timestamp: TimestampSchema,
 });
+const AuthRequiredSchema = StrictObject({
+	provider: Type.String({ minLength: 1 }),
+	reason: Type.Literal("invalid_grant"),
+	loginCommand: Type.Literal("phi"),
+	interactiveCommand: Type.String({ minLength: 1 }),
+	credentialInvalidated: Type.Boolean(),
+});
+
 const AssistantTranscriptItemProperties = {
 	id: IdSchema,
 	role: Type.Literal("assistant"),
@@ -146,6 +154,7 @@ const ErrorAssistantTranscriptItemSchema = StrictObject({
 	status: Type.Literal("error"),
 	stopReason: Type.Literal("error"),
 	errorMessage: Type.Optional(Type.String({ minLength: 1 })),
+	authRequired: Type.Optional(AuthRequiredSchema),
 });
 const AbortedAssistantTranscriptItemSchema = StrictObject({
 	...AssistantTranscriptItemProperties,

@@ -8,4 +8,5 @@
 
 ### Added
 
+- Added optional structured `authRequired` metadata to failed assistant transcript items so remote hosts can offer the provider's exact interactive login recovery.
 - Added transport-neutral CBOR protocol schemas, codecs, and length-prefixed framing for remote pi sessions.

@@ -1,5 +1,6 @@
 import type { ProviderEnv } from "../types.ts";
 import { formatThrownValue } from "../utils/diagnostics.ts";
+import { type AuthRequiredDetails, isInvalidGrantError } from "./errors.ts";
 import type {
 	ApiKeyAuth,
 	ApiKeyCredential,
@@ -12,7 +13,14 @@ import type {
 	ProviderAuth,
 } from "./types.ts";
 
-export type ModelsErrorCode = "model_source" | "model_validation" | "provider" | "stream" | "auth" | "oauth";
+export type ModelsErrorCode =
+	| "model_source"
+	| "model_validation"
+	| "provider"
+	| "stream"
+	| "auth"
+	| "oauth"
+	| "auth_required";
 
 export interface AuthResolutionOverrides {
 	apiKey?: string;
@@ -23,11 +31,17 @@ export interface AuthResolutionOverrides {
 
 export class ModelsError extends Error {
 	readonly code: ModelsErrorCode;
+	readonly authRequired?: AuthRequiredDetails;
 
-	constructor(code: ModelsErrorCode, message: string, options?: { cause?: unknown }) {
-		super(withCauseDetail(message, options?.cause), options);
+	constructor(
+		code: ModelsErrorCode,
+		message: string,
+		options?: { cause?: unknown; authRequired?: AuthRequiredDetails; includeCauseInMessage?: boolean },
+	) {
+		super(options?.includeCauseInMessage === false ? message : withCauseDetail(message, options?.cause), options);
 		this.name = "ModelsError";
 		this.code = code;
+		this.authRequired = options?.authRequired;
 	}
 }
 
@@ -93,11 +107,81 @@ function overlayEnvAuthContext(base: AuthContext, env: ProviderEnv): AuthContext
 }
 
 const DEFAULT_OAUTH_MINIMUM_VALIDITY_MS = 5 * 60 * 1000;
+const oauthRefreshFlights = new WeakMap<CredentialStore, Map<string, Promise<Credential | undefined>>>();
+
+function authRequiredError(providerId: string, credentialInvalidated: boolean): ModelsError {
+	const interactiveCommand = `/login ${providerId}`;
+	return new ModelsError(
+		"auth_required",
+		`Authentication required for ${providerId}: the stored OAuth refresh token is no longer valid. Run \`phi\`, enter \`${interactiveCommand}\`, then retry this turn.`,
+		{
+			includeCauseInMessage: false,
+			authRequired: {
+				provider: providerId,
+				reason: "invalid_grant",
+				loginCommand: "phi",
+				interactiveCommand,
+				credentialInvalidated,
+			},
+		},
+	);
+}
 
 /**
- * OAuth resolution with double-checked locking: tokens with less than five
- * minutes remaining lock, re-check expiry under the lock, refresh once
- * globally, and persist the rotated credential before release.
+ * Share one refresh result per store/provider inside a process. Caller abort
+ * signals are intentionally not forwarded: one waiter must not cancel the
+ * credential rotation for unrelated concurrent waiters.
+ */
+export function refreshStoredOAuth(
+	credentials: CredentialStore,
+	providerId: string,
+	oauth: OAuthAuth,
+	expiresSoon: (credential: OAuthCredential) => boolean,
+): Promise<Credential | undefined> {
+	let flights = oauthRefreshFlights.get(credentials);
+	if (!flights) {
+		flights = new Map();
+		oauthRefreshFlights.set(credentials, flights);
+	}
+	const existing = flights.get(providerId);
+	if (existing) return existing;
+
+	const flight = (async () => {
+		let invalidGrant: unknown;
+		let post: Credential | undefined;
+		try {
+			post = await credentials.modify(providerId, async (current) => {
+				if (current?.type !== "oauth") return undefined; // logged out meanwhile
+				if (!expiresSoon(current)) return undefined; // another process/request refreshed
+				try {
+					return await oauth.refresh(current);
+				} catch (error) {
+					if (isInvalidGrantError(error)) {
+						invalidGrant = error;
+						return null; // atomically remove the credential under the refresh lock
+					}
+					throw new ModelsError("oauth", `OAuth refresh failed for ${providerId}`, { cause: error });
+				}
+			});
+		} catch (error) {
+			if (error instanceof ModelsError) throw error;
+			throw new ModelsError("auth", `Credential store modify failed for ${providerId}`, { cause: error });
+		}
+		if (invalidGrant) throw authRequiredError(providerId, true);
+		return post;
+	})();
+	flights.set(providerId, flight);
+	const clearFlight = () => {
+		if (flights?.get(providerId) === flight) flights.delete(providerId);
+	};
+	void flight.then(clearFlight, clearFlight);
+	return flight;
+}
+
+/**
+ * OAuth resolution with process-local singleflight plus store locking: tokens
+ * with less than five minutes remaining re-check expiry under the store lock,
+ * refresh once globally, and persist the rotated credential before release.
  */
 async function resolveStoredOAuth(
 	credentials: CredentialStore,
@@ -111,23 +195,12 @@ async function resolveStoredOAuth(
 	let credential = stored;
 
 	if (expiresSoon(credential)) {
-		// Optimistic check said expired; the authoritative check runs under the lock.
-		let post: Credential | undefined;
-		try {
-			post = await credentials.modify(providerId, async (current) => {
-				if (current?.type !== "oauth") return undefined; // logged out meanwhile
-				if (!expiresSoon(current)) return undefined; // another process/request refreshed
-				try {
-					return await oauth.refresh(current);
-				} catch (error) {
-					throw new ModelsError("oauth", `OAuth refresh failed for ${providerId}`, { cause: error });
-				}
-			});
-		} catch (error) {
-			if (error instanceof ModelsError) throw error;
-			throw new ModelsError("auth", `Credential store modify failed for ${providerId}`, { cause: error });
+		const post = await refreshStoredOAuth(credentials, providerId, oauth, expiresSoon);
+		if (post?.type !== "oauth") {
+			const current = await readCredential(credentials, providerId);
+			if (!current) throw authRequiredError(providerId, false);
+			return undefined; // credential type changed meanwhile; let the caller retry
 		}
-		if (post?.type !== "oauth") return undefined; // logged out meanwhile
 		credential = post;
 		// The normal five-minute window triggers a refresh but does not impose a
 		// provider contract. Explicit callers (such as bearer-token export) do
