@@ -70,7 +70,7 @@ Capture the output directly into a protected pipe, pass it only to the request
 that needs it, and avoid shell tracing. Do not put the token in a subprocess's
 arguments. For example, curl can read the header from standard input:
 
-```sh
+```bash
 set +x
 set -o pipefail
 { printf 'Authorization: Bearer '; phi auth token; } |

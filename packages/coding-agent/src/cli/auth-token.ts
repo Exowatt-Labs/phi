@@ -38,7 +38,9 @@ export interface AuthTokenCommandIo extends AuthTokenResolutionOptions {
 const AUTH_FILE_STABILITY_TIMEOUT_MS = 1_000;
 const AUTH_FILE_STABILITY_RETRY_DELAY_MS = 20;
 const AUTH_FILE_STABILITY_SLEEP = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-const AUTH_FILE_LOCK_STALE_MS = Number.POSITIVE_INFINITY;
+// Match the longest stale threshold used by AuthStorage's writers so a crashed
+// writer cannot permanently block this read-only command.
+const AUTH_FILE_LOCK_STALE_MS = 30_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
