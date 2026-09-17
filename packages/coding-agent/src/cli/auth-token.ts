@@ -32,6 +32,9 @@ export interface AuthTokenCommandIo extends AuthTokenResolutionOptions {
 	writeStderr?: (output: string) => void;
 }
 
+const AUTH_FILE_PARSE_RETRY_ATTEMPTS = 5;
+const AUTH_FILE_PARSE_RETRY_DELAY_MS = 20;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -42,6 +45,35 @@ function isStringRecord(value: unknown): value is Environment {
 
 function isMissingFileError(error: unknown): boolean {
 	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
+}
+
+function isSyntaxError(error: unknown): error is SyntaxError {
+	return error instanceof SyntaxError;
+}
+
+function sleepSync(delayMs: number): void {
+	const start = Date.now();
+	while (Date.now() - start < delayMs) {
+		// Sleep synchronously to preserve the pre-startup synchronous command path.
+	}
+}
+
+type ReadAuthDataResult = { status: "ok"; data: unknown } | AuthTokenResolution;
+
+function readAuthData(authPath: string, readFile: ReadAuthFile): ReadAuthDataResult {
+	for (let attempt = 1; attempt <= AUTH_FILE_PARSE_RETRY_ATTEMPTS; attempt++) {
+		try {
+			return { status: "ok", data: JSON.parse(readFile(authPath)) as unknown };
+		} catch (error) {
+			if (isMissingFileError(error)) return { status: "not_logged_in" };
+			if (!isSyntaxError(error) || attempt === AUTH_FILE_PARSE_RETRY_ATTEMPTS) {
+				return { status: "malformed" };
+			}
+			sleepSync(AUTH_FILE_PARSE_RETRY_DELAY_MS);
+		}
+	}
+
+	return { status: "malformed" };
 }
 
 function resolveConfiguredApiKey(
@@ -143,12 +175,9 @@ export function resolveAuthToken(options: AuthTokenResolutionOptions = {}): Auth
 	const readFile = options.readFile ?? ((path: string) => readFileSync(path, "utf8"));
 	const ambientEnv = options.env ?? process.env;
 
-	let data: unknown;
-	try {
-		data = JSON.parse(readFile(authPath)) as unknown;
-	} catch (error) {
-		return isMissingFileError(error) ? { status: "not_logged_in" } : { status: "malformed" };
-	}
+	const readResult = readAuthData(authPath, readFile);
+	if (readResult.status !== "ok") return readResult;
+	const data = readResult.data;
 
 	if (!isRecord(data)) return { status: "malformed" };
 	const rawCredential = data[EXOWATT_PROVIDER_ID];

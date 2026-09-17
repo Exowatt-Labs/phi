@@ -199,6 +199,21 @@ describe("auth token command", () => {
 		expect(unreadable.stdout).toBe("");
 	});
 
+	test("retries a transient partial auth-store read before reporting malformed", () => {
+		let reads = 0;
+		const resolution = resolveAuthToken({
+			readFile: () => {
+				reads++;
+				return reads === 1
+					? '{"exowatt":{"type":"api_key","key":"gateway-api-key"'
+					: '{"exowatt":{"type":"api_key","key":"gateway-api-key"}}';
+			},
+		});
+
+		expect(resolution).toEqual({ status: "success", token: "gateway-api-key" });
+		expect(reads).toBe(2);
+	});
+
 	test("refuses to print to a TTY without exposing the token", () => {
 		let read = false;
 		const result = runCommand(["auth", "token"], {
