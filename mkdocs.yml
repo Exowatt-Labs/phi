@@ -19,6 +19,7 @@ nav:
   - Home: index.md
   - Onboarding: onboarding.md
   - Install phi: install.md
+  - Gateway token for external tools: auth-token.md
   - Distribution & updates: distribution.md
   - '"/btw" — side questions': btw.md
   - Memory — persistent project knowledge: memory.md

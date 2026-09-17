@@ -96,7 +96,7 @@ Then point it at the gateway:
   `/hub install farce/phi-config`. Its credential-free model catalog adds the
   bare `sol`, `terra`, and `luna` routes; set the referenced environment key or
   provide recipient-local auth. Your own `~/.pi/agent/models.json` always wins.
-- **Manual path:** edit `~/.pi/agent/models.json` and `auth.json` yourself.
+- **Manual path:** edit `~/.pi/agent/models.json` and [`auth.json`](auth-token.md#credential-store-boundary) yourself. External tools should use [`phi auth token`](auth-token.md), not read the file directly.
 
 Details, uninstall, and the npm warning: [Install phi](install.md).
 
@@ -126,7 +126,7 @@ Three things worth knowing before you trust it:
 - **Settings fragments never auto-apply.** `/hub apply-settings` shows a
   key-by-key diff and writes a backup first; `/hub revert-settings` restores it.
 - **Secrets cannot leave.** A client-side and server-side guard refuses
-  `auth.json`, `mcp.json`, `.env*`, and anything matching credential patterns
+  [`auth.json`](auth-token.md), `mcp.json`, `.env*`, and anything matching credential patterns
   (`sk-ant-`, `AKIA…`, `ghp_`, `phk_`, `glsa_`, literal bearer tokens…). Share
   MCP wiring as `mcp.json.example` with `Bearer $TOKEN`-style env references.
 
@@ -218,5 +218,5 @@ else.
 `"org"` (default) | `"all"` | `"off"`.
 
 **Never do:** publish to public npm; run `npm i -g @earendil-works/pi-coding-agent`
-expecting phi (that's upstream pi); export `auth.json` / `mcp.json` / literal tokens
+expecting phi (that's upstream pi); export [`auth.json`](auth-token.md) / `mcp.json` / literal tokens
 through the hub (the guard will refuse, don't route around it).

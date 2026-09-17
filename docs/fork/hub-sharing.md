@@ -214,7 +214,7 @@ Exportable:
 
 Never exportable:
 
-- `auth.json`, `hub.json`, `credentials*`, `.env*`, `mcp.json`, and any bare or
+- [`auth.json`](../auth-token.md), `hub.json`, `credentials*`, `.env*`, `mcp.json`, and any bare or
   misplaced `models.json` (only the canonical `models/models.json` is a bundle)
 - `packages`, resource path arrays, `npmCommand`, provider configuration —
   machine-local plumbing that would break on someone else's laptop
@@ -256,7 +256,7 @@ non-secret headers like `Accept` — publish untouched.
 **How the recipient gets credentials.** They never come from the bundle. When an
 imported model bundle is enabled, phi layers its `models/models.json` *beneath*
 your own `~/.pi/agent/models.json`, and the actual key is resolved the usual way
-at request time — from `auth.json` (`/login`), an environment variable named by
+at request time — from [`auth.json`](../auth-token.md) (`/login`), an environment variable named by
 the bundle's `$ENV` reference, or your own local `models.json`. The bundle
 supplies the shape; you supply the secret.
 
