@@ -34,6 +34,7 @@ export interface AuthTokenCommandIo extends AuthTokenResolutionOptions {
 
 const AUTH_FILE_PARSE_RETRY_ATTEMPTS = 5;
 const AUTH_FILE_PARSE_RETRY_DELAY_MS = 20;
+const AUTH_FILE_PARSE_RETRY_SLEEP = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -52,10 +53,9 @@ function isSyntaxError(error: unknown): error is SyntaxError {
 }
 
 function sleepSync(delayMs: number): void {
-	const start = Date.now();
-	while (Date.now() - start < delayMs) {
-		// Sleep synchronously to preserve the pre-startup synchronous command path.
-	}
+	// Keep the pre-startup command path synchronous without burning CPU while a
+	// concurrent auth-store writer finishes its in-place update.
+	Atomics.wait(AUTH_FILE_PARSE_RETRY_SLEEP, 0, 0, delayMs);
 }
 
 type ReadAuthDataResult = { status: "ok"; data: unknown } | AuthTokenResolution;
