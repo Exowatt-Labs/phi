@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { OAuthTokenError } from "../src/auth/errors.ts";
 import { anthropicOAuth } from "../src/auth/oauth/anthropic.ts";
 import type { AuthEvent, AuthPrompt } from "../src/auth/types.ts";
 
@@ -54,6 +55,15 @@ async function rejectedWithoutSecret(promise: Promise<unknown>, secret: string):
 	expect(text.join("\n")).not.toContain(secret);
 	return thrown as Error;
 }
+
+const fetchRejectionCases: Array<["refresh" | "login", () => unknown]> = [
+	["refresh", () => "sentinel-fetch-rejection"],
+	["refresh", () => new Error("sentinel-fetch-error", { cause: new Error("sentinel-fetch-cause") })],
+	["refresh", () => new OAuthTokenError("sentinel-fetch-secret", 418, "https://sentinel-fetch-secret")],
+	["login", () => "sentinel-fetch-rejection"],
+	["login", () => new Error("sentinel-fetch-error", { cause: new Error("sentinel-fetch-cause") })],
+	["login", () => new OAuthTokenError("sentinel-fetch-secret", 418, "https://sentinel-fetch-secret")],
+];
 
 describe.sequential("Anthropic OAuth", () => {
 	afterEach(() => {
@@ -167,6 +177,30 @@ describe.sequential("Anthropic OAuth", () => {
 		);
 		expect(error).toMatchObject({ oauthErrorCode: "token_endpoint_error" });
 		expect(error.message).toContain("error=token_endpoint_error");
+	});
+
+	it.each(fetchRejectionCases)("does not expose arbitrary %s fetch rejections", async (operation, rejection) => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => Promise.reject(rejection())),
+		);
+		const request =
+			operation === "refresh"
+				? anthropicOAuth.refresh({
+						type: "oauth",
+						access: "old-access-token",
+						refresh: "stale-refresh-token",
+						expires: 0,
+					})
+				: anthropicOAuth.login({
+						notify: () => {},
+						prompt: async (prompt) => {
+							if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
+							return "authorization-code";
+						},
+					});
+		const error = await rejectedWithoutSecret(request, "sentinel-fetch");
+		expect(error.message).toContain("OAuth token endpoint request failed");
 	});
 
 	it("does not expose non-JSON successful refresh responses or parser causes", async () => {

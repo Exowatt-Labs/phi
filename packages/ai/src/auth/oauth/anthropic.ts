@@ -80,21 +80,17 @@ function parseAuthorizationInput(input: string): { code?: string; state?: string
 	return { code: value };
 }
 
-function formatErrorDetails(error: unknown): string {
-	if (error instanceof Error) {
-		const details: string[] = [`${error.name}: ${error.message}`];
-		const errorWithCode = error as Error & { code?: string; errno?: number | string; cause?: unknown };
-		if (errorWithCode.code) details.push(`code=${errorWithCode.code}`);
-		if (typeof errorWithCode.errno !== "undefined") details.push(`errno=${String(errorWithCode.errno)}`);
-		if (typeof error.cause !== "undefined") {
-			details.push(`cause=${formatErrorDetails(error.cause)}`);
-		}
-		if (error.stack) {
-			details.push(`stack=${error.stack}`);
-		}
-		return details.join("; ");
+/** Token transport failures may carry response data in messages, stacks, or causes. */
+function formatTokenRequestError(error: unknown): string {
+	if (error instanceof OAuthTokenError) {
+		const code = OAUTH_ERROR_CODES.has(error.oauthErrorCode) ? error.oauthErrorCode : "token_endpoint_error";
+		const status = Number.isInteger(error.status) && error.status >= 100 && error.status <= 599 ? error.status : 0;
+		return `OAuth token request failed. status=${status}; url=${TOKEN_URL}; error=${code}`;
 	}
-	return String(error);
+	if (error instanceof Error && ["AbortError", "TimeoutError", "TypeError"].includes(error.name)) {
+		return `OAuth token endpoint request failed (${error.name})`;
+	}
+	return "OAuth token endpoint request failed";
 }
 
 async function startCallbackServer(expectedState: string): Promise<CallbackServerInfo> {
@@ -181,15 +177,25 @@ const OAUTH_ERROR_CODES = new Set([
 ]);
 
 async function postJson(url: string, body: Record<string, string | number>): Promise<string> {
-	const response = await fetch(url, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Accept: "application/json",
-		},
-		body: JSON.stringify(body),
-		signal: AbortSignal.timeout(30_000),
-	});
+	let response: Response;
+	try {
+		response = await fetch(url, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+			},
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(30_000),
+		});
+	} catch (error) {
+		// A custom fetch may reject with a response, token body, or crafted Error.
+		const kind =
+			error instanceof Error && ["AbortError", "TimeoutError", "TypeError"].includes(error.name)
+				? ` (${error.name})`
+				: "";
+		throw new Error(`OAuth token endpoint request failed${kind}. url=${url}`);
+	}
 
 	const responseBody = await response.text();
 
@@ -258,7 +264,7 @@ async function exchangeAuthorizationCode(
 		});
 	} catch (error) {
 		throw new Error(
-			`Token exchange request failed. url=${TOKEN_URL}; redirect_uri=${redirectUri}; response_type=authorization_code; details=${formatErrorDetails(error)}`,
+			`Token exchange request failed. url=${TOKEN_URL}; redirect_uri=${redirectUri}; response_type=authorization_code; details=${formatTokenRequestError(error)}`,
 		);
 	}
 
@@ -361,7 +367,9 @@ async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredent
 		});
 	} catch (error) {
 		if (error instanceof OAuthTokenError) throw error;
-		throw new Error(`Anthropic token refresh request failed. url=${TOKEN_URL}; details=${formatErrorDetails(error)}`);
+		throw new Error(
+			`Anthropic token refresh request failed. url=${TOKEN_URL}; details=${formatTokenRequestError(error)}`,
+		);
 	}
 
 	const data = parseTokenResponse(responseBody, "refresh");

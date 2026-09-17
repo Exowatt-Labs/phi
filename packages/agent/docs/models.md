@@ -148,9 +148,10 @@ export interface Models {
   /**
    * Resolve request auth for a model. Includes source label for status UI.
    * Resolves undefined when the provider is unknown or unconfigured. Rejects
-   * with ModelsError ("oauth" on refresh failure, "auth" on api-key/store
-   * failure); status/availability UIs catch rejections and render
-   * "needs re-login" instead of treating them as unconfigured.
+   * with ModelsError ("oauth" on non-terminal refresh failure,
+   * "auth_required" on terminal invalid_grant after atomic invalidation,
+   * "auth" on api-key/store failure); status/availability UIs catch rejections
+   * and render "needs re-login" instead of treating them as unconfigured.
    */
   getAuth(model: Model<Api>): Promise<AuthResult | undefined>;
 
@@ -478,16 +479,22 @@ export interface CredentialStore {
   /** Read the stored credential, possibly expired. Display/status use; request auth comes from Models.getAuth(). */
   read(providerId: string): Promise<Credential | undefined>;
 
+  /** List configured provider ids and credential types without exposing values. */
+  list(): Promise<readonly CredentialInfo[]>;
+
   /**
    * Serialized write — the only write path. fn sees the current credential
    * because correct writes (refresh, login-during-refresh) depend on it;
-   * return the new credential, or undefined to leave the entry unchanged.
-   * Mutual exclusion per provider id, cross-process too where the backing
-   * store supports it (file lock). Resolves with the post-write credential.
+   * return the new credential, null to remove the current entry inside this
+   * transaction, or undefined to leave it unchanged. Mutual exclusion per
+   * provider id, cross-process too where the backing store supports it (file
+   * lock). Resolves with the post-write credential. Implementations must handle
+   * null so terminal rotating-token failures can invalidate exactly what they
+   * read before releasing the lock.
    */
   modify(
     providerId: string,
-    fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+    fn: (current: Credential | undefined) => Promise<Credential | null | undefined>,
   ): Promise<Credential | undefined>;
 
   /** Remove (logout). Serialized against modify. */
@@ -517,12 +524,21 @@ if (stored) {
     const oauth = provider.auth.oauth;
     let credential = stored;
     if (Date.now() >= credential.expires) {                 // optimistic check, lock-free
+      let terminalError: unknown;
       const post = await store.modify(provider.id, async (current) => {
         if (current?.type !== "oauth") return undefined;    // logged out meanwhile
-        return Date.now() >= current.expires                // authoritative check, under lock
-          ? oauth.refresh(current)                          // throws -> ModelsError("oauth")
-          : undefined;                                      // another process/request refreshed
+        if (Date.now() < current.expires) return undefined; // another process/request refreshed
+        try {
+          return await oauth.refresh(current);
+        } catch (error) {
+          if (isInvalidGrantError(error)) {
+            terminalError = error;
+            return null;                                     // remove under this lock
+          }
+          throw error;                                       // transient: preserve for ModelsError("oauth")
+        }
       });
+      if (terminalError) throw new ModelsError("auth_required", loginGuidance, { cause: terminalError });
       if (post?.type !== "oauth") return undefined;
       credential = post;
     }
@@ -540,7 +556,7 @@ Properties:
 
 - Double-checked locking, same as today's `refreshOAuthTokenWithLock`: valid tokens cost one `read` and zero locks; expired tokens lock, re-check under the lock, refresh once globally, persist before release.
 - Explicit request auth (stream options `apiKey`/`headers`) is merged per-field on top in `stream()`, winning over everything.
-- Refresh failure rejects with `ModelsError("oauth")`; the stored credential is untouched (preserved for retry). Request paths surface this as a stream error with the real cause ("run /login"); status/availability UIs catch the rejection and render "needs re-login" — documented contract on `getAuth`.
+- Non-terminal refresh failure rejects with `ModelsError("oauth")`; the stored credential is untouched for retry. Terminal `invalid_grant` removes the rejected credential inside the same locked transaction and rejects with `ModelsError("auth_required")` carrying exact interactive login guidance. A login queued behind that transaction writes afterward and is preserved. Request paths surface either as a stream error — documented contract on `getAuth`.
 
 ### Replacing AuthStorage
 
@@ -558,7 +574,8 @@ Today's `getApiKey` priority and its new home:
 
 ```txt
 FileCredentialStore        ports AuthStorage's lock backend: read = memory snapshot,
-                           modify = withLockAsync(re-read, fn, merge-write), delete,
+                           list = non-secret id/type metadata, modify = withLockAsync
+                           (re-read, fn, merge-write; null removes atomically), delete,
                            internal error recording (drainErrors equivalent)
 └─ withConfigValues        $ENV / !command at read
    └─ withRuntimeOverrides --api-key
@@ -802,7 +819,7 @@ Check items off as they land. Keep this list current; it is the working state fo
 
 - [x] Rename `types.ts` `Provider` alias to `ProviderId`; fix call sites.
 - [x] Add `ApiOptionsMap` and `ApiStreamOptions<TApi>` to `types.ts` (type-only imports).
-- [x] New `models.ts`: `Provider<TApi>` interface, `hasApi()` guard, `ModelsError` + codes. Auth types live in `src/auth/types.ts` (`ProviderAuth` = `{ apiKey?, oauth? }`, credentials, `CredentialStore` (`read`/`modify`/`delete`, one credential per provider), `AuthResult`, `AuthContext`, `ModelAuth`, login callbacks), in-memory store in `src/auth/credential-store.ts`, default context in `src/auth/context.ts` (browser-safe node:fs trick), `lazyStream()` in `src/api/lazy.ts`.
+- [x] New `models.ts`: `Provider<TApi>` interface, `hasApi()` guard, `ModelsError` + codes. Auth types live in `src/auth/types.ts` (`ProviderAuth` = `{ apiKey?, oauth? }`, credentials, `CredentialStore` (`read`/`list`/`modify`/`delete`, one credential per provider; `modify` returns `null` for atomic removal), `AuthResult`, `AuthContext`, `ModelAuth`, login callbacks), in-memory store in `src/auth/credential-store.ts`, default context in `src/auth/context.ts` (browser-safe node:fs trick), `lazyStream()` in `src/api/lazy.ts`.
 - [x] `Models`/`MutableModels`/`createModels({ credentials?, authContext? })` with provider map, sync `getModel(s)` (per-provider failure isolation), explicit async `refresh(provider?)`, `getAuth` (decision tree, double-checked locked refresh), `stream/complete/streamSimple/completeSimple` with per-field auth merge. Tests: `packages/ai/test/models-runtime.test.ts`.
 - [x] Keep metadata helpers: `calculateCost`, `getSupportedThinkingLevels`, `clampThinkingLevel`, `modelsAreEqual`.
 
@@ -890,7 +907,8 @@ Ordering for new sessions:
    - Resolve `$ENV`/`!command` in stored API-key `key` and `env` values out of the box using an injected execution/config environment. `$ENV` lookup should come from that environment, and `!command` should run through the shared shell execution path rather than direct `execSync`.
    - Persist raw config values; resolved credentials returned for auth use must be copies and must not rewrite `$ENV`/`!command` strings unless a caller explicitly stores new values.
    - `read(provider)` returns the current credential snapshot and records parse/storage errors for status UI parity.
-   - `modify(provider, fn)` must lock, re-read, run `fn`, merge-write the provider entry, chmod `0600`, and return the post-write credential.
+   - `list()` returns only provider ids and credential types, without resolving or exposing values.
+   - `modify(provider, fn)` must lock, re-read, run `fn`, merge-write a returned credential, remove the current entry when `fn` returns `null`, leave it unchanged for `undefined`, chmod `0600`, and return the post-write credential.
    - `delete(provider)` must lock and remove only that provider's entry.
    - Add file-backed and in-memory tests covering lock/RMW behavior, `api_key` reads with config-value resolution, OAuth reads, provider `env` preservation, delete, parse errors, and concurrent refresh-style modifications.
 4. [ ] Add runtime override overlay for coding-agent policy.
@@ -955,10 +973,11 @@ export type ModelsErrorCode =
   | "provider"          // unknown provider, dispatch failure
   | "stream"            // stream setup failure
   | "auth"              // auth resolution failure
-  | "oauth";            // oauth login/refresh failure
+  | "auth_required"     // terminal OAuth grant; interactive login required
+  | "oauth";            // non-terminal oauth login/refresh failure
 ```
 
 - `Models.stream()` produces stream errors (error event + error result) for async setup failures; it does not throw after returning the stream.
 - `Models.getModels()` is a sync best-effort read: a provider whose `getModels()` throws yields no models. `Models.refresh(provider)` rejects on that provider's fetch failure; `Models.refresh()` (all providers) is concurrent best-effort. Apps that need a concrete listing failure refresh the single provider.
-- Auth resolution and credential store failures reject loudly (`ModelsError` codes `auth`/`oauth`); silent fallback to a different auth path after a failure risks billing surprises. A stored credential always blocks ambient/env fallback, including after a failed refresh.
+- Auth resolution and credential store failures reject loudly (`ModelsError` codes `auth`/`oauth`/`auth_required`); silent fallback to a different auth path after a failure risks billing surprises. Non-terminal failures preserve the stored credential. Terminal `invalid_grant` atomically removes it and requires interactive login; neither path falls back to ambient/env auth.
 - Status/availability UIs catch `getAuth` rejections and render "needs re-login"; they do not treat rejection as "unconfigured".

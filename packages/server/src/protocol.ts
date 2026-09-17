@@ -324,6 +324,7 @@ export function toProtocolAssistantMessage(
 				status: "error",
 				stopReason: "error",
 				...(message.errorMessage === undefined ? {} : { errorMessage: message.errorMessage }),
+				...(message.authRequired === undefined ? {} : { authRequired: message.authRequired }),
 			} satisfies AssistantTranscriptItem;
 		case "aborted":
 			return {

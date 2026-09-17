@@ -350,6 +350,41 @@ describe("Models runtime", () => {
 		expect(await credentials.read("oauth-dynamic")).toMatchObject({ access: "fresh", refresh: "rotated" });
 	});
 
+	it("atomically invalidates invalid_grant during model-catalog refresh", async () => {
+		const credentials = new InMemoryCredentialStore();
+		let refreshes = 0;
+		await credentials.modify("oauth-dynamic", async () => ({
+			type: "oauth",
+			access: "expired",
+			refresh: "rejected",
+			expires: 0,
+		}));
+		const models = createModels({ credentials });
+		models.setProvider(
+			testProvider({
+				id: "oauth-dynamic",
+				auth: {
+					oauth: testOAuth({
+						refresh: async () => {
+							refreshes++;
+							throw new OAuthTokenError("invalid_grant", 400);
+						},
+					}),
+				},
+				refreshModels: async () => {
+					throw new Error("must not refresh models without auth");
+				},
+			}),
+		);
+
+		const first = await models.refresh();
+		expect(first.errors.get("oauth-dynamic")).toMatchObject({ code: "auth_required" });
+		expect(await credentials.read("oauth-dynamic")).toBeUndefined();
+		expect(refreshes).toBe(1);
+		expect((await models.refresh()).errors.size).toBe(0);
+		expect(refreshes).toBe(1);
+	});
+
 	it("returns aborted state without reporting cancellation as a provider error", async () => {
 		const controller = new AbortController();
 		const models = createModels();

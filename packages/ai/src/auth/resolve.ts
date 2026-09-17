@@ -129,11 +129,12 @@ function authRequiredError(providerId: string, credentialInvalidated: boolean, c
 }
 
 /** Share one refresh result per store/provider inside a process. */
-function refreshStoredOAuth(
+export function refreshStoredOAuth(
 	credentials: CredentialStore,
 	providerId: string,
 	oauth: OAuthAuth,
 	expiresSoon: (credential: OAuthCredential) => boolean,
+	signal?: AbortSignal,
 ): Promise<Credential | undefined> {
 	let flights = oauthRefreshFlights.get(credentials);
 	if (!flights) {
@@ -151,7 +152,7 @@ function refreshStoredOAuth(
 				if (current?.type !== "oauth") return undefined; // logged out meanwhile
 				if (!expiresSoon(current)) return undefined; // another process/request refreshed
 				try {
-					return await oauth.refresh(current);
+					return await oauth.refresh(current, signal);
 				} catch (error) {
 					if (isInvalidGrantError(error)) {
 						invalidGrant = error;

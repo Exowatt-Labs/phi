@@ -1,7 +1,7 @@
 import { lazyStream } from "./api/lazy.ts";
 import { defaultProviderAuthContext as defaultAuthContext } from "./auth/context.ts";
 import { InMemoryCredentialStore } from "./auth/credential-store.ts";
-import { type AuthResolutionOverrides, ModelsError, resolveProviderAuth } from "./auth/resolve.ts";
+import { type AuthResolutionOverrides, ModelsError, refreshStoredOAuth, resolveProviderAuth } from "./auth/resolve.ts";
 import type {
 	AuthCheck,
 	AuthContext,
@@ -157,9 +157,11 @@ export interface Models {
 	 * Resolve provider-scoped auth by provider id, or provider auth plus static
 	 * model headers when passed a model. Includes a source label for status UI.
 	 * Resolves `undefined` when the provider is unknown or unconfigured.
-	 * Rejects with `ModelsError`: code "oauth" when a token refresh fails (the
-	 * stored credential is preserved for retry; re-login fixes it), code "auth"
-	 * when api-key resolution or the credential store fails. Request paths
+	 * Rejects with `ModelsError`: code "oauth" for a non-terminal token refresh
+	 * failure (the stored credential is preserved for retry), code "auth_required"
+	 * for terminal `invalid_grant` (the rejected credential is atomically removed
+	 * when the store supports it, and interactive re-login is required), or code
+	 * "auth" when api-key resolution or the credential store fails. Request paths
 	 * surface rejections as stream errors.
 	 */
 	getAuth(providerId: string, overrides?: AuthResolutionOverrides): Promise<AuthResult | undefined>;
@@ -339,10 +341,13 @@ class ModelsImpl implements MutableModels {
 			if (!oauth) return undefined;
 			if (!allowNetwork || Date.now() < stored.expires) return stored;
 			if (signal?.aborted) return undefined;
-			const post = await this.credentials.modify(provider.id, async (current) => {
-				if (current?.type !== "oauth" || Date.now() < current.expires) return undefined;
-				return oauth.refresh(current, signal);
-			});
+			const post = await refreshStoredOAuth(
+				this.credentials,
+				provider.id,
+				oauth,
+				(credential) => Date.now() >= credential.expires,
+				signal,
+			);
 			return post?.type === "oauth" ? post : undefined;
 		}
 
