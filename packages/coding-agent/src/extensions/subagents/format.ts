@@ -75,10 +75,15 @@ export function shortModelLabel(model: string | undefined, thinkingLevel?: strin
 	return base;
 }
 
+function modelIdentifiersMatch(requested: string | undefined, served: string): boolean {
+	if (!requested) return false;
+	return requested === served || requested.endsWith(`/${served}`);
+}
+
 /** Safe, compact diagnostics for model routing and child recovery. */
 export function subagentDiagnostics(run: SubagentRunSnapshot): string | undefined {
 	const parts: string[] = [];
-	if (run.servedModel && run.servedModel !== run.model) parts.push(`served ${run.servedModel}`);
+	if (run.servedModel && !modelIdentifiersMatch(run.model, run.servedModel)) parts.push(`served ${run.servedModel}`);
 
 	const recovery = run.recovery;
 	if (recovery?.retryCount) {

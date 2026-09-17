@@ -348,8 +348,9 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 					accumulateUsage(groupUsage, usage);
 				}
 				if (!run.model && message.model) run.model = message.model;
-				const servedModel = safeModelMetadata(message.responseModel);
-				if (servedModel) run.servedModel = servedModel;
+				if (!message.errorMessage && message.stopReason !== "error" && message.stopReason !== "aborted") {
+					run.servedModel = safeModelMetadata(message.responseModel);
+				}
 				if (message.stopReason) run.stopReason = message.stopReason;
 				if (message.errorMessage) run.errorMessage = message.errorMessage;
 				for (const part of message.content) {

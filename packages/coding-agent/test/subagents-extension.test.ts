@@ -429,6 +429,37 @@ describe("subagents recovery diagnostics", () => {
 		expect(subagentDiagnostics(run)).toBe("served served/another-backend");
 	});
 
+	it("does not report the provider-qualified requested model as a reroute", async () => {
+		const run = await executeFakeRun(
+			[
+				{ type: "agent_start" },
+				{ type: "message_end", message: assistantMessage("gpt-4o") },
+				{ type: "agent_end", messages: [] },
+			],
+			"openai/gpt-4o",
+		);
+
+		expect(run.servedModel).toBe("gpt-4o");
+		expect(subagentDiagnostics(run)).toBeUndefined();
+	});
+
+	it("does not retain responseModel from a failed assistant message", async () => {
+		const failed = {
+			...assistantMessage("provider/error-body-model"),
+			stopReason: "error",
+			errorMessage: "raw provider failure",
+		};
+		const run = await executeFakeRun([
+			{ type: "agent_start" },
+			{ type: "message_end", message: failed },
+			{ type: "message_end", message: assistantMessage() },
+			{ type: "agent_end", messages: [] },
+		]);
+
+		expect(run.servedModel).toBeUndefined();
+		expect(subagentDiagnostics(run)).toBeUndefined();
+	});
+
 	it("does not copy raw retry or fallback error text into diagnostics", () => {
 		const run = makeRun();
 		const secret = "raw provider error with prompt, token, and stack trace";
