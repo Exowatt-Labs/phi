@@ -460,6 +460,30 @@ describe("subagents recovery diagnostics", () => {
 		expect(subagentDiagnostics(run)).toBeUndefined();
 	});
 
+	it("preserves the latest valid served model across successful tool-loop messages", async () => {
+		const run = await executeFakeRun([
+			{ type: "agent_start" },
+			{ type: "message_end", message: assistantMessage("served/model") },
+			{ type: "message_end", message: assistantMessage() },
+			{ type: "agent_end", messages: [] },
+		]);
+
+		expect(run.servedModel).toBe("served/model");
+	});
+
+	it("clears stale served-model attribution when an error fallback starts", async () => {
+		const run = await executeFakeRun([
+			{ type: "agent_start" },
+			{ type: "message_end", message: assistantMessage("requested/model") },
+			{ type: "error_fallback", from: "requested/model", to: "fallback/model" },
+			{ type: "message_end", message: assistantMessage() },
+			{ type: "agent_end", messages: [] },
+		]);
+
+		expect(run.servedModel).toBeUndefined();
+		expect(subagentDiagnostics(run)).toContain("fallback requested/model → fallback/model");
+	});
+
 	it("does not copy raw retry or fallback error text into diagnostics", () => {
 		const run = makeRun();
 		const secret = "raw provider error with prompt, token, and stack trace";

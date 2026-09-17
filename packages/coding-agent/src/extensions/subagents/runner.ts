@@ -176,6 +176,9 @@ export function recordSubagentRecoveryEvent(run: SubagentRunSnapshot, event: Rec
 			if (event.success === true) ensureRecovery(run).retryRecovered = true;
 			return;
 		case "error_fallback": {
+			// A later successful response without responseModel must not inherit
+			// attribution from the model that just failed.
+			run.servedModel = undefined;
 			const from = safeModelMetadata(event.from);
 			const to = safeModelMetadata(event.to);
 			if (!from || !to) return;
@@ -349,7 +352,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				}
 				if (!run.model && message.model) run.model = message.model;
 				if (!message.errorMessage && message.stopReason !== "error" && message.stopReason !== "aborted") {
-					run.servedModel = safeModelMetadata(message.responseModel);
+					const servedModel = safeModelMetadata(message.responseModel);
+					if (servedModel) run.servedModel = servedModel;
 				}
 				if (message.stopReason) run.stopReason = message.stopReason;
 				if (message.errorMessage) run.errorMessage = message.errorMessage;
