@@ -15,6 +15,7 @@ export interface RegisteredTool {
 	name: string;
 	serverName: string;
 	mcpName: string;
+	toolMode: "lazy" | "eager";
 	description: string;
 }
 
@@ -82,10 +83,11 @@ export function registerServerTools(
 	for (const tool of catalog) {
 		const name = nameRegistry.allocate(host.serverName, tool.name, usedNames);
 		usedNames.add(name);
-		const registered = {
+		const registered: RegisteredTool = {
 			name,
 			serverName: host.serverName,
 			mcpName: tool.name,
+			toolMode: host.entry.toolMode,
 			description: describeTool(host.serverName, tool),
 		};
 		tools.push(registered);
@@ -99,8 +101,10 @@ function registerOne(pi: ExtensionAPI, host: McpServerRuntime, tool: McpToolInfo
 		name: registered.name,
 		label: tool.title ?? `${host.serverName}: ${tool.name}`,
 		description: registered.description,
+		autoActivateOnCall: () => host.entry.toolMode === "eager" || host.isToolLoaded(tool.name),
 		parameters: Type.Unsafe<Record<string, unknown>>(tool.inputSchema),
 		async execute(_toolCallId, params, signal) {
+			host.markToolLoaded(tool.name);
 			let result: McpCallResult;
 			try {
 				const client = await host.ensureConnection(signal);

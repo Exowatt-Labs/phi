@@ -16,18 +16,23 @@ export interface McpServerRuntime {
 	readonly error: string | undefined;
 	ensureConnection(signal?: AbortSignal): Promise<McpClient>;
 	refreshCatalog(): Promise<void>;
+	isToolLoaded(mcpName: string): boolean;
+	markToolLoaded(mcpName: string): void;
 }
 
 export interface McpFinderRuntime {
 	getServers(): readonly McpServerRuntime[];
 	getCatalogEntries(): readonly FinderCatalogEntry[];
 	ensureServer(serverName: string): Promise<McpServerRuntime>;
+	markToolLoaded(entry: FinderCatalogEntry): void;
 	describeInventory(): string;
 }
 
 export interface FinderCatalogEntry {
 	name: string;
 	serverName: string;
+	mcpName: string;
+	toolMode: "lazy" | "eager";
 	description: string;
 }
 

@@ -29,6 +29,12 @@ import { type McpDisplayStatus, type McpManagerController, type McpServerView, s
 type Reporter = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error") => void;
 
 const MCP_STATUS_KEY = "mcp";
+const MCP_LOADED_TOOL_ENTRY = "mcp_tool_loaded";
+
+type PersistedLoadedTool = {
+	serverName: string;
+	toolName: string;
+};
 
 export interface McpProbeResult {
 	name: string;
@@ -63,6 +69,14 @@ class ServerState implements McpServerRuntime {
 	refreshCatalog(): Promise<void> {
 		return this.owner.refreshState(this);
 	}
+
+	isToolLoaded(mcpName: string): boolean {
+		return this.owner.isToolLoaded(this.serverName, mcpName);
+	}
+
+	markToolLoaded(mcpName: string): void {
+		this.owner.markToolLoaded(this.serverName, mcpName, this.entry.toolMode);
+	}
 }
 
 export class McpManager implements McpFinderRuntime {
@@ -86,6 +100,7 @@ export class McpManager implements McpFinderRuntime {
 	private currentAgentDir = "";
 	private currentConfigPresent = false;
 	private currentDefaults: BridgeConfig["defaults"] | undefined;
+	private readonly loadedTools = new Set<string>();
 	private enablementChange: Promise<void> = Promise.resolve();
 
 	constructor(pi: ExtensionAPI | undefined, agentDir: string) {
@@ -263,6 +278,7 @@ export class McpManager implements McpFinderRuntime {
 		this.emit();
 		this.closing = false;
 		this.reportContext = ctx;
+		this.restoreLoadedTools(ctx);
 		this.report = report;
 		this.announcedReadyEpoch = -1;
 		this.cache = undefined;
@@ -366,7 +382,10 @@ export class McpManager implements McpFinderRuntime {
 	private async doRefresh(state: ServerState): Promise<void> {
 		if (!this.isCurrentState(state)) return;
 		const pending = state.connectPromise;
-		if (pending) await pending.catch(() => undefined);
+		if (pending) {
+			await pending.catch(() => undefined);
+			this.clearConnectionPromise(state, pending);
+		}
 		if (!this.isCurrentState(state)) return;
 		const oldClient = state.client;
 		state.client = undefined;
@@ -621,20 +640,77 @@ export class McpManager implements McpFinderRuntime {
 		);
 	}
 
+	private restoreLoadedTools(ctx: ExtensionContext): void {
+		this.loadedTools.clear();
+		const branch = ctx.sessionManager.getBranch?.() ?? [];
+		for (const entry of branch) {
+			if (entry.type !== "custom" || entry.customType !== MCP_LOADED_TOOL_ENTRY) continue;
+			const data = entry.data;
+			if (!data || typeof data !== "object") continue;
+			const persisted = data as Partial<PersistedLoadedTool>;
+			if (typeof persisted.serverName !== "string" || typeof persisted.toolName !== "string") continue;
+			this.loadedTools.add(this.toolKey(persisted.serverName, persisted.toolName));
+		}
+	}
+
+	markToolLoaded(entryOrServerName: FinderCatalogEntry | string, toolName?: string, toolMode = "lazy"): void {
+		const serverName = typeof entryOrServerName === "string" ? entryOrServerName : entryOrServerName.serverName;
+		const mcpName = typeof entryOrServerName === "string" ? toolName : entryOrServerName.mcpName;
+		const mode = typeof entryOrServerName === "string" ? toolMode : entryOrServerName.toolMode;
+		if (!mcpName || mode !== "lazy") return;
+		const key = this.toolKey(serverName, mcpName);
+		if (!this.loadedTools.has(key)) {
+			this.loadedTools.add(key);
+			try {
+				this.pi?.appendEntry(MCP_LOADED_TOOL_ENTRY, {
+					serverName,
+					toolName: mcpName,
+				} satisfies PersistedLoadedTool);
+			} catch {
+				// Persistence is best effort; a stale extension context must not block the MCP call.
+			}
+		}
+		const projected = [...this.registered.values()]
+			.flat()
+			.find((tool) => tool.serverName === serverName && tool.mcpName === mcpName);
+		if (projected && this.pi) {
+			const active = this.pi.getActiveTools();
+			if (!active.includes(projected.name)) this.pi.setActiveTools([...active, projected.name]);
+		}
+	}
+
+	isToolLoaded(serverName: string, toolName: string): boolean {
+		return this.loadedTools.has(this.toolKey(serverName, toolName));
+	}
+
+	/** Rebuild lazy-tool enablement from the current session-manager branch. */
+	syncLoadedTools(ctx: ExtensionContext): void {
+		this.restoreLoadedTools(ctx);
+		this.applyToolModes();
+	}
+
+	private toolKey(serverName: string, toolName: string): string {
+		return `${serverName}\u0000${toolName}`;
+	}
+
 	private applyToolModes(): void {
 		const pi = this.pi;
 		if (!pi) return;
 		const eager = new Set<string>();
 		if (this.finderRegistered && this.states.size > 0) eager.add(FINDER_TOOL_NAME);
 		for (const state of this.states.values()) {
-			if (state.entry.toolMode !== "eager") continue;
-			for (const tool of this.registered.get(state) ?? []) eager.add(tool.name);
+			for (const tool of this.registered.get(state) ?? []) {
+				if (state.entry.toolMode === "eager" || this.loadedTools.has(this.toolKey(tool.serverName, tool.mcpName))) {
+					eager.add(tool.name);
+				}
+			}
 		}
 		const withhold = new Set([...this.owned].filter((name) => !eager.has(name)));
 		const active = pi.getActiveTools();
 		const next = active.filter((name) => !withhold.has(name));
-		if (this.finderRegistered && this.states.size > 0 && !next.includes(FINDER_TOOL_NAME))
-			next.push(FINDER_TOOL_NAME);
+		for (const name of eager) {
+			if (!next.includes(name)) next.push(name);
+		}
 		if (next.length !== active.length || next.some((name, index) => name !== active[index])) pi.setActiveTools(next);
 	}
 
@@ -679,6 +755,10 @@ export default function mcpExtension(pi: ExtensionAPI): void {
 			}
 		}
 		await manager.beginSession(config, ctx);
+	});
+
+	pi.on("session_tree", async (_event, ctx) => {
+		manager.syncLoadedTools(ctx);
 	});
 
 	pi.on("before_agent_start", async (event) => {

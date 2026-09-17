@@ -1800,4 +1800,217 @@ describe("agentLoopContinue with AgentMessage", () => {
 		expect(messages.length).toBe(1);
 		expect(messages[0].role).toBe("assistant");
 	});
+
+	describe("missing tool resolution", () => {
+		function makeDeferredTool(executed: string[]): AgentTool {
+			return {
+				name: "deferred",
+				label: "Deferred",
+				description: "Deferred tool",
+				parameters: Type.Object({ value: Type.String() }),
+				async execute(_toolCallId, params) {
+					executed.push((params as { value: string }).value);
+					return { content: [{ type: "text", text: "ok" }], details: {} };
+				},
+			};
+		}
+
+		it("resolves and executes a registered missing tool", async () => {
+			const executed: string[] = [];
+			const tool = makeDeferredTool(executed);
+			const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
+			let callIndex = 0;
+			const stream = agentLoop(
+				[createUserMessage("use deferred")],
+				context,
+				{
+					model: createModel(),
+					convertToLlm: identityConverter,
+					resolveToolCall: async (name) => (name === tool.name ? tool : undefined),
+				},
+				undefined,
+				() => {
+					const result = new MockAssistantStream();
+					queueMicrotask(() => {
+						const first = callIndex++ === 0;
+						result.push({
+							type: "done",
+							reason: first ? "toolUse" : "stop",
+							message: first
+								? createAssistantMessage(
+										[
+											{
+												type: "toolCall",
+												id: "deferred-1",
+												name: "deferred",
+												arguments: { value: "loaded" },
+											},
+										],
+										"toolUse",
+									)
+								: createAssistantMessage([{ type: "text", text: "done" }]),
+						});
+					});
+					return result;
+				},
+			);
+			await stream.result();
+			expect(executed).toEqual(["loaded"]);
+		});
+
+		it("keeps an unresolvable inactive tool as not found", async () => {
+			const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
+			let callIndex = 0;
+			const stream = agentLoop(
+				[createUserMessage("use missing")],
+				context,
+				{
+					model: createModel(),
+					convertToLlm: identityConverter,
+					resolveToolCall: async () => undefined,
+				},
+				undefined,
+				() => {
+					const result = new MockAssistantStream();
+					queueMicrotask(() => {
+						const first = callIndex++ === 0;
+						result.push({
+							type: "done",
+							reason: first ? "toolUse" : "stop",
+							message: first
+								? createAssistantMessage(
+										[{ type: "toolCall", id: "missing-1", name: "missing", arguments: {} }],
+										"toolUse",
+									)
+								: createAssistantMessage([{ type: "text", text: "done" }]),
+						});
+					});
+					return result;
+				},
+			);
+			const messages = await stream.result();
+			const toolResult = messages.find((message) => message.role === "toolResult");
+			expect(toolResult?.role === "toolResult" ? toolResult.isError : false).toBe(true);
+			expect(JSON.stringify(toolResult)).toContain("Tool missing not found");
+		});
+
+		it("resolves a missing sequential tool before selecting batch execution mode", async () => {
+			const order: string[] = [];
+			let resolverCalls = 0;
+			const sequential = {
+				name: "sequential",
+				label: "sequential",
+				description: "sequential",
+				parameters: Type.Object({}),
+				executionMode: "sequential" as const,
+				execute: async () => {
+					order.push("sequential:start");
+					await new Promise<void>((resolve) => setTimeout(resolve, 5));
+					order.push("sequential:end");
+					return { content: [{ type: "text", text: "sequential" }], details: {} };
+				},
+			} satisfies AgentTool;
+			const parallel = {
+				name: "parallel",
+				label: "parallel",
+				description: "parallel",
+				parameters: Type.Object({}),
+				execute: async () => {
+					order.push("parallel:start");
+					order.push("parallel:end");
+					return { content: [{ type: "text", text: "parallel" }], details: {} };
+				},
+			} satisfies AgentTool;
+			const context: AgentContext = { systemPrompt: "", messages: [], tools: [parallel] };
+			let callIndex = 0;
+			const stream = agentLoop(
+				[createUserMessage("use both")],
+				context,
+				{
+					model: createModel(),
+					convertToLlm: identityConverter,
+					resolveToolCall: async (name) => {
+						resolverCalls++;
+						return name === sequential.name ? sequential : undefined;
+					},
+				},
+				undefined,
+				() => {
+					const result = new MockAssistantStream();
+					queueMicrotask(() => {
+						const first = callIndex++ === 0;
+						result.push({
+							type: "done",
+							reason: first ? "toolUse" : "stop",
+							message: first
+								? createAssistantMessage(
+										[
+											{ type: "toolCall", id: "sequential-1", name: "sequential", arguments: {} },
+											{ type: "toolCall", id: "parallel-1", name: "parallel", arguments: {} },
+										],
+										"toolUse",
+									)
+								: createAssistantMessage([{ type: "text", text: "done" }]),
+						});
+					});
+					return result;
+				},
+			);
+
+			await stream.result();
+			expect(resolverCalls).toBe(1);
+			expect(order).toEqual(["sequential:start", "sequential:end", "parallel:start", "parallel:end"]);
+		});
+
+		it("resolves multiple missing tools in one parallel batch", async () => {
+			const executed: string[] = [];
+			const tools = ["one", "two"].map(
+				(name) =>
+					({
+						name,
+						label: name,
+						description: name,
+						parameters: Type.Object({}),
+						execute: async () => {
+							executed.push(name);
+							return { content: [{ type: "text", text: name }], details: {} };
+						},
+					}) satisfies AgentTool,
+			);
+			const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
+			let callIndex = 0;
+			const stream = agentLoop(
+				[createUserMessage("use both")],
+				context,
+				{
+					model: createModel(),
+					convertToLlm: identityConverter,
+					resolveToolCall: async (name) => tools.find((tool) => tool.name === name),
+				},
+				undefined,
+				() => {
+					const result = new MockAssistantStream();
+					queueMicrotask(() => {
+						const first = callIndex++ === 0;
+						result.push({
+							type: "done",
+							reason: first ? "toolUse" : "stop",
+							message: first
+								? createAssistantMessage(
+										[
+											{ type: "toolCall", id: "one-1", name: "one", arguments: {} },
+											{ type: "toolCall", id: "two-1", name: "two", arguments: {} },
+										],
+										"toolUse",
+									)
+								: createAssistantMessage([{ type: "text", text: "done" }]),
+						});
+					});
+					return result;
+				},
+			);
+			await stream.result();
+			expect(executed.sort()).toEqual(["one", "two"]);
+		});
+	});
 });

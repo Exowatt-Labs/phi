@@ -40,6 +40,9 @@ let previousAgentDir: string | undefined;
 let previousBrandedAgentDir: string | undefined;
 let previousConfigPath: string | undefined;
 let previousAuthDir: string | undefined;
+const persistedEntries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
+let branchEntries: Array<{ type: "custom"; customType: string; data: unknown }> = persistedEntries;
+let extensionActiveTools: string[] = [];
 
 const notify = vi.fn();
 const setStatus = vi.fn();
@@ -48,7 +51,10 @@ const context = {
 	mode: "print",
 	hasUI: true,
 	ui: { notify, setStatus, custom: vi.fn() },
-	sessionManager: { getSessionId: () => "mcp-test-session" },
+	sessionManager: {
+		getSessionId: () => "mcp-test-session",
+		getBranch: () => branchEntries,
+	},
 } as unknown as ExtensionCommandContext;
 
 beforeEach(() => {
@@ -66,6 +72,9 @@ beforeEach(() => {
 	// fixture instead of reading the developer's real ~/.mcp-auth.
 	process.env.PHI_MCP_AUTH_DIR = join(agentDir, "mcp-auth");
 	loaded = [];
+	persistedEntries.length = 0;
+	branchEntries = persistedEntries;
+	extensionActiveTools = [];
 });
 
 afterEach(async () => {
@@ -100,10 +109,9 @@ async function load(): Promise<Loaded> {
 		runtime,
 		"<inline:mcp-test>",
 	);
-	let active: string[] = [];
-	runtime.getActiveTools = () => active;
+	runtime.getActiveTools = () => extensionActiveTools;
 	runtime.setActiveTools = (names) => {
-		active = [...names];
+		extensionActiveTools = [...names];
 	};
 	// The tests do not add an unrelated extension, so this is enough to exercise
 	// the registration and active-set logic without constructing a full session.
@@ -249,6 +257,86 @@ describe("native MCP extension", () => {
 		expect(changes).toHaveBeenCalled();
 		unsubscribe();
 		await manager.stop();
+	});
+
+	it("keeps a finder-loaded lazy tool through reconciliation, reconnect, and manager recreation", async () => {
+		writeConfig();
+		installFakeServer();
+		const tools = new Map<string, ToolDefinition>();
+		let active: string[] = [];
+		const pi = {
+			registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+			getActiveTools: () => active,
+			setActiveTools: (names: string[]) => {
+				active = [...names];
+			},
+			getAllTools: () => [],
+			appendEntry: (customType: string, data: unknown) => {
+				persistedEntries.push({ type: "custom", customType, data });
+			},
+		} as unknown as ExtensionAPI;
+		const sessionContext = {
+			...context,
+			sessionManager: {
+				getSessionId: () => "mcp-test-session",
+				getBranch: () => persistedEntries,
+			},
+		} as unknown as ExtensionCommandContext;
+		const manager = new McpManager(pi, agentDir);
+		await manager.beginSession(await loadBridgeConfig(agentDir), sessionContext);
+		await vi.waitFor(() => expect(tools.has("mcp_demo_ping")).toBe(true));
+		const finder = tools.get(FINDER_TOOL_NAME)!;
+		const firstLoad = await finder.execute("find", { query: "ping" } as never, undefined, undefined, sessionContext);
+		expect(firstLoad.details).toMatchObject({ added: ["mcp_demo_ping"] });
+		expect(firstLoad.content).toEqual([
+			expect.objectContaining({ type: "text", text: expect.stringContaining("Loaded 1 tool(s):") }),
+		]);
+		expect(active).toContain("mcp_demo_ping");
+		expect(persistedEntries).toEqual([
+			expect.objectContaining({ customType: "mcp_tool_loaded", data: { serverName: "demo", toolName: "ping" } }),
+		]);
+
+		await manager.reconnect("demo");
+		expect(active).toContain("mcp_demo_ping");
+		await manager.stop();
+
+		const recreated = new McpManager(pi, agentDir);
+		await recreated.beginSession(await loadBridgeConfig(agentDir), sessionContext);
+		await vi.waitFor(() => expect(active).toContain("mcp_demo_ping"));
+		await recreated.stop();
+	});
+
+	it("limits lazy auto-activation to finder-selected tools and follows branch navigation", async () => {
+		writeConfig();
+		installFakeServer();
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+
+		const lazyTool = definition(extension, "mcp_demo_ping");
+		if (typeof lazyTool.autoActivateOnCall !== "function") throw new Error("lazy tool lacks eligibility predicate");
+		const inactiveContext = { systemPrompt: "", messages: [], tools: [] };
+		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(false);
+
+		const finder = definition(extension, FINDER_TOOL_NAME);
+		await finder.execute("find", { query: "ping" } as never, undefined, undefined, context);
+		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(true);
+		expect(extensionActiveTools).toContain("mcp_demo_ping");
+		persistedEntries.push({
+			type: "custom",
+			customType: "mcp_tool_loaded",
+			data: { serverName: "demo", toolName: "ping" },
+		});
+
+		branchEntries = [];
+		await invoke(extension, "session_tree", { type: "session_tree", newLeafId: "branch-b", oldLeafId: "branch-a" });
+		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(false);
+		expect(extensionActiveTools).not.toContain("mcp_demo_ping");
+
+		branchEntries = persistedEntries;
+		await invoke(extension, "session_tree", { type: "session_tree", newLeafId: "branch-a", oldLeafId: "branch-b" });
+		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(true);
+		expect(extensionActiveTools).toContain("mcp_demo_ping");
 	});
 
 	it("returns from session_start while a handshake is delayed", async () => {
