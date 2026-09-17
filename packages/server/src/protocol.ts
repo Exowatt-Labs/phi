@@ -96,6 +96,7 @@ type _AiAssistantMessageFieldsAccountedFor = Assert<
 		| "usage"
 		| "stopReason"
 		| "errorMessage"
+		| "authRequired"
 		| "providerErrorMessage"
 		| "refusal"
 		| "rawStopReason"

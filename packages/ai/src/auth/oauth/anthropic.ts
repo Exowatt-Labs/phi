@@ -7,6 +7,7 @@
 
 import type { Server } from "node:http";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
+import { OAuthTokenError } from "../errors.ts";
 import type { AuthInteraction, OAuthAuth, OAuthCredential } from "../types.ts";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.ts";
 import { generatePKCE } from "./pkce.ts";
@@ -167,6 +168,18 @@ async function startCallbackServer(expectedState: string): Promise<CallbackServe
 	});
 }
 
+const OAUTH_ERROR_CODES = new Set([
+	"invalid_request",
+	"invalid_client",
+	"invalid_grant",
+	"unauthorized_client",
+	"unsupported_grant_type",
+	"invalid_scope",
+	"access_denied",
+	"server_error",
+	"temporarily_unavailable",
+]);
+
 async function postJson(url: string, body: Record<string, string | number>): Promise<string> {
 	const response = await fetch(url, {
 		method: "POST",
@@ -181,10 +194,50 @@ async function postJson(url: string, body: Record<string, string | number>): Pro
 	const responseBody = await response.text();
 
 	if (!response.ok) {
-		throw new Error(`HTTP request failed. status=${response.status}; url=${url}; body=${responseBody}`);
+		let oauthErrorCode = "token_endpoint_error";
+		try {
+			const parsed = JSON.parse(responseBody) as { error?: unknown };
+			if (typeof parsed.error === "string" && OAUTH_ERROR_CODES.has(parsed.error)) {
+				oauthErrorCode = parsed.error;
+			}
+		} catch {
+			// The status and endpoint are enough; token response bodies are secret-bearing.
+		}
+		throw new OAuthTokenError(oauthErrorCode, response.status, url);
 	}
 
 	return responseBody;
+}
+
+type AnthropicTokenResponse = {
+	access_token: string;
+	refresh_token: string;
+	expires_in: number;
+	scope?: string;
+};
+
+function parseTokenResponse(responseBody: string, operation: "exchange" | "refresh"): AnthropicTokenResponse {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(responseBody);
+	} catch {
+		// JSON.parse errors can include response bytes; never retain them as a cause.
+		throw new Error(`Anthropic token ${operation} returned invalid JSON. url=${TOKEN_URL}`);
+	}
+	if (
+		typeof parsed !== "object" ||
+		parsed === null ||
+		typeof (parsed as Record<string, unknown>).access_token !== "string" ||
+		!(parsed as Record<string, unknown>).access_token ||
+		typeof (parsed as Record<string, unknown>).refresh_token !== "string" ||
+		!(parsed as Record<string, unknown>).refresh_token ||
+		typeof (parsed as Record<string, unknown>).expires_in !== "number" ||
+		!Number.isFinite((parsed as Record<string, unknown>).expires_in) ||
+		((parsed as Record<string, unknown>).expires_in as number) <= 0
+	) {
+		throw new Error(`Anthropic token ${operation} returned an invalid token response. url=${TOKEN_URL}`);
+	}
+	return parsed as AnthropicTokenResponse;
 }
 
 async function exchangeAuthorizationCode(
@@ -209,14 +262,7 @@ async function exchangeAuthorizationCode(
 		);
 	}
 
-	let tokenData: { access_token: string; refresh_token: string; expires_in: number };
-	try {
-		tokenData = JSON.parse(responseBody) as { access_token: string; refresh_token: string; expires_in: number };
-	} catch (error) {
-		throw new Error(
-			`Token exchange returned invalid JSON. url=${TOKEN_URL}; body=${responseBody}; details=${formatErrorDetails(error)}`,
-		);
-	}
+	const tokenData = parseTokenResponse(responseBody, "exchange");
 
 	return {
 		type: "oauth",
@@ -314,22 +360,11 @@ async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredent
 			refresh_token: refreshToken,
 		});
 	} catch (error) {
+		if (error instanceof OAuthTokenError) throw error;
 		throw new Error(`Anthropic token refresh request failed. url=${TOKEN_URL}; details=${formatErrorDetails(error)}`);
 	}
 
-	let data: { access_token: string; refresh_token: string; expires_in: number; scope?: string };
-	try {
-		data = JSON.parse(responseBody) as {
-			access_token: string;
-			refresh_token: string;
-			expires_in: number;
-			scope?: string;
-		};
-	} catch (error) {
-		throw new Error(
-			`Anthropic token refresh returned invalid JSON. url=${TOKEN_URL}; body=${responseBody}; details=${formatErrorDetails(error)}`,
-		);
-	}
+	const data = parseTokenResponse(responseBody, "refresh");
 
 	return {
 		type: "oauth",

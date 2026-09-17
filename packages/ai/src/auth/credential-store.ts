@@ -33,18 +33,22 @@ export class InMemoryCredentialStore implements CredentialStore {
 
 	modify(
 		providerId: string,
-		fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+		fn: (current: Credential | undefined) => Promise<Credential | null | undefined>,
 	): Promise<Credential | undefined> {
 		return this.enqueue(providerId, async () => {
 			const current = this.credentials.get(providerId);
 			const next = await fn(current);
+			if (next === null) {
+				this.credentials.delete(providerId);
+				return undefined;
+			}
 			if (next !== undefined) this.credentials.set(providerId, next);
 			return next ?? current;
 		});
 	}
 
-	delete(providerId: string): Promise<void> {
-		return this.enqueue(providerId, async () => {
+	async delete(providerId: string): Promise<void> {
+		await this.enqueue(providerId, async () => {
 			this.credentials.delete(providerId);
 		});
 	}

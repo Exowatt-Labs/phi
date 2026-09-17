@@ -1,3 +1,4 @@
+import { ModelsError } from "../auth/resolve.ts";
 import type { Api, AssistantMessage, AssistantMessageEvent, Model, ProviderStreams } from "../types.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 
@@ -18,6 +19,7 @@ function createSetupErrorMessage(model: Model<Api>, error: unknown): AssistantMe
 		},
 		stopReason: "error",
 		errorMessage: error instanceof Error ? error.message : String(error),
+		authRequired: error instanceof ModelsError ? error.authRequired : undefined,
 		timestamp: Date.now(),
 	};
 }

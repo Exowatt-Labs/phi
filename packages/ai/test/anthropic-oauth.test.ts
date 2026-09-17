@@ -31,6 +31,30 @@ function getJsonBody(init?: RequestInit): Record<string, string> {
 	return JSON.parse(init.body) as Record<string, string>;
 }
 
+async function rejectedWithoutSecret(promise: Promise<unknown>, secret: string): Promise<Error> {
+	let thrown: unknown;
+	try {
+		await promise;
+	} catch (error) {
+		thrown = error;
+	}
+	expect(thrown).toBeInstanceOf(Error);
+	const text: string[] = [];
+	const seen = new Set<object>();
+	const visit = (value: unknown): void => {
+		if (typeof value === "string") {
+			text.push(value);
+			return;
+		}
+		if (typeof value !== "object" || value === null || seen.has(value)) return;
+		seen.add(value);
+		for (const key of Object.getOwnPropertyNames(value)) visit((value as Record<string, unknown>)[key]);
+	};
+	visit(thrown);
+	expect(text.join("\n")).not.toContain(secret);
+	return thrown as Error;
+}
+
 describe.sequential("Anthropic OAuth", () => {
 	afterEach(() => {
 		vi.unstubAllGlobals();
@@ -99,6 +123,126 @@ describe.sequential("Anthropic OAuth", () => {
 		expect(credentials.access).toBe("new-access-token");
 		expect(credentials.refresh).toBe("new-refresh-token");
 		expect(fetchMock).toHaveBeenCalledOnce();
+	});
+
+	it("reports invalid_grant as a structured error without echoing the response body", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => jsonResponse({ error: "invalid_grant", error_description: "refresh token rejected" }, 400)),
+		);
+
+		const refresh = anthropicOAuth.refresh({
+			type: "oauth",
+			access: "old-access-token",
+			refresh: "stale-refresh-token",
+			expires: 0,
+		});
+		await expect(refresh).rejects.toMatchObject({
+			name: "OAuthTokenError",
+			oauthErrorCode: "invalid_grant",
+			status: 400,
+			endpoint: "https://platform.claude.com/v1/oauth/token",
+		});
+		await expect(refresh).rejects.not.toThrow("refresh token rejected");
+	});
+
+	it.each([
+		["non-JSON", new Response("sentinel-response-secret", { status: 400 })],
+		["non-string OAuth error", jsonResponse({ error: { detail: "sentinel-response-secret" } }, 400)],
+		["unknown token-shaped OAuth error", jsonResponse({ error: "sentinel-response-secret" }, 400)],
+	])("does not expose %s token endpoint error bodies", async (_name, response) => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => response),
+		);
+
+		const error = await rejectedWithoutSecret(
+			anthropicOAuth.refresh({
+				type: "oauth",
+				access: "old-access-token",
+				refresh: "stale-refresh-token",
+				expires: 0,
+			}),
+			"sentinel-response-secret",
+		);
+		expect(error).toMatchObject({ oauthErrorCode: "token_endpoint_error" });
+		expect(error.message).toContain("error=token_endpoint_error");
+	});
+
+	it("does not expose non-JSON successful refresh responses or parser causes", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response("sentinel-nonjson-refresh", { status: 200 })),
+		);
+
+		const error = await rejectedWithoutSecret(
+			anthropicOAuth.refresh({
+				type: "oauth",
+				access: "old-access-token",
+				refresh: "stale-refresh-token",
+				expires: 0,
+			}),
+			"sentinel-nonjson-refresh",
+		);
+		expect(error.message).toContain("invalid JSON");
+		expect(error).not.toHaveProperty("cause");
+	});
+
+	it("does not expose malformed successful refresh responses", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => jsonResponse({ access_token: "sentinel-access-secret" })),
+		);
+
+		const error = await rejectedWithoutSecret(
+			anthropicOAuth.refresh({
+				type: "oauth",
+				access: "old-access-token",
+				refresh: "stale-refresh-token",
+				expires: 0,
+			}),
+			"sentinel-access-secret",
+		);
+		expect(error.message).toContain("invalid token response");
+	});
+
+	it("does not expose non-JSON successful login responses or parser causes", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => new Response("sentinel-nonjson-login", { status: 200 })),
+		);
+
+		const error = await rejectedWithoutSecret(
+			anthropicOAuth.login({
+				notify: () => {},
+				prompt: async (prompt) => {
+					if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
+					return "authorization-code";
+				},
+			}),
+			"sentinel-nonjson-login",
+		);
+		expect(error.message).toContain("invalid JSON");
+		expect(error).not.toHaveProperty("cause");
+	});
+
+	it("does not expose malformed successful login responses", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => jsonResponse({ refresh_token: "sentinel-refresh-secret" })),
+		);
+
+		const error = await rejectedWithoutSecret(
+			anthropicOAuth.login({
+				notify: () => {},
+				prompt: async (prompt) => {
+					if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
+					return "authorization-code";
+				},
+			}),
+			"sentinel-refresh-secret",
+		);
+		expect(error.message).toContain("invalid token response");
 	});
 
 	it("anthropicOAuth.login resolves through the manual_code prompt and aborts it after settling", async () => {

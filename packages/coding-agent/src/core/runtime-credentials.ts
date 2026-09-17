@@ -36,7 +36,7 @@ export class RuntimeCredentials implements CredentialStore {
 
 	modify(
 		providerId: string,
-		fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+		fn: (current: Credential | undefined) => Promise<Credential | null | undefined>,
 	): Promise<Credential | undefined> {
 		return this.store.modify(providerId, fn);
 	}

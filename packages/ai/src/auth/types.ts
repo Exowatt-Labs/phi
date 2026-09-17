@@ -73,14 +73,17 @@ export interface CredentialStore {
 	/**
 	 * Serialized write — the only write path. `fn` sees the current credential
 	 * because correct writes (refresh, login-during-refresh) depend on it;
-	 * return the new credential, or undefined to leave the entry unchanged.
-	 * Mutual exclusion per provider id, cross-process too where the backing
+	 * return the new credential, `null` to remove the current entry, or
+	 * undefined to leave it unchanged. Removal inside this transaction lets a
+	 * terminal rotating-token failure invalidate the exact credential it read
+	 * before releasing the lock. Mutual exclusion per provider id, cross-process
+	 * too where the backing
 	 * store supports it (e.g. a file lock). Resolves with the post-write
 	 * credential. Rejections from `fn` propagate.
 	 */
 	modify(
 		providerId: string,
-		fn: (current: Credential | undefined) => Promise<Credential | undefined>,
+		fn: (current: Credential | undefined) => Promise<Credential | null | undefined>,
 	): Promise<Credential | undefined>;
 
 	/** Remove a credential (logout). Implementations serialize this against `modify`. */
