@@ -106,6 +106,22 @@ describe("provider retry classification", () => {
 		}
 	});
 
+	it("uses auth-required structure before retry or provider-fallback text", () => {
+		const message = {
+			...fauxAssistantMessage("", { stopReason: "error", errorMessage: "timeout 503 overloaded" }),
+			authRequired: {
+				provider: "custom-timeout-provider",
+				reason: "invalid_grant" as const,
+				loginCommand: "phi" as const,
+				interactiveCommand: "/login custom-timeout-provider",
+				credentialInvalidated: true,
+			},
+		};
+
+		expect(isRetryableAssistantError(message)).toBe(false);
+		expect(isProviderUnavailableAssistantError(message)).toBe(false);
+	});
+
 	it("classifies assistant error messages", () => {
 		expect(
 			isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage: "overloaded_error" })),

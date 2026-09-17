@@ -347,6 +347,9 @@ function classifiableErrorText(message: AssistantMessage): string {
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	// Interactive authentication is required. Neither repeating the same request
+	// nor silently changing providers can repair this credential.
+	if (message.authRequired) return false;
 	// A policy decline is deterministic in the request: the same call on the same
 	// model declines again. Escalating to another model is the only way through, so
 	// refusals never enter the same-model retry budget, whatever else their text
@@ -374,6 +377,8 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
  */
 export function isProviderUnavailableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	// Preserve the selected provider and failed turn while the user reauthenticates.
+	if (message.authRequired) return false;
 	// A decline is about the request content, not the provider's health.
 	if (isRefusalAssistantError(message)) return false;
 	const errorMessage = classifiableErrorText(message);

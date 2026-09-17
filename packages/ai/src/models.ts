@@ -595,6 +595,30 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 		return run(streams);
 	};
 
+	const waitForRefresh = (refresh: Promise<void>, signal?: AbortSignal): Promise<void> => {
+		if (!signal) return refresh;
+		if (signal.aborted) return Promise.resolve();
+		return new Promise<void>((resolve, reject) => {
+			const cleanup = () => signal.removeEventListener("abort", onAbort);
+			const onAbort = () => {
+				cleanup();
+				resolve();
+			};
+			refresh.then(
+				() => {
+					cleanup();
+					resolve();
+				},
+				(error) => {
+					cleanup();
+					reject(error);
+				},
+			);
+			signal.addEventListener("abort", onAbort, { once: true });
+			if (signal.aborted) onAbort();
+		});
+	};
+
 	return {
 		id: input.id,
 		name: input.name ?? input.id,
@@ -605,23 +629,26 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 		refreshModels: fetchModels
 			? (context) => {
 					inflightRefresh ??= (async () => {
+						// A shared catalog fetch must not inherit one waiter's cancellation.
+						// Each caller can stop waiting below while the single flight remains
+						// available to other callers and safely updates the shared catalog.
+						const sharedContext = { ...context, signal: undefined };
 						try {
-							const stored = await context.store.read();
+							const stored = await sharedContext.store.read();
 							if (stored) {
 								dynamicModels = stored.models
 									.filter((model) => model.provider === input.id)
 									.map((model) => model as Model<TApi>);
 							}
-							if (!context.allowNetwork || context.signal?.aborted) return;
-							const refreshed = await fetchModels(context);
-							if (context.signal?.aborted) return;
+							if (!sharedContext.allowNetwork) return;
+							const refreshed = await fetchModels(sharedContext);
 							dynamicModels = refreshed;
-							await context.store.write({ models: refreshed, checkedAt: Date.now() });
+							await sharedContext.store.write({ models: refreshed, checkedAt: Date.now() });
 						} finally {
 							inflightRefresh = undefined;
 						}
 					})();
-					return inflightRefresh;
+					return waitForRefresh(inflightRefresh, context.signal);
 				}
 			: undefined,
 		filterModels: input.filterModels,
