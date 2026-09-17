@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added privacy-safe subagent recovery diagnostics to persisted run snapshots and their board/status summaries. Child JSON `auto_retry_*` and `error_fallback*` events now expose bounded retry/fallback metadata, and assistant `responseModel` is retained as the served model without replacing the requested model. Raw provider errors, prompts, credentials, and stack traces are excluded.
 - Added routing visibility for Jev-routed `exowatt/auto` turns: the footer shows the last served model, assistant replies include a compact routing trailer, `/routing` reports served-model usage, estimated costs, and counterfactual savings, and served-model cost re-pricing plus `/session` cost breakdowns keyed `exowatt/auto → <served-model>` show real spend rather than the virtual model's placeholder price.
 - Added `phi auth token` for read-only, on-demand export of the configured Exowatt gateway API key, with TTY protection, exact text/JSON output, and no startup migrations or credential refresh.
 - The Superview feed now publishes in-process child `AgentSession`s (workflow runners and other SDK embedders that never spawn a `phi` child) as `kind: "subagent"` rows — `subagent_update` on activity, `subagent_end` on dispose — so hosts such as P3 see them as subagents alongside `subagent`-tool runs. A replacement main session (`/new`, resume, fork) is never mistaken for a child.

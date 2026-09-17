@@ -13,8 +13,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message, Usage } from "@earendil-works/pi-ai";
-import { describeToolCall, truncateText } from "./format.ts";
-import type { SubagentRunSnapshot, SubagentTimelineItem } from "./types.ts";
+import { describeToolCall, subagentDiagnostics, truncateText } from "./format.ts";
+import type { SubagentRecoveryMetadata, SubagentRunSnapshot, SubagentTimelineItem } from "./types.ts";
 import {
 	budgetKillMessage,
 	evaluateWatchdog,
@@ -29,6 +29,9 @@ const MAX_TEXT_SNIPPET_CHARS = 400;
 const MAX_FINAL_TEXT_BYTES = 50 * 1024;
 const MAX_STDERR_TAIL_CHARS = 2000;
 const MAX_IN_FLIGHT_TEXT_BYTES = 4 * 1024;
+const MAX_RECOVERY_TRANSITIONS = 32;
+const MAX_MODEL_METADATA_CHARS = 160;
+const SAFE_MODEL_METADATA = /^[A-Za-z0-9@][A-Za-z0-9@._:+/-]*$/;
 export const DEFAULT_SHUTDOWN_GRACE_MS = 20_000;
 
 export interface RunProcessOptions {
@@ -146,6 +149,53 @@ function capInFlightText(text: string): string {
 	return marker + tail;
 }
 
+function safeModelMetadata(value: unknown): string | undefined {
+	if (typeof value !== "string" || value.length === 0 || value.length > MAX_MODEL_METADATA_CHARS) return undefined;
+	return SAFE_MODEL_METADATA.test(value) ? value : undefined;
+}
+
+function ensureRecovery(run: SubagentRunSnapshot): SubagentRecoveryMetadata {
+	if (run.recovery) return run.recovery;
+	run.recovery = {
+		retryCount: 0,
+		retryRecovered: false,
+		fallbackTransitions: [],
+		fallbackRestored: false,
+		fallbackExhausted: false,
+	};
+	return run.recovery;
+}
+
+/** Apply only bounded, non-error details from a child recovery event. */
+export function recordSubagentRecoveryEvent(run: SubagentRunSnapshot, event: Record<string, unknown>): void {
+	switch (event.type) {
+		case "auto_retry_start":
+			ensureRecovery(run).retryCount++;
+			return;
+		case "auto_retry_end":
+			if (event.success === true) ensureRecovery(run).retryRecovered = true;
+			return;
+		case "error_fallback": {
+			const from = safeModelMetadata(event.from);
+			const to = safeModelMetadata(event.to);
+			if (!from || !to) return;
+			const recovery = ensureRecovery(run);
+			if (recovery.fallbackTransitions.length < MAX_RECOVERY_TRANSITIONS) {
+				recovery.fallbackTransitions.push({ from, to });
+			}
+			return;
+		}
+		case "error_fallback_restored":
+			ensureRecovery(run).fallbackRestored = true;
+			return;
+		case "error_fallback_exhausted":
+			ensureRecovery(run).fallbackExhausted = true;
+			return;
+		default:
+			return;
+	}
+}
+
 function isSemanticEvent(event: Record<string, unknown>): boolean {
 	return [
 		"agent_start",
@@ -218,6 +268,17 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 	const handleEvent = (event: Record<string, unknown>): void => {
 		noteSemanticEvent(event);
+		recordSubagentRecoveryEvent(run, event);
+		if (
+			event.type === "auto_retry_start" ||
+			event.type === "auto_retry_end" ||
+			event.type === "error_fallback" ||
+			event.type === "error_fallback_restored" ||
+			event.type === "error_fallback_exhausted"
+		) {
+			run.activity = `recovery: ${event.type.replaceAll("_", " ")}`;
+			onChange();
+		}
 		switch (event.type) {
 			case "tool_execution_start": {
 				const toolName = (event.toolName as string) || "tool";
@@ -287,6 +348,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 					accumulateUsage(groupUsage, usage);
 				}
 				if (!run.model && message.model) run.model = message.model;
+				const servedModel = safeModelMetadata(message.responseModel);
+				if (servedModel) run.servedModel = servedModel;
 				if (message.stopReason) run.stopReason = message.stopReason;
 				if (message.errorMessage) run.errorMessage = message.errorMessage;
 				for (const part of message.content) {
@@ -497,7 +560,11 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 /** The text a failed or finished run contributes back to the parent LLM. */
 export function runOutputForModel(run: SubagentRunSnapshot): string {
-	if (run.status !== "failed" && run.status !== "aborted") return run.finalText || "(no output)";
+	const diagnostics = subagentDiagnostics(run);
+	if (run.status !== "failed" && run.status !== "aborted") {
+		const output = run.finalText || "(no output)";
+		return diagnostics ? `${output}\n\n[Subagent diagnostics: ${diagnostics}]` : output;
+	}
 
 	const error =
 		run.errorMessage ||
@@ -517,6 +584,7 @@ export function runOutputForModel(run: SubagentRunSnapshot): string {
 		});
 		sections.push("## Recent activity before failure", trail.join("\n"));
 	}
+	if (diagnostics) sections.push("## Recovery diagnostics", diagnostics);
 	return capTextBytes(sections.join("\n\n"), MAX_FINAL_TEXT_BYTES, "\n\n[Failure report truncated at 50KB]");
 }
 

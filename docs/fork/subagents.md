@@ -53,6 +53,12 @@ current tool call (`$ npm test`, `edit src/foo.ts`, …). The footer shows a
 `⚒ 2 subagents 1m42s · $0.42` chip at the same time. When the last agent settles, the final
 board lingers for a few seconds and then clears — no subagents, no board, no doubt.
 
+When the child JSON stream reports recovery, the board and persisted result add a compact
+privacy-safe diagnostic such as `retry ×1 recovered`, `fallback a/model → b/model`, or
+`served b/model`. The requested model remains unchanged. Only bounded model identifiers,
+retry counts, and fallback state are retained; provider error bodies and other request
+content are not copied into this metadata.
+
 The live board appears **once** — in the widget/footer area. While agents run, the
 transcript row is a single compact status line (background mode: a launch receipt); the
 board is not duplicated into the transcript. With an empty editor, press `↓` to select the
