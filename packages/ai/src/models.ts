@@ -597,7 +597,6 @@ export function createProvider<TApi extends Api = Api>(input: CreateProviderOpti
 
 	const waitForRefresh = (refresh: Promise<void>, signal?: AbortSignal): Promise<void> => {
 		if (!signal) return refresh;
-		if (signal.aborted) return Promise.resolve();
 		return new Promise<void>((resolve, reject) => {
 			const cleanup = () => signal.removeEventListener("abort", onAbort);
 			const onAbort = () => {

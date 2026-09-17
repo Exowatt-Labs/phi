@@ -485,6 +485,51 @@ describe("Models runtime", () => {
 		expect(models.getModel("oauth-dynamic", "fresh-catalog-model")).toBeDefined();
 	});
 
+	it("handles shared catalog rejection when the only waiter was already aborted", async () => {
+		let releaseFetch: () => void = () => {};
+		const fetchGate = new Promise<void>((resolve) => {
+			releaseFetch = resolve;
+		});
+		const provider = createProvider({
+			id: "oauth-dynamic",
+			auth: { oauth: testOAuth() },
+			models: [],
+			fetchModels: async () => {
+				await fetchGate;
+				throw new Error("sentinel-shared-fetch-rejection");
+			},
+			api: {
+				stream: () => new AssistantMessageEventStream(),
+				streamSimple: () => new AssistantMessageEventStream(),
+			},
+		});
+		if (!provider.refreshModels) throw new Error("Expected a dynamic provider");
+		const controller = new AbortController();
+		controller.abort();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (error: unknown) => unhandled.push(error);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			await expect(
+				provider.refreshModels({
+					credential: { type: "oauth", access: "access", refresh: "refresh", expires: Date.now() + 60_000 },
+					store: {
+						read: async () => undefined,
+						write: async () => {},
+						delete: async () => {},
+					},
+					allowNetwork: true,
+					signal: controller.signal,
+				}),
+			).resolves.toBeUndefined();
+			releaseFetch();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.removeListener("unhandledRejection", onUnhandled);
+		}
+	});
+
 	it("atomically invalidates invalid_grant during model-catalog refresh", async () => {
 		const credentials = new InMemoryCredentialStore();
 		let refreshes = 0;
