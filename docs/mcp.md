@@ -389,7 +389,14 @@ mcp_find_tools({ query: "grafana datasources" })
 `mcp_find_tools` searches tool names and descriptions, supports an exact tool
 name, can restrict the search with `server`, and loads up to five matches by
 default (maximum 25). Search, then call the returned tool. Loaded tools stay
-active for the rest of the session. `eager` puts all tools from that server in
+active for the rest of the session, including later catalog reconciles,
+reconnects, turns, and compaction. Phi persists the loaded server/tool
+identities in the current session branch, so reload, resume, and process
+restart restore them without leaking selections into a different session or
+branch. If a transcript contains a call to an MCP tool that is registered but
+temporarily inactive, phi reactivates that explicitly opted-in tool and
+executes it in the same batch; unselected lazy tools remain withheld and are
+not activated by arbitrary names. `eager` puts all tools from that server in
 the initial tool list.
 
 The finder is available before live handshakes finish. It searches a cached or

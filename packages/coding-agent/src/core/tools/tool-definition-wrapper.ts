@@ -9,6 +9,7 @@ export function wrapToolDefinition<TDetails = unknown>(
 	return {
 		name: definition.name,
 		label: definition.label,
+		autoActivateOnCall: definition.autoActivateOnCall,
 		description: definition.description,
 		parameters: definition.parameters,
 		constrainedSampling: definition.constrainedSampling,
@@ -37,6 +38,7 @@ export function createToolDefinitionFromAgentTool(tool: AgentTool<any>): ToolDef
 	return {
 		name: tool.name,
 		label: tool.label,
+		autoActivateOnCall: tool.autoActivateOnCall,
 		description: tool.description,
 		parameters: tool.parameters as any,
 		constrainedSampling: tool.constrainedSampling,

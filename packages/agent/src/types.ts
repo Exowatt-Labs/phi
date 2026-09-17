@@ -268,6 +268,19 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	toolExecution?: ToolExecutionMode;
 
 	/**
+	 * Resolves a tool call that is not currently in the active tool list.
+	 *
+	 * This is intentionally opt-in: callers decide which registered tools may be
+	 * activated from a transcript tool call. Returning undefined preserves the
+	 * normal "not found" tool result.
+	 */
+	resolveToolCall?: (
+		toolName: string,
+		context: AgentContext,
+		signal?: AbortSignal,
+	) => AgentTool<any> | undefined | Promise<AgentTool<any> | undefined>;
+
+	/**
 	 * Called before a tool is executed, after arguments have been validated.
 	 *
 	 * Return `{ block: true }` to prevent execution. The loop emits an error tool result instead.
@@ -393,6 +406,8 @@ export type AgentToolUpdateCallback<T = any> = (partialResult: AgentToolResult<T
 export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = any> extends Tool<TParameters> {
 	/** Human-readable label for UI display. */
 	label: string;
+	/** Whether a missing-tool resolver may activate this tool from a transcript call. */
+	autoActivateOnCall?: boolean | ((context: AgentContext) => boolean);
 	/**
 	 * Optional compatibility shim for raw tool-call arguments before schema validation.
 	 * Must return an object that matches `TParameters`.

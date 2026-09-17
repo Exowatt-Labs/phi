@@ -76,9 +76,12 @@ export function registerToolFinder(pi: ExtensionAPI, runtime: McpFinderRuntime):
 			}
 
 			const chosen = ranked.slice(0, limit).map((match) => match.entry);
-			const active = pi.getActiveTools();
-			const added = chosen.map((entry) => entry.name).filter((name) => !active.includes(name));
-			if (added.length > 0) pi.setActiveTools([...new Set([...active, ...added])]);
+			const activeBefore = pi.getActiveTools();
+			const added = chosen.map((entry) => entry.name).filter((name) => !activeBefore.includes(name));
+			for (const entry of chosen) runtime.markToolLoaded(entry);
+			const activeAfter = pi.getActiveTools();
+			const missing = chosen.map((entry) => entry.name).filter((name) => !activeAfter.includes(name));
+			if (missing.length > 0) pi.setActiveTools([...new Set([...activeAfter, ...missing])]);
 
 			const lines = [added.length > 0 ? `Loaded ${added.length} tool(s):` : "Already loaded:"];
 			for (const entry of chosen) lines.push(`  ${entry.name}`);

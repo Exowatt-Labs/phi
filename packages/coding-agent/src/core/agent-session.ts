@@ -544,6 +544,7 @@ export class AgentSession {
 		// (session persistence, extensions, auto-compaction, retry logic)
 		this._unsubscribeAgent = this.agent.subscribe(this._handleAgentEvent);
 		this._installAgentToolHooks();
+		this._installAgentToolResolver();
 		this._installAgentNextTurnRefresh();
 		this._installAgentRequestPreflight();
 		this._installAgentContextPersistence();
@@ -620,6 +621,22 @@ export class AgentSession {
 	 * registered tool execution to the extension context. Tool call and tool result interception now
 	 * happens here instead of in wrappers.
 	 */
+	private _installAgentToolResolver(): void {
+		this.agent.resolveToolCall = async (toolName, context) => {
+			const definition = this._toolDefinitions.get(toolName)?.definition;
+			const autoActivateOnCall = definition?.autoActivateOnCall;
+			if (!autoActivateOnCall || (typeof autoActivateOnCall === "function" && !autoActivateOnCall(context)))
+				return undefined;
+
+			const tool = this._toolRegistry.get(toolName);
+			if (!tool) return undefined;
+			if (!this.getActiveToolNames().includes(toolName)) {
+				this.setActiveToolsByName([...this.getActiveToolNames(), toolName]);
+			}
+			return tool;
+		};
+	}
+
 	private _installAgentToolHooks(): void {
 		this.agent.beforeToolCall = async ({ toolCall, args }) => {
 			const runner = this._extensionRunner;

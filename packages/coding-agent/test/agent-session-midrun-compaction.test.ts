@@ -1,9 +1,10 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, getModel, streamSimple } from "@earendil-works/pi-ai/compat";
+import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
@@ -106,6 +107,31 @@ describe("AgentSession mid-run compaction", () => {
 		const snapshot = await prepare(turn(true));
 		expect(spy).toHaveBeenCalledWith("threshold", false);
 		expect(snapshot?.context?.messages).toEqual(compactedMessages);
+	});
+
+	it("keeps an active deferred tool across compaction and later turns", async () => {
+		const deferredTool: AgentTool = {
+			name: "mcp_demo_ping",
+			label: "Demo Ping",
+			description: "Deferred MCP test tool",
+			autoActivateOnCall: true,
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "pong" }], details: {} }),
+		};
+		session.agent.state.tools = [deferredTool];
+		spyOnAutoCompaction(async () => {
+			session.agent.state.messages = [
+				{ role: "user", content: [{ type: "text", text: "summary" }], timestamp: Date.now() },
+			];
+			return true;
+		});
+
+		const compacted = await prepare(turn(true));
+		expect(compacted?.context?.tools?.map((tool) => tool.name)).toEqual(["mcp_demo_ping"]);
+		expect(session.getActiveToolNames()).toEqual(["mcp_demo_ping"]);
+
+		const laterTurn = await prepare(turn(false));
+		expect(laterTurn?.context?.tools?.map((tool) => tool.name)).toEqual(["mcp_demo_ping"]);
 	});
 
 	it("does not alias the loop context to the agent's internal state array", async () => {
