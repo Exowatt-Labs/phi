@@ -93,7 +93,7 @@ describe("Anthropic forceAdaptiveThinking compat override", () => {
 	});
 
 	it.each([
-		["kimi-for-coding", "medium", "medium"],
+		["kimi-for-coding", "high", "high"],
 		["k3", "max", "max"],
 		["kimi-for-coding-highspeed", "medium", "medium"],
 	] as const)(
