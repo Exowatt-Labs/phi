@@ -414,6 +414,122 @@ describe("Models runtime", () => {
 		expect(await credentials.read("oauth-dynamic")).toMatchObject({ access: "fresh" });
 	});
 
+	it("does not let one catalog-fetch waiter's abort poison another waiter", async () => {
+		const credentials = new InMemoryCredentialStore();
+		await credentials.modify("oauth-dynamic", async () => ({
+			type: "oauth",
+			access: "fresh",
+			refresh: "refresh",
+			expires: Date.now() + 60_000,
+		}));
+		let releaseFetch: () => void = () => {};
+		const fetchGate = new Promise<void>((resolve) => {
+			releaseFetch = resolve;
+		});
+		let notifyFetchStarted: () => void = () => {};
+		const fetchStarted = new Promise<void>((resolve) => {
+			notifyFetchStarted = resolve;
+		});
+		let notifySecondEntered: () => void = () => {};
+		const secondEntered = new Promise<void>((resolve) => {
+			notifySecondEntered = resolve;
+		});
+		let catalogFetches = 0;
+		const provider = createProvider({
+			id: "oauth-dynamic",
+			auth: { oauth: testOAuth() },
+			models: [],
+			fetchModels: async ({ signal }) => {
+				expect(signal).toBeUndefined();
+				catalogFetches++;
+				notifyFetchStarted();
+				await fetchGate;
+				return [testModel("oauth-dynamic", "fresh-catalog-model")];
+			},
+			api: {
+				stream: () => new AssistantMessageEventStream(),
+				streamSimple: () => new AssistantMessageEventStream(),
+			},
+		});
+		const sharedRefresh = provider.refreshModels;
+		if (!sharedRefresh) throw new Error("Expected a dynamic provider");
+		let refreshWaiters = 0;
+		const models = createModels({ credentials });
+		models.setProvider({
+			...provider,
+			refreshModels: async (context) => {
+				refreshWaiters++;
+				if (refreshWaiters === 2) notifySecondEntered();
+				return sharedRefresh(context);
+			},
+		});
+
+		const firstController = new AbortController();
+		const first = models.refresh({ signal: firstController.signal });
+		await fetchStarted;
+		const second = models.refresh();
+		await secondEntered;
+		firstController.abort();
+		const firstBeforeRelease = await Promise.race([
+			first.then((result) => ({ kind: "result" as const, result })),
+			new Promise<{ kind: "timeout" }>((resolve) => setTimeout(() => resolve({ kind: "timeout" }), 100)),
+		]);
+		releaseFetch();
+
+		expect(firstBeforeRelease.kind).toBe("result");
+		if (firstBeforeRelease.kind === "result") expect(firstBeforeRelease.result.aborted).toBe(true);
+		const secondResult = await second;
+		expect(secondResult).toMatchObject({ aborted: false });
+		expect(secondResult.errors.size).toBe(0);
+		expect(catalogFetches).toBe(1);
+		expect(models.getModel("oauth-dynamic", "fresh-catalog-model")).toBeDefined();
+	});
+
+	it("handles shared catalog rejection when the only waiter was already aborted", async () => {
+		let releaseFetch: () => void = () => {};
+		const fetchGate = new Promise<void>((resolve) => {
+			releaseFetch = resolve;
+		});
+		const provider = createProvider({
+			id: "oauth-dynamic",
+			auth: { oauth: testOAuth() },
+			models: [],
+			fetchModels: async () => {
+				await fetchGate;
+				throw new Error("sentinel-shared-fetch-rejection");
+			},
+			api: {
+				stream: () => new AssistantMessageEventStream(),
+				streamSimple: () => new AssistantMessageEventStream(),
+			},
+		});
+		if (!provider.refreshModels) throw new Error("Expected a dynamic provider");
+		const controller = new AbortController();
+		controller.abort();
+		const unhandled: unknown[] = [];
+		const onUnhandled = (error: unknown) => unhandled.push(error);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			await expect(
+				provider.refreshModels({
+					credential: { type: "oauth", access: "access", refresh: "refresh", expires: Date.now() + 60_000 },
+					store: {
+						read: async () => undefined,
+						write: async () => {},
+						delete: async () => {},
+					},
+					allowNetwork: true,
+					signal: controller.signal,
+				}),
+			).resolves.toBeUndefined();
+			releaseFetch();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.removeListener("unhandledRejection", onUnhandled);
+		}
+	});
+
 	it("atomically invalidates invalid_grant during model-catalog refresh", async () => {
 		const credentials = new InMemoryCredentialStore();
 		let refreshes = 0;
@@ -632,7 +748,7 @@ describe("Models runtime", () => {
 		expect(((await credentials.read("p1")) as { access: string }).access).toBe("old");
 	});
 
-	it("does not attach a provider's raw invalid_grant error as an auth_required cause", async () => {
+	it("does not let unstructured invalid_grant text authorize credential deletion", async () => {
 		const credentials = new InMemoryCredentialStore();
 		const models = createModels({ credentials });
 		models.setProvider(
@@ -641,18 +757,14 @@ describe("Models runtime", () => {
 				auth: {
 					oauth: testOAuth({
 						refresh: async () => {
-							throw new Error("invalid_grant sentinel-provider-secret");
+							throw new Error("invalid_grant misleading-extension-diagnostic");
 						},
 					}),
 				},
 			}),
 		);
-		await credentials.modify("anthropic", async () => ({
-			type: "oauth",
-			access: "old",
-			refresh: "stale",
-			expires: 0,
-		}));
+		const original = { type: "oauth" as const, access: "old", refresh: "still-valid", expires: 0 };
+		await credentials.modify("anthropic", async () => original);
 
 		let thrown: unknown;
 		try {
@@ -660,9 +772,57 @@ describe("Models runtime", () => {
 		} catch (error) {
 			thrown = error;
 		}
-		expect(thrown).toMatchObject({ code: "auth_required" });
+		expect(thrown).toMatchObject({ code: "oauth", authRequired: undefined });
 		expect(thrown).not.toHaveProperty("cause");
-		expect((thrown as Error).message).not.toContain("sentinel-provider-secret");
+		expect((thrown as Error).message).not.toContain("misleading-extension-diagnostic");
+		expect((thrown as Error).message).not.toContain("invalid_grant");
+		expect(await credentials.read("anthropic")).toEqual(original);
+	});
+
+	it.each([
+		[
+			"throwing oauthErrorCode accessor",
+			() => {
+				const error = new Error("sentinel-accessor-container");
+				Object.defineProperty(error, "oauthErrorCode", {
+					get: () => {
+						throw new Error("sentinel-accessor-detail");
+					},
+				});
+				return error;
+			},
+		],
+		[
+			"hostile getOwnPropertyDescriptor proxy",
+			() =>
+				new Proxy(new Error("sentinel-proxy-container"), {
+					getOwnPropertyDescriptor: () => {
+						throw new Error("sentinel-proxy-detail");
+					},
+				}),
+		],
+	] as const)("scrubs %s failures without deleting the credential", async (_name, createError) => {
+		const credentials = new InMemoryCredentialStore();
+		const original = { type: "oauth" as const, access: "old", refresh: "still-valid", expires: 0 };
+		await credentials.modify("p1", async () => original);
+		const models = createModels({ credentials });
+		models.setProvider(
+			testProvider({
+				id: "p1",
+				auth: { oauth: testOAuth({ refresh: async () => Promise.reject(createError()) }) },
+			}),
+		);
+
+		let thrown: unknown;
+		try {
+			await models.getAuth("p1");
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toMatchObject({ code: "oauth", message: "OAuth refresh failed for p1" });
+		expect(thrown).not.toHaveProperty("cause");
+		expect(JSON.stringify(thrown)).not.toContain("sentinel");
+		expect(await credentials.read("p1")).toEqual(original);
 	});
 
 	it("invalidates an invalid_grant credential once and emits typed login guidance", async () => {
@@ -833,7 +993,7 @@ describe("Models runtime", () => {
 		await expect(oauthModels.getAuth("p1")).rejects.toMatchObject({ code: "auth" });
 	});
 
-	it("keeps the underlying reason in wrapped retryable OAuth refresh errors", async () => {
+	it("does not retain untrusted OAuth refresh failure details", async () => {
 		const credentials = new InMemoryCredentialStore();
 		await credentials.modify("p1", async () => ({ type: "oauth", access: "old", refresh: "r", expires: 0 }));
 		const models = createModels({ credentials });
@@ -843,14 +1003,22 @@ describe("Models runtime", () => {
 				auth: {
 					oauth: testOAuth({
 						refresh: async () => {
-							throw new Error("token endpoint unavailable");
+							throw new Error("token endpoint unavailable sentinel-secret");
 						},
 					}),
 				},
 			}),
 		);
 
-		await expect(models.getAuth("p1")).rejects.toThrow("OAuth refresh failed for p1: token endpoint unavailable");
+		let thrown: unknown;
+		try {
+			await models.getAuth("p1");
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toMatchObject({ code: "oauth", message: "OAuth refresh failed for p1" });
+		expect(thrown).not.toHaveProperty("cause");
+		expect(JSON.stringify(thrown)).not.toContain("sentinel-secret");
 	});
 
 	it("wraps api-key auth failures in ModelsError", async () => {

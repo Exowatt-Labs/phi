@@ -25,11 +25,22 @@ export class OAuthTokenError extends Error {
 	}
 }
 
-/** Terminal refresh failure that requires an interactive login rather than retry. */
+/**
+ * Terminal refresh failure that requires an interactive login rather than retry.
+ *
+ * The structural branch supports errors crossing module/realm boundaries, but the
+ * explicit `oauthErrorCode` field is mandatory: untrusted message text must never
+ * authorize credential deletion.
+ */
 export function isInvalidGrantError(error: unknown): boolean {
-	if (error instanceof OAuthTokenError) return error.oauthErrorCode === "invalid_grant";
-	if (typeof error === "object" && error !== null && "oauthErrorCode" in error) {
-		return (error as { oauthErrorCode?: unknown }).oauthErrorCode === "invalid_grant";
+	if (typeof error !== "object" || error === null) return false;
+	try {
+		// OAuthTokenError assigns this as an own data property. Reading the
+		// descriptor also supports cross-realm copies without invoking an
+		// untrusted getter; hostile proxy traps are treated as unstructured.
+		const descriptor = Object.getOwnPropertyDescriptor(error, "oauthErrorCode");
+		return descriptor !== undefined && "value" in descriptor && descriptor.value === "invalid_grant";
+	} catch {
+		return false;
 	}
-	return error instanceof Error && /\binvalid_grant\b/iu.test(error.message);
 }

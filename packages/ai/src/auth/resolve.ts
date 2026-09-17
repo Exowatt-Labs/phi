@@ -160,7 +160,12 @@ export function refreshStoredOAuth(
 						invalidGrant = error;
 						return null; // atomically remove the credential under the refresh lock
 					}
-					throw new ModelsError("oauth", `OAuth refresh failed for ${providerId}`, { cause: error });
+					// Provider and extension refresh errors may contain token responses,
+					// parser details, or other credential material. Preserve only the
+					// typed failure category; never retain the untrusted error graph.
+					throw new ModelsError("oauth", `OAuth refresh failed for ${providerId}`, {
+						includeCauseInMessage: false,
+					});
 				}
 			});
 		} catch (error) {
