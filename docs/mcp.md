@@ -58,6 +58,85 @@ not commit, publish, or paste it. Prefer environment references. The phi hub
 refuses `mcp.json`; share wiring only as an `mcp.json.example` with environment
 references instead.
 
+### Web access: fetch and Brave Search
+
+The standard web-access pair is:
+
+- `fetch`, the official Model Context Protocol reference server, for retrieving a
+  known URL as Markdown. Its `fetch` tool supports pagination through `start_index`.
+- `brave-search`, Brave's official Search API MCP server, for finding URLs and
+  current information through `brave_web_search` and its specialized search tools.
+
+Add these entries to `mcpServers`:
+
+```json
+{
+  "fetch": {
+    "type": "stdio",
+    "command": "uvx",
+    "args": ["mcp-server-fetch"],
+    "toolMode": "lazy",
+    "injectInstructions": false
+  },
+  "brave-search": {
+    "type": "stdio",
+    "command": "npx",
+    "args": ["-y", "@brave/brave-search-mcp-server@2.1.4", "--transport", "stdio"],
+    "env": { "BRAVE_API_KEY": "$BRAVE_API_KEY" },
+    "toolMode": "lazy",
+    "injectInstructions": false
+  }
+}
+```
+
+`mcp-server-fetch` is credential-free. `brave-search` requires an account at
+<https://brave.com/search/api/> and a `BRAVE_API_KEY`. Treat that key as a
+**personal credential**: each developer creates a separate account/key and stores
+it as a separate item in the approved Exowatt team-secrets 1Password vault, named
+`Brave Search API — phi web search — <developer>`, field `api_key`.
+Per-developer keys preserve attribution and keep the free monthly credits from
+becoming one shared team quota.
+
+Reference the 1Password item by ID in `~/.pi/agent/phi.env.op`:
+
+```dotenv
+BRAVE_API_KEY=op://Software/<item-id>/api_key
+```
+
+Add `BRAVE_API_KEY` to the explicit variable allowlist in
+`~/.pi/agent/phi-env-gen.sh`, run the generator, and start a **new login-shell phi
+process**. `/reload` cannot add an environment variable to an existing process.
+Verify presence without printing the key:
+
+```bash
+zsh -lc 'printf "BRAVE_API_KEY length=%s\n" "${#BRAVE_API_KEY}"'
+```
+
+Brave was selected over Tavily because it operates its own independent index,
+documents privacy/security controls and narrow DPA-governed
+uses of API data, and offers contractual Zero Data Retention (ZDR). That last
+property needs an important qualifier: Brave's public documentation says ZDR is
+an **enterprise custom-plan option**, not a property of the free plan. Do not put
+secrets, credentials, export-controlled data, or other sensitive internal text in
+a free-plan query; teams that require queries never to be retained must enable ZDR
+contractually before using that data.
+
+After restarting, verify both servers from a scratch directory:
+
+```text
+mcp_find_tools({ server: "fetch", query: "fetch" })
+mcp_fetch_fetch({ url: "https://phi.docs.exowatt.com/" })
+mcp_find_tools({ server: "brave-search", query: "brave_web_search" })
+mcp_brave_search_brave_web_search({ query: "phi coding agent Exowatt" })
+```
+
+The first and third calls should expose `fetch` and `brave_web_search`,
+respectively. The second should return Markdown from the phi docs, and the fourth
+should return ranked search results. P3-launched phi
+uses the same environment only when its startup login shell sources
+`~/.pi/agent/phi.env`; verify the key length inside a fresh P3 thread before
+relying on Brave Search there.
+
 ## OAuth for HTTP servers
 
 phi speaks OAuth natively. An HTTP server that answers `401` is not a failed
