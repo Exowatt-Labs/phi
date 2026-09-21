@@ -50,6 +50,30 @@ Calling the tool changes nothing about the session; it only records the assertio
 returns a one-line confirmation. `awaiting-human` without a `question` is recorded, but
 the confirmation says so, because every consumer would otherwise render an empty ask.
 
+## Terminal mode — `PI_TUI_MODE`
+
+The tool's description is written for embedders whose chat UI shows only the assistant text
+after the turn's last tool call and folds everything before it behind "Worked for…" (P3
+Code). It tells the model that `question` "is what their workspace card and the work
+tracker will show". A model reads that as permission to put the ask *in the argument* and
+end the turn on a throwaway line — `Waiting for "saved".` — which is fine on a card and
+invisible in phi's own terminal, where the tool row collapses to `session_state · 2 lines,
+ctrl+o to expand`.
+
+Set `PI_TUI_MODE=1` (also `true`, `on`, `yes`) when the human reads phi's terminal directly
+— a Forca pane, a plain shell. Two things change, and nothing else:
+
+- The `session_state` and `loop_control` descriptions say the terminal shows the final
+  text and that `question` / `summary` are metadata, so the final message must carry the
+  ask itself.
+- `session_state` gets a terminal renderer: an `awaiting-human` result prints
+  `Waiting on you: <question>` in the warning color regardless of `toolDisplay`; other
+  states print a muted `session state: <state>` line, or the raw result when expanded.
+
+The variable is off by default so every embedder keeps today's wording and rendering
+byte-for-byte (pinned by `test/tui-mode.test.ts`). It is read once per process at
+extension registration; export it from your shell profile so Forca-spawned sessions get it.
+
 ## What gets recorded
 
 At the end of every turn (`agent_settled`) phi appends one record to the session under

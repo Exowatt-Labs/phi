@@ -1,5 +1,13 @@
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { AgentToolResult, ExtensionAPI } from "../../core/extensions/types.ts";
+import type {
+	AgentToolResult,
+	ExtensionAPI,
+	ToolRenderContext,
+	ToolRenderResultOptions,
+} from "../../core/extensions/types.ts";
+import { isTuiMode } from "../../core/tui-mode.ts";
+import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { WorkspaceEndState, WorkspaceStateAssertion } from "./types.ts";
 import { WORKSPACE_END_STATES } from "./types.ts";
 
@@ -20,6 +28,78 @@ type Hooks = {
 };
 
 /**
+ * The tool description, which is the whole mechanism (see registerSessionStateTool).
+ *
+ * Two variants that differ only in who the model is told reads its final message:
+ *
+ * - default (`tuiMode` false): unchanged wording for embedders whose chat UI shows only the
+ *   text after the turn's last tool call (P3 Code) and surfaces `question` on a card.
+ * - `PI_TUI_MODE`: the human reads phi's own terminal, where the tool row is collapsed, so
+ *   `question` is metadata and the final text must carry the ask itself. Without this, a
+ *   model reads "that question is what their workspace card will show" as permission to put
+ *   the ask in the argument and end the turn on a throwaway line.
+ */
+export function sessionStateDescription(tuiMode: boolean): string {
+	const ordering =
+		"Call it as your last tool call, immediately before you write the final message — never after it or " +
+		"between its paragraphs, and not mid-work. ";
+	const surface = tuiMode
+		? "The human reads your final text in the terminal; `question` is metadata for the sidebar and the work " +
+			"tracker and is never shown to them in the transcript, so the final message itself must carry the full " +
+			"ask — what to do, where, and how to reply. "
+		: "Chat UIs show only the text that follows your final tool call; " +
+			"anything written before it is folded away as work. ";
+	const question = tuiMode
+		? "Use end_state 'awaiting-human' with `question` set to the exact decision you need whenever your final " +
+			"message asks the human to decide, choose, approve, or answer something — write it as one " +
+			"self-contained sentence that repeats the ask from your final message, never one that replaces it. "
+		: "Use end_state 'awaiting-human' with `question` set to the exact decision you need whenever your final " +
+			"message asks the human to decide, choose, approve, or answer something — that question is what their " +
+			"workspace card and the work tracker will show, so write it as one self-contained sentence. ";
+	return (
+		"Record how this turn ends, when you are handing control back to the human. " +
+		ordering +
+		surface +
+		question +
+		"Use 'complete' when the work is finished and nothing is asked of them, 'mid-work' when work is still in " +
+		"flight and you intend to continue, and 'blocked-approval' when you are stopped waiting for permission " +
+		"you cannot grant yourself. Add `open_items` for follow-ups you flagged but did not file anywhere, and " +
+		"`feads_epic` for the session's tracking epic id. Recording state changes nothing about the session; when " +
+		"you do not call it, phi classifies your final message instead, which is less accurate than telling it."
+	);
+}
+
+/**
+ * Terminal rendering for the tool result, registered only under `PI_TUI_MODE`.
+ *
+ * The default fallback renderer honors `toolDisplay`, and under `minimal` that is a single
+ * `N lines, ctrl+o to expand` header — which is exactly how an awaiting-human question
+ * disappears. Here the question is the one thing that must never collapse, so it is printed
+ * regardless of `expanded` and `display`; every other state stays a quiet one-liner.
+ */
+export function renderSessionStateResult(
+	result: AgentToolResult<unknown>,
+	options: ToolRenderResultOptions,
+	theme: Theme,
+	context: ToolRenderContext,
+): Text {
+	const text = result.content
+		.map((c) => (c.type === "text" ? c.text : ""))
+		.join("\n")
+		.trim();
+	if (context.isError) return new Text(theme.fg("error", text || "session_state failed"), 0, 0);
+	const args = (context.args ?? {}) as { end_state?: unknown; question?: unknown };
+	const endState = typeof args.end_state === "string" ? args.end_state : undefined;
+	const question = typeof args.question === "string" ? args.question.trim() : "";
+	if (endState === "awaiting-human") {
+		const ask = question.length > 0 ? question : "(no question given)";
+		return new Text(theme.fg("warning", `Waiting on you: ${ask}`), 0, 0);
+	}
+	if (options.expanded) return new Text(theme.fg("toolOutput", text), 0, 0);
+	return new Text(theme.fg("muted", `session state: ${endState ?? text}`), 0, 0);
+}
+
+/**
  * Register the agent-asserted end-state tool.
  *
  * The description is the whole mechanism: nothing forces the model to call this, so it has
@@ -28,22 +108,11 @@ type Hooks = {
  * inferring it.
  */
 export function registerSessionStateTool(pi: ExtensionAPI, hooks: Hooks): void {
+	const tuiMode = isTuiMode();
 	pi.registerTool({
 		name: "session_state",
 		label: "Session state",
-		description:
-			"Record how this turn ends, when you are handing control back to the human. " +
-			"Call it as your last tool call, immediately before you write the final message — never after it or " +
-			"between its paragraphs, and not mid-work. Chat UIs show only the text that follows your final tool call; " +
-			"anything written before it is folded away as work. " +
-			"Use end_state 'awaiting-human' with `question` set to the exact decision you need whenever your final " +
-			"message asks the human to decide, choose, approve, or answer something — that question is what their " +
-			"workspace card and the work tracker will show, so write it as one self-contained sentence. " +
-			"Use 'complete' when the work is finished and nothing is asked of them, 'mid-work' when work is still in " +
-			"flight and you intend to continue, and 'blocked-approval' when you are stopped waiting for permission " +
-			"you cannot grant yourself. Add `open_items` for follow-ups you flagged but did not file anywhere, and " +
-			"`feads_epic` for the session's tracking epic id. Recording state changes nothing about the session; when " +
-			"you do not call it, phi classifies your final message instead, which is less accurate than telling it.",
+		description: sessionStateDescription(tuiMode),
 		parameters: Params,
 		async execute(_id, params): Promise<AgentToolResult<unknown>> {
 			const endState = params.end_state as WorkspaceEndState;
@@ -77,5 +146,8 @@ export function registerSessionStateTool(pi: ExtensionAPI, hooks: Hooks): void {
 				: `Session state recorded: ${endState}${question.length > 0 ? ` — ${question}` : ""}.`;
 			return { content: [{ type: "text", text }], details: {} };
 		},
+		// Only in terminal mode: embedders render tool rows themselves, and the default TUI
+		// fallback is what everyone had before this flag existed.
+		...(tuiMode ? { renderResult: renderSessionStateResult } : {}),
 	});
 }
