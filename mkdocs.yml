@@ -35,6 +35,7 @@ nav:
       - Migrating from Claude Code: fork/migrating-from-claude-code.md
       - Service tiers (Fast mode): fork/service-tiers.md
       - Stall guard: fork/stall-guard.md
+      - Context budget: fork/context-budget.md
       - Subagents and watchdog: fork/subagents.md
       - Upstream sync: fork/upstream-sync.md
   - Proposals:

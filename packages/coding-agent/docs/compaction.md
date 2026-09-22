@@ -26,41 +26,68 @@ Both use the same structured summary format and track file operations cumulative
 
 ### The Context-Management Ladder (Exowatt fork)
 
-Compaction is the last rung of a three-tier ladder. All thresholds are computed against the
-**effective window**: `min(contextWindow, softCeilingTokens)` (default ceiling 300k, `0`
-disables). Models with huge advertised windows (1M-class GPT-5.6) degrade behaviorally long
-before their hard limit — without the ceiling, a 1M-window model would only auto-compact at
-~983k and spend hundreds of thousands of tokens in the degraded zone.
+The context-aware ladder is a continuation aid for TUI sessions. It computes every line from the
+**effective window**: `min(raw contextWindow, softCeilingTokens)`. The global
+`compaction.softCeilingTokens` defaults to 300k (`0` uses the raw window), while a model entry's
+`compaction.softCeilingTokens` in `models.json` overrides the global value for that model. The
+**hard line** is `effectiveWindow - reserveTokens`; `reserveTokens` defaults to 16,384 and leaves
+room for the next prompt and response.
 
-| Tier | Trigger | What happens | Cost |
-|------|---------|--------------|------|
-| **Prune** | context > 50% of effective window **and** ≥ 80k tokens reclaimable | A `mode: "prune"` compaction entry advances a watermark; tool results older than it are **elided in context** (head kept, more for errors, images dropped). Conversation text stays verbatim; the session file keeps everything. Deterministic, so prompt-cache prefixes stay identical across restarts. Batched deliberately — each advance invalidates the cache prefix once — and surfaced as a quiet status line, never a compaction card. | Free (no LLM call) |
-| **Background summarize** | context > 80% of the hard threshold | The structured summary is generated **concurrently** from a branch snapshot while the run continues; it is applied at the next turn boundary if still valid (no other summary compaction landed, cut point still on branch). | One summary call, zero blocked wall-clock |
-| **Hard threshold** | `contextTokens > effectiveWindow − reserveTokens` | If a background summary is in flight, await and apply it; otherwise run the blocking summarization exactly as before. | Rarely reached with the tiers above |
+In order, the ladder is:
 
-`reserveTokens` defaults to 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). This leaves room for the LLM's response.
+1. **Prune at 50% of the effective window.** When enough old tool-result payload can be reclaimed,
+   phi writes a `mode: "prune"` watermark and elides those payloads from model context (keeping
+   the conversation and the full session file). This is deterministic and uses no summarizer call.
+2. **Open the compaction window at 80% of the hard line.** phi prepares a structured background
+   summary from a branch snapshot while the run continues. The hidden, ephemeral `context-budget`
+   line tells the model that the window is open and asks it to call `checkpoint()` at a natural
+   boundary; the line never adds transcript noise.
+3. **Apply the prepared summary at a safe boundary.** The model's `checkpoint()` request applies
+   the summary before the next turn. If the model does not checkpoint, the summary is applied when
+   the run ends. A checkpoint's `mode: "fresh"` requests a clean context with its notes as the
+   handoff; the default `summarize` mode keeps the summary path.
+4. **Force compaction at the hard line.** At `effectiveWindow - reserveTokens`, phi compacts before
+   the next request. A ready background summary is preferred; if one is not available, the
+   summarizer runs on the blocking path. A provider context-overflow error remains a compact-and-
+   retry backstop.
 
-The threshold is checked at three points:
+Do not stop a task merely because the budget line appeared. It is a signal to make a checkpoint at
+an appropriate boundary, not a task or wall-clock budget. The ladder is checked at tool-calling
+turn boundaries (including trailing tool-result estimates), after a run ends, and before a new
+prompt when the previous usage was incomplete. `/compact [instructions]` remains available; an
+interactive request issued during a run is queued rather than aborting the running work.
 
-1. **Mid-run, at every tool-calling turn boundary** (`prepareNextTurnWithContext`). This is
-   what keeps a long autonomous run alive: the summary replaces old history between turns and
-   the run continues into the next LLM call **without user input**. `contextTokens` here is
-   the last call's reported usage **plus a chars/4 estimate of the trailing tool results**,
-   which that usage cannot include yet — a turn that just read huge files compacts at the
-   boundary instead of overflowing on the next call.
-2. **After a run ends** (`agent_end`). The turn is complete, so nothing is resumed; the next
-   prompt starts against the compacted context. Error responses without usable usage fall
-   back to the last valid usage plus trailing estimates.
-3. **Before sending a prompt**, catching aborted responses whose usage never got checked.
+#### TUI gate and unchanged behavior
 
-As a backstop, a **context-overflow error** from the provider (the input already filled the
-window) triggers compact-and-retry: the error message is dropped from context, compaction
-runs, and the request is retried once automatically.
+The context-aware additions are enabled only with `PI_TUI_MODE=1` (accepted truthy spellings are
+`1`, `true`, `on`, and `yes`). In TUI mode, `PI_CONTEXT_BUDGET=off` (also `0` or `false`) opts
+out. With the gate unset or opted out, phi does not load the `context-budget` extension, hidden
+budget lines, or the `checkpoint` tool, and it does not select the TUI-only default summarizer.
+Existing compaction settings and the pre-existing prune, background, hard-threshold, overflow,
+manual, and transcript-preserving behavior remain unchanged; an explicitly configured
+`compaction.model` is still honored.
 
-You can also trigger manually with `/compact [instructions]`, where optional instructions
-focus the summary. **Manual compaction never aborts running work**: while a run is active the
-request is queued (`AgentSession.requestCompaction()`) and executes at the next step boundary
-or right after the run settles; only an idle session compacts immediately.
+#### Summarizer defaults
+
+When `compaction.model` is unset, a gated TUI session defaults to
+`anthropic/claude-sonnet-5:low` for an Anthropic session and `exowatt/sonnet:low` for other
+providers. An explicit `compaction.model` always wins. Outside the TUI gate, an unset setting
+falls back to the session model as before.
+
+#### Compaction entries and pinned context
+
+Compaction entries record `trigger` when known (`background`, `threshold`, `overflow`, `manual`,
+`checkpoint`, or `stall`) and `stats` when available: `toolResultsElided` and `turnsSummarized`.
+The TUI summary card keeps those facts in its header, for example:
+
+```text
+Compacted 227k → 98k · background summary applied at run end · 41 tool results, 96 turns summarized
+```
+
+`pinned` context is carried through the summary verbatim. It includes the first user message,
+items named by a checkpoint's `keep` list, and strings returned by an extension's
+`session_before_compact` hook as `pinned`. phi re-emits these strings as a `pinned-context`
+message immediately after the summary so the next request sees the constraints exactly as written.
 
 ### Display Behavior
 

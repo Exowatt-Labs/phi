@@ -15,7 +15,8 @@ The ladder is deliberately quiet until the context is genuinely useful to compac
 2. **Open the window at 80% of the hard line.** The hard line is the effective context window
    minus the reserved response budget. The effective window is the model's raw window capped by
    `compaction.softCeilingTokens` (or the raw window when that setting is `0`). The open point is
-   `floor(0.8 × hard line)`.
+   `floor(0.8 × hard line)`. Crossing it prepares a background summary while the run continues;
+   the budget line tells the model when the window is open and when to call `checkpoint()`.
 3. **Budget line.** At 60%, when the window opens, and at each additional 5% of effective
    context, phi sends the model a hidden, ephemeral budget line. A checkpoint also causes the
    line to be sent at the next turn boundary. The line is hysteretic: moving from 60% to 61% or
@@ -57,6 +58,10 @@ only records notes. If it is never called, phi compacts at the hard line or at r
 The result says `Checkpoint recorded.` and carries the compaction request to the session runtime.
 A checkpoint below the window is still useful: it records the handoff and prompts a fresh budget
 line at the next turn boundary.
+
+Checkpoint `keep` items are pinned context. Along with the first user message and any strings
+returned as `pinned` by `session_before_compact`, they are re-emitted verbatim in a
+`pinned-context` message immediately after the summary.
 
 ## Environment flags
 
