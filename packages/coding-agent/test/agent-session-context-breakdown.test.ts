@@ -9,6 +9,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import { contextAwareCompactionEnabled } from "../src/core/context-aware-compaction.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
@@ -162,8 +163,14 @@ describe("AgentSession.getContextBreakdown", () => {
 			const settings = session.settingsManager.getCompactionSettings();
 			expect(breakdown.compaction.enabled).toBe(settings.enabled);
 			expect(breakdown.compaction.reserveTokens).toBe(settings.reserveTokens);
+			const expectedEffectiveWindow = Math.min(model.contextWindow, settings.softCeilingTokens);
+			const thresholdWindow = contextAwareCompactionEnabled() ? expectedEffectiveWindow : model.contextWindow;
 			expect(breakdown.compaction.threshold).toBe(
-				settings.enabled ? model.contextWindow - settings.reserveTokens : null,
+				settings.enabled ? thresholdWindow - settings.reserveTokens : null,
+			);
+			expect(breakdown.compaction.effectiveWindow).toBe(expectedEffectiveWindow);
+			expect(breakdown.compaction.windowOpenAt).toBe(
+				Math.floor(0.8 * (expectedEffectiveWindow - settings.reserveTokens)),
 			);
 		} finally {
 			session.dispose();

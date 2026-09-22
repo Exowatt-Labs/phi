@@ -59,10 +59,12 @@ import { agentSessionRegistry } from "./agent-session-registry.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
 import {
+	BACKGROUND_COMPACTION_FRACTION,
 	type CompactionResult,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
+	compactionLines,
 	effectiveContextWindow,
 	estimateContextTokens,
 	estimateTokens,
@@ -71,6 +73,7 @@ import {
 	preparePruning,
 	shouldCompact,
 } from "./compaction/index.ts";
+import { contextAwareCompactionEnabled } from "./context-aware-compaction.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
 import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
@@ -87,6 +90,7 @@ import {
 	type MessageStartEvent,
 	type MessageUpdateEvent,
 	type ReplacedSessionContext,
+	type SessionBeforeAutoCompactResult,
 	type SessionBeforeCompactResult,
 	type SessionBeforeTreeResult,
 	type SessionStartEvent,
@@ -109,7 +113,13 @@ import type { ModelRuntime } from "./model-runtime.ts";
 import { expandPromptTemplate, type PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
 import { applyRoutedCost } from "./routing.ts";
-import type { BranchSummaryEntry, CompactionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
+import type {
+	BranchSummaryEntry,
+	CompactionEntry,
+	CompactionTrigger,
+	SessionEntry,
+	SessionManager,
+} from "./session-manager.ts";
 import {
 	CURRENT_SESSION_VERSION,
 	getLatestCompactionEntry,
@@ -388,19 +398,26 @@ function estimateMessagesTokens(messages: AgentMessage[]): number {
 	return tokens;
 }
 
+function compactionStats(messages: AgentMessage[]): { toolResultsElided: number; turnsSummarized: number } {
+	return {
+		toolResultsElided: messages.filter((message) => message.role === "toolResult").length,
+		turnsSummarized: messages.length,
+	};
+}
+
+type AutoCompactionReason = "overflow" | "threshold" | "manual" | "checkpoint";
+type CompactionEventReason = "manual" | "threshold" | "overflow";
+
+function compactionEventReason(reason: AutoCompactionReason): CompactionEventReason {
+	return reason === "checkpoint" ? "threshold" : reason;
+}
+
 // ============================================================================
 // Constants
 // ============================================================================
 
 /** Standard thinking levels */
 const THINKING_LEVELS: ThinkingLevel[] = ["off", "minimal", "low", "medium", "high"];
-
-/**
- * Fraction of the hard compaction threshold at which background summarization
- * starts, so crossing the threshold usually swaps in a ready summary instead
- * of blocking the agent loop on a summarization call.
- */
-const BACKGROUND_COMPACTION_FRACTION = 0.8;
 
 // ============================================================================
 // AgentSession Class
@@ -447,12 +464,17 @@ export class AgentSession {
 	/** Finished background summary awaiting application at the next safe boundary. */
 	private _backgroundCompactionReady:
 		| {
-				summary: string;
-				firstKeptEntryId: string;
-				tokensBefore: number;
+				summary?: string;
+				firstKeptEntryId?: string;
+				tokensBefore?: number;
 				usage?: Usage;
 				details?: unknown;
 				fromExtension: boolean;
+				stats?: { toolResultsElided: number; turnsSummarized: number };
+				pinned?: string[];
+				newContext?: NewContextRequest;
+				/** Context tokens when the background snapshot was taken. */
+				snapshotTokens?: number;
 				/** Latest summary-compaction id when the snapshot was taken; a mismatch at apply time discards the result. */
 				baselineCompactionId: string | null;
 		  }
@@ -721,7 +743,7 @@ export class AgentSession {
 			model.contextWindow <= 0 ||
 			!shouldCompact(
 				this._estimateContextTokens(context).tokens,
-				effectiveContextWindow(model.contextWindow, settings),
+				effectiveContextWindow(model.contextWindow, settings, contextAwareCompactionEnabled() ? model : undefined),
 				settings,
 			)
 		) {
@@ -809,13 +831,21 @@ export class AgentSession {
 				? async (_turn: PrepareNextTurnContext, signal?: AbortSignal) => await this.agent.prepareNextTurn?.(signal)
 				: undefined);
 		this.agent.prepareNextTurnWithContext = async (turn, signal) => {
-			const startedNewContext = this._consumeNewContext(turn.newContext);
+			const contextAware = contextAwareCompactionEnabled();
+			const compactionRequest = contextAware ? turn.compaction : undefined;
+			const startedNewContext =
+				this._consumeNewContext(turn.newContext) ??
+				(compactionRequest?.mode === "fresh"
+					? this._consumeNewContext({ handoff: compactionRequest.notes })
+					: undefined);
 			const baseContext = startedNewContext ?? turn.context;
 			const previousSnapshot = await previousPrepareNextTurnWithContext?.({ ...turn, context: baseContext }, signal);
 			const previousContext = previousSnapshot?.context ?? baseContext;
 			let nextContext = previousContext;
 			const settings = this.settingsManager.getCompactionSettings();
-			const contextWindow = this.model?.contextWindow ?? 0;
+			const model = this.model;
+			const contextWindow = model?.contextWindow ?? 0;
+			const lines = compactionLines(contextWindow, settings, contextAware ? model : undefined);
 			const hasToolCall = turn.message.content.some((part) => part.type === "toolCall");
 			// Providers report tool-calling turns as "toolUse" ("stop" shows up on some
 			// gateways, "length"-truncated tool calls are failed but the loop continues);
@@ -830,7 +860,7 @@ export class AgentSession {
 			// trailing estimate a turn that just read huge files still looks "under"
 			// the threshold and the next LLM call overflows instead of compacting here.
 			const contextEstimate = runContinues ? this._estimateContextTokens(previousContext) : undefined;
-			const effectiveWindow = effectiveContextWindow(contextWindow, settings);
+			const effectiveWindow = lines.effectiveWindow;
 			const canManageContext =
 				!startedNewContext &&
 				settings.enabled &&
@@ -841,9 +871,33 @@ export class AgentSession {
 				contextEstimate !== undefined &&
 				contextEstimate.usageTokens > 0;
 
-			if (canManageContext) {
-				const messagesBeforeCompaction = this.agent.state.messages;
-				const latestCompactionBefore = getLatestCompactionEntry(this.sessionManager.getBranch());
+			const messagesBeforeCompaction = this.agent.state.messages;
+			const latestCompactionBefore = getLatestCompactionEntry(this.sessionManager.getBranch());
+			let requestHandled = false;
+			if (!startedNewContext && compactionRequest?.mode === "summarize" && contextWindow > 0) {
+				const contextTokens = contextEstimate?.tokens ?? this._estimateContextTokens(previousContext).tokens;
+				if (contextTokens >= lines.windowOpenAt) {
+					const checkpointNotes = compactionRequest.notes.trim();
+					if (this._backgroundCompactionReady) {
+						const applied = await this._applyBackgroundCompaction({
+							contextTokens,
+							trigger: "checkpoint",
+							checkpointNotes,
+							pinned: compactionRequest.keep,
+						});
+						if (!applied) {
+							await this._runAutoCompaction("checkpoint", false, checkpointNotes, compactionRequest.keep);
+						}
+					} else {
+						await this._runAutoCompaction("checkpoint", false, checkpointNotes, compactionRequest.keep);
+					}
+				} else {
+					this._appendCheckpointMessage(compactionRequest.notes, compactionRequest.keep);
+				}
+				requestHandled = true;
+			}
+
+			if (canManageContext && !requestHandled) {
 				let contextTokens = contextEstimate.tokens;
 
 				const manualRequest = this._pendingManualCompaction;
@@ -863,42 +917,51 @@ export class AgentSession {
 					// Tier 2: kick off summarization in the background well before the
 					// hard threshold, so crossing it usually swaps in a ready summary
 					// instead of blocking the loop for a full summarization call.
-					const hardThreshold = effectiveWindow - settings.reserveTokens;
+					const hardThreshold = lines.hardAt;
+					const backgroundOpenAt = contextAware
+						? lines.windowOpenAt
+						: BACKGROUND_COMPACTION_FRACTION * hardThreshold;
 					if (
 						!this._backgroundCompaction &&
 						!this._backgroundCompactionReady &&
-						contextTokens > BACKGROUND_COMPACTION_FRACTION * hardThreshold &&
+						contextTokens > backgroundOpenAt &&
 						contextTokens <= hardThreshold
 					) {
-						this._startBackgroundCompaction(settings, contextWindow);
+						this._startBackgroundCompaction(settings, contextWindow, contextTokens);
 					}
 
 					if (this._backgroundCompactionReady) {
-						await this._applyBackgroundCompaction();
+						if (!contextAware || contextTokens > lines.hardAt) {
+							await this._applyBackgroundCompaction({ contextTokens });
+						} else {
+							this._restartStaleBackgroundCompaction(contextTokens, settings, contextWindow);
+						}
 					} else if (shouldCompact(contextTokens, effectiveWindow, settings)) {
 						// Tier 3 (hard threshold): prefer the in-flight background job;
 						// fall back to the blocking path only when there is none.
 						if (this._backgroundCompaction) {
 							await this._backgroundCompaction.promise;
 						}
-						const applied = this._backgroundCompactionReady ? await this._applyBackgroundCompaction() : false;
+						const applied = this._backgroundCompactionReady
+							? await this._applyBackgroundCompaction({ contextTokens })
+							: false;
 						if (!applied) {
 							await this._runAutoCompaction("threshold", false);
 						}
 					}
 				}
+			}
 
-				const latestCompactionAfter = getLatestCompactionEntry(this.sessionManager.getBranch());
-				if (
-					this.agent.state.messages !== messagesBeforeCompaction ||
-					latestCompactionAfter !== latestCompactionBefore
-				) {
-					// Copy: state.messages is the agent's live internal array. Handing it to
-					// the loop as its context would alias the two — the loop pushes streamed
-					// partials into its context while message_end pushes into agent state, so
-					// a shared array double-appends every subsequent message.
-					nextContext = { ...previousContext, messages: this.agent.state.messages.slice() };
-				}
+			const latestCompactionAfter = getLatestCompactionEntry(this.sessionManager.getBranch());
+			if (
+				this.agent.state.messages !== messagesBeforeCompaction ||
+				latestCompactionAfter !== latestCompactionBefore
+			) {
+				// Copy: state.messages is the agent's live internal array. Handing it to
+				// the loop as its context would alias the two — the loop pushes streamed
+				// partials into its context while message_end pushes into agent state, so
+				// a shared array double-appends every subsequent message.
+				nextContext = { ...previousContext, messages: this.agent.state.messages.slice() };
 			}
 
 			nextContext = this._consumeNewContext() ?? nextContext;
@@ -922,6 +985,22 @@ export class AgentSession {
 			if (!this.agent.state.messages.includes(message)) this.agent.state.messages.push(message);
 		}
 		return context;
+	}
+
+	private _appendCheckpointMessage(notes: string, keep?: string[]): void {
+		const details = keep ? { keep } : undefined;
+		const message: CustomMessage = {
+			role: "custom",
+			customType: "checkpoint",
+			content: notes,
+			display: true,
+			details,
+			timestamp: Date.now(),
+		};
+		this.agent.state.messages = [...this.agent.state.messages, message];
+		this.sessionManager.appendCustomMessageEntry("checkpoint", notes, true, details);
+		this._emit({ type: "message_start", message });
+		this._emit({ type: "message_end", message });
 	}
 
 	private _persistMessage(message: AgentMessage): void {
@@ -2484,7 +2563,20 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			const preparationPinned = (preparation as unknown as { pinned?: string[] }).pinned;
+			const stats = compactionStats([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
+			this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				undefined,
+				"manual",
+				stats,
+				preparationPinned,
+			);
 			this._reportedUsagePrefix = null;
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
@@ -2590,20 +2682,32 @@ export class AgentSession {
 			return this.agent.hasQueuedMessages();
 		}
 
-		// A background summary that finished after the run ended applies here.
+		const settings = this.settingsManager.getCompactionSettings();
+		const contextAware = contextAwareCompactionEnabled();
+		const contextWindow = this.model?.contextWindow ?? 0;
+		const lines = compactionLines(contextWindow, settings, contextAware ? this.model : undefined);
+
+		// A background summary that finished after the run ended applies at the
+		// context-aware window boundary. Legacy mode keeps the historical eager apply.
 		if (this._backgroundCompactionReady) {
-			if (await this._applyBackgroundCompaction()) {
-				return this.agent.hasQueuedMessages();
+			if (!contextAware) {
+				if (await this._applyBackgroundCompaction()) return this.agent.hasQueuedMessages();
+			} else if (settings.enabled && contextWindow > 0) {
+				const contextTokens = this._estimateContextTokens().tokens;
+				if (contextTokens >= lines.windowOpenAt) {
+					if (await this._applyBackgroundCompaction({ contextTokens })) {
+						return this.agent.hasQueuedMessages();
+					}
+				} else {
+					this._restartStaleBackgroundCompaction(contextTokens, settings, contextWindow);
+				}
 			}
 		}
 
-		const settings = this.settingsManager.getCompactionSettings();
 		if (!settings.enabled) return false;
 
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
-
-		const contextWindow = this.model?.contextWindow ?? 0;
 
 		// Skip overflow check if the message came from a different model.
 		// This handles the case where user switched from a smaller-context model (e.g. opus)
@@ -2668,7 +2772,13 @@ export class AgentSession {
 			assistantMessage.stopReason === "error" || directContextTokens === 0
 				? this._estimateContextTokens().tokens
 				: directContextTokens;
-		if (shouldCompact(contextTokens, effectiveContextWindow(contextWindow, settings), settings)) {
+		if (
+			shouldCompact(
+				contextTokens,
+				effectiveContextWindow(contextWindow, settings, contextAware ? this.model : undefined),
+				settings,
+			)
+		) {
 			return await this._runAutoCompaction("threshold", false);
 		}
 		return false;
@@ -2678,14 +2788,16 @@ export class AgentSession {
 	 * Internal: Run auto-compaction with events.
 	 */
 	private async _runAutoCompaction(
-		reason: "overflow" | "threshold" | "manual",
+		reason: AutoCompactionReason,
 		willRetry: boolean,
 		customInstructions?: string,
+		pinned?: string[],
 	): Promise<boolean> {
 		// Never stack compactions: a second one would snapshot the branch mid-rewrite
 		// and both would append conflicting compaction entries.
 		if (this.isCompacting) return false;
 		const settings = this.settingsManager.getCompactionSettings();
+		const eventReason = compactionEventReason(reason);
 		let started = false;
 
 		try {
@@ -2700,22 +2812,22 @@ export class AgentSession {
 			// summarization auth and summary preparation, which a summary-free rollover does not need.
 			// A claimed trigger never reaches session_before_compact.
 			if (reason !== "manual" && this._extensionRunner.hasHandlers("session_before_auto_compact")) {
-				const claim = await this._extensionRunner.emit({
+				const claim = (await this._extensionRunner.emit({
 					type: "session_before_auto_compact",
 					branchEntries: pathEntries,
 					pendingMessages: this._pendingProviderMessages.slice(),
-					reason,
+					reason: eventReason === "overflow" ? "overflow" : "threshold",
 					willRetry,
 					signal: this._autoCompactionAbortController.signal,
-				});
+				})) as SessionBeforeAutoCompactResult | undefined;
 				if (this._autoCompactionAbortController.signal.aborted) return false;
 				if (claim?.newContext) {
 					started = true;
-					this._emit({ type: "compaction_start", reason });
+					this._emit({ type: "compaction_start", reason: eventReason });
 					this._consumeNewContext(claim.newContext);
 					this._emit({
 						type: "compaction_end",
-						reason,
+						reason: eventReason,
 						result: undefined,
 						aborted: true,
 						willRetry,
@@ -2740,8 +2852,11 @@ export class AgentSession {
 			if (!preparation) {
 				return false;
 			}
+			if (reason === "checkpoint" && customInstructions) {
+				preparation.previousSummary = customInstructions;
+			}
 
-			this._emit({ type: "compaction_start", reason });
+			this._emit({ type: "compaction_start", reason: eventReason });
 			started = true;
 
 			let extensionCompaction: CompactionResult | undefined;
@@ -2753,7 +2868,7 @@ export class AgentSession {
 					preparation,
 					branchEntries: pathEntries,
 					customInstructions,
-					reason,
+					reason: eventReason,
 					willRetry,
 					signal: this._autoCompactionAbortController.signal,
 				})) as SessionBeforeCompactResult | undefined;
@@ -2761,7 +2876,7 @@ export class AgentSession {
 				if (extensionResult?.cancel || this._autoCompactionAbortController.signal.aborted) {
 					this._emit({
 						type: "compaction_end",
-						reason,
+						reason: eventReason,
 						result: undefined,
 						aborted: true,
 						willRetry: false,
@@ -2773,7 +2888,7 @@ export class AgentSession {
 					this._consumeNewContext(extensionResult.newContext);
 					this._emit({
 						type: "compaction_end",
-						reason,
+						reason: eventReason,
 						result: undefined,
 						aborted: true,
 						willRetry,
@@ -2815,7 +2930,7 @@ export class AgentSession {
 					this.agent.streamFunction,
 					env,
 					this.settingsManager.getRetrySettings(),
-					this._summarizationRetryCallbacks({ source: "compaction", reason }),
+					this._summarizationRetryCallbacks({ source: "compaction", reason: eventReason }),
 				);
 				summary = compactResult.summary;
 				firstKeptEntryId = compactResult.firstKeptEntryId;
@@ -2827,7 +2942,7 @@ export class AgentSession {
 			if (this._autoCompactionAbortController.signal.aborted) {
 				this._emit({
 					type: "compaction_end",
-					reason,
+					reason: eventReason,
 					result: undefined,
 					aborted: true,
 					willRetry: false,
@@ -2835,7 +2950,21 @@ export class AgentSession {
 				return false;
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			const preparationPinned = (preparation as unknown as { pinned?: string[] }).pinned;
+			const stats = compactionStats([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
+			const compactionPinned = pinned ?? preparationPinned;
+			this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				undefined,
+				reason,
+				stats,
+				compactionPinned,
+			);
 			this._reportedUsagePrefix = null;
 			const newEntries = this.sessionManager.getEntries();
 			const sessionContext = this.sessionManager.buildSessionContext();
@@ -2852,7 +2981,7 @@ export class AgentSession {
 					type: "session_compact",
 					compactionEntry: savedCompactionEntry,
 					fromExtension,
-					reason,
+					reason: eventReason,
 					willRetry,
 				});
 			}
@@ -2867,7 +2996,7 @@ export class AgentSession {
 			};
 			this._emit({
 				type: "compaction_end",
-				reason,
+				reason: eventReason,
 				result,
 				aborted: false,
 				willRetry,
@@ -2891,7 +3020,7 @@ export class AgentSession {
 			if (started) {
 				this._emit({
 					type: "compaction_end",
-					reason,
+					reason: eventReason,
 					result: undefined,
 					aborted: false,
 					willRetry: false,
@@ -2939,7 +3068,7 @@ export class AgentSession {
 	 */
 	private _resolveSummarizationModel(): { model: Model<any>; thinkingLevel: ThinkingLevel | undefined } {
 		const fallback = { model: this.model as Model<any>, thinkingLevel: this.thinkingLevel };
-		const spec = this.settingsManager.getCompactionModel();
+		const spec = this.settingsManager.getCompactionModel(this.model?.provider);
 		if (!spec) return fallback;
 		const slash = spec.indexOf("/");
 		if (slash <= 0) return fallback;
@@ -2972,6 +3101,7 @@ export class AgentSession {
 			false,
 			undefined,
 			"prune",
+			"threshold",
 		);
 		const sessionContext = this.sessionManager.buildSessionContext();
 		this.agent.state.messages = sessionContext.messages;
@@ -3002,15 +3132,37 @@ export class AgentSession {
 	private _startBackgroundCompaction(
 		settings: ReturnType<SettingsManager["getCompactionSettings"]>,
 		contextWindow: number,
+		snapshotTokens = this._estimateContextTokens().tokens,
 	): void {
 		if (!this.model) return;
 		const pathEntries = this.sessionManager.getBranch();
-		const preparation = prepareCompaction(pathEntries, settings, contextWindow);
-		if (!preparation) return;
 		const baselineCompactionId = this._latestSummaryCompactionId();
 		const controller = new AbortController();
 		const promise = (async () => {
 			try {
+				if (contextAwareCompactionEnabled() && this._extensionRunner.hasHandlers("session_before_auto_compact")) {
+					const claim = await this._extensionRunner.emit({
+						type: "session_before_auto_compact",
+						branchEntries: pathEntries,
+						pendingMessages: this._pendingProviderMessages.slice(),
+						reason: "threshold",
+						willRetry: false,
+						signal: controller.signal,
+					});
+					if (controller.signal.aborted) return;
+					if (claim?.newContext) {
+						this._backgroundCompactionReady = {
+							newContext: claim.newContext,
+							fromExtension: true,
+							baselineCompactionId,
+							snapshotTokens,
+						};
+						return;
+					}
+				}
+
+				const preparation = prepareCompaction(pathEntries, settings, contextWindow);
+				if (!preparation) return;
 				let extensionCompaction: CompactionResult | undefined;
 				let fromExtension = false;
 				if (this._extensionRunner.hasHandlers("session_before_compact")) {
@@ -3024,6 +3176,15 @@ export class AgentSession {
 						signal: controller.signal,
 					})) as SessionBeforeCompactResult | undefined;
 					if (result?.cancel) return;
+					if (result?.newContext) {
+						this._backgroundCompactionReady = {
+							newContext: result.newContext,
+							fromExtension: true,
+							baselineCompactionId,
+							snapshotTokens,
+						};
+						return;
+					}
 					if (result?.compaction) {
 						extensionCompaction = result.compaction;
 						fromExtension = true;
@@ -3066,7 +3227,10 @@ export class AgentSession {
 					usage,
 					details,
 					fromExtension,
+					stats: compactionStats([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]),
+					pinned: (preparation as unknown as { pinned?: string[] }).pinned,
 					baselineCompactionId,
+					snapshotTokens,
 				};
 			} catch {
 				// Best-effort: on background failure the blocking hard-threshold
@@ -3078,34 +3242,76 @@ export class AgentSession {
 		this._backgroundCompaction = { controller, promise };
 	}
 
-	/**
-	 * Apply a finished background summary if it is still valid: no other
-	 * summary compaction landed since its snapshot and its cut point is still
-	 * on the branch. Prunes and messages appended after the snapshot are kept
-	 * by construction (they sit after firstKeptEntryId).
-	 */
-	private async _applyBackgroundCompaction(): Promise<boolean> {
+	private _restartStaleBackgroundCompaction(
+		contextTokens: number,
+		settings: ReturnType<SettingsManager["getCompactionSettings"]>,
+		contextWindow: number,
+	): void {
+		const ready = this._backgroundCompactionReady;
+		if (!ready || ready.snapshotTokens === undefined || contextTokens - ready.snapshotTokens <= 40_000) return;
+		this._backgroundCompactionReady = undefined;
+		this._startBackgroundCompaction(settings, contextWindow, contextTokens);
+	}
+
+	/** Apply a finished background summary or a claimed fresh context at a safe boundary. */
+	private async _applyBackgroundCompaction(
+		options: {
+			contextTokens?: number;
+			trigger?: CompactionTrigger;
+			checkpointNotes?: string;
+			pinned?: string[];
+		} = {},
+	): Promise<boolean> {
 		const ready = this._backgroundCompactionReady;
 		this._backgroundCompactionReady = undefined;
 		if (!ready) return false;
 		if (this._latestSummaryCompactionId() !== ready.baselineCompactionId) return false;
+
+		const trigger = options.trigger ?? "background";
+		const eventReason = compactionEventReason(
+			trigger === "background" || trigger === "stall" ? "threshold" : trigger,
+		);
+		if (ready.newContext) {
+			this._emit({ type: "compaction_start", reason: eventReason });
+			this._consumeNewContext(ready.newContext);
+			this._emit({
+				type: "compaction_end",
+				reason: eventReason,
+				result: undefined,
+				aborted: true,
+				willRetry: false,
+				contextWindowStarted: true,
+				pendingMessages: this._pendingProviderMessages.slice(),
+			});
+			return true;
+		}
+
+		if (!ready.summary || !ready.firstKeptEntryId || ready.tokensBefore === undefined) return false;
 		const branch = this.sessionManager.getBranch();
 		if (!branch.some((entry) => entry.id === ready.firstKeptEntryId)) return false;
 
-		this._emit({ type: "compaction_start", reason: "threshold" });
+		const summary = options.checkpointNotes
+			? `## Checkpoint (model-authored)\n\n${options.checkpointNotes}\n\n${ready.summary}`
+			: ready.summary;
+		this._emit({ type: "compaction_start", reason: eventReason });
 		this.sessionManager.appendCompaction(
-			ready.summary,
+			summary,
 			ready.firstKeptEntryId,
 			ready.tokensBefore,
 			ready.details,
 			ready.fromExtension,
 			ready.usage,
+			undefined,
+			trigger,
+			ready.stats,
+			options.pinned ?? ready.pinned,
 		);
+		this._reportedUsagePrefix = null;
 		const newEntries = this.sessionManager.getEntries();
 		const sessionContext = this.sessionManager.buildSessionContext();
 		this.agent.state.messages = sessionContext.messages;
 		const estimatedTokensAfter = estimateMessagesTokens(sessionContext.messages);
-		const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === ready.summary) as
+		const savedCompactionEntry = newEntries.find((e) => e.type === "compaction" && e.summary === summary) as
 			| CompactionEntry
 			| undefined;
 		if (this._extensionRunner && savedCompactionEntry) {
@@ -3113,15 +3319,15 @@ export class AgentSession {
 				type: "session_compact",
 				compactionEntry: savedCompactionEntry,
 				fromExtension: ready.fromExtension,
-				reason: "threshold",
+				reason: eventReason,
 				willRetry: false,
 			});
 		}
 		this._emit({
 			type: "compaction_end",
-			reason: "threshold",
+			reason: eventReason,
 			result: {
-				summary: ready.summary,
+				summary,
 				firstKeptEntryId: ready.firstKeptEntryId,
 				tokensBefore: ready.tokensBefore,
 				estimatedTokensAfter,
@@ -4451,11 +4657,13 @@ export class AgentSession {
 
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
+		const settings = this.settingsManager.getCompactionSettings();
+		const lines = compactionLines(contextWindow, settings, contextAwareCompactionEnabled() ? model : undefined);
 
 		// Kept assistant messages precede the active compaction even though they appear after its
 		// summary in the projected context. Their provider usage does not describe the new context.
 		if (!this._hasCurrentModelUsageAfterActiveCompaction()) {
-			return { tokens: null, contextWindow, percent: null };
+			return { tokens: null, contextWindow, effectiveWindow: lines.effectiveWindow, percent: null };
 		}
 
 		const estimate = this._estimateContextTokens();
@@ -4464,6 +4672,7 @@ export class AgentSession {
 		return {
 			tokens: estimate.tokens,
 			contextWindow,
+			effectiveWindow: lines.effectiveWindow,
 			percent,
 		};
 	}
@@ -4516,6 +4725,7 @@ export class AgentSession {
 
 		const usage = this.getContextUsage();
 		const settings = this.settingsManager.getCompactionSettings();
+		const lines = compactionLines(contextWindow, settings, contextAwareCompactionEnabled() ? model : undefined);
 
 		return {
 			total: usage?.tokens ?? null,
@@ -4528,7 +4738,14 @@ export class AgentSession {
 			compaction: {
 				enabled: settings.enabled,
 				reserveTokens: settings.reserveTokens,
-				threshold: settings.enabled ? contextWindow - settings.reserveTokens : null,
+				effectiveWindow: lines.effectiveWindow,
+				windowOpenAt: lines.windowOpenAt,
+				softCeilingTokens: model.compaction?.softCeilingTokens ?? settings.softCeilingTokens,
+				threshold: settings.enabled
+					? contextAwareCompactionEnabled()
+						? lines.hardAt
+						: contextWindow - settings.reserveTokens
+					: null,
 			},
 		};
 	}

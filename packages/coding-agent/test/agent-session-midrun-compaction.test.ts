@@ -13,6 +13,48 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestResourceLoader } from "./utilities.ts";
 
+type BackgroundReady = {
+	summary?: string;
+	firstKeptEntryId?: string;
+	tokensBefore?: number;
+	fromExtension: boolean;
+	newContext?: { handoff?: string };
+	baselineCompactionId: string | null;
+	snapshotTokens?: number;
+};
+
+type SessionInternals = {
+	_backgroundCompactionReady?: BackgroundReady;
+	_backgroundCompaction?: { promise: Promise<void> };
+	_startBackgroundCompaction: (
+		settings: ReturnType<SettingsManager["getCompactionSettings"]>,
+		contextWindow: number,
+		snapshotTokens?: number,
+	) => void;
+	_applyBackgroundCompaction: () => Promise<boolean>;
+	_checkCompaction: (assistantMessage: AssistantMessage, skipAbortedCheck?: boolean) => Promise<boolean>;
+	_runAutoCompaction: (reason: "threshold", willRetry: boolean) => Promise<boolean>;
+	_extensionRunner: {
+		hasHandlers: (eventType: string) => boolean;
+		emit: (event: unknown) => Promise<unknown>;
+	};
+};
+
+async function withContextAware<T>(fn: () => Promise<T>): Promise<T> {
+	const previousTuiMode = process.env.PI_TUI_MODE;
+	const previousBudget = process.env.PI_CONTEXT_BUDGET;
+	process.env.PI_TUI_MODE = "1";
+	delete process.env.PI_CONTEXT_BUDGET;
+	try {
+		return await fn();
+	} finally {
+		if (previousTuiMode === undefined) delete process.env.PI_TUI_MODE;
+		else process.env.PI_TUI_MODE = previousTuiMode;
+		if (previousBudget === undefined) delete process.env.PI_CONTEXT_BUDGET;
+		else process.env.PI_CONTEXT_BUDGET = previousBudget;
+	}
+}
+
 describe("AgentSession mid-run compaction", () => {
 	let session: AgentSession;
 	let settingsManager: SettingsManager;
@@ -72,7 +114,11 @@ describe("AgentSession mid-run compaction", () => {
 		};
 	}
 
-	async function prepare(message: AssistantMessage, extraContextMessages: AgentMessage[] = []) {
+	async function prepare(
+		message: AssistantMessage,
+		extraContextMessages: AgentMessage[] = [],
+		compaction?: { notes: string; keep?: string[]; mode: "summarize" | "fresh" },
+	) {
 		const hook = session.agent.prepareNextTurnWithContext!;
 		const contextMessages: AgentMessage[] = [
 			{ role: "user", content: [{ type: "text", text: "long" }], timestamp: Date.now() },
@@ -84,6 +130,7 @@ describe("AgentSession mid-run compaction", () => {
 			toolResults: [],
 			context: { ...session.agent.state, messages: contextMessages },
 			newMessages: [],
+			compaction,
 		});
 	}
 
@@ -206,5 +253,134 @@ describe("AgentSession mid-run compaction", () => {
 		const spy = spyOnAutoCompaction();
 		await prepare(turn(true, { tokens: 0 }));
 		expect(spy).not.toHaveBeenCalled();
+	});
+
+	function installReadySummary(snapshotTokens?: number): string {
+		const firstKeptEntryId = session.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "kept" }],
+			timestamp: Date.now(),
+		});
+		const internals = session as unknown as SessionInternals;
+		internals._backgroundCompactionReady = {
+			summary: "background summary",
+			firstKeptEntryId,
+			tokensBefore: 230_000,
+			fromExtension: false,
+			baselineCompactionId: null,
+			snapshotTokens,
+		};
+		return firstKeptEntryId;
+	}
+
+	it("waits for a ready summary below hard threshold during a run", async () => {
+		await withContextAware(async () => {
+			installReadySummary(220_000);
+			await prepare(turn(true, { tokens: 230_000 }));
+			expect(session.sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
+		});
+	});
+
+	it("applies a ready summary at run end once the window opens", async () => {
+		await withContextAware(async () => {
+			installReadySummary(220_000);
+			const message = turn(false, { tokens: 230_000, withToolCall: false });
+			session.agent.state.messages = [message];
+			const internals = session as unknown as SessionInternals;
+			await internals._checkCompaction(message);
+			const entry = session.sessionManager.getEntries().find((candidate) => candidate.type === "compaction");
+			expect(entry?.type === "compaction" ? entry.trigger : undefined).toBe("background");
+		});
+	});
+
+	it("applies a ready summary mid-run above the hard threshold", async () => {
+		await withContextAware(async () => {
+			installReadySummary(280_000);
+			await prepare(turn(true, { tokens: 285_000 }));
+			const entry = session.sessionManager.getEntries().find((candidate) => candidate.type === "compaction");
+			expect(entry?.type === "compaction" ? entry.trigger : undefined).toBe("background");
+		});
+	});
+
+	it("restarts a stale ready summary from the current branch", async () => {
+		await withContextAware(async () => {
+			installReadySummary(180_000);
+			const internals = session as unknown as SessionInternals;
+			const restart = vi
+				.spyOn(
+					session as unknown as { _startBackgroundCompaction: (...args: never[]) => void },
+					"_startBackgroundCompaction",
+				)
+				.mockImplementation(() => undefined);
+			await prepare(turn(true, { tokens: 230_000 }));
+			expect(restart).toHaveBeenCalled();
+			expect(internals._backgroundCompactionReady).toBeUndefined();
+		});
+	});
+
+	it("starts a fresh context for a tool compaction request", async () => {
+		await withContextAware(async () => {
+			const snapshot = await prepare(turn(true, { tokens: 100_000 }), [], {
+				mode: "fresh",
+				notes: "resume from checkpoint",
+			});
+			expect(snapshot?.context?.messages[0]?.role).toBe("custom");
+			const contextWindow = session.sessionManager.getEntries().find((entry) => entry.type === "context_window");
+			expect(contextWindow?.type).toBe("context_window");
+			if (contextWindow?.type === "context_window") expect(contextWindow.handoff).toBe("resume from checkpoint");
+		});
+	});
+
+	it("honors a fresh-context claim from the background auto hook", async () => {
+		await withContextAware(async () => {
+			const internals = session as unknown as SessionInternals;
+			const originalRunner = internals._extensionRunner;
+			const seenEvents: string[] = [];
+			internals._extensionRunner = Object.assign(Object.create(originalRunner), {
+				hasHandlers: (eventType: string) => eventType === "session_before_auto_compact",
+				emit: async (event: unknown) => {
+					seenEvents.push((event as { type: string }).type);
+					return { newContext: { handoff: "background rollover" } };
+				},
+			});
+			internals._startBackgroundCompaction(
+				session.settingsManager.getCompactionSettings(),
+				session.model!.contextWindow,
+				230_000,
+			);
+			const background = internals._backgroundCompaction;
+			await background?.promise;
+			expect(seenEvents).toEqual(["session_before_auto_compact"]);
+			expect(internals._backgroundCompactionReady?.newContext?.handoff).toBe("background rollover");
+			await internals._applyBackgroundCompaction();
+			expect(session.sessionManager.getEntries().some((entry) => entry.type === "context_window")).toBe(true);
+			expect(session.sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
+		});
+	});
+
+	it("adds a checkpoint custom message below the background window", async () => {
+		await withContextAware(async () => {
+			const snapshot = await prepare(turn(true, { tokens: 100_000 }), [], {
+				mode: "summarize",
+				notes: "remember this",
+				keep: ["constraint"],
+			});
+			expect(session.sessionManager.getEntries().some((entry) => entry.type === "compaction")).toBe(false);
+			expect(snapshot?.context?.messages.at(-1)?.role).toBe("custom");
+		});
+	});
+
+	it("merges checkpoint notes into a ready summary", async () => {
+		await withContextAware(async () => {
+			installReadySummary(220_000);
+			const snapshot = await prepare(turn(true, { tokens: 230_000 }), [], {
+				mode: "summarize",
+				notes: "checkpoint note",
+			});
+			const entry = session.sessionManager.getEntries().find((candidate) => candidate.type === "compaction");
+			expect(entry?.type === "compaction" ? entry.trigger : undefined).toBe("checkpoint");
+			expect(entry?.type === "compaction" ? entry.summary : "").toMatch(/^## Checkpoint \(model-authored\)/);
+			expect(snapshot?.context?.messages[0]?.role).toBe("compactionSummary");
+		});
 	});
 });
