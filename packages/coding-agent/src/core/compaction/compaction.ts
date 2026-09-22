@@ -150,6 +150,8 @@ export interface CompactionSettings {
 
 export const DEFAULT_SOFT_CEILING_TOKENS = 300_000;
 export const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
+/** Fraction of the hard compaction threshold used to open background compaction. */
+export const BACKGROUND_COMPACTION_FRACTION = 0.8;
 const KEEP_RECENT_WINDOW_FRACTION = 0.1;
 
 export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
@@ -159,12 +161,46 @@ export const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = {
 	softCeilingTokens: DEFAULT_SOFT_CEILING_TOKENS,
 };
 
-/** The window compaction policy operates against: the model window capped by the soft ceiling. */
-export function effectiveContextWindow(contextWindow: number, settings: CompactionSettings): number {
-	const ceiling = settings.softCeilingTokens ?? DEFAULT_SOFT_CEILING_TOKENS;
+/** The window compaction policy operates against the model window capped by its or the global soft ceiling. */
+export function effectiveContextWindow(
+	contextWindow: number,
+	settings: CompactionSettings,
+	model?: Model<any>,
+): number {
+	if (contextWindow <= 0) return contextWindow;
+	const ceiling = model?.compaction?.softCeilingTokens ?? settings.softCeilingTokens ?? DEFAULT_SOFT_CEILING_TOKENS;
 	if (!ceiling || ceiling <= 0) return contextWindow;
-	if (contextWindow <= 0) return ceiling;
 	return Math.min(contextWindow, ceiling);
+}
+
+export interface CompactionLines {
+	effectiveWindow: number;
+	hardAt: number;
+	windowOpenAt: number;
+	pruneAt: number;
+}
+
+/** Thresholds derived from a model context window and the effective compaction settings. */
+export function compactionLines(
+	contextWindow: number,
+	settings: CompactionSettings,
+	model?: Model<any>,
+): CompactionLines {
+	const effectiveWindow = effectiveContextWindow(contextWindow, settings, model);
+	const hardAt = effectiveWindow - settings.reserveTokens;
+	return {
+		effectiveWindow,
+		hardAt,
+		windowOpenAt: Math.floor(BACKGROUND_COMPACTION_FRACTION * hardAt),
+		pruneAt: 0.5 * effectiveWindow,
+	};
+}
+
+/** Settings plus thresholds for an active model, as exposed to extensions. */
+export interface CompactionSettingsWithLines extends CompactionSettings {
+	effectiveWindow?: number;
+	windowOpenAt?: number;
+	hardAt?: number;
 }
 
 /** Recent-tail budget: explicit setting, else 10% of the effective window (min 20k). */
@@ -972,20 +1008,20 @@ export function preparePruning(
 // Main compaction function
 // ============================================================================
 
-const TURN_PREFIX_SUMMARIZATION_PROMPT = `This is the PREFIX of a turn that was too large to keep. The SUFFIX (recent work) is retained.
+const TURN_PREFIX_SUMMARIZATION_PROMPT = `The messages above are earlier context from an ongoing conversation. Later messages are stored separately and do not need to be reconstructed.
 
-Summarize the prefix to provide context for the retained suffix:
+Create a concise checkpoint of the user's request and the progress shown above. This checkpoint will be placed before the later messages so the conversation can continue with the necessary context.
 
 ## Original Request
-[What did the user ask for in this turn?]
+[What did the user ask for?]
 
-## Early Progress
-- [Key decisions and work done in the prefix]
+## Progress So Far
+- [Key decisions and work completed in these messages]
 
-## Context for Suffix
-- [Information needed to understand the retained recent work]
+## Context Needed to Continue
+- [Information from these messages needed to understand the later work]
 
-Be concise. Focus on what's needed to understand the kept suffix.`;
+Only summarize information explicitly present above. Do not infer or recreate later messages.`;
 
 /**
  * Generate summaries for compaction using prepared data.
@@ -1120,7 +1156,7 @@ async function generateTurnPrefixSummary(
 	); // Smaller budget for turn prefix
 	const llmMessages = convertToLlm(messages.filter((message) => !isEphemeralCustomMessage(message)));
 	const conversationText = serializeConversation(llmMessages);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	const promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	const summarizationMessages = [
 		{
 			role: "user" as const,

@@ -8,6 +8,7 @@ import {
 	type CompactionSettings,
 	calculateContextTokens,
 	compact,
+	compactionLines,
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateContextTokens,
 	findCutPoint,
@@ -283,6 +284,48 @@ describe("estimateContextTokens", () => {
 		expect(estimate.lastUsageIndex).toBe(1);
 		expect(estimate.trailingTokens).toBeGreaterThan(0);
 		expect(estimate.tokens).toBe(150 + estimate.trailingTokens);
+	});
+});
+
+describe("compactionLines", () => {
+	it.each([
+		{
+			contextWindow: 1_000_000,
+			softCeilingTokens: 300_000,
+			reserveTokens: 16_384,
+			expected: { effectiveWindow: 300_000, hardAt: 283_616, windowOpenAt: 226_892, pruneAt: 150_000 },
+		},
+		{
+			contextWindow: 200_000,
+			softCeilingTokens: 300_000,
+			reserveTokens: 16_384,
+			expected: { effectiveWindow: 200_000, hardAt: 183_616, windowOpenAt: 146_892, pruneAt: 100_000 },
+		},
+		{
+			contextWindow: 128_000,
+			softCeilingTokens: 0,
+			reserveTokens: 16_384,
+			expected: { effectiveWindow: 128_000, hardAt: 111_616, windowOpenAt: 89_292, pruneAt: 64_000 },
+		},
+	])(
+		"derives thresholds for contextWindow=$contextWindow and softCeilingTokens=$softCeilingTokens",
+		({ contextWindow, softCeilingTokens, reserveTokens, expected }) => {
+			expect(compactionLines(contextWindow, { enabled: true, reserveTokens, softCeilingTokens })).toEqual(expected);
+		},
+	);
+
+	it("uses a model soft ceiling instead of the global setting", () => {
+		const model = { compaction: { softCeilingTokens: 200_000 } } as Parameters<typeof compactionLines>[2];
+		expect(
+			compactionLines(1_000_000, { enabled: true, reserveTokens: 16_384, softCeilingTokens: 300_000 }, model),
+		).toEqual({ effectiveWindow: 200_000, hardAt: 183_616, windowOpenAt: 146_892, pruneAt: 100_000 });
+	});
+
+	it("uses the global soft ceiling when the model has no override", () => {
+		const model = {} as Parameters<typeof compactionLines>[2];
+		expect(
+			compactionLines(1_000_000, { enabled: true, reserveTokens: 16_384, softCeilingTokens: 300_000 }, model),
+		).toEqual({ effectiveWindow: 300_000, hardAt: 283_616, windowOpenAt: 226_892, pruneAt: 150_000 });
 	});
 });
 

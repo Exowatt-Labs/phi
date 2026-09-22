@@ -50,7 +50,12 @@ import type {
 import type { Static, TSchema } from "typebox";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { BashResult } from "../bash-executor.ts";
-import type { CompactionPreparation, CompactionResult, CompactionSettings } from "../compaction/index.ts";
+import type {
+	CompactionPreparation,
+	CompactionResult,
+	CompactionSettings,
+	CompactionSettingsWithLines,
+} from "../compaction/index.ts";
 import type { EventBus } from "../event-bus.ts";
 import type { ExecOptions, ExecResult } from "../exec.ts";
 import type { ReadonlyFooterDataProvider } from "../footer-data-provider.ts";
@@ -292,6 +297,8 @@ export interface ContextUsage {
 	/** Estimated context tokens, or null if unknown (e.g. right after compaction, before next LLM response). */
 	tokens: number | null;
 	contextWindow: number;
+	/** Effective context window after applying the active model/settings soft ceiling. */
+	effectiveWindow?: number;
 	/** Context usage as percentage of context window, or null if tokens is unknown. */
 	percent: number | null;
 }
@@ -331,7 +338,13 @@ export interface ContextBreakdown {
 	compaction: {
 		enabled: boolean;
 		reserveTokens: number;
-		/** Auto-compaction fires once context exceeds this (contextWindow - reserveTokens); null when disabled. */
+		/** Effective context window after applying the active model/settings soft ceiling. */
+		effectiveWindow?: number;
+		/** Background compaction opens at this threshold. */
+		windowOpenAt?: number;
+		/** Active model soft ceiling, or the global setting when no model override is set. */
+		softCeilingTokens?: number;
+		/** Auto-compaction fires once context exceeds the effective window minus reserveTokens; null when disabled. */
 		threshold: number | null;
 	};
 }
@@ -398,7 +411,7 @@ export interface ExtensionContext {
 	/** Get current context usage for the active model. */
 	getContextUsage(): ContextUsage | undefined;
 	/** Effective compaction settings as Pi resolved them, including the project-trust decision. */
-	getCompactionSettings(): CompactionSettings;
+	getCompactionSettings(): CompactionSettingsWithLines;
 	/** Start a fresh model context while preserving the full session transcript. */
 	newContext(options?: NewContextRequest): void;
 	/** Trigger compaction without awaiting completion. */

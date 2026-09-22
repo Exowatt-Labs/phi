@@ -878,6 +878,11 @@ export interface Model<TApi extends Api> {
 	input: ("text" | "image")[];
 	cost: ModelCost;
 	contextWindow: number;
+	/** Optional compaction policy overrides for this model. */
+	compaction?: {
+		/** Soft ceiling for automatic compaction; 0 uses the raw context window. */
+		softCeilingTokens?: number;
+	};
 	maxTokens: number;
 	headers?: Record<string, string>;
 	/** Compatibility overrides for OpenAI-compatible APIs. If not set, auto-detected from baseUrl. */

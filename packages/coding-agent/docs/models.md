@@ -205,6 +205,8 @@ If your command is slow, expensive, rate-limited, or should keep using a previou
 | `thinkingLevelMap` | No | omitted | Maps pi thinking levels to provider values and marks unsupported levels (see below) |
 | `input` | No | `["text"]` | Input types: `["text"]` or `["text", "image"]` |
 | `contextWindow` | No | `128000` | Context window size in tokens |
+| `compaction` | No | omitted | Compaction policy overrides for this model |
+| `compaction.softCeilingTokens` | No | global setting (`300000`) | Soft context ceiling used for compaction thresholds; `0` uses the raw model context window |
 | `maxTokens` | No | `16384` | Maximum output tokens |
 | `cost` | No | all zeros | Per-million-token rates with optional request-wide input pricing tiers |
 | `compat` | No | provider `compat` | Provider compatibility overrides. Merged with provider-level `compat` when both are set. |
@@ -338,7 +340,7 @@ Use `modelOverrides` to customize built-in models and matching extension-registe
 }
 ```
 
-`modelOverrides` supports these fields per model: `name`, `api`, `reasoning`, `thinkingLevelMap`, `input`, `cost` (partial), `contextWindow`, `maxTokens`, `headers`, `compat`.
+`modelOverrides` supports these fields per model: `name`, `api`, `reasoning`, `thinkingLevelMap`, `input`, `cost` (partial), `contextWindow`, `compaction` (including `softCeilingTokens`), `maxTokens`, `headers`, `compat`.
 
 Built-in direct OpenAI GPT-5.6 Sol, Terra, and Luna default to a `272000` context window so requests remain within OpenAI's short-context pricing tier. This applies only to the built-in `openai` provider; do not copy this short-context override to the Exowatt gateway aliases. To opt into OpenAI's 1.05M context window, increase it for each direct model you use:
 
@@ -357,6 +359,8 @@ Built-in direct OpenAI GPT-5.6 Sol, Terra, and Luna default to a `272000` contex
 ```
 
 The override preserves the built-in pricing metadata. Requests with more than 272K total input tokens use GPT-5.6's long-context rates for the entire request. Apply the same override to `gpt-5.6-terra` or `gpt-5.6-luna` when needed.
+
+Compaction uses the smaller of `contextWindow` and the configured soft ceiling. A model-level `compaction.softCeilingTokens` takes precedence over the global `compaction.softCeilingTokens` setting; set it to `0` to disable the ceiling for that model.
 
 ### Exowatt Bedrock Mantle GPT-5.6 aliases
 

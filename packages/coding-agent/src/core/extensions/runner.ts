@@ -6,7 +6,8 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Model, Provider, ProviderHeaders } from "@earendil-works/pi-ai";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
-import type { CompactionSettings } from "../compaction/index.ts";
+import type { CompactionSettings, CompactionSettingsWithLines } from "../compaction/index.ts";
+import { compactionLines } from "../compaction/index.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
 import type { ModelRegistry } from "../model-registry.ts";
@@ -778,9 +779,11 @@ export class ExtensionRunner {
 				runner.assertActive();
 				return runner.getContextUsageFn();
 			},
-			getCompactionSettings: () => {
+			getCompactionSettings: (): CompactionSettingsWithLines => {
 				runner.assertActive();
-				return runner.getCompactionSettingsFn();
+				const settings = runner.getCompactionSettingsFn();
+				const model = runner.getModel();
+				return model ? { ...settings, ...compactionLines(model.contextWindow, settings, model) } : settings;
 			},
 			newContext: (options) => {
 				runner.assertActive();
