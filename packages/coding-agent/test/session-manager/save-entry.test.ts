@@ -49,6 +49,43 @@ describe("SessionManager.saveCustomEntry", () => {
 	});
 });
 
+describe("SessionManager compaction metadata", () => {
+	it("round-trips trigger, stats, and pinned through save/load", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-compaction-metadata-"));
+		try {
+			const session = SessionManager.create("/test/project", dir);
+			const firstKeptEntryId = session.appendMessage({ role: "user", content: "old request", timestamp: 1 });
+			session.appendMessage(fauxAssistantMessage("old response"));
+			const compactionId = session.appendCompaction(
+				"summary",
+				firstKeptEntryId,
+				1234,
+				undefined,
+				false,
+				undefined,
+				"summary",
+				"background",
+				{ toolResultsElided: 41, turnsSummarized: 96 },
+				["keep the release version", "preserve the API contract"],
+			);
+
+			const file = session.getSessionFile();
+			expect(file).toBeDefined();
+			const restored = SessionManager.open(file!, dir);
+			const entry = restored.getEntry(compactionId);
+
+			expect(entry).toMatchObject({
+				type: "compaction",
+				trigger: "background",
+				stats: { toolResultsElided: 41, turnsSummarized: 96 },
+				pinned: ["keep the release version", "preserve the API contract"],
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("SessionManager context windows", () => {
 	it("restores the active window without deleting earlier transcript entries", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-context-window-"));

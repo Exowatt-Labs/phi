@@ -75,11 +75,19 @@ export interface ContextWindowEntry extends SessionEntryBase {
 	tokensBefore: number | null;
 }
 
+export type CompactionTrigger = "background" | "threshold" | "overflow" | "manual" | "checkpoint" | "stall";
+
 export interface CompactionEntry<T = unknown> extends SessionEntryBase {
 	type: "compaction";
 	summary: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	/** What caused this compaction, when known (older entries omit this field). */
+	trigger?: CompactionTrigger;
+	/** Counts captured while preparing the compaction, when available. */
+	stats?: { toolResultsElided: number; turnsSummarized: number };
+	/** Constraints or other pinned context carried into the compaction, when available. */
+	pinned?: string[];
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
 	/** Usage from the LLM call(s) that generated this summary, if available */
@@ -458,7 +466,14 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		// Prune markers carry no summary worth model attention — their effect is
 		// the elision applied to older tool results in buildContextEntries.
 		if (entry.mode === "prune") return [];
-		return [createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp)];
+		const summaryMessage = createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+		return [
+			{
+				...summaryMessage,
+				...(entry.trigger ? { trigger: entry.trigger } : {}),
+				...(entry.stats ? { stats: entry.stats } : {}),
+			},
+		];
 	}
 	return [];
 }
@@ -1248,6 +1263,9 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 		mode?: "summary" | "prune",
+		trigger?: CompactionTrigger,
+		stats?: { toolResultsElided: number; turnsSummarized: number },
+		pinned?: string[],
 	): string {
 		const entry: CompactionEntry<T> = {
 			type: "compaction",
@@ -1261,6 +1279,9 @@ export class SessionManager {
 			usage,
 			fromHook,
 			...(mode ? { mode } : {}),
+			...(trigger ? { trigger } : {}),
+			...(stats ? { stats } : {}),
+			...(pinned ? { pinned } : {}),
 		};
 		this._appendEntry(entry);
 		return entry.id;
