@@ -873,10 +873,13 @@ function removePinnedUserPrefix(message: AgentMessage, pinnedText: string): Agen
 function excludePinnedMessages(messages: AgentMessage[], pinned?: readonly string[]): AgentMessage[] {
 	if (!pinned || pinned.length === 0) return messages;
 	const pinnedSet = new Set(pinned);
-	return messages.filter((message) => {
+	const filtered = messages.filter((message) => {
 		if (message.role !== "user" && message.role !== "custom") return true;
 		return !pinnedSet.has(contentText(message.content, ""));
 	});
+	// Never turn a compactable history into an empty summarizer input solely
+	// because its only message is already carried in pinned context.
+	return filtered.length > 0 ? filtered : messages;
 }
 
 export interface CompactionPreparation {
@@ -888,6 +891,9 @@ export interface CompactionPreparation {
 	messagesToSummarize: AgentMessage[];
 	/** Messages that will be turned into turn prefix summary (if splitting) */
 	turnPrefixMessages: AgentMessage[];
+	/** Pinned-only history used only when excluding pinned input would leave no summary input. */
+	pinnedFallbackMessages?: AgentMessage[];
+	pinnedFallbackTurnPrefixMessages?: AgentMessage[];
 	/** Whether this is a split turn (cut point in middle of turn) */
 	isSplitTurn: boolean;
 	tokensBefore: number;
@@ -994,17 +1000,20 @@ export function prepareCompaction(
 
 	// Messages to summarize (will be discarded after summary)
 	const messagesToSummarize: AgentMessage[] = [];
+	const pinnedFallbackMessages: AgentMessage[] = [];
 	for (let i = boundaryStart; i < historyEnd; i++) {
 		const msg = getMessageFromEntryForCompaction(pathEntries[i]);
 		if (msg) {
 			const summaryMessage =
 				i === firstUser.index && firstUser.text ? removePinnedUserPrefix(msg, firstUser.text) : msg;
 			if (summaryMessage) messagesToSummarize.push(summaryMessage);
+			else if (i === firstUser.index) pinnedFallbackMessages.push(msg);
 		}
 	}
 
 	// Messages for turn prefix summary (if splitting a turn)
 	const turnPrefixMessages: AgentMessage[] = [];
+	const pinnedFallbackTurnPrefixMessages: AgentMessage[] = [];
 	if (cutPoint.isSplitTurn) {
 		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
 			const msg = getMessageFromEntryForCompaction(pathEntries[i]);
@@ -1012,11 +1021,17 @@ export function prepareCompaction(
 				const summaryMessage =
 					i === firstUser.index && firstUser.text ? removePinnedUserPrefix(msg, firstUser.text) : msg;
 				if (summaryMessage) turnPrefixMessages.push(summaryMessage);
+				else if (i === firstUser.index) pinnedFallbackTurnPrefixMessages.push(msg);
 			}
 		}
 	}
 
-	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
+	if (
+		messagesToSummarize.length === 0 &&
+		turnPrefixMessages.length === 0 &&
+		pinnedFallbackMessages.length === 0 &&
+		pinnedFallbackTurnPrefixMessages.length === 0
+	) {
 		return undefined;
 	}
 
@@ -1035,6 +1050,8 @@ export function prepareCompaction(
 		...(pinned ? { pinned } : {}),
 		messagesToSummarize,
 		turnPrefixMessages,
+		...(pinnedFallbackMessages.length > 0 ? { pinnedFallbackMessages } : {}),
+		...(pinnedFallbackTurnPrefixMessages.length > 0 ? { pinnedFallbackTurnPrefixMessages } : {}),
 		isSplitTurn: cutPoint.isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -1174,6 +1191,8 @@ export async function compact(
 		firstKeptEntryId,
 		messagesToSummarize: preparedMessagesToSummarize,
 		turnPrefixMessages: preparedTurnPrefixMessages,
+		pinnedFallbackMessages,
+		pinnedFallbackTurnPrefixMessages,
 		isSplitTurn,
 		tokensBefore,
 		previousSummary,
@@ -1181,8 +1200,14 @@ export async function compact(
 		settings,
 		pinned,
 	} = preparation;
-	const messagesToSummarize = excludePinnedMessages(preparedMessagesToSummarize, pinned);
-	const turnPrefixMessages = excludePinnedMessages(preparedTurnPrefixMessages, pinned);
+	const messagesToSummarize = excludePinnedMessages(
+		[...preparedMessagesToSummarize, ...(pinnedFallbackMessages ?? [])],
+		pinned,
+	);
+	const turnPrefixMessages = excludePinnedMessages(
+		[...preparedTurnPrefixMessages, ...(pinnedFallbackTurnPrefixMessages ?? [])],
+		pinned,
+	);
 
 	// Generate summaries and merge into one
 	let summary: string;

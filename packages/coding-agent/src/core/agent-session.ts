@@ -69,6 +69,7 @@ import {
 	estimateContextTokens,
 	estimateTokens,
 	generateBranchSummary,
+	mergePinned,
 	prepareCompaction,
 	preparePruning,
 	shouldCompact,
@@ -873,7 +874,7 @@ export class AgentSession {
 
 			const messagesBeforeCompaction = this.agent.state.messages;
 			const latestCompactionBefore = getLatestCompactionEntry(this.sessionManager.getBranch());
-			let requestHandled = false;
+			let contextManagementRan = false;
 			if (!startedNewContext && compactionRequest?.mode === "summarize" && contextWindow > 0) {
 				const contextTokens = contextEstimate?.tokens ?? this._estimateContextTokens(previousContext).tokens;
 				if (contextTokens >= lines.windowOpenAt) {
@@ -894,10 +895,11 @@ export class AgentSession {
 				} else {
 					this._appendCheckpointMessage(compactionRequest.notes, compactionRequest.keep);
 				}
-				requestHandled = true;
+				contextManagementRan = true;
 			}
 
-			if (canManageContext && !requestHandled) {
+			if (canManageContext && !contextManagementRan) {
+				contextManagementRan = true;
 				let contextTokens = contextEstimate.tokens;
 
 				const manualRequest = this._pendingManualCompaction;
@@ -954,8 +956,8 @@ export class AgentSession {
 
 			const latestCompactionAfter = getLatestCompactionEntry(this.sessionManager.getBranch());
 			if (
-				this.agent.state.messages !== messagesBeforeCompaction ||
-				latestCompactionAfter !== latestCompactionBefore
+				contextManagementRan &&
+				(this.agent.state.messages !== messagesBeforeCompaction || latestCompactionAfter !== latestCompactionBefore)
 			) {
 				// Copy: state.messages is the agent's live internal array. Handing it to
 				// the loop as its context would alias the two — the loop pushes streamed
@@ -2501,6 +2503,7 @@ export class AgentSession {
 			}
 
 			let extensionCompaction: CompactionResult | undefined;
+			let extensionPinned: string[] | undefined;
 			let fromExtension = false;
 
 			if (this._extensionRunner.hasHandlers("session_before_compact")) {
@@ -2522,6 +2525,7 @@ export class AgentSession {
 					extensionCompaction = result.compaction;
 					fromExtension = true;
 				}
+				extensionPinned = result?.pinned;
 			}
 
 			let summary: string;
@@ -2564,6 +2568,7 @@ export class AgentSession {
 			}
 
 			const preparationPinned = (preparation as unknown as { pinned?: string[] }).pinned;
+			const compactionPinned = mergePinned(preparationPinned, extensionPinned);
 			const stats = compactionStats([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
 			this.sessionManager.appendCompaction(
 				summary,
@@ -2575,7 +2580,7 @@ export class AgentSession {
 				undefined,
 				"manual",
 				stats,
-				preparationPinned,
+				compactionPinned,
 			);
 			this._reportedUsagePrefix = null;
 			const newEntries = this.sessionManager.getEntries();
@@ -2860,6 +2865,7 @@ export class AgentSession {
 			started = true;
 
 			let extensionCompaction: CompactionResult | undefined;
+			let extensionPinned: string[] | undefined;
 			let fromExtension = false;
 
 			if (this._extensionRunner.hasHandlers("session_before_compact")) {
@@ -2902,6 +2908,7 @@ export class AgentSession {
 					extensionCompaction = extensionResult.compaction;
 					fromExtension = true;
 				}
+				extensionPinned = extensionResult?.pinned;
 			}
 
 			let summary: string;
@@ -2952,7 +2959,7 @@ export class AgentSession {
 
 			const preparationPinned = (preparation as unknown as { pinned?: string[] }).pinned;
 			const stats = compactionStats([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]);
-			const compactionPinned = pinned ?? preparationPinned;
+			const compactionPinned = mergePinned(mergePinned(preparationPinned, extensionPinned), pinned);
 			this.sessionManager.appendCompaction(
 				summary,
 				firstKeptEntryId,
@@ -3164,6 +3171,7 @@ export class AgentSession {
 				const preparation = prepareCompaction(pathEntries, settings, contextWindow);
 				if (!preparation) return;
 				let extensionCompaction: CompactionResult | undefined;
+				let extensionPinned: string[] | undefined;
 				let fromExtension = false;
 				if (this._extensionRunner.hasHandlers("session_before_compact")) {
 					const result = (await this._extensionRunner.emit({
@@ -3189,6 +3197,7 @@ export class AgentSession {
 						extensionCompaction = result.compaction;
 						fromExtension = true;
 					}
+					extensionPinned = result?.pinned;
 				}
 
 				let summary: string;
@@ -3228,7 +3237,7 @@ export class AgentSession {
 					details,
 					fromExtension,
 					stats: compactionStats([...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]),
-					pinned: (preparation as unknown as { pinned?: string[] }).pinned,
+					pinned: mergePinned((preparation as unknown as { pinned?: string[] }).pinned, extensionPinned),
 					baselineCompactionId,
 					snapshotTokens,
 				};
@@ -3304,7 +3313,7 @@ export class AgentSession {
 			undefined,
 			trigger,
 			ready.stats,
-			options.pinned ?? ready.pinned,
+			mergePinned(ready.pinned, options.pinned),
 		);
 		this._reportedUsagePrefix = null;
 		const newEntries = this.sessionManager.getEntries();

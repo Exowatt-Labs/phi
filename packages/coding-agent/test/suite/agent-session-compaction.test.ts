@@ -148,6 +148,39 @@ describe("AgentSession compaction characterization", () => {
 		expect(harness.session.messages[0]?.role).toBe("compactionSummary");
 	});
 
+	it("merges session_before_compact pinned text into the compaction entry", async () => {
+		const previousTuiMode = process.env.PI_TUI_MODE;
+		process.env.PI_TUI_MODE = "1";
+		try {
+			const harness = await createHarness({
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", async (event) => ({
+							pinned: ["KEEP THIS"],
+							compaction: {
+								summary: "summary with pinned context",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+								details: {},
+							},
+						}));
+					},
+				],
+			});
+			harnesses.push(harness);
+			await harness.session.prompt("one");
+			await harness.session.prompt("two");
+			await harness.session.compact();
+
+			const entry = harness.sessionManager.getEntries().find((candidate) => candidate.type === "compaction");
+			expect(entry).toMatchObject({ pinned: expect.arrayContaining(["KEEP THIS"]) });
+		} finally {
+			if (previousTuiMode === undefined) delete process.env.PI_TUI_MODE;
+			else process.env.PI_TUI_MODE = previousTuiMode;
+		}
+	});
+
 	it("throws when compacting without a model", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

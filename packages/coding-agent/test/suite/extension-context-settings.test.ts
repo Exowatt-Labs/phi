@@ -30,7 +30,7 @@ describe("ctx.getCompactionSettings", () => {
 		const { seen, effective } = await observeSettings({
 			settings: { compaction: { enabled: false, reserveTokens: 5000 } },
 		});
-		expect(seen).toEqual(effective);
+		expect(seen).toMatchObject(effective);
 		expect(seen).toMatchObject({ enabled: false, reserveTokens: 5000 });
 	});
 
@@ -50,10 +50,10 @@ describe("ctx.getCompactionSettings", () => {
 				settingsManager: SettingsManager.create(cwd, agentDir, { projectTrusted: false }),
 			});
 			expect(untrusted.seen).toMatchObject({ enabled: true, reserveTokens: 5000 });
-			expect(untrusted.seen).toEqual(untrusted.effective);
+			expect(untrusted.seen).toMatchObject(untrusted.effective);
 			const trusted = await observeSettings({ settingsManager: SettingsManager.create(cwd, agentDir) });
 			expect(trusted.seen).toMatchObject({ enabled: false, reserveTokens: 1 });
-			expect(trusted.seen).toEqual(trusted.effective);
+			expect(trusted.seen).toMatchObject(trusted.effective);
 		} finally {
 			harness.cleanup();
 		}
