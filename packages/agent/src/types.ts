@@ -129,6 +129,8 @@ export interface ShouldStopAfterTurnContext {
 	newMessages: AgentMessage[];
 	/** A successful tool request to start the next turn with a fresh context window. */
 	newContext?: NewContextRequest;
+	/** A successful tool request to compact the context before the next turn. */
+	compaction?: CompactionRequest;
 }
 
 /** Replacement runtime state used by the agent loop before starting another provider request. */
@@ -375,6 +377,13 @@ export interface NewContextRequest {
 	handoff?: string;
 }
 
+/** Request carried by a successful tool result to compact context before the next turn. */
+export interface CompactionRequest {
+	notes: string;
+	keep?: string[];
+	mode: "summarize" | "fresh";
+}
+
 /** Final or partial result produced by a tool. */
 export interface AgentToolResult<T> {
 	/** Text or image content returned to the model. */
@@ -387,6 +396,8 @@ export interface AgentToolResult<T> {
 	addedToolNames?: string[];
 	/** Start the next turn in a fresh context window after the full tool batch succeeds. */
 	newContext?: NewContextRequest;
+	/** Compact context before the next turn after the full tool batch succeeds. */
+	compaction?: CompactionRequest;
 	/**
 	 * Hint that the agent should stop after the current tool batch.
 	 * Early termination only happens when every finalized tool result in the batch sets this to true.

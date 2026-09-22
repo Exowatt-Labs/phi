@@ -10,7 +10,14 @@ import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
 import { agentLoop, agentLoopContinue } from "../src/agent-loop.ts";
 import { setDefaultStreamFn } from "../src/index.ts";
-import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "../src/types.ts";
+import type {
+	AgentContext,
+	AgentEvent,
+	AgentLoopConfig,
+	AgentMessage,
+	AgentTool,
+	CompactionRequest,
+} from "../src/types.ts";
 
 // Mock stream for testing - mimics MockAssistantStream
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -1294,6 +1301,70 @@ describe("agentLoop with AgentMessage", () => {
 			// consume
 		}
 		expect(receivedHandoff).toBe("continue here");
+		expect(llmCalls).toBe(2);
+	});
+
+	it("forwards a successful compaction request after the full tool batch", async () => {
+		const toolSchema = Type.Object({ value: Type.String() });
+		const compaction = {
+			notes: "Keep the implementation decisions.",
+			keep: ["implementation decisions"],
+			mode: "summarize" as const,
+		};
+		const tool: AgentTool<typeof toolSchema> = {
+			name: "work",
+			label: "Work",
+			description: "Work tool",
+			parameters: toolSchema,
+			async execute() {
+				return {
+					content: [{ type: "text", text: "done" }],
+					details: {},
+					compaction,
+					terminate: true,
+				};
+			},
+		};
+		let receivedCompaction: CompactionRequest | undefined;
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+			prepareNextTurn: ({ compaction: turnCompaction }) => {
+				receivedCompaction = turnCompaction;
+				return undefined;
+			},
+		};
+
+		let llmCalls = 0;
+		const stream = agentLoop(
+			[createUserMessage("work")],
+			{ systemPrompt: "", messages: [], tools: [tool] },
+			config,
+			undefined,
+			() => {
+				llmCalls++;
+				const mockStream = new MockAssistantStream();
+				queueMicrotask(() => {
+					mockStream.push({
+						type: "done",
+						reason: llmCalls === 1 ? "toolUse" : "stop",
+						message:
+							llmCalls === 1
+								? createAssistantMessage(
+										[{ type: "toolCall", id: "work", name: "work", arguments: { value: "run" } }],
+										"toolUse",
+									)
+								: createAssistantMessage([{ type: "text", text: "done" }]),
+					});
+				});
+				return mockStream;
+			},
+		);
+
+		for await (const _event of stream) {
+			// consume
+		}
+		expect(receivedCompaction).toEqual(compaction);
 		expect(llmCalls).toBe(2);
 	});
 

@@ -19,6 +19,7 @@ import type {
 	AgentTool,
 	AgentToolCall,
 	AgentToolResult,
+	CompactionRequest,
 	NewContextRequest,
 	PrepareNextTurnContext,
 	StreamFn,
@@ -241,6 +242,7 @@ async function runLoop(
 
 			const toolResults: ToolResultMessage[] = [];
 			let newContext: NewContextRequest | undefined;
+			let compaction: CompactionRequest | undefined;
 			hasMoreToolCalls = false;
 			if (toolCalls.length > 0) {
 				// A "length" stop means the output was cut off by the token limit, so
@@ -255,7 +257,8 @@ async function runLoop(
 					: await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
 				newContext = executedToolBatch.newContext;
-				hasMoreToolCalls = !executedToolBatch.terminate || newContext !== undefined;
+				compaction = executedToolBatch.compaction;
+				hasMoreToolCalls = !executedToolBatch.terminate || newContext !== undefined || compaction !== undefined;
 
 				for (const result of toolResults) {
 					currentContext.messages.push(result);
@@ -271,9 +274,10 @@ async function runLoop(
 				context: currentContext,
 				newMessages,
 				newContext,
+				compaction,
 			};
 
-			if ((await config.shouldStopAfterTurn?.(lastCompletedTurn)) && !newContext) {
+			if ((await config.shouldStopAfterTurn?.(lastCompletedTurn)) && !newContext && !compaction) {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
@@ -462,6 +466,7 @@ type ExecutedToolCallBatch = {
 	messages: ToolResultMessage[];
 	terminate: boolean;
 	newContext?: NewContextRequest;
+	compaction?: CompactionRequest;
 };
 
 async function executeToolCallsSequential(
@@ -526,6 +531,7 @@ async function executeToolCallsSequential(
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
 		newContext: getNewContextRequest(finalizedCalls, toolCalls.length, signal),
+		compaction: getCompactionRequest(finalizedCalls, toolCalls.length, signal),
 	};
 }
 
@@ -602,6 +608,7 @@ async function executeToolCallsParallel(
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
 		newContext: getNewContextRequest(orderedFinalizedCalls, toolCalls.length, signal),
+		compaction: getCompactionRequest(orderedFinalizedCalls, toolCalls.length, signal),
 	};
 }
 
@@ -653,6 +660,21 @@ function getNewContextRequest(
 		return undefined;
 	}
 	return finalizedCalls.find((finalized) => finalized.result.newContext)?.result.newContext;
+}
+
+function getCompactionRequest(
+	finalizedCalls: FinalizedToolCallOutcome[],
+	expectedCount: number,
+	signal: AbortSignal | undefined,
+): CompactionRequest | undefined {
+	if (
+		signal?.aborted ||
+		finalizedCalls.length !== expectedCount ||
+		finalizedCalls.some((finalized) => finalized.isError)
+	) {
+		return undefined;
+	}
+	return finalizedCalls.find((finalized) => finalized.result.compaction)?.result.compaction;
 }
 
 function prepareToolCallArguments(tool: AgentTool<any>, toolCall: AgentToolCall): AgentToolCall {
