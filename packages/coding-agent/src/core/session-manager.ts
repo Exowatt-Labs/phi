@@ -467,12 +467,25 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		// the elision applied to older tool results in buildContextEntries.
 		if (entry.mode === "prune") return [];
 		const summaryMessage = createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp);
+		const pinnedMessages =
+			entry.pinned && entry.pinned.length > 0
+				? [
+						createCustomMessage(
+							"pinned-context",
+							`<pinned-context>\n${entry.pinned.join("\n---\n")}\n</pinned-context>`,
+							false,
+							undefined,
+							entry.timestamp,
+						),
+					]
+				: [];
 		return [
 			{
 				...summaryMessage,
 				...(entry.trigger ? { trigger: entry.trigger } : {}),
 				...(entry.stats ? { stats: entry.stats } : {}),
 			},
+			...pinnedMessages,
 		];
 	}
 	return [];

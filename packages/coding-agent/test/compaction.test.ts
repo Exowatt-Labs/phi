@@ -3,7 +3,7 @@ import type { AssistantMessage, Usage } from "@earendil-works/pi-ai/compat";
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { readFileSync } from "fs";
 import { join } from "path";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
 	type CompactionSettings,
 	calculateContextTokens,
@@ -26,6 +26,7 @@ import {
 	parseSessionEntries,
 	type SessionEntry,
 	type SessionMessageEntry,
+	sessionEntryToContextMessages,
 	type ThinkingLevelChangeEntry,
 } from "../src/core/session-manager.ts";
 
@@ -78,9 +79,27 @@ function resetEntryCounter() {
 }
 
 // Reset counter before each test to get predictable IDs
+const initialTuiMode = process.env.PI_TUI_MODE;
 beforeEach(() => {
 	resetEntryCounter();
+	delete process.env.PI_TUI_MODE;
 });
+afterEach(() => {
+	if (initialTuiMode === undefined) delete process.env.PI_TUI_MODE;
+	else process.env.PI_TUI_MODE = initialTuiMode;
+});
+
+function withTuiMode<T>(value: string | undefined, callback: () => T): T {
+	const previous = process.env.PI_TUI_MODE;
+	if (value === undefined) delete process.env.PI_TUI_MODE;
+	else process.env.PI_TUI_MODE = value;
+	try {
+		return callback();
+	} finally {
+		if (previous === undefined) delete process.env.PI_TUI_MODE;
+		else process.env.PI_TUI_MODE = previous;
+	}
+}
 
 function createMessageEntry(message: AgentMessage): SessionMessageEntry {
 	const id = `test-id-${entryCounter++}`;
@@ -95,7 +114,7 @@ function createMessageEntry(message: AgentMessage): SessionMessageEntry {
 	return entry;
 }
 
-function createCompactionEntry(summary: string, firstKeptEntryId: string): CompactionEntry {
+function createCompactionEntry(summary: string, firstKeptEntryId: string, pinned?: string[]): CompactionEntry {
 	const id = `test-id-${entryCounter++}`;
 	const entry: CompactionEntry = {
 		type: "compaction",
@@ -105,6 +124,7 @@ function createCompactionEntry(summary: string, firstKeptEntryId: string): Compa
 		summary,
 		firstKeptEntryId,
 		tokensBefore: 10000,
+		...(pinned ? { pinned } : {}),
 	};
 	lastId = id;
 	return entry;
@@ -151,15 +171,16 @@ function createThinkingLevelEntry(thinkingLevel: string): ThinkingLevelChangeEnt
 	return entry;
 }
 
-function createCustomMessageEntry(content: string): CustomMessageEntry {
+function createCustomMessageEntry(content: string, customType = "test", details?: unknown): CustomMessageEntry {
 	const id = `test-id-${entryCounter++}`;
 	const entry: CustomMessageEntry = {
 		type: "custom_message",
 		id,
 		parentId: lastId,
 		timestamp: new Date().toISOString(),
-		customType: "test",
+		customType,
 		content,
+		details,
 		display: true,
 	};
 	lastId = id;
@@ -583,6 +604,104 @@ describe("prepareCompaction with previous compaction", () => {
 		expect(summarizedText).toContain("user msg 3 - kept by compaction1");
 		expect(summarizedText).not.toContain("First summary");
 		expect(preparation!.previousSummary).toBe("First summary");
+	});
+});
+
+describe("context-aware pinned compaction", () => {
+	const settings: CompactionSettings = {
+		...DEFAULT_COMPACTION_SETTINGS,
+		keepRecentTokens: 1,
+	};
+
+	it("collects the first user request and checkpoint keep items, excluding the request from summary input", () => {
+		withTuiMode("1", () => {
+			const firstUser = createMessageEntry(createUserMessage("preserve this request exactly"));
+			const firstAssistant = createMessageEntry(createAssistantMessage("first response"));
+			const checkpoint = createCustomMessageEntry("checkpoint notes", "checkpoint", { keep: ["src/file.ts"] });
+			const laterUser = createMessageEntry(createUserMessage("a later request"));
+			const laterAssistant = createMessageEntry(createAssistantMessage("a later response"));
+
+			const preparation = prepareCompaction(
+				[firstUser, firstAssistant, checkpoint, laterUser, laterAssistant],
+				settings,
+			);
+
+			expect(preparation).toBeDefined();
+			expect(preparation?.pinned).toEqual(["preserve this request exactly", "src/file.ts"]);
+			expect(extractText(preparation?.messagesToSummarize ?? [])).not.toContain("preserve this request exactly");
+		});
+	});
+
+	it("carries previous pinned values forward in order without duplicates", () => {
+		withTuiMode("1", () => {
+			const firstUser = createMessageEntry(createUserMessage("original request"));
+			const firstAssistant = createMessageEntry(createAssistantMessage("first response"));
+			const keptUser = createMessageEntry(createUserMessage("kept request"));
+			const previous = createCompactionEntry("summary", keptUser.id, ["existing", "original request"]);
+			const laterUser = createMessageEntry(createUserMessage("later request"));
+			const laterAssistant = createMessageEntry(createAssistantMessage("later response"));
+
+			const preparation = prepareCompaction(
+				[firstUser, firstAssistant, keptUser, previous, laterUser, laterAssistant],
+				settings,
+			);
+
+			expect(preparation?.pinned).toEqual(["existing", "original request"]);
+		});
+	});
+
+	it("uses checkpoint notes as the previous summary seed", () => {
+		withTuiMode("1", () => {
+			const firstUser = createMessageEntry(createUserMessage("original request"));
+			const firstAssistant = createMessageEntry(createAssistantMessage("first response"));
+			const checkpoint = createCustomMessageEntry("fresh checkpoint notes", "checkpoint");
+			const laterUser = createMessageEntry(createUserMessage("later request"));
+			const laterAssistant = createMessageEntry(createAssistantMessage("later response"));
+
+			const preparation = prepareCompaction(
+				[firstUser, firstAssistant, checkpoint, laterUser, laterAssistant],
+				settings,
+			);
+
+			expect(preparation?.previousSummary).toBe("fresh checkpoint notes");
+		});
+	});
+
+	it("does not collect pinned context when the feature flag is off", () => {
+		withTuiMode(undefined, () => {
+			const firstUser = createMessageEntry(createUserMessage("legacy request"));
+			const firstAssistant = createMessageEntry(createAssistantMessage("first response"));
+			const laterUser = createMessageEntry(createUserMessage("later request"));
+			const laterAssistant = createMessageEntry(createAssistantMessage("later response"));
+
+			const preparation = prepareCompaction([firstUser, firstAssistant, laterUser, laterAssistant], settings);
+
+			expect(preparation?.pinned).toBeUndefined();
+			expect(extractText(preparation?.messagesToSummarize ?? [])).toContain("legacy request");
+		});
+	});
+
+	it("renders pinned context immediately after a compaction summary", () => {
+		const entry: CompactionEntry = {
+			type: "compaction",
+			id: "compaction-id",
+			parentId: null,
+			timestamp: new Date().toISOString(),
+			summary: "summary",
+			firstKeptEntryId: "kept-id",
+			tokensBefore: 100,
+			pinned: ["first constraint", "src/file.ts"],
+		};
+
+		const messages = sessionEntryToContextMessages(entry);
+		expect(messages).toHaveLength(2);
+		expect(messages[0]?.role).toBe("compactionSummary");
+		expect(messages[1]).toMatchObject({
+			role: "custom",
+			customType: "pinned-context",
+			display: false,
+			content: "<pinned-context>\nfirst constraint\n---\nsrc/file.ts\n</pinned-context>",
+		});
 	});
 });
 

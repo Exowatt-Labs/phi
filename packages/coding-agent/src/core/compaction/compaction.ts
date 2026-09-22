@@ -9,6 +9,7 @@ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-a
 import { contentText, type RetryCallbacks, type RetryPolicy, retryAssistantCall, uuidv7 } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Context, Model, SimpleStreamOptions, Tool, Usage } from "@earendil-works/pi-ai/compat";
 import { completeSimple } from "@earendil-works/pi-ai/compat";
+import { contextAwareCompactionEnabled } from "../context-aware-compaction.ts";
 import { convertToLlm } from "../messages.ts";
 import {
 	buildSessionContext,
@@ -92,6 +93,8 @@ export interface CompactionResult<T = unknown> {
 	firstKeptEntryId: string;
 	tokensBefore: number;
 	estimatedTokensAfter?: number;
+	/** Constraints or other context carried verbatim through the compaction, when available. */
+	pinned?: string[];
 	/** Usage from the LLM call(s) that generated this summary, if available */
 	usage?: Usage;
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
@@ -799,9 +802,88 @@ export async function generateSummaryWithUsage(
 // Compaction Preparation (for extensions)
 // ============================================================================
 
+const MAX_PINNED_USER_MESSAGE_CHARS = 4000;
+
+/** Merge pinned context while preserving first-seen order and omitting duplicates. */
+export function mergePinned(existing?: readonly string[], fromExtension?: readonly string[]): string[] | undefined {
+	const merged: string[] = [];
+	const seen = new Set<string>();
+	for (const item of [...(existing ?? []), ...(fromExtension ?? [])]) {
+		if (typeof item !== "string" || item.length === 0 || seen.has(item)) continue;
+		seen.add(item);
+		merged.push(item);
+	}
+	return merged.length > 0 ? merged : undefined;
+}
+
+function checkpointKeep(entry: SessionEntry): string[] {
+	if (entry.type !== "custom_message" || entry.customType !== "checkpoint") return [];
+	const details = entry.details;
+	if (typeof details !== "object" || details === null || !("keep" in details)) return [];
+	const keep = (details as { keep?: unknown }).keep;
+	return Array.isArray(keep) ? keep.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
+}
+
+function checkpointNotes(entry: SessionEntry): string | undefined {
+	if (entry.type !== "custom_message" || entry.customType !== "checkpoint") return undefined;
+	const notes = contentText(entry.content, "");
+	return notes.length > 0 ? notes : undefined;
+}
+
+function firstUserMessage(pathEntries: SessionEntry[]): { index: number; text?: string } {
+	const index = pathEntries.findIndex((entry) => entry.type === "message" && entry.message.role === "user");
+	if (index < 0) return { index };
+	const entry = pathEntries[index];
+	if (entry.type !== "message" || entry.message.role !== "user") return { index };
+	const text = contentText(entry.message.content, "");
+	return { index, text: text.length > 0 ? text.slice(0, MAX_PINNED_USER_MESSAGE_CHARS) : undefined };
+}
+
+/** Remove only the verbatim prefix carried in pinned context from a user message. */
+function removePinnedUserPrefix(message: AgentMessage, pinnedText: string): AgentMessage | undefined {
+	if (message.role !== "user" || pinnedText.length === 0) return message;
+	if (typeof message.content === "string") {
+		if (!message.content.startsWith(pinnedText)) return message;
+		const remainder = message.content.slice(pinnedText.length);
+		return remainder.length > 0 ? { ...message, content: remainder } : undefined;
+	}
+
+	let remaining = pinnedText;
+	let changed = false;
+	const content = message.content.flatMap((block) => {
+		if (block.type !== "text" || remaining.length === 0) return [block];
+		if (block.text.startsWith(remaining)) {
+			changed = true;
+			const remainder = block.text.slice(remaining.length);
+			remaining = "";
+			return remainder.length > 0 ? [{ ...block, text: remainder }] : [];
+		}
+		if (remaining.startsWith(block.text)) {
+			changed = true;
+			remaining = remaining.slice(block.text.length);
+			return [];
+		}
+		return [block];
+	});
+	if (!changed || remaining.length > 0) return message;
+	return content.length > 0 ? { ...message, content } : undefined;
+}
+
+/** Omit exact user/custom messages that are already carried verbatim as pinned context. */
+function excludePinnedMessages(messages: AgentMessage[], pinned?: readonly string[]): AgentMessage[] {
+	if (!pinned || pinned.length === 0) return messages;
+	const pinnedSet = new Set(pinned);
+	return messages.filter((message) => {
+		if (message.role !== "user" && message.role !== "custom") return true;
+		return !pinnedSet.has(contentText(message.content, ""));
+	});
+}
+
 export interface CompactionPreparation {
 	/** UUID of first entry to keep */
 	firstKeptEntryId: string;
+	/** Constraints or other context carried verbatim through the compaction, when available. */
+	pinned?: string[];
 	/** Messages that will be summarized and discarded */
 	messagesToSummarize: AgentMessage[];
 	/** Messages that will be turned into turn prefix summary (if splitting) */
@@ -838,8 +920,12 @@ export function prepareCompaction(
 	// Only summary compactions carry a previous summary and a drop boundary;
 	// prune markers merely elide tool results in place.
 	let prevCompactionIndex = -1;
+	let lastCompactionIndex = -1;
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
 		const entry = pathEntries[i];
+		if (lastCompactionIndex < 0 && entry.type === "compaction") {
+			lastCompactionIndex = i;
+		}
 		if (entry.type === "compaction" && !isPruneCompaction(entry)) {
 			prevCompactionIndex = i;
 			break;
@@ -854,7 +940,39 @@ export function prepareCompaction(
 		const firstKeptEntryIndex = pathEntries.findIndex((entry) => entry.id === prevCompaction.firstKeptEntryId);
 		boundaryStart = firstKeptEntryIndex >= 0 ? firstKeptEntryIndex : prevCompactionIndex + 1;
 	}
+
+	// A checkpoint after the latest summary compaction is a newer source of
+	// continuation state. Use its notes to seed the next summary update.
+	let latestCheckpointIndex = -1;
+	let latestCheckpointNotes: string | undefined;
+	for (let i = pathEntries.length - 1; i > prevCompactionIndex; i--) {
+		const entry = pathEntries[i];
+		if (entry.type === "custom_message" && entry.customType === "checkpoint") {
+			latestCheckpointIndex = i;
+			latestCheckpointNotes = checkpointNotes(entry);
+			break;
+		}
+	}
+	if (latestCheckpointIndex > prevCompactionIndex && latestCheckpointNotes !== undefined) {
+		previousSummary = latestCheckpointNotes;
+	}
+
 	const boundaryEnd = pathEntries.length;
+	const contextAware = contextAwareCompactionEnabled();
+	const firstUser: { index: number; text?: string } = contextAware ? firstUserMessage(pathEntries) : { index: -1 };
+	let pinned = contextAware
+		? mergePinned(
+				prevCompactionIndex >= 0 ? (pathEntries[prevCompactionIndex] as CompactionEntry).pinned : undefined,
+				firstUser.text ? [firstUser.text] : undefined,
+			)
+		: undefined;
+	if (contextAware) {
+		const checkpointPinned: string[] = [];
+		for (let i = lastCompactionIndex + 1; i < pathEntries.length; i++) {
+			checkpointPinned.push(...checkpointKeep(pathEntries[i]));
+		}
+		pinned = mergePinned(pinned, checkpointPinned);
+	}
 
 	const tokensBefore = estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
 
@@ -878,7 +996,11 @@ export function prepareCompaction(
 	const messagesToSummarize: AgentMessage[] = [];
 	for (let i = boundaryStart; i < historyEnd; i++) {
 		const msg = getMessageFromEntryForCompaction(pathEntries[i]);
-		if (msg) messagesToSummarize.push(msg);
+		if (msg) {
+			const summaryMessage =
+				i === firstUser.index && firstUser.text ? removePinnedUserPrefix(msg, firstUser.text) : msg;
+			if (summaryMessage) messagesToSummarize.push(summaryMessage);
+		}
 	}
 
 	// Messages for turn prefix summary (if splitting a turn)
@@ -886,7 +1008,11 @@ export function prepareCompaction(
 	if (cutPoint.isSplitTurn) {
 		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
 			const msg = getMessageFromEntryForCompaction(pathEntries[i]);
-			if (msg) turnPrefixMessages.push(msg);
+			if (msg) {
+				const summaryMessage =
+					i === firstUser.index && firstUser.text ? removePinnedUserPrefix(msg, firstUser.text) : msg;
+				if (summaryMessage) turnPrefixMessages.push(summaryMessage);
+			}
 		}
 	}
 
@@ -906,6 +1032,7 @@ export function prepareCompaction(
 
 	return {
 		firstKeptEntryId,
+		...(pinned ? { pinned } : {}),
 		messagesToSummarize,
 		turnPrefixMessages,
 		isSplitTurn: cutPoint.isSplitTurn,
@@ -1045,14 +1172,17 @@ export async function compact(
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
-		messagesToSummarize,
-		turnPrefixMessages,
+		messagesToSummarize: preparedMessagesToSummarize,
+		turnPrefixMessages: preparedTurnPrefixMessages,
 		isSplitTurn,
 		tokensBefore,
 		previousSummary,
 		fileOps,
 		settings,
+		pinned,
 	} = preparation;
+	const messagesToSummarize = excludePinnedMessages(preparedMessagesToSummarize, pinned);
+	const turnPrefixMessages = excludePinnedMessages(preparedTurnPrefixMessages, pinned);
 
 	// Generate summaries and merge into one
 	let summary: string;
@@ -1129,6 +1259,7 @@ export async function compact(
 		summary,
 		firstKeptEntryId,
 		tokensBefore,
+		...(pinned ? { pinned } : {}),
 		usage: summaryUsage,
 		details: { readFiles, modifiedFiles } as CompactionDetails,
 	};

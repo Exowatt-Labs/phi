@@ -1228,6 +1228,8 @@ export interface SessionBeforeAutoCompactResult {
 export interface SessionBeforeCompactResult {
 	cancel?: boolean;
 	compaction?: CompactionResult;
+	/** Constraints or other context to carry verbatim through the compaction. */
+	pinned?: string[];
 	/** Replace automatic summary compaction with a fresh context window. */
 	newContext?: NewContextRequest;
 }
