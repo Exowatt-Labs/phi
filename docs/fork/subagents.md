@@ -162,6 +162,69 @@ watchdog kill, including budget kills.
 
 A watchdog kill unblocks group delivery: finished lanes no longer wait on a wedged sibling.
 
+## Child isolation: memory and CPU ceilings per subagent (Linux)
+
+A subagent is a child process of the phi that launched it, so by default it lives in the
+**parent's cgroup**. On a Devbox that is the tmux pane's `tmux-spawn-<uuid>.scope`, and systemd's
+default `OOMPolicy=stop` tears the whole unit down the moment the kernel OOM-kills *any* process
+in it. On 2026-09-22 one subagent ran a bare `npm test` (jest + ts-jest, no worker cap) on a
+48-core box: 47 workers × ~750 MB ≈ 22 GB on a ~30 GB VM with no swap. The kernel killed a 90 MB
+chrome renderer, systemd killed the pane, and the phi session plus all ten background subagents
+died with it.
+
+Since `0.83.0-exo.53` the runner launches every child through
+`systemd-run --user --scope --collect`, which execs the child **in place** (same PID, stdio and
+PPID — nothing else in the runner changes) inside a fresh transient scope
+`phi-subagent-<runId>.scope` with:
+
+| Property | Default | Effect |
+|---|---|---|
+| `MemoryMax` | 30 % of host RAM, clamped to [2 GiB, 16 GiB] | Hard ceiling. A runaway fan-out is killed *inside the child's cgroup*; the parent's pane is never the victim. |
+| `CPUQuota` | `max(4, CPUs ÷ 6)` CPUs (48 → 8) | Bandwidth, not pinning. libuv's `uv_available_parallelism` honours cgroup `cpu.max`, so `os.availableParallelism()` — what jest and vitest size their worker pools from — reports the quota. The fan-out never happens. |
+| `OOMPolicy` | `continue` | One OOM-killed worker does not stop the child; the agent sees a failed command and can retry with an explicit cap. |
+
+The same core count is exported to the child as `VITEST_MAX_THREADS`, `VITEST_MAX_FORKS`,
+`VITEST_MAX_WORKERS`, `PYTEST_XDIST_AUTO_NUM_WORKERS` and `PI_SUBAGENT_WORKER_CAP` (only when
+not already set), which also helps on hosts without systemd.
+
+**It fails open.** Non-Linux, no `systemd-run`, no reachable user manager, a refused property, or
+`subagents.childIsolation: "off"` all mean the child is spawned directly, exactly as before. The
+host is probed once per process with a throwaway scope (`systemd-run … -- /bin/true`).
+
+**Telemetry.** While an isolated child runs, the parent samples its cgroup every 2 s
+(`memory.peak`, `memory.events oom_kill`). A ceiling hit shows up as a timeline entry, on the
+run (`memoryPeakBytes`, `oomKills`), and as a `## Memory ceiling hit` section in the text the
+model gets back — with the fix spelled out (`jest --maxWorkers=4`, `vitest --maxWorkers=4`,
+`pytest -n 4`, `make -j4`). A child that was itself the OOM victim leaves no cgroup to read; an
+isolated child that exits on a `SIGKILL` phi did not send is reported as a suspected ceiling hit
+(`suspectedOomKill`).
+
+**Kills sweep the scope.** When the watchdog, budget, `/subagents` viewer or session shutdown
+kills a child, the SIGKILL escalation also runs `systemctl --user kill --signal=SIGKILL` on its
+scope, so jest workers, headless browsers and dev servers the child left behind die with it
+instead of lingering in the pane.
+
+**Children watch their parent.** Before isolation, children died with the parent's cgroup. In
+their own scope they would otherwise keep running (and spending) with nobody to deliver to, so
+every child gets `PI_SUBAGENT_PARENT_PID` and exits when its PPID stops matching it (the kernel
+reparents orphans). The guard stays inert when an intermediary sits between parent and child.
+
+`settings.json` knobs:
+
+```jsonc
+{
+  "subagents": {
+    "childIsolation": "auto",   // "off" spawns children directly
+    "childMemoryMax": "8G",     // bytes, "512M", "8G", "25%"; 0 / "off" removes the ceiling
+    "childCpuCores": 8          // whole CPUs; 0 / "off" removes the quota
+  }
+}
+```
+
+`PI_SUBAGENT_ISOLATION=off` in the environment disables it for a whole process tree. Isolation is
+the safety net, not permission to skip caps: tasks that run tests or builds should still pin
+explicit worker counts.
+
 ## Usage accounting
 
 In blocking mode, child usage (tokens, cache, cost) is reported back on the tool result's
@@ -198,6 +261,7 @@ Short `name`s keep the board readable; duplicate names are uniquified (`luna:max
 | `extensions/subagents/format.ts` | Theme-free formatting (tokens, cost, durations, tool one-liners) |
 | `extensions/subagents/types.ts` | Run snapshot / details types shared by all of the above |
 | `extensions/subagents/watchdog.ts` | Pure liveness/budget verdict logic + threshold resolution |
+| `extensions/subagents/isolation.ts` | Per-child `systemd-run --scope` cgroup (MemoryMax/CPUQuota), probe, cgroup telemetry, parent-liveness guard |
 
 Unit tests: `packages/coding-agent/test/subagents-extension.test.ts`,
 `packages/coding-agent/test/subagents-watchdog.test.ts` (includes real child-process kill

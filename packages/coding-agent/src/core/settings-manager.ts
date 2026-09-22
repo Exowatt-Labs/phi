@@ -59,6 +59,27 @@ export interface SubagentsSettings {
 	toolStallHardMinutes?: number;
 	/** Default wall-clock budget per subagent run, minutes. Soft: only idle children are killed; 0 disables. Default: 120. */
 	maxRunMinutes?: number;
+	/**
+	 * Run each child in its own `systemd-run --user --scope` cgroup (Linux only) so a
+	 * runaway fan-out inside a subagent cannot OOM the parent's pane. "auto" (default)
+	 * uses it whenever the host can; "off" always spawns children directly.
+	 * See `extensions/subagents/isolation.ts`.
+	 */
+	childIsolation?: "auto" | "off";
+	/**
+	 * `MemoryMax` for each child's cgroup: bytes, `"8G"`, `"512M"`, or a share of host
+	 * RAM like `"25%"`. `0`/`"off"` removes the ceiling. Default: 30% of RAM, clamped to
+	 * [2 GiB, 16 GiB].
+	 */
+	childMemoryMax?: string | number;
+	/**
+	 * Whole CPUs each child's cgroup may use (`CPUQuota`). Node's
+	 * `os.availableParallelism()` honours it, so jest/vitest size their worker pools
+	 * from the quota instead of the host. Also exported to the child as
+	 * VITEST_MAX_THREADS / PYTEST_XDIST_AUTO_NUM_WORKERS. `0`/`"off"` removes it.
+	 * Default: max(4, CPUs / 6).
+	 */
+	childCpuCores?: number | "off";
 }
 
 /**

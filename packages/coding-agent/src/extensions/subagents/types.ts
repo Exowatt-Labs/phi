@@ -80,6 +80,19 @@ export interface SubagentRunSnapshot {
 	handle?: string;
 	/** OS process id of the child, once spawned. */
 	pid?: number;
+	/** Set when the child runs in its own systemd scope (see isolation.ts). */
+	isolation?: {
+		/** Transient unit name without the `.scope` suffix. */
+		unit: string;
+		/** Human summary of the ceiling, e.g. "MemoryMax=9.4 GiB, CPUQuota=8 CPUs". */
+		summary: string;
+	};
+	/** Highest `memory.peak` observed for the child's cgroup while it ran. */
+	memoryPeakBytes?: number;
+	/** Kernel OOM kills recorded inside the child's cgroup (`memory.events oom_kill`). */
+	oomKills?: number;
+	/** Isolated child was SIGKILLed by something other than phi: the OOM killer at the ceiling, almost certainly. */
+	suspectedOomKill?: boolean;
 	/** Backwards-compatible row key alias for runId. */
 	id: string;
 	/** Display name: explicit task name, agent name, or model label. */

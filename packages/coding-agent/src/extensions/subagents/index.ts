@@ -42,6 +42,12 @@ import {
 	subagentDiagnostics,
 	truncateText,
 } from "./format.ts";
+import {
+	type ChildIsolationConfig,
+	hostFacts,
+	installParentLivenessGuard,
+	resolveChildIsolation,
+} from "./isolation.ts";
 import { SubagentStatusPublisher } from "./publisher.ts";
 import {
 	buildBoardLines,
@@ -325,6 +331,8 @@ interface GroupExecutionOptions {
 	groupUsage: Usage;
 	onSpawn: (run: SubagentRunSnapshot) => Promise<Record<string, string>>;
 	watchdog: SubagentWatchdogConfig;
+	/** Per-child cgroup isolation, resolved once per launch (see isolation.ts). */
+	isolation: ChildIsolationConfig;
 	onStall: (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }) => void;
 }
 
@@ -340,6 +348,7 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 			systemPrompt: step.systemPrompt,
 			signal: options.signalFor(step.run),
 			watchdog: options.watchdog,
+			isolation: options.isolation,
 			maxRuntimeMs: step.maxRuntimeMs,
 			onStall: options.onStall,
 			onChange,
@@ -488,7 +497,13 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	// starts its configured MCP servers, which can multiply processes and OAuth
 	// browser prompts until the machine is exhausted. The runner sets
 	// PI_SUBAGENT_ID on every child, so omit the entire extension surface there.
-	if (isNestedSubagent()) return;
+	if (isNestedSubagent()) {
+		// Children run in their own systemd scope (isolation.ts), so the parent's
+		// cgroup no longer takes them down when it dies. Watch the parent instead:
+		// a subagent with nobody to deliver to must not keep running and spending.
+		installParentLivenessGuard();
+		return;
+	}
 
 	const dashboard = new SubagentDashboard();
 	let publisher: SubagentStatusPublisher | undefined;
@@ -596,6 +611,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			"Give every task a short descriptive name so the live dashboard is readable.",
 			"Progress, per-agent token/cost/context usage and a step timeline are shown live and preserved in the result.",
 			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged and killed only if it stays idle; the default run budget kills only idle children; an explicit timeoutSeconds is a hard cap; a killed run's partial output is returned.",
+			"On Linux each child runs in its own memory- and CPU-capped cgroup; a child whose process group hits its memory ceiling reports that in its result. Tasks that run tests or builds should still pin explicit worker caps (jest --maxWorkers=4, vitest --maxWorkers=4, pytest -n 4, make -j4) rather than the repo's bare `npm test`.",
 			'Manage in-flight runs with action:"status" (live board) and action:"kill" + target (terminate one run) — never hunt subagent PIDs with ps/kill.',
 		].join(" "),
 		promptSnippet: "Delegate independent tasks to parallel subagents with isolated context",
@@ -729,6 +745,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			// timeoutSeconds overrides the budget for that run only.
 			const settings = SettingsManager.create(ctx.cwd, getAgentDir());
 			const watchdog = resolveWatchdogConfig(settings.getSubagentsSettings(), settings.getStreamIdleTimeoutMs());
+			const isolation = resolveChildIsolation(settings.getSubagentsSettings(), process.env, hostFacts());
 			for (let i = 0; i < prepared.length; i++) {
 				const timeoutSeconds = items[i]?.timeoutSeconds;
 				if (timeoutSeconds !== undefined) prepared[i].maxRuntimeMs = timeoutSeconds * 1000;
@@ -827,6 +844,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							parentSessionId: ctx.sessionManager.getSessionId(),
 							groupId: toolCallId,
 							watchdog,
+							isolation,
 							onStall,
 							onSpawn: (run) =>
 								pi.emitSubagentSpawn({
@@ -923,6 +941,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					parentSessionId: ctx.sessionManager.getSessionId(),
 					groupId: toolCallId,
 					watchdog,
+					isolation,
 					onStall,
 					onSpawn: (run) =>
 						pi.emitSubagentSpawn({

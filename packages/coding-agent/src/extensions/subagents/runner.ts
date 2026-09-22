@@ -14,6 +14,19 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import { describeToolCall, subagentDiagnostics, truncateText } from "./format.ts";
+import {
+	type ChildIsolationConfig,
+	cgroupPathForPid,
+	childEnvironmentHints,
+	describeIsolation,
+	formatBytes,
+	killScope,
+	oomAdviceText,
+	probeIsolation,
+	readCgroupMemory,
+	scopeUnitName,
+	wrapInvocation,
+} from "./isolation.ts";
 import type { SubagentRecoveryMetadata, SubagentRunSnapshot, SubagentTimelineItem } from "./types.ts";
 import {
 	budgetKillMessage,
@@ -28,6 +41,10 @@ const MAX_TIMELINE_ITEMS = 160;
 const MAX_TEXT_SNIPPET_CHARS = 400;
 const MAX_FINAL_TEXT_BYTES = 50 * 1024;
 const MAX_STDERR_TAIL_CHARS = 2000;
+// Two small sysfs reads per tick; fast enough to catch a worker OOM-kill while
+// the child itself is still alive (the scope is collected the moment it empties).
+const CGROUP_SAMPLE_INTERVAL_MS = 2_000;
+const NO_ISOLATION: ChildIsolationConfig = { enabled: false };
 const MAX_IN_FLIGHT_TEXT_BYTES = 4 * 1024;
 const MAX_RECOVERY_TRANSITIONS = 32;
 const MAX_MODEL_METADATA_CHARS = 160;
@@ -62,6 +79,11 @@ export interface RunProcessOptions {
 	onStall?: (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }) => void;
 	/** Test seam: base command to spawn instead of re-invoking phi. Args are appended. */
 	invocation?: { command: string; args: string[] };
+	/**
+	 * Per-child cgroup isolation (Linux/systemd). Resolved once per launch by the
+	 * extension; undefined = spawn directly. Fails open when the host cannot do it.
+	 */
+	isolation?: ChildIsolationConfig;
 	/** Grace after SIGTERM before SIGKILL. Defaults to 20 seconds. */
 	shutdownGraceMs?: number;
 }
@@ -383,12 +405,33 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 		args.push(`Task: ${run.task}`);
 
-		const invocation = options.invocation
+		const directInvocation = options.invocation
 			? { command: options.invocation.command, args: [...options.invocation.args, ...args] }
 			: getPiInvocation(args);
 		const spawnEnv: Record<string, string> = { ...process.env, ...options.env } as Record<string, string>;
 		const contributedEnv = await options.onSpawn?.(spawnEnv);
 		if (contributedEnv) Object.assign(spawnEnv, contributedEnv);
+
+		// Cgroup isolation: the child gets its own systemd scope with a memory
+		// ceiling and CPU quota so a fan-out inside it can never OOM the parent's
+		// pane. Worker-cap hints are exported either way (they help on hosts
+		// without systemd too), and the parent pid lets the child notice if we die.
+		const isolationConfig = options.isolation ?? NO_ISOLATION;
+		Object.assign(spawnEnv, childEnvironmentHints(isolationConfig, process.pid, spawnEnv));
+		const isolated = isolationConfig.enabled && probeIsolation(isolationConfig, spawnEnv);
+		const unitName = isolated ? scopeUnitName(run.runId ?? run.id) : undefined;
+		const invocation = unitName
+			? wrapInvocation(
+					directInvocation,
+					isolationConfig,
+					unitName,
+					`phi subagent ${run.name} (parent pid ${process.pid})`,
+				)
+			: directInvocation;
+		if (unitName) run.isolation = { unit: unitName, summary: describeIsolation(isolationConfig) };
+
+		let exitSignal: NodeJS.Signals | null = null;
+		let weKilledIt = false;
 		const exitCode = await new Promise<number>((resolve) => {
 			const proc = spawn(invocation.command, invocation.args, {
 				cwd: options.run.cwd ?? options.defaultCwd,
@@ -404,15 +447,55 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
 			const shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 
+			// In an isolated scope the SIGKILL also sweeps the whole cgroup, so jest
+			// workers / headless browsers the child left behind die with it instead
+			// of lingering in the pane.
 			const killProcEscalating = (): void => {
 				if (closed || shuttingDown) return;
 				shuttingDown = true;
+				weKilledIt = true;
 				proc.kill("SIGTERM");
 				shutdownTimer = setTimeout(() => {
 					if (!closed) proc.kill("SIGKILL");
+					if (unitName) killScope(unitName, "SIGKILL", spawnEnv);
 				}, shutdownGraceMs);
 				shutdownTimer.unref?.();
 			};
+
+			// Memory telemetry: sample the child's own cgroup so a ceiling hit is
+			// reported to the model as what it is, not as a mysterious exit code.
+			let cgroupDir: string | undefined;
+			let cgroupTimer: ReturnType<typeof setInterval> | undefined;
+			const sampleCgroup = (): void => {
+				if (!unitName || proc.pid === undefined) return;
+				if (!cgroupDir) {
+					const dir = cgroupPathForPid(proc.pid);
+					// Only trust a path that is really our scope (not the pane's cgroup
+					// before systemd-run moved the process, or after it was collected).
+					if (!dir || !dir.includes(unitName)) return;
+					cgroupDir = dir;
+				}
+				const sample = readCgroupMemory(cgroupDir);
+				if (!sample) return;
+				if (sample.peakBytes !== undefined && sample.peakBytes > (run.memoryPeakBytes ?? 0)) {
+					run.memoryPeakBytes = sample.peakBytes;
+				}
+				if (sample.oomKills !== undefined && sample.oomKills > (run.oomKills ?? 0)) {
+					const first = (run.oomKills ?? 0) === 0;
+					run.oomKills = sample.oomKills;
+					if (first) {
+						pushTimeline(run, {
+							kind: "text",
+							text: `memory ceiling hit: kernel OOM-killed a process inside this subagent's cgroup (${run.isolation?.summary ?? "capped scope"})`,
+						});
+					}
+					onChange();
+				}
+			};
+			if (unitName) {
+				cgroupTimer = setInterval(sampleCgroup, CGROUP_SAMPLE_INTERVAL_MS);
+				cgroupTimer.unref?.();
+			}
 
 			// Watchdog tick: semantic silence and the soft/hard budget policy share
 			// one interval, which is cleared as soon as the process closes.
@@ -512,8 +595,12 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 			proc.on("close", (code, signal) => {
 				closed = true;
+				exitSignal = signal;
 				if (shutdownTimer !== undefined) clearTimeout(shutdownTimer);
 				if (watchdogTimer !== undefined) clearInterval(watchdogTimer);
+				if (cgroupTimer !== undefined) clearInterval(cgroupTimer);
+				// Last look before systemd collects the (now empty) scope. Best effort.
+				sampleCgroup();
 				if (buffer.trim()) processLine(buffer);
 				// A signal-terminated child reports a null code; map it to the
 				// conventional 128+signal so kills never masquerade as success.
@@ -542,6 +629,21 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 		} else if (run.killedBy || exitCode !== 0 || run.stopReason === "error" || run.stopReason === "aborted") {
 			run.status = "failed";
 			if (!run.killedBy) run.activity = "failed";
+			// A child that died with OOM kills in its cgroup and no other explanation
+			// was almost certainly the victim of its own fan-out — say so. When the
+			// child itself was the victim there is no cgroup left to read, but an
+			// isolated child SIGKILLed by something other than us is the same story.
+			if (run.isolation && exitSignal === "SIGKILL" && !weKilledIt && !run.killedBy && (run.oomKills ?? 0) === 0) {
+				run.suspectedOomKill = true;
+			}
+			if (((run.oomKills ?? 0) > 0 || run.suspectedOomKill) && !run.errorMessage) {
+				const peak = run.memoryPeakBytes !== undefined ? `, peak ${formatBytes(run.memoryPeakBytes)}` : "";
+				const kills =
+					(run.oomKills ?? 0) > 0
+						? `after ${run.oomKills} kernel OOM kill${run.oomKills === 1 ? "" : "s"} inside`
+						: "SIGKILLed by something other than phi while running inside";
+				run.errorMessage = `process exited with code ${exitCode} ${kills} its memory-capped cgroup (${run.isolation?.summary ?? ""}${peak}) — almost certainly the kernel OOM killer at the ceiling`;
+			}
 		} else {
 			run.status = "done";
 			run.activity = "done";
@@ -566,9 +668,16 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 /** The text a failed or finished run contributes back to the parent LLM. */
 export function runOutputForModel(run: SubagentRunSnapshot): string {
 	const diagnostics = subagentDiagnostics(run);
+	const oomNote =
+		(run.oomKills ?? 0) > 0 || run.suspectedOomKill
+			? oomAdviceText(run.oomKills ?? 0, run.memoryPeakBytes, run.isolation?.summary)
+			: undefined;
 	if (run.status !== "failed" && run.status !== "aborted") {
-		const output = run.finalText || "(no output)";
-		return diagnostics ? `${output}\n\n[Subagent diagnostics: ${diagnostics}]` : output;
+		let output = run.finalText || "(no output)";
+		if (diagnostics) output = `${output}\n\n[Subagent diagnostics: ${diagnostics}]`;
+		if (oomNote)
+			output = capTextBytes(`${output}\n\n${oomNote}`, MAX_FINAL_TEXT_BYTES, "\n\n[Output truncated at 50KB]");
+		return output;
 	}
 
 	const error =
@@ -590,6 +699,7 @@ export function runOutputForModel(run: SubagentRunSnapshot): string {
 		sections.push("## Recent activity before failure", trail.join("\n"));
 	}
 	if (diagnostics) sections.push("## Recovery diagnostics", diagnostics);
+	if (oomNote) sections.push(oomNote);
 	return capTextBytes(sections.join("\n\n"), MAX_FINAL_TEXT_BYTES, "\n\n[Failure report truncated at 50KB]");
 }
 
