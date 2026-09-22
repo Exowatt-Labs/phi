@@ -1,4 +1,5 @@
 import type { InlineExtension } from "../core/extensions/types.ts";
+import contextBudgetExtension from "./context-budget/index.ts";
 import feadsAgentExtension from "./feads-agent/index.ts";
 import hubExtension from "./hub/index.ts";
 import llamaExtension from "./llama/index.ts";
@@ -18,6 +19,7 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
 	{ name: "stall-guard", factory: stallGuardExtension, hidden: true },
+	{ name: "context-budget", factory: contextBudgetExtension, hidden: true },
 	// Before superview-feed: handlers for one event run in registration order, so the emitter
 	// has published the settle record by the time the feed builds its payload from it.
 	{ name: "workspace-state", factory: workspaceStateExtension, hidden: true },
