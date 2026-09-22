@@ -76,11 +76,11 @@ function getCacheControl(
 
 // Stealth mode: Mimic Claude Code's tool naming exactly
 // Anthropic gates newer models on the claude-cli user-agent version: requesting
-// claude-fable-5-1 with 2.1.75 fails with "Claude Code 2.1.75 does not support this
-// model; version 2.1.251 or newer is required". Keep this at or above the newest
+// claude-opus-5-5 with 2.1.251 fails with "Claude Code 2.1.251 does not support this
+// model; version 2.1.280 or newer is required". Keep this at or above the newest
 // model's floor; a per-model `headers: { "user-agent": ... }` override in
 // models.json should not be needed to reach a GA model.
-const claudeCodeVersion = "2.1.251";
+const claudeCodeVersion = "2.1.280";
 
 // Claude Code 2.x tool names (canonical casing)
 // Source: https://cchistory.mariozechner.at/data/prompts-2.1.11.md
