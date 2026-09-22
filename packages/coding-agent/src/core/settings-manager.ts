@@ -12,6 +12,7 @@ import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { contextAwareCompactionEnabled } from "./context-aware-compaction.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 
 export interface CompactionSettings {
@@ -972,8 +973,11 @@ export class SettingsManager {
 	}
 
 	/** Model override for summarization requests, as "provider/modelId[:thinkingLevel]". */
-	getCompactionModel(): string | undefined {
-		return this.settings.compaction?.model;
+	getCompactionModel(sessionModelProvider?: string): string | undefined {
+		const configuredModel = this.settings.compaction?.model;
+		if (configuredModel !== undefined) return configuredModel;
+		if (!contextAwareCompactionEnabled()) return undefined;
+		return sessionModelProvider === "anthropic" ? "anthropic/claude-sonnet-5:low" : "exowatt/sonnet:low";
 	}
 
 	getCompactionSettings(): {

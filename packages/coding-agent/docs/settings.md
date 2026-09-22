@@ -141,6 +141,9 @@ See `docs/btw.md` for full `/btw` documentation.
 | `compaction.enabled` | boolean | `true` | Enable auto-compaction |
 | `compaction.reserveTokens` | number | `16384` | Tokens reserved for LLM response |
 | `compaction.keepRecentTokens` | number | `20000` | Recent tokens to keep (not summarized) |
+| `compaction.softCeilingTokens` | number | `300000` | Caps the context window used for compaction thresholds; `0` uses the raw model window |
+| `compaction.model` | string | session model | Summarization model as `provider/modelId[:thinkingLevel]`; when `PI_TUI_MODE=1` (unless `PI_CONTEXT_BUDGET=off`) and unset, Anthropic sessions default to `anthropic/claude-sonnet-5:low` and other providers to `exowatt/sonnet:low` |
+| `models.json` model `compaction.softCeilingTokens` | number | global `compaction.softCeilingTokens` | A model entry may set `compaction: { softCeilingTokens }`, which overrides the global `compaction.softCeilingTokens` |
 
 ```json
 {
