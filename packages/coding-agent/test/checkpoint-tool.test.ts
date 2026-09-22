@@ -1,5 +1,5 @@
 import { Value } from "typebox/value";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import type { Extension, ToolDefinition } from "../src/core/extensions/types.ts";
@@ -16,13 +16,21 @@ async function loadCheckpoint(): Promise<ToolDefinition> {
 	return extension.tools.get("checkpoint")?.definition as ToolDefinition;
 }
 
+let previousTuiMode: string | undefined;
+let previousContextBudget: string | undefined;
+
 beforeEach(() => {
-	vi.stubEnv("PI_TUI_MODE", "1");
-	vi.stubEnv("PI_CONTEXT_BUDGET", undefined);
+	previousTuiMode = process.env.PI_TUI_MODE;
+	previousContextBudget = process.env.PI_CONTEXT_BUDGET;
+	process.env.PI_TUI_MODE = "1";
+	delete process.env.PI_CONTEXT_BUDGET;
 });
 
 afterEach(() => {
-	vi.unstubAllEnvs();
+	if (previousTuiMode === undefined) delete process.env.PI_TUI_MODE;
+	else process.env.PI_TUI_MODE = previousTuiMode;
+	if (previousContextBudget === undefined) delete process.env.PI_CONTEXT_BUDGET;
+	else process.env.PI_CONTEXT_BUDGET = previousContextBudget;
 });
 
 describe("checkpoint tool", () => {

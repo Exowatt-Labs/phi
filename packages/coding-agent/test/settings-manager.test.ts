@@ -451,35 +451,36 @@ describe("SettingsManager", () => {
 	});
 
 	describe("compaction model", () => {
-		const originalTuiMode = process.env.PI_TUI_MODE;
-		const originalContextBudget = process.env.PI_CONTEXT_BUDGET;
+		let previousTuiMode: string | undefined;
+		let previousContextBudget: string | undefined;
+
+		beforeEach(() => {
+			previousTuiMode = process.env.PI_TUI_MODE;
+			previousContextBudget = process.env.PI_CONTEXT_BUDGET;
+			process.env.PI_TUI_MODE = "1";
+			delete process.env.PI_CONTEXT_BUDGET;
+		});
 
 		afterEach(() => {
-			if (originalTuiMode === undefined) delete process.env.PI_TUI_MODE;
-			else process.env.PI_TUI_MODE = originalTuiMode;
-			if (originalContextBudget === undefined) delete process.env.PI_CONTEXT_BUDGET;
-			else process.env.PI_CONTEXT_BUDGET = originalContextBudget;
+			if (previousTuiMode === undefined) delete process.env.PI_TUI_MODE;
+			else process.env.PI_TUI_MODE = previousTuiMode;
+			if (previousContextBudget === undefined) delete process.env.PI_CONTEXT_BUDGET;
+			else process.env.PI_CONTEXT_BUDGET = previousContextBudget;
 		});
 
 		it("prefers an explicit model", () => {
-			process.env.PI_TUI_MODE = "1";
-			delete process.env.PI_CONTEXT_BUDGET;
 			const manager = SettingsManager.inMemory({ compaction: { model: "openai/gpt-5:low" } });
 
 			expect(manager.getCompactionModel("anthropic")).toBe("openai/gpt-5:low");
 		});
 
 		it("defaults to Anthropic Sonnet 5 at low thinking in TUI mode", () => {
-			process.env.PI_TUI_MODE = "1";
-			delete process.env.PI_CONTEXT_BUDGET;
 			const manager = SettingsManager.inMemory();
 
 			expect(manager.getCompactionModel("anthropic")).toBe("anthropic/claude-sonnet-5:low");
 		});
 
 		it("defaults to gateway Sonnet at low thinking for other providers in TUI mode", () => {
-			process.env.PI_TUI_MODE = "1";
-			delete process.env.PI_CONTEXT_BUDGET;
 			const manager = SettingsManager.inMemory();
 
 			expect(manager.getCompactionModel("openai")).toBe("exowatt/sonnet:low");

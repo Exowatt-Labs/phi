@@ -62,13 +62,21 @@ async function invoke(extension: Extension, name: string, ctx: ExtensionContext)
 	}
 }
 
+let previousTuiMode: string | undefined;
+let previousContextBudget: string | undefined;
+
 beforeEach(() => {
-	vi.stubEnv("PI_TUI_MODE", "1");
-	vi.stubEnv("PI_CONTEXT_BUDGET", undefined);
+	previousTuiMode = process.env.PI_TUI_MODE;
+	previousContextBudget = process.env.PI_CONTEXT_BUDGET;
+	process.env.PI_TUI_MODE = "1";
+	delete process.env.PI_CONTEXT_BUDGET;
 });
 
 afterEach(() => {
-	vi.unstubAllEnvs();
+	if (previousTuiMode === undefined) delete process.env.PI_TUI_MODE;
+	else process.env.PI_TUI_MODE = previousTuiMode;
+	if (previousContextBudget === undefined) delete process.env.PI_CONTEXT_BUDGET;
+	else process.env.PI_CONTEXT_BUDGET = previousContextBudget;
 });
 
 describe("context-budget extension", () => {
@@ -118,7 +126,7 @@ describe("context-budget extension", () => {
 	});
 
 	it("registers nothing when TUI mode is unset", async () => {
-		vi.stubEnv("PI_TUI_MODE", undefined);
+		delete process.env.PI_TUI_MODE;
 		const { extension } = await loadBudget();
 		expect(extension.handlers.size).toBe(0);
 		expect(extension.tools.size).toBe(0);
