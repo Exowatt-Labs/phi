@@ -76,6 +76,7 @@ type _AiModelFieldsAccountedFor = Assert<
 		| "input"
 		| "cost"
 		| "contextWindow"
+		| "compaction"
 		| "maxTokens"
 		| "headers"
 		| "compat"
@@ -134,6 +135,13 @@ function nonNegativeInteger(value: number | undefined): number | undefined {
 
 function nonNegativeNumber(value: number): number {
 	return Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+function protocolModelCompaction(model: Model<Api>): ModelMetadata["compaction"] {
+	const softCeilingTokens = model.compaction?.softCeilingTokens;
+	return typeof softCeilingTokens === "number" && Number.isSafeInteger(softCeilingTokens) && softCeilingTokens >= 0
+		? { softCeilingTokens }
+		: undefined;
 }
 
 function identifier(value: string, label: string): string {
@@ -216,6 +224,7 @@ export function toProtocolUsage(usage: AiUsage | undefined): Usage | undefined {
 }
 
 export function toProtocolModelMetadata(model: Model<Api>, authenticated: boolean): ModelMetadata {
+	const compaction = protocolModelCompaction(model);
 	const result = {
 		provider: identifier(model.provider, "Model provider"),
 		id: identifier(model.id, "Model id"),
@@ -224,6 +233,7 @@ export function toProtocolModelMetadata(model: Model<Api>, authenticated: boolea
 		reasoning: model.reasoning,
 		input: [...model.input],
 		contextWindow: Math.max(1, Math.floor(model.contextWindow)),
+		...(compaction ? { compaction } : {}),
 		maxTokens: Math.max(1, Math.floor(model.maxTokens)),
 		cost: {
 			input: nonNegativeNumber(model.cost.input),

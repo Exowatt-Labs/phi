@@ -57,6 +57,10 @@ export const ModelCostSchema = StrictObject({
 	cacheWrite: Type.Number({ minimum: 0 }),
 });
 
+export const ModelCompactionSchema = StrictObject({
+	softCeilingTokens: Type.Optional(Type.Integer({ minimum: 0 })),
+});
+
 export const ModelMetadataSchema = StrictObject({
 	provider: IdSchema,
 	id: IdSchema,
@@ -65,6 +69,7 @@ export const ModelMetadataSchema = StrictObject({
 	reasoning: Type.Boolean(),
 	input: Type.Array(Type.Union([Type.Literal("text"), Type.Literal("image")])),
 	contextWindow: Type.Integer({ minimum: 1 }),
+	compaction: Type.Optional(ModelCompactionSchema),
 	maxTokens: Type.Integer({ minimum: 1 }),
 	cost: ModelCostSchema,
 	supportedThinkingLevels: Type.Array(ThinkingLevelSchema, { minItems: 1 }),

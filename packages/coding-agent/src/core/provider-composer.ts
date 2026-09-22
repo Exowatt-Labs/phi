@@ -60,6 +60,7 @@ export interface ProviderConfigInput {
 		input: ("text" | "image")[];
 		cost: Model<Api>["cost"];
 		contextWindow: number;
+		compaction?: Model<Api>["compaction"];
 		maxTokens: number;
 		headers?: Record<string, string>;
 		compat?: Model<Api>["compat"];
@@ -240,6 +241,22 @@ function applyExowattGatewayCompatibility(
 	};
 }
 
+function normalizeCompaction(value: unknown): Model<Api>["compaction"] {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const softCeilingTokens = (value as { softCeilingTokens?: unknown }).softCeilingTokens;
+	return typeof softCeilingTokens === "number" && Number.isSafeInteger(softCeilingTokens) && softCeilingTokens >= 0
+		? { softCeilingTokens }
+		: undefined;
+}
+
+function mergeCompaction(
+	base: Model<Api>["compaction"],
+	override: ModelsJsonModelOverride["compaction"],
+): Model<Api>["compaction"] {
+	const normalized = normalizeCompaction(override);
+	return normalized ? { ...base, ...normalized } : base;
+}
+
 function mergeCompat(
 	base: Model<Api>["compat"],
 	override: Model<Api>["compat"] | ModelsJsonModelOverride["compat"],
@@ -263,6 +280,7 @@ function mergeCompat(
 }
 
 function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride): Model<Api> {
+	const compaction = mergeCompaction(model.compaction, override.compaction);
 	return {
 		...model,
 		api: (override.api as Api | undefined) ?? model.api,
@@ -282,6 +300,7 @@ function applyModelOverride(model: Model<Api>, override: ModelsJsonModelOverride
 				}
 			: model.cost,
 		contextWindow: override.contextWindow ?? model.contextWindow,
+		...(compaction ? { compaction } : {}),
 		maxTokens: override.maxTokens ?? model.maxTokens,
 		compat: mergeCompat(model.compat, override.compat),
 	};
@@ -307,6 +326,7 @@ function modelFromJson(
 	if (definition.maxTokens !== undefined && definition.maxTokens <= 0) {
 		throw new Error(`Provider ${providerId}, model ${definition.id}: invalid maxTokens`);
 	}
+	const compaction = normalizeCompaction(definition.compaction);
 	return {
 		id: definition.id,
 		name: definition.name ?? definition.id,
@@ -318,6 +338,7 @@ function modelFromJson(
 		input: (definition.input ?? ["text"]) as ("text" | "image")[],
 		cost: definition.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: definition.contextWindow ?? 128000,
+		...(compaction ? { compaction } : {}),
 		maxTokens: definition.maxTokens ?? 16384,
 		headers: undefined,
 		compat: mergeCompat(providerConfig.compat, definition.compat),
@@ -383,11 +404,13 @@ function applyExtension(
 		}
 		const baseUrl = definition.baseUrl ?? config.baseUrl ?? defaults?.baseUrl;
 		if (!baseUrl) throw new Error(`Provider ${providerId}: "baseUrl" is required when defining custom models.`);
+		const compaction = normalizeCompaction(definition.compaction);
 		return {
 			...definition,
 			api,
 			provider: providerId,
 			baseUrl,
+			...(compaction ? { compaction } : {}),
 			headers: undefined,
 		};
 	});

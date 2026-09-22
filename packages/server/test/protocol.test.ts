@@ -20,6 +20,7 @@ const model = {
 	input: ["text", "image"],
 	cost: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2 },
 	contextWindow: 100_000,
+	compaction: { softCeilingTokens: 50_000 },
 	maxTokens: 10_000,
 } satisfies Model<Api>;
 
@@ -91,6 +92,7 @@ describe("pi-ai protocol bridge", () => {
 			api: "test-api",
 			input: ["text", "image"],
 			authenticated: true,
+			compaction: { softCeilingTokens: 50_000 },
 		});
 		expect(result.supportedThinkingLevels).toContain("off");
 	});
