@@ -31,11 +31,16 @@ import {
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
-import { isRetryableServerError, retryProviderRequest, retryProviderRequestOnce } from "../utils/provider-retry.ts";
+import { retryProviderRequest, retryProviderRequestOnce } from "../utils/provider-retry.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { convertResponsesMessages, convertResponsesTools, processResponsesStream } from "./openai-responses-shared.ts";
+import {
+	convertResponsesMessages,
+	convertResponsesTools,
+	isRetryableResponsesStreamError,
+	processResponsesStream,
+} from "./openai-responses-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -176,11 +181,12 @@ function hasResponsesSemanticOutput(output: AssistantMessage): boolean {
 }
 
 function canRetryResponsesStream(output: AssistantMessage, error: unknown, signal?: AbortSignal): boolean {
+	const streamError = error as { retryableWithoutResponseId?: boolean };
 	return (
 		!signal?.aborted &&
-		output.responseId !== undefined &&
 		!hasResponsesSemanticOutput(output) &&
-		isRetryableServerError(error)
+		(output.responseId !== undefined || streamError.retryableWithoutResponseId === true) &&
+		isRetryableResponsesStreamError(error)
 	);
 }
 
@@ -315,7 +321,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 						shouldRetry: (retryError) =>
 							!options?.signal?.aborted &&
 							!hasResponsesSemanticOutput(output) &&
-							isRetryableServerError(retryError),
+							isRetryableResponsesStreamError(retryError),
 					},
 				);
 			}

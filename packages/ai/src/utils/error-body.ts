@@ -45,7 +45,8 @@ export interface OpenAICompatibleGatewayErrorMetadata {
 	requestId?: string;
 	upstreamDeployment?: string;
 	upstreamModel?: string;
-	region?: string;
+	/** LiteLLM gateway key policy region (`x-litellm-model-region`), not a cloud deployment region. */
+	allowedRegion?: string;
 	attemptedRetries?: number;
 	maxRetries?: number;
 	attemptedFallbacks?: number;
@@ -184,7 +185,7 @@ export function extractOpenAICompatibleGatewayError(error: unknown): OpenAICompa
 			getStringProperty(sdkError.requestId),
 		upstreamDeployment: getHeader(headers, "x-litellm-model-id"),
 		upstreamModel: getHeader(headers, "x-litellm-model-name"),
-		region: getHeader(headers, "x-litellm-model-region"),
+		allowedRegion: getHeader(headers, "x-litellm-model-region"),
 		attemptedRetries: getHeaderNumber(headers, ["x-litellm-attempted-retries"]),
 		maxRetries: getHeaderNumber(headers, ["x-litellm-max-retries"]),
 		attemptedFallbacks: getHeaderNumber(headers, ["x-litellm-attempted-fallbacks"]),
@@ -210,7 +211,7 @@ export function formatActionableGatewayError(
 	const location = [
 		metadata.upstreamDeployment ? `deployment ${metadata.upstreamDeployment}` : undefined,
 		metadata.upstreamModel ? `model ${metadata.upstreamModel}` : undefined,
-		metadata.region ? `region ${metadata.region}` : undefined,
+		metadata.allowedRegion ? `allowed region ${metadata.allowedRegion}` : undefined,
 	]
 		.filter((part): part is string => part !== undefined)
 		.join(", ");
@@ -226,7 +227,7 @@ export function formatActionableGatewayError(
 
 	return (
 		[
-			`${requestedModel}: ${status}${location ? ` at ${location}` : ""}`,
+			`${requestedModel}: ${status}${location ? `; initial route ${location}` : ""}`,
 			attempts,
 			"retry the request or choose another model",
 			identifiers,

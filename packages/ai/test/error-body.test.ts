@@ -214,7 +214,7 @@ describe("OpenAI-compatible gateway errors", () => {
 				"x-request-id": "request-2",
 				"x-litellm-model-id": "deployment-2",
 				"x-litellm-model-name": "bedrock/anthropic.claude-sonnet",
-				"x-litellm-model-region": "us-east-1",
+				"x-litellm-model-region": "us",
 				"x-litellm-attempted-retries": "2",
 				"x-litellm-max-retries": "3",
 			}),
@@ -225,7 +225,7 @@ describe("OpenAI-compatible gateway errors", () => {
 			requestId: "request-2",
 			upstreamDeployment: "deployment-2",
 			upstreamModel: "bedrock/anthropic.claude-sonnet",
-			region: "us-east-1",
+			allowedRegion: "us",
 			attemptedRetries: 2,
 			maxRetries: 3,
 		});
@@ -238,7 +238,7 @@ describe("OpenAI-compatible gateway errors", () => {
 				callId: "call-3",
 				upstreamDeployment: "deployment-3",
 				upstreamModel: "bedrock/anthropic.claude-sonnet",
-				region: "us-west-2",
+				allowedRegion: "eu",
 				attemptedRetries: 2,
 				maxRetries: 2,
 			},
@@ -249,7 +249,9 @@ describe("OpenAI-compatible gateway errors", () => {
 		expect(headline).toContain("upstream status 503");
 		expect(headline).toContain("deployment deployment-3");
 		expect(headline).toContain("model bedrock/anthropic.claude-sonnet");
-		expect(headline).toContain("region us-west-2");
+		expect(headline).toContain("allowed region eu");
+		expect(headline).toContain("initial route");
+		expect(headline).not.toContain(" at deployment");
 		expect(headline).toContain("retry attempts 2/2");
 		expect(headline).toContain("retry the request or choose another model");
 		expect(headline).toContain("call ID call-3");

@@ -419,7 +419,11 @@ type ResponsesStreamError = Error & {
 	code?: unknown;
 	status?: number;
 	headers?: Headers;
+	retryable?: boolean;
+	retryableWithoutResponseId?: boolean;
 };
+
+const RETRYABLE_RESPONSE_ERROR_CODES = new Set(["server_error", "internal_error", "api_error"]);
 
 function parseHttpStatusCode(value: unknown): number | undefined {
 	const text =
@@ -435,12 +439,44 @@ function parseHttpStatusCode(value: unknown): number | undefined {
 	return status >= 400 && status <= 599 ? status : undefined;
 }
 
+function isRetryableResponseErrorCode(code: unknown): boolean {
+	if (typeof code === "string" && RETRYABLE_RESPONSE_ERROR_CODES.has(code.trim().toLowerCase())) return true;
+	const status = parseHttpStatusCode(code);
+	return status !== undefined && status >= 500;
+}
+
 function createResponsesStreamError(message: string, code: unknown, headers?: Headers): ResponsesStreamError {
 	const error = new Error(message) as ResponsesStreamError;
 	error.code = code;
 	error.status = parseHttpStatusCode(code);
 	error.headers = headers;
+	if (isRetryableResponseErrorCode(code)) error.retryable = true;
 	return error;
+}
+
+function markRetryableStreamError(error: unknown, headers?: Headers): unknown {
+	if (!(error instanceof Error)) return error;
+	const streamError = error as ResponsesStreamError;
+	streamError.retryable = true;
+	if (!("status" in streamError)) streamError.status = undefined;
+	if (!(streamError.headers instanceof Headers)) streamError.headers = headers;
+	return error;
+}
+
+function isConfidentlyRetryableTransportError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const streamError = error as ResponsesStreamError;
+	if (typeof streamError.status === "number" && streamError.status >= 500 && streamError.status <= 599) return true;
+	if (isRetryableResponseErrorCode(streamError.code)) return true;
+	if (streamError.name === "APIConnectionError" || streamError.name === "APIConnectionTimeoutError") return true;
+	if (typeof streamError.code !== "string") return false;
+	return /^(?:ECONNABORTED|ECONNREFUSED|ECONNRESET|EHOSTUNREACH|EPIPE|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|UND_ERR_)/u.test(
+		streamError.code,
+	);
+}
+
+export function isRetryableResponsesStreamError(error: unknown): boolean {
+	return error instanceof Error && (error as ResponsesStreamError).retryable === true;
 }
 
 export async function processResponsesStream<TApi extends Api>(
@@ -601,7 +637,19 @@ export async function processResponsesStream<TApi extends Api>(
 		}
 	};
 
-	for await (const event of openaiStream) {
+	const iterator = openaiStream[Symbol.asyncIterator]();
+	for (;;) {
+		let iteration: IteratorResult<ResponseStreamEvent>;
+		try {
+			iteration = await iterator.next();
+		} catch (error) {
+			if (isConfidentlyRetryableTransportError(error)) {
+				throw markRetryableStreamError(error, options?.responseHeaders);
+			}
+			throw error;
+		}
+		if (iteration.done) break;
+		const event = iteration.value;
 		if (event.type === "response.created") {
 			output.responseId = event.response.id;
 		} else if (event.type === "response.output_item.added") {
@@ -752,6 +800,7 @@ export async function processResponsesStream<TApi extends Api>(
 			);
 		} else if (event.type === "response.failed") {
 			sawTerminalResponseEvent = true;
+			if (event.response?.id) output.responseId = event.response.id;
 			output.rawStopReason = event.response?.status;
 			const error = event.response?.error;
 			const details = event.response?.incomplete_details;
@@ -764,7 +813,16 @@ export async function processResponsesStream<TApi extends Api>(
 		}
 	}
 	if (!sawTerminalResponseEvent) {
-		throw new Error("OpenAI Responses stream ended before a terminal response event");
+		const error = createResponsesStreamError(
+			"OpenAI Responses stream ended before a terminal response event",
+			undefined,
+			options?.responseHeaders,
+		);
+		if (output.content.length === 0) {
+			error.retryable = true;
+			error.retryableWithoutResponseId = true;
+		}
+		throw error;
 	}
 }
 

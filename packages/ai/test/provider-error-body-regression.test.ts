@@ -190,7 +190,7 @@ describe("provider error body passthrough (per-tier regression)", () => {
 			"x-request-id": "request-sse-1",
 			"x-litellm-model-id": "deployment-sol",
 			"x-litellm-model-name": "bedrock/anthropic.claude-sonnet",
-			"x-litellm-model-region": "us-east-1",
+			"x-litellm-model-region": "us",
 			"x-litellm-attempted-retries": "2",
 			"x-litellm-max-retries": "2",
 		});
@@ -207,7 +207,8 @@ describe("provider error body passthrough (per-tier regression)", () => {
 		expect(output.errorMessage).toContain("exowatt/sol");
 		expect(output.errorMessage).toContain("upstream status 503");
 		expect(output.errorMessage).toContain("deployment deployment-sol");
-		expect(output.errorMessage).toContain("region us-east-1");
+		expect(output.errorMessage).toContain("allowed region us");
+		expect(output.errorMessage).toContain("initial route");
 		expect(output.errorMessage).toContain("retry attempts 2/2");
 		expect(output.errorMessage).toContain("retry the request or choose another model");
 		expect(output.errorMessage).toContain("call ID call-sse-1");
