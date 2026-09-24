@@ -393,7 +393,9 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			const providerErrorMessage = formatProviderError(normalizedError);
 			const gatewayError = extractOpenAICompatibleGatewayError(error);
 			if (isGatewayOriginatedError(error)) {
-				output.responseModel ||= gatewayError.upstreamModel ?? gatewayError.upstreamDeployment;
+				// Only the served model name; `x-litellm-model-id` is a deployment id and
+				// would break the `responseModel` contract.
+				output.responseModel ||= gatewayError.upstreamModel;
 			}
 			output.providerErrorMessage = providerErrorMessage;
 			output.errorMessage =

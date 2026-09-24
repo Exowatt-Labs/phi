@@ -131,7 +131,12 @@ const responsesModel: Model<"openai-responses"> = {
 
 async function drainResult(stream: {
 	[Symbol.asyncIterator](): AsyncIterator<unknown>;
-	result(): Promise<{ errorMessage?: string; providerErrorMessage?: string; stopReason?: string }>;
+	result(): Promise<{
+		errorMessage?: string;
+		providerErrorMessage?: string;
+		responseModel?: string;
+		stopReason?: string;
+	}>;
 }) {
 	for await (const _event of stream) {
 		void _event;
@@ -215,6 +220,25 @@ describe("provider error body passthrough (per-tier regression)", () => {
 		expect(output.errorMessage).toContain("https://grafana.dev.exowatt.com/d/llm-gateway-overview");
 		expect(output.errorMessage).not.toContain("fallback attempts");
 		expect(output.providerErrorMessage).toContain("upstream unavailable");
+		expect(output.responseModel).toBe("bedrock/anthropic.claude-sonnet");
+	});
+
+	it("openai-responses never records a LiteLLM deployment id as responseModel", async () => {
+		openaiMock.status = undefined;
+		openaiMock.code = 503;
+		openaiMock.parsedBody = { message: "upstream unavailable", code: 503 };
+		openaiMock.headers = new Headers({ "x-litellm-model-id": "deployment-sol" });
+
+		const model: Model<"openai-responses"> = {
+			...responsesModel,
+			provider: "exowatt",
+			id: "sol",
+			baseUrl: "https://llm.example.com/v1",
+		};
+		const output = await drainResult(streamOpenAIResponses(model, context, { apiKey: "test" }));
+
+		expect(output.stopReason).toBe("error");
+		expect(output.responseModel).not.toBe("deployment-sol");
 	});
 
 	it("bedrock (body-blind) surfaces the gateway body instead of Unknown: UnknownError", async () => {
