@@ -190,15 +190,57 @@ function canRetryResponsesStream(output: AssistantMessage, error: unknown, signa
 	);
 }
 
+type ResponsesErrorMetadata = Error & {
+	gatewayOriginated?: boolean;
+	status?: unknown;
+	headers?: unknown;
+};
+
+function hasGatewayMetadata(metadata: ReturnType<typeof extractOpenAICompatibleGatewayError>): boolean {
+	return (
+		metadata.callId !== undefined ||
+		metadata.requestId !== undefined ||
+		metadata.upstreamDeployment !== undefined ||
+		metadata.upstreamModel !== undefined ||
+		metadata.allowedRegion !== undefined ||
+		metadata.attemptedRetries !== undefined ||
+		metadata.maxRetries !== undefined ||
+		metadata.attemptedFallbacks !== undefined ||
+		metadata.maxFallbacks !== undefined
+	);
+}
+
+function isGatewayOriginatedError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const streamError = error as ResponsesErrorMetadata;
+	if (streamError.gatewayOriginated !== undefined) return streamError.gatewayOriginated;
+	return hasGatewayMetadata(extractOpenAICompatibleGatewayError(error));
+}
+
 function attachResponseErrorMetadata(error: unknown, headers: Headers): unknown {
 	if (!(error instanceof Error)) return error;
-	const providerError = error as Error & { status?: unknown; headers?: unknown };
+	const providerError = error as ResponsesErrorMetadata;
+	if (providerError.gatewayOriginated === undefined) {
+		providerError.gatewayOriginated = hasGatewayMetadata(extractOpenAICompatibleGatewayError(error));
+	}
 	const normalized = normalizeProviderError(error);
 	if (typeof providerError.status !== "number" && normalized.status !== undefined) {
 		providerError.status = normalized.status;
 	}
 	if (!(providerError.headers instanceof Headers)) providerError.headers = headers;
 	return error;
+}
+
+function shouldUseActionableGatewayHeadline(
+	error: unknown,
+	metadata: ReturnType<typeof extractOpenAICompatibleGatewayError>,
+): boolean {
+	if (!isGatewayOriginatedError(error) || (!hasGatewayMetadata(metadata) && metadata.status === undefined))
+		return false;
+	return (
+		(metadata.status !== undefined && metadata.status >= 500 && metadata.status <= 599) ||
+		(metadata.status === undefined && isRetryableResponsesStreamError(error))
+	);
 }
 
 function resetResponsesOutputForRetry(output: AssistantMessage): void {
@@ -350,10 +392,12 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			const normalizedError = normalizeProviderError(error);
 			const providerErrorMessage = formatProviderError(normalizedError);
 			const gatewayError = extractOpenAICompatibleGatewayError(error);
-			output.responseModel ||= gatewayError.upstreamModel ?? gatewayError.upstreamDeployment;
+			if (isGatewayOriginatedError(error)) {
+				output.responseModel ||= gatewayError.upstreamModel ?? gatewayError.upstreamDeployment;
+			}
 			output.providerErrorMessage = providerErrorMessage;
 			output.errorMessage =
-				model.provider === "exowatt"
+				model.provider === "exowatt" && shouldUseActionableGatewayHeadline(error, gatewayError)
 					? formatActionableGatewayError(gatewayError, model)
 					: formatOpenAIResponsesError(error);
 			stream.push({ type: "error", reason: output.stopReason, error: output });

@@ -13,6 +13,9 @@ type MockAttempt = {
 	headers?: Record<string, string>;
 	error?: Error;
 	iteratorError?: Error;
+	onRequest?: () => void;
+	onIteratorFinally?: () => void;
+	onIteratorReturn?: () => void;
 };
 
 const mockState = vi.hoisted(() => ({
@@ -21,12 +24,27 @@ const mockState = vi.hoisted(() => ({
 }));
 
 vi.mock("openai", () => {
-	async function* iterate(
-		events: readonly ResponseStreamEvent[],
-		iteratorError?: Error,
-	): AsyncIterable<ResponseStreamEvent> {
-		for (const event of events) yield event;
-		if (iteratorError) throw iteratorError;
+	function iterate(attempt: MockAttempt): AsyncIterable<ResponseStreamEvent> {
+		const source = (async function* () {
+			try {
+				for (const event of attempt.events ?? []) yield event;
+				if (attempt.iteratorError) throw attempt.iteratorError;
+			} finally {
+				attempt.onIteratorFinally?.();
+			}
+		})();
+		const sourceIterator = source[Symbol.asyncIterator]();
+		const iterator: AsyncIterator<ResponseStreamEvent> & AsyncIterable<ResponseStreamEvent> = {
+			next: () => sourceIterator.next(),
+			return: async () => {
+				attempt.onIteratorReturn?.();
+				return (await sourceIterator.return?.()) ?? { done: true, value: undefined };
+			},
+			[Symbol.asyncIterator]() {
+				return iterator;
+			},
+		};
+		return iterator;
 	}
 
 	class FakeOpenAI {
@@ -41,9 +59,10 @@ vi.mock("openai", () => {
 				promise.withResponse = async () => {
 					const attempt = mockState.attempts[mockState.calls++];
 					if (!attempt) throw new Error("unexpected mock request");
+					attempt.onRequest?.();
 					if (attempt.error) throw attempt.error;
 					return {
-						data: iterate(attempt.events ?? [], attempt.iteratorError),
+						data: iterate(attempt),
 						response: { status: 200, headers: new Headers(attempt.headers) },
 					};
 				};
@@ -72,6 +91,12 @@ const context: Context = {
 	systemPrompt: "",
 	messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 }],
 	tools: [],
+};
+
+const exowattModel: Model<"openai-responses"> = {
+	...model,
+	provider: "exowatt",
+	baseUrl: "https://llm.example.com/v1",
 };
 
 function responseData(id: string, status: Response["status"], error: Response["error"] = null): Response {
@@ -156,8 +181,11 @@ function semanticMessage(): ResponseStreamEvent[] {
 	];
 }
 
-async function consume(options?: Pick<OpenAIResponsesOptions, "signal" | "maxRetries" | "onPayload" | "onResponse">) {
-	const stream = streamOpenAIResponses(model, context, {
+async function consume(
+	options?: Pick<OpenAIResponsesOptions, "signal" | "maxRetries" | "onPayload" | "onResponse">,
+	requestModel: Model<"openai-responses"> = model,
+) {
+	const stream = streamOpenAIResponses(requestModel, context, {
 		apiKey: "test",
 		maxRetryDelayMs: 100,
 		...options,
@@ -271,58 +299,124 @@ describe("OpenAI Responses streaming retries", () => {
 		expect(result.stopReason).toBe("stop");
 	});
 
-	it("retries a confidently identified SDK transport failure while iterating", async () => {
+	it.each(["UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"])(
+		"retries a real nested undici transport failure: %s",
+		async (code) => {
+			const cause = Object.assign(new Error("socket failure"), { code });
+			const terminated = new TypeError("terminated", { cause });
+			const observations: string[] = [];
+			setAttempts(
+				{
+					events: [responseCreated("transport-failure")],
+					iteratorError: terminated,
+					onIteratorReturn: () => observations.push("iterator.return"),
+					onIteratorFinally: () => observations.push("generator finally"),
+				},
+				{ ...successfulAttempt("retried-response"), onRequest: () => observations.push("retry request") },
+			);
+
+			const { result } = await consume();
+
+			expect(observations).toContain("iterator.return");
+			expect(observations).toContain("generator finally");
+			expect(observations.indexOf("iterator.return")).toBeLessThan(observations.indexOf("retry request"));
+			expect(mockState.calls).toBe(2);
+			expect(result.responseId).toBe("retried-response");
+			expect(result.stopReason).toBe("stop");
+		},
+	);
+
+	it("closes a failed iterator before beginning the stream retry", async () => {
+		const observations: string[] = [];
 		setAttempts(
 			{
-				events: [responseCreated("transport-failure")],
-				iteratorError: Object.assign(new Error("connection reset"), { name: "APIConnectionError" }),
+				events: [responseCreated("event-failure"), streamError("502")],
+				headers: { "x-litellm-call-id": "call-1" },
+				onIteratorReturn: () => observations.push("iterator.return"),
+				onIteratorFinally: () => observations.push("generator finally"),
 			},
-			successfulAttempt("retried-response"),
+			{ ...successfulAttempt("retried-response"), onRequest: () => observations.push("retry request") },
 		);
 
 		const { result } = await consume();
 
+		expect(observations).toEqual(["iterator.return", "generator finally", "retry request"]);
 		expect(mockState.calls).toBe(2);
-		expect(result.responseId).toBe("retried-response");
 		expect(result.stopReason).toBe("stop");
 	});
 
-	it("does not retry an iterator parser error", async () => {
+	it("does not retry or relabel an iterator parser error", async () => {
 		setAttempts(
-			{ events: [responseCreated("parser-failure")], iteratorError: new SyntaxError("invalid JSON") },
+			{
+				events: [responseCreated("parser-failure")],
+				iteratorError: new SyntaxError("invalid JSON"),
+				headers: { "x-litellm-call-id": "parser-call" },
+			},
 			successfulAttempt(),
 		);
 
-		const { result } = await consume();
+		const { result } = await consume(undefined, exowattModel);
 
 		expect(mockState.calls).toBe(1);
 		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe("invalid JSON");
+		expect(result.errorMessage).not.toContain("upstream");
+		expect(result.errorMessage).not.toContain("retry");
 	});
 
-	it("does not retry an onResponse callback error", async () => {
+	it("does not retry or relabel an onResponse callback error", async () => {
 		setAttempts({ events: [responseCreated("callback-failure")] }, successfulAttempt());
 		const callbackError = Object.assign(new Error("callback failed"), { status: 503 });
 
-		const { result } = await consume({
-			onResponse: () => {
-				throw callbackError;
+		const { result } = await consume(
+			{
+				onResponse: () => {
+					throw callbackError;
+				},
 			},
-		});
+			exowattModel,
+		);
 
 		expect(mockState.calls).toBe(1);
 		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe("OpenAI API error (503): callback failed");
+		expect(result.errorMessage).not.toContain("upstream");
+		expect(result.errorMessage).not.toContain("retry");
 	});
 
-	it("does not retry an onPayload programming error", async () => {
+	it("does not retry or relabel an onPayload programming error", async () => {
 		setAttempts(successfulAttempt());
-		const { result } = await consume({
-			onPayload: () => {
-				throw new Error("payload callback failed");
+		const { result } = await consume(
+			{
+				onPayload: () => {
+					throw new Error("payload callback failed");
+				},
 			},
-		});
+			exowattModel,
+		);
 
 		expect(mockState.calls).toBe(0);
 		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe("payload callback failed");
+		expect(result.errorMessage).not.toContain("upstream");
+		expect(result.errorMessage).not.toContain("retry");
+	});
+
+	it("keeps actionable raw details for an exowatt gateway 4xx", async () => {
+		const gatewayError = Object.assign(new Error("403 status code (no body)"), {
+			status: 403,
+			error: { error: "blocked by gateway policy" },
+			headers: new Headers({ "x-litellm-call-id": "call-4xx" }),
+		});
+		setAttempts({ error: gatewayError });
+
+		const { result } = await consume(undefined, exowattModel);
+
+		expect(mockState.calls).toBe(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("OpenAI API error (403)");
+		expect(result.errorMessage).toContain("blocked by gateway policy");
+		expect(result.errorMessage).not.toContain("retry the request or choose another model");
 	});
 
 	it("does not retry an aborted request", async () => {
