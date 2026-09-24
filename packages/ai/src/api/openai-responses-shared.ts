@@ -113,6 +113,8 @@ export interface OpenAIResponsesStreamOptions {
 		usage: Usage,
 		serviceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
 	) => void;
+	/** HTTP response headers to preserve for errors emitted inside an SSE stream. */
+	responseHeaders?: Headers;
 }
 
 export interface ConvertResponsesMessagesOptions {
@@ -412,6 +414,34 @@ type ResponsesOutputSlot =
 	| { type: "toolCall"; block: StreamingToolCall; contentIndex: number };
 
 type ToolCallOutputSlot = Extract<ResponsesOutputSlot, { type: "toolCall" }>;
+
+type ResponsesStreamError = Error & {
+	code?: unknown;
+	status?: number;
+	headers?: Headers;
+};
+
+function parseHttpStatusCode(value: unknown): number | undefined {
+	const text =
+		typeof value === "number"
+			? Number.isInteger(value)
+				? String(value)
+				: undefined
+			: typeof value === "string"
+				? value.trim()
+				: undefined;
+	if (text === undefined || !/^\d{3}$/.test(text)) return undefined;
+	const status = Number(text);
+	return status >= 400 && status <= 599 ? status : undefined;
+}
+
+function createResponsesStreamError(message: string, code: unknown, headers?: Headers): ResponsesStreamError {
+	const error = new Error(message) as ResponsesStreamError;
+	error.code = code;
+	error.status = parseHttpStatusCode(code);
+	error.headers = headers;
+	return error;
+}
 
 export async function processResponsesStream<TApi extends Api>(
 	openaiStream: AsyncIterable<ResponseStreamEvent>,
@@ -715,7 +745,11 @@ export async function processResponsesStream<TApi extends Api>(
 		} else if (event.type === "response.completed" || event.type === "response.incomplete") {
 			finalizeResponse(event.response);
 		} else if (event.type === "error") {
-			throw new Error(`Error Code ${event.code}: ${event.message}` || "Unknown error");
+			throw createResponsesStreamError(
+				`Error Code ${event.code}: ${event.message}` || "Unknown error",
+				event.code,
+				options?.responseHeaders,
+			);
 		} else if (event.type === "response.failed") {
 			sawTerminalResponseEvent = true;
 			output.rawStopReason = event.response?.status;
@@ -726,7 +760,7 @@ export async function processResponsesStream<TApi extends Api>(
 				: details?.reason
 					? `incomplete: ${details.reason}`
 					: "Unknown error (no error details in response)";
-			throw new Error(msg);
+			throw createResponsesStreamError(msg, error?.code, options?.responseHeaders);
 		}
 	}
 	if (!sawTerminalResponseEvent) {

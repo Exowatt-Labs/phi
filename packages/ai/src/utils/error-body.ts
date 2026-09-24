@@ -91,15 +91,24 @@ function extractStatus(error: SdkErrorShape): number | undefined {
  * OpenAI-compatible gateways can return an HTTP 200 SSE stream whose terminal
  * event is an error. The OpenAI SDK then leaves `status` undefined but may copy
  * the gateway's numeric error code onto `error.code` (or keep it in the body).
- * Only accept numeric HTTP-like codes here; provider-specific numeric codes
- * must not become HTTP statuses.
+ * Only accept trimmed 3-digit HTTP-like codes here; provider-specific numeric
+ * codes must not become HTTP statuses.
  */
 function extractHttpLikeErrorCode(error: SdkErrorShape): number | undefined {
 	const nestedError = isRecord(error.error) ? error.error.code : undefined;
 	const candidates = [error.code, nestedError];
 	for (const candidate of candidates) {
-		if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 400 && candidate <= 599) {
-			return candidate;
+		const normalized =
+			typeof candidate === "number"
+				? Number.isInteger(candidate)
+					? String(candidate)
+					: undefined
+				: typeof candidate === "string"
+					? candidate.trim()
+					: undefined;
+		if (normalized !== undefined && /^\d{3}$/.test(normalized)) {
+			const status = Number(normalized);
+			if (status >= 400 && status <= 599) return status;
 		}
 	}
 	return undefined;

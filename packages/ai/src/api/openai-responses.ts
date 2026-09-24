@@ -31,7 +31,7 @@ import {
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { isRetryableServerError, retryProviderRequest, retryProviderRequestOnce } from "../utils/provider-retry.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
@@ -171,6 +171,48 @@ function formatOpenAIResponsesError(error: unknown): string {
 	return formatProviderError(normalizeProviderError(error), "OpenAI API error");
 }
 
+function hasResponsesSemanticOutput(output: AssistantMessage): boolean {
+	return output.content.length > 0;
+}
+
+function canRetryResponsesStream(output: AssistantMessage, error: unknown, signal?: AbortSignal): boolean {
+	return (
+		!signal?.aborted &&
+		output.responseId !== undefined &&
+		!hasResponsesSemanticOutput(output) &&
+		isRetryableServerError(error)
+	);
+}
+
+function attachResponseErrorMetadata(error: unknown, headers: Headers): unknown {
+	if (!(error instanceof Error)) return error;
+	const providerError = error as Error & { status?: unknown; headers?: unknown };
+	const normalized = normalizeProviderError(error);
+	if (typeof providerError.status !== "number" && normalized.status !== undefined) {
+		providerError.status = normalized.status;
+	}
+	if (!(providerError.headers instanceof Headers)) providerError.headers = headers;
+	return error;
+}
+
+function resetResponsesOutputForRetry(output: AssistantMessage): void {
+	output.content = [];
+	delete output.responseId;
+	delete output.responseModel;
+	delete output.rawStopReason;
+	delete output.errorMessage;
+	delete output.providerErrorMessage;
+	output.usage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	output.stopReason = "pending";
+}
+
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
 	reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -230,22 +272,53 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
-			const { data: openaiStream, response } = await retryProviderRequest(
-				() => client.responses.create(params, requestOptions).withResponse(),
-				{
+			const request = () => client.responses.create(params, requestOptions).withResponse();
+			const processAttempt = async (requestResult: Awaited<ReturnType<typeof request>>, emitStart: boolean) => {
+				const { data: openaiStream, response } = requestResult;
+				try {
+					await options?.onResponse?.(
+						{ status: response.status, headers: headersToRecord(response.headers) },
+						model,
+					);
+					if (emitStart) stream.push({ type: "start", partial: output });
+
+					await processResponsesStream(openaiStream, output, stream, model, {
+						serviceTier: normalizeServiceTier(options?.serviceTier),
+						grammarToolInputProperties,
+						applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
+						responseHeaders: response.headers,
+					});
+				} catch (error) {
+					throw attachResponseErrorMetadata(error, response.headers);
+				}
+			};
+
+			try {
+				const firstAttempt = await retryProviderRequest(request, {
 					maxRetries: options?.maxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
-				},
-			);
-			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
-			stream.push({ type: "start", partial: output });
-
-			await processResponsesStream(openaiStream, output, stream, model, {
-				serviceTier: normalizeServiceTier(options?.serviceTier),
-				grammarToolInputProperties,
-				applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
-			});
+				});
+				await processAttempt(firstAttempt, true);
+			} catch (error) {
+				if (!canRetryResponsesStream(output, error, options?.signal)) throw error;
+				resetResponsesOutputForRetry(output);
+				await retryProviderRequestOnce(
+					error,
+					async () => {
+						const retryAttempt = await request();
+						await processAttempt(retryAttempt, false);
+					},
+					{
+						maxRetryDelayMs: options?.maxRetryDelayMs,
+						signal: options?.signal,
+						shouldRetry: (retryError) =>
+							!options?.signal?.aborted &&
+							!hasResponsesSemanticOutput(output) &&
+							isRetryableServerError(retryError),
+					},
+				);
+			}
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");

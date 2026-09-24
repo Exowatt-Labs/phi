@@ -191,14 +191,19 @@ describe("normalizeProviderError", () => {
 });
 
 describe("OpenAI-compatible gateway errors", () => {
-	it("uses a numeric OpenAI error code when the SDK has no HTTP status", () => {
+	it.each([502, " 502 "])("uses an OpenAI error code when the SDK has no HTTP status", (code) => {
 		const error = Object.assign(new Error("upstream failed"), {
-			code: 502,
+			code,
 			headers: new Headers({ "x-litellm-call-id": "call-1" }),
 		});
 
 		expect(normalizeProviderError(error).status).toBe(502);
 		expect(extractOpenAICompatibleGatewayError(error)).toMatchObject({ status: 502, callId: "call-1" });
+	});
+
+	it("does not treat non-HTTP numeric strings as statuses", () => {
+		const error = Object.assign(new Error("upstream failed"), { code: " 399 " });
+		expect(normalizeProviderError(error).status).toBeUndefined();
 	});
 
 	it("extracts LiteLLM routing and attempt headers without inventing fallback counts", () => {
