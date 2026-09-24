@@ -22,15 +22,25 @@ import type {
 	Usage,
 } from "../types.ts";
 import { splitDeferredTools } from "../utils/deferred-tools.ts";
-import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
+import {
+	extractOpenAICompatibleGatewayError,
+	formatActionableGatewayError,
+	formatProviderError,
+	normalizeProviderError,
+} from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { retryProviderRequest, retryProviderRequestOnce } from "../utils/provider-retry.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import { convertResponsesMessages, convertResponsesTools, processResponsesStream } from "./openai-responses-shared.ts";
+import {
+	convertResponsesMessages,
+	convertResponsesTools,
+	isRetryableResponsesStreamError,
+	processResponsesStream,
+} from "./openai-responses-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
@@ -166,6 +176,91 @@ function formatOpenAIResponsesError(error: unknown): string {
 	return formatProviderError(normalizeProviderError(error), "OpenAI API error");
 }
 
+function hasResponsesSemanticOutput(output: AssistantMessage): boolean {
+	return output.content.length > 0;
+}
+
+function canRetryResponsesStream(output: AssistantMessage, error: unknown, signal?: AbortSignal): boolean {
+	const streamError = error as { retryableWithoutResponseId?: boolean };
+	return (
+		!signal?.aborted &&
+		!hasResponsesSemanticOutput(output) &&
+		(output.responseId !== undefined || streamError.retryableWithoutResponseId === true) &&
+		isRetryableResponsesStreamError(error)
+	);
+}
+
+type ResponsesErrorMetadata = Error & {
+	gatewayOriginated?: boolean;
+	status?: unknown;
+	headers?: unknown;
+};
+
+function hasGatewayMetadata(metadata: ReturnType<typeof extractOpenAICompatibleGatewayError>): boolean {
+	return (
+		metadata.callId !== undefined ||
+		metadata.requestId !== undefined ||
+		metadata.upstreamDeployment !== undefined ||
+		metadata.upstreamModel !== undefined ||
+		metadata.allowedRegion !== undefined ||
+		metadata.attemptedRetries !== undefined ||
+		metadata.maxRetries !== undefined ||
+		metadata.attemptedFallbacks !== undefined ||
+		metadata.maxFallbacks !== undefined
+	);
+}
+
+function isGatewayOriginatedError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const streamError = error as ResponsesErrorMetadata;
+	if (streamError.gatewayOriginated !== undefined) return streamError.gatewayOriginated;
+	return hasGatewayMetadata(extractOpenAICompatibleGatewayError(error));
+}
+
+function attachResponseErrorMetadata(error: unknown, headers: Headers): unknown {
+	if (!(error instanceof Error)) return error;
+	const providerError = error as ResponsesErrorMetadata;
+	if (providerError.gatewayOriginated === undefined) {
+		providerError.gatewayOriginated = hasGatewayMetadata(extractOpenAICompatibleGatewayError(error));
+	}
+	const normalized = normalizeProviderError(error);
+	if (typeof providerError.status !== "number" && normalized.status !== undefined) {
+		providerError.status = normalized.status;
+	}
+	if (!(providerError.headers instanceof Headers)) providerError.headers = headers;
+	return error;
+}
+
+function shouldUseActionableGatewayHeadline(
+	error: unknown,
+	metadata: ReturnType<typeof extractOpenAICompatibleGatewayError>,
+): boolean {
+	if (!isGatewayOriginatedError(error) || (!hasGatewayMetadata(metadata) && metadata.status === undefined))
+		return false;
+	return (
+		(metadata.status !== undefined && metadata.status >= 500 && metadata.status <= 599) ||
+		(metadata.status === undefined && isRetryableResponsesStreamError(error))
+	);
+}
+
+function resetResponsesOutputForRetry(output: AssistantMessage): void {
+	output.content = [];
+	delete output.responseId;
+	delete output.responseModel;
+	delete output.rawStopReason;
+	delete output.errorMessage;
+	delete output.providerErrorMessage;
+	output.usage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	output.stopReason = "pending";
+}
+
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
 	reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -225,22 +320,53 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
-			const { data: openaiStream, response } = await retryProviderRequest(
-				() => client.responses.create(params, requestOptions).withResponse(),
-				{
+			const request = () => client.responses.create(params, requestOptions).withResponse();
+			const processAttempt = async (requestResult: Awaited<ReturnType<typeof request>>, emitStart: boolean) => {
+				const { data: openaiStream, response } = requestResult;
+				try {
+					await options?.onResponse?.(
+						{ status: response.status, headers: headersToRecord(response.headers) },
+						model,
+					);
+					if (emitStart) stream.push({ type: "start", partial: output });
+
+					await processResponsesStream(openaiStream, output, stream, model, {
+						serviceTier: normalizeServiceTier(options?.serviceTier),
+						grammarToolInputProperties,
+						applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
+						responseHeaders: response.headers,
+					});
+				} catch (error) {
+					throw attachResponseErrorMetadata(error, response.headers);
+				}
+			};
+
+			try {
+				const firstAttempt = await retryProviderRequest(request, {
 					maxRetries: options?.maxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
-				},
-			);
-			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
-			stream.push({ type: "start", partial: output });
-
-			await processResponsesStream(openaiStream, output, stream, model, {
-				serviceTier: normalizeServiceTier(options?.serviceTier),
-				grammarToolInputProperties,
-				applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
-			});
+				});
+				await processAttempt(firstAttempt, true);
+			} catch (error) {
+				if (!canRetryResponsesStream(output, error, options?.signal)) throw error;
+				resetResponsesOutputForRetry(output);
+				await retryProviderRequestOnce(
+					error,
+					async () => {
+						const retryAttempt = await request();
+						await processAttempt(retryAttempt, false);
+					},
+					{
+						maxRetryDelayMs: options?.maxRetryDelayMs,
+						signal: options?.signal,
+						shouldRetry: (retryError) =>
+							!options?.signal?.aborted &&
+							!hasResponsesSemanticOutput(output) &&
+							isRetryableResponsesStreamError(retryError),
+					},
+				);
+			}
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
@@ -263,7 +389,19 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				delete (block as { customInput?: unknown }).customInput;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatOpenAIResponsesError(error);
+			const normalizedError = normalizeProviderError(error);
+			const providerErrorMessage = formatProviderError(normalizedError);
+			const gatewayError = extractOpenAICompatibleGatewayError(error);
+			if (isGatewayOriginatedError(error)) {
+				// Only the served model name; `x-litellm-model-id` is a deployment id and
+				// would break the `responseModel` contract.
+				output.responseModel ||= gatewayError.upstreamModel;
+			}
+			output.providerErrorMessage = providerErrorMessage;
+			output.errorMessage =
+				model.provider === "exowatt" && shouldUseActionableGatewayHeadline(error, gatewayError)
+					? formatActionableGatewayError(gatewayError, model)
+					: formatOpenAIResponsesError(error);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
