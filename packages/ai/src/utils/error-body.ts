@@ -29,11 +29,32 @@ export interface NormalizedProviderError {
 type SdkErrorShape = Error & {
 	statusCode?: unknown;
 	status?: unknown;
+	code?: unknown;
 	body?: unknown;
 	error?: unknown;
+	headers?: unknown;
+	request_id?: unknown;
+	requestId?: unknown;
 	$metadata?: { httpStatusCode?: unknown };
 	$response?: { statusCode?: unknown; body?: unknown };
 };
+
+export interface OpenAICompatibleGatewayErrorMetadata {
+	status?: number;
+	callId?: string;
+	requestId?: string;
+	upstreamDeployment?: string;
+	upstreamModel?: string;
+	region?: string;
+	attemptedRetries?: number;
+	maxRetries?: number;
+	attemptedFallbacks?: number;
+	maxFallbacks?: number;
+}
+
+type HeaderGetter = { get(name: string): string | null };
+
+type HeaderRecord = Record<string, unknown>;
 
 export function normalizeProviderError(error: unknown): NormalizedProviderError {
 	if (!(error instanceof Error)) {
@@ -41,7 +62,7 @@ export function normalizeProviderError(error: unknown): NormalizedProviderError 
 	}
 
 	const sdkError = error as SdkErrorShape;
-	const status = extractStatus(sdkError);
+	const status = extractStatus(sdkError) ?? extractHttpLikeErrorCode(sdkError);
 	const body = extractBody(sdkError);
 	const messageCarriesBody = body === undefined || error.message.includes(body);
 
@@ -63,6 +84,24 @@ function extractStatus(error: SdkErrorShape): number | undefined {
 	if (typeof error.status === "number") return error.status;
 	if (typeof error.$metadata?.httpStatusCode === "number") return error.$metadata.httpStatusCode;
 	if (typeof error.$response?.statusCode === "number") return error.$response.statusCode;
+	return undefined;
+}
+
+/**
+ * OpenAI-compatible gateways can return an HTTP 200 SSE stream whose terminal
+ * event is an error. The OpenAI SDK then leaves `status` undefined but may copy
+ * the gateway's numeric error code onto `error.code` (or keep it in the body).
+ * Only accept numeric HTTP-like codes here; provider-specific numeric codes
+ * must not become HTTP statuses.
+ */
+function extractHttpLikeErrorCode(error: SdkErrorShape): number | undefined {
+	const nestedError = isRecord(error.error) ? error.error.code : undefined;
+	const candidates = [error.code, nestedError];
+	for (const candidate of candidates) {
+		if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 400 && candidate <= 599) {
+			return candidate;
+		}
+	}
 	return undefined;
 }
 
@@ -114,6 +153,141 @@ function isPlainNonEmptyObject(value: unknown): boolean {
 	const proto = Object.getPrototypeOf(value);
 	if (proto !== Object.prototype && proto !== null) return false;
 	return Object.keys(value).length > 0;
+}
+
+/**
+ * Extract routing and retry metadata from an OpenAI-compatible SDK error.
+ * Headers are optional because a streaming response may fail after they were
+ * committed, and SDK errors from non-HTTP paths may not carry them at all.
+ */
+export function extractOpenAICompatibleGatewayError(error: unknown): OpenAICompatibleGatewayErrorMetadata {
+	if (!(error instanceof Error)) return {};
+
+	const sdkError = error as SdkErrorShape;
+	const headers = sdkError.headers;
+	const metadata: OpenAICompatibleGatewayErrorMetadata = {
+		status: normalizeProviderError(error).status,
+		callId: getHeader(headers, "x-litellm-call-id") ?? getHeader(headers, "x-litellm-request-id"),
+		requestId:
+			getHeader(headers, "x-request-id") ??
+			getHeader(headers, "request-id") ??
+			getStringProperty(sdkError.request_id) ??
+			getStringProperty(sdkError.requestId),
+		upstreamDeployment: getHeader(headers, "x-litellm-model-id"),
+		upstreamModel: getHeader(headers, "x-litellm-model-name"),
+		region: getHeader(headers, "x-litellm-model-region"),
+		attemptedRetries: getHeaderNumber(headers, ["x-litellm-attempted-retries"]),
+		maxRetries: getHeaderNumber(headers, ["x-litellm-max-retries"]),
+		attemptedFallbacks: getHeaderNumber(headers, ["x-litellm-attempted-fallbacks"]),
+		maxFallbacks: getHeaderNumber(headers, ["x-litellm-max-fallbacks"]),
+	};
+
+	return removeUndefinedProperties(metadata);
+}
+
+/**
+ * Render a compact, one-line failure for an OpenAI-compatible gateway. Header
+ * fields are deliberately conditional: LiteLLM cannot add retry/fallback
+ * headers after a streaming response has committed, so missing fields are not
+ * evidence that no attempt or fallback occurred and must not be claimed either
+ * way.
+ */
+export function formatActionableGatewayError(
+	metadata: OpenAICompatibleGatewayErrorMetadata,
+	model: { provider: string; id: string },
+): string {
+	const requestedModel = `${model.provider}/${model.id}`;
+	const status = metadata.status === undefined ? "upstream request failed" : `upstream status ${metadata.status}`;
+	const location = [
+		metadata.upstreamDeployment ? `deployment ${metadata.upstreamDeployment}` : undefined,
+		metadata.upstreamModel ? `model ${metadata.upstreamModel}` : undefined,
+		metadata.region ? `region ${metadata.region}` : undefined,
+	]
+		.filter((part): part is string => part !== undefined)
+		.join(", ");
+	const attempts = formatGatewayAttemptSummary(metadata);
+	const identifiers = [
+		metadata.callId ? `call ID ${metadata.callId}` : undefined,
+		metadata.requestId && metadata.requestId !== metadata.callId ? `request ID ${metadata.requestId}` : undefined,
+	]
+		.filter((part): part is string => part !== undefined)
+		.join(", ");
+	const dashboard =
+		model.provider === "exowatt" ? "; gateway dashboard https://grafana.dev.exowatt.com/d/llm-gateway-overview" : "";
+
+	return (
+		[
+			`${requestedModel}: ${status}${location ? ` at ${location}` : ""}`,
+			attempts,
+			"retry the request or choose another model",
+			identifiers,
+		]
+			.filter((part) => part.length > 0)
+			.join("; ") + dashboard
+	);
+}
+
+function formatGatewayAttemptSummary(metadata: OpenAICompatibleGatewayErrorMetadata): string {
+	const retries =
+		metadata.attemptedRetries === undefined
+			? undefined
+			: metadata.maxRetries === undefined
+				? `retry attempts ${metadata.attemptedRetries}`
+				: `retry attempts ${metadata.attemptedRetries}/${metadata.maxRetries}`;
+	const fallbacks =
+		metadata.attemptedFallbacks === undefined
+			? undefined
+			: metadata.maxFallbacks === undefined
+				? `fallback attempts ${metadata.attemptedFallbacks}`
+				: `fallback attempts ${metadata.attemptedFallbacks}/${metadata.maxFallbacks}`;
+	return [retries, fallbacks].filter((part): part is string => part !== undefined).join(", ");
+}
+
+function getHeader(headers: unknown, name: string): string | undefined {
+	if (isHeaderGetter(headers)) {
+		return normalizeHeaderValue(headers.get(name));
+	}
+	if (!isRecord(headers)) return undefined;
+	const expected = name.toLowerCase();
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === expected) return normalizeHeaderValue(value);
+	}
+	return undefined;
+}
+
+function getHeaderNumber(headers: unknown, names: string[]): number | undefined {
+	for (const name of names) {
+		const value = getHeader(headers, name);
+		if (value === undefined || !/^\d+$/.test(value)) continue;
+		return Number(value);
+	}
+	return undefined;
+}
+
+function normalizeHeaderValue(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function getStringProperty(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function isHeaderGetter(value: unknown): value is HeaderGetter {
+	return isRecord(value) && typeof value.get === "function";
+}
+
+function isRecord(value: unknown): value is HeaderRecord {
+	return typeof value === "object" && value !== null;
+}
+
+function removeUndefinedProperties<T extends object>(value: T): T {
+	const result = { ...value } as T & Record<string, unknown>;
+	for (const key of Object.keys(result)) {
+		if (result[key] === undefined) delete result[key];
+	}
+	return result;
 }
 
 /**

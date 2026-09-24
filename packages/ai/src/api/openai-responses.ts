@@ -22,7 +22,12 @@ import type {
 	Usage,
 } from "../types.ts";
 import { splitDeferredTools } from "../utils/deferred-tools.ts";
-import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
+import {
+	extractOpenAICompatibleGatewayError,
+	formatActionableGatewayError,
+	formatProviderError,
+	normalizeProviderError,
+} from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
@@ -263,7 +268,15 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				delete (block as { customInput?: unknown }).customInput;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatOpenAIResponsesError(error);
+			const normalizedError = normalizeProviderError(error);
+			const providerErrorMessage = formatProviderError(normalizedError);
+			const gatewayError = extractOpenAICompatibleGatewayError(error);
+			output.responseModel ||= gatewayError.upstreamModel ?? gatewayError.upstreamDeployment;
+			output.providerErrorMessage = providerErrorMessage;
+			output.errorMessage =
+				model.provider === "exowatt"
+					? formatActionableGatewayError(gatewayError, model)
+					: formatOpenAIResponsesError(error);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}

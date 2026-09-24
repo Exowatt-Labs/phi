@@ -8,7 +8,9 @@
 import { describe, expect, it } from "vitest";
 import {
 	attributeProviderError,
+	extractOpenAICompatibleGatewayError,
 	extractResponseModelFromError,
+	formatActionableGatewayError,
 	formatProviderError,
 	MAX_PROVIDER_ERROR_BODY_CHARS,
 	normalizeProviderError,
@@ -185,6 +187,70 @@ describe("normalizeProviderError", () => {
 		const norm = normalizeProviderError(error);
 
 		expect(norm.messageCarriesBody).toBe(true);
+	});
+});
+
+describe("OpenAI-compatible gateway errors", () => {
+	it("uses a numeric OpenAI error code when the SDK has no HTTP status", () => {
+		const error = Object.assign(new Error("upstream failed"), {
+			code: 502,
+			headers: new Headers({ "x-litellm-call-id": "call-1" }),
+		});
+
+		expect(normalizeProviderError(error).status).toBe(502);
+		expect(extractOpenAICompatibleGatewayError(error)).toMatchObject({ status: 502, callId: "call-1" });
+	});
+
+	it("extracts LiteLLM routing and attempt headers without inventing fallback counts", () => {
+		const error = Object.assign(new Error("upstream failed"), {
+			status: undefined,
+			headers: new Headers({
+				"x-litellm-call-id": "call-2",
+				"x-request-id": "request-2",
+				"x-litellm-model-id": "deployment-2",
+				"x-litellm-model-name": "bedrock/anthropic.claude-sonnet",
+				"x-litellm-model-region": "us-east-1",
+				"x-litellm-attempted-retries": "2",
+				"x-litellm-max-retries": "3",
+			}),
+		});
+
+		expect(extractOpenAICompatibleGatewayError(error)).toEqual({
+			callId: "call-2",
+			requestId: "request-2",
+			upstreamDeployment: "deployment-2",
+			upstreamModel: "bedrock/anthropic.claude-sonnet",
+			region: "us-east-1",
+			attemptedRetries: 2,
+			maxRetries: 3,
+		});
+	});
+
+	it("formats a one-line actionable headline from available metadata", () => {
+		const headline = formatActionableGatewayError(
+			{
+				status: 503,
+				callId: "call-3",
+				upstreamDeployment: "deployment-3",
+				upstreamModel: "bedrock/anthropic.claude-sonnet",
+				region: "us-west-2",
+				attemptedRetries: 2,
+				maxRetries: 2,
+			},
+			{ provider: "exowatt", id: "sol" },
+		);
+
+		expect(headline).toContain("exowatt/sol");
+		expect(headline).toContain("upstream status 503");
+		expect(headline).toContain("deployment deployment-3");
+		expect(headline).toContain("model bedrock/anthropic.claude-sonnet");
+		expect(headline).toContain("region us-west-2");
+		expect(headline).toContain("retry attempts 2/2");
+		expect(headline).toContain("retry the request or choose another model");
+		expect(headline).toContain("call ID call-3");
+		expect(headline).toContain("https://grafana.dev.exowatt.com/d/llm-gateway-overview");
+		expect(headline).not.toContain("fallback");
+		expect(headline).not.toContain("\n");
 	});
 });
 
