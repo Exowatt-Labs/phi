@@ -673,7 +673,11 @@ export async function processResponsesStream<TApi extends Api>(
 				iteration = await iterator.next();
 			} catch (error) {
 				if (isConfidentlyRetryableTransportError(error)) {
-					throw markRetryableStreamError(error, options?.responseHeaders);
+					const streamError = markRetryableStreamError(error, options?.responseHeaders);
+					if (streamError instanceof Error && output.responseId === undefined) {
+						(streamError as ResponsesStreamError).retryableWithoutResponseId = true;
+					}
+					throw streamError;
 				}
 				throw error;
 			}
@@ -825,6 +829,7 @@ export async function processResponsesStream<TApi extends Api>(
 				}
 			} else if (event.type === "response.completed" || event.type === "response.incomplete") {
 				finalizeResponse(event.response);
+				break;
 			} else if (event.type === "error") {
 				throw createResponsesStreamError(
 					`Error Code ${event.code}: ${event.message}` || "Unknown error",

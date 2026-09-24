@@ -299,6 +299,49 @@ describe("OpenAI Responses streaming retries", () => {
 		expect(result.stopReason).toBe("stop");
 	});
 
+	it("does not retry an empty completed response when the iterator disconnects after the terminal event", async () => {
+		const cause = Object.assign(new Error("socket failure"), { code: "UND_ERR_SOCKET" });
+		const terminated = new TypeError("terminated", { cause });
+		setAttempts(
+			{ events: [completed("completed-response")], iteratorError: terminated },
+			successfulAttempt("unexpected-retry"),
+		);
+
+		const { result } = await consume();
+
+		expect(mockState.calls).toBe(1);
+		expect(result.responseId).toBe("completed-response");
+		expect(result.content).toEqual([]);
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it("retries a nested undici transport failure from the first next before response.created", async () => {
+		const cause = Object.assign(new Error("socket failure"), { code: "UND_ERR_SOCKET" });
+		const terminated = new TypeError("terminated", { cause });
+		setAttempts({ iteratorError: terminated }, successfulAttempt("retried-response"));
+
+		const { result } = await consume();
+
+		expect(mockState.calls).toBe(2);
+		expect(result.responseId).toBe("retried-response");
+		expect(result.stopReason).toBe("stop");
+	});
+
+	it("exhausts the single retry for a nested undici transport failure before response.created", async () => {
+		const firstCause = Object.assign(new Error("first socket failure"), { code: "UND_ERR_SOCKET" });
+		const secondCause = Object.assign(new Error("second socket failure"), { code: "UND_ERR_SOCKET" });
+		setAttempts(
+			{ iteratorError: new TypeError("first terminated", { cause: firstCause }) },
+			{ iteratorError: new TypeError("second terminated", { cause: secondCause }) },
+		);
+
+		const { result } = await consume();
+
+		expect(mockState.calls).toBe(2);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("second terminated");
+	});
+
 	it.each(["UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"])(
 		"retries a real nested undici transport failure: %s",
 		async (code) => {

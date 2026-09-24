@@ -141,6 +141,19 @@ async function* createIncompleteEvents(): AsyncIterable<ResponseStreamEvent> {
 	} as ResponseStreamEvent;
 }
 
+async function* createTerminalThenDisconnectEvents(
+	terminal: "completed" | "incomplete",
+): AsyncIterable<ResponseStreamEvent> {
+	yield {
+		type: `response.${terminal}`,
+		sequence_number: 0,
+		response: { id: `resp_${terminal}`, status: terminal },
+	} as unknown as ResponseStreamEvent;
+	throw new TypeError("socket disconnected after terminal response", {
+		cause: Object.assign(new Error("socket failure"), { code: "UND_ERR_SOCKET" }),
+	});
+}
+
 async function* createFailedEvents(): AsyncIterable<ResponseStreamEvent> {
 	yield {
 		type: "response.failed",
@@ -313,6 +326,21 @@ describe("OpenAI Responses terminal event handling", () => {
 			totalTokens: 42,
 		});
 	});
+
+	it.each(["completed", "incomplete"] as const)(
+		"stops consuming after a %s terminal event before a later disconnect",
+		async (terminal) => {
+			const model = createModel();
+			const output = createOutput(model);
+			const stream = new AssistantMessageEventStream();
+
+			await processResponsesStream(createTerminalThenDisconnectEvents(terminal), output, stream, model);
+
+			expect(output.responseId).toBe(`resp_${terminal}`);
+			expect(output.stopReason).toBe(terminal === "completed" ? "stop" : "length");
+			expect(output.rawStopReason).toBe(terminal);
+		},
+	);
 
 	it("rejects failed terminal events with the provider error", async () => {
 		const model = createModel();
