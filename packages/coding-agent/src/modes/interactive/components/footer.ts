@@ -186,15 +186,24 @@ export class FooterComponent implements Component {
 		// Calculate available space for padding (minimum 2 spaces between stats and model)
 		const minPadding = 2;
 
-		// Add thinking level indicator if model supports reasoning
-		const serviceTier = this.session.settingsManager.getServiceTierForModel(state.model?.id);
+		// Processing tier as the session will request it (`/fast`, --service-tier,
+		// setting). `↯ fast` = fast mode requested and available on this model;
+		// `(standard)` = the last response was downgraded (fast-mode limit or
+		// capacity); `(n/a)` = this model has no fast tier, so requests run standard.
+		const serviceTier = this.session.serviceTier;
+		let tierLabel: string = serviceTier;
+		if (serviceTier === "fast") {
+			if (!this.session.fastTierKind) tierLabel = "fast (n/a)";
+			else if (this.session.lastResponseSpeed === "standard") tierLabel = "↯ fast (standard)";
+			else tierLabel = "↯ fast";
+		}
 		const autoModelPrefix = "auto → ";
 		const servedModel = isAutoModel ? lastRouting?.servedModel : undefined;
 		const autoModelName = `${autoModelPrefix}${servedModel ?? "?"}`;
 		const autoModelHighlight = servedModel ? theme.bold(theme.fg("accent", servedModel)) : undefined;
 		const autoModelStyled = autoModelHighlight ? `${autoModelPrefix}${autoModelHighlight}` : autoModelName;
-		let rightSideWithoutProvider = `${isAutoModel ? autoModelName : modelName} • ${serviceTier}`;
-		let styledRightSideWithoutProvider = `${isAutoModel ? autoModelStyled : modelName} • ${serviceTier}`;
+		let rightSideWithoutProvider = `${isAutoModel ? autoModelName : modelName} • ${tierLabel}`;
+		let styledRightSideWithoutProvider = `${isAutoModel ? autoModelStyled : modelName} • ${tierLabel}`;
 		if (state.model?.reasoning) {
 			const thinkingLevel = state.thinkingLevel || "off";
 			const thinkingText = ` • ${thinkingLevel === "off" ? "thinking off" : thinkingLevel}`;

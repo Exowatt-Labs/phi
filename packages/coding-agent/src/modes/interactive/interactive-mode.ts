@@ -409,6 +409,8 @@ export class InteractiveMode {
 	// Status line tracking (for mutating immediately-sequential status updates)
 	private lastStatusSpacer: Spacer | undefined = undefined;
 	private lastStatusText: Text | undefined = undefined;
+	/** A fast-mode downgrade notice was already shown for the current standard-speed streak. */
+	private fastModeFallbackNoticeShown = false;
 
 	// Streaming message tracking
 	private streamingComponent: AssistantMessageComponent | undefined = undefined;
@@ -2926,6 +2928,11 @@ export class InteractiveMode {
 				this.editor.setText("");
 				return;
 			}
+			if (text === "/fast" || text.startsWith("/fast ")) {
+				this.handleFastCommand(text.slice(5).trim());
+				this.editor.setText("");
+				return;
+			}
 			if (text === "/routing") {
 				this.handleRoutingCommand();
 				this.editor.setText("");
@@ -3138,6 +3145,11 @@ export class InteractiveMode {
 				this.updateEditorBorderColor();
 				break;
 
+			case "service_tier_changed":
+				this.footer.invalidate();
+				this.ui.requestRender();
+				break;
+
 			case "message_start":
 				if (event.message.role === "custom") {
 					this.addMessageToChat(event.message);
@@ -3231,6 +3243,7 @@ export class InteractiveMode {
 							component.setArgsComplete();
 						}
 						this.maybeShowCacheMissNotice(this.streamingMessage);
+						this.maybeShowFastModeFallbackNotice(this.streamingMessage);
 					}
 					this.streamingComponent = undefined;
 					this.streamingMessage = undefined;
@@ -3769,6 +3782,116 @@ export class InteractiveMode {
 		// Entries don't contain `message` yet: message_end fires before persistence.
 		const miss = detectCacheMiss(this.sessionManager.getEntries(), message, this.session.modelRuntime);
 		if (miss) this.addCacheMissNotice(miss);
+	}
+
+	/**
+	 * Fast mode was on but the provider served this turn at standard speed: the
+	 * fast-mode rate limit or capacity turned the request down (the ai layer
+	 * retried at standard speed and started a cooldown), the organization has fast
+	 * mode switched off, or the model has no fast tier. Said once per downgrade
+	 * streak so a long cooldown does not spam. An organization-level refusal also
+	 * turns fast mode off for the session, as Claude Code does: only an admin can
+	 * change that, so leaving the toggle on would just mislabel every turn.
+	 */
+	private maybeShowFastModeFallbackNotice(message: AssistantMessage): void {
+		if (!this.session.fastMode || message.speed !== "standard") {
+			this.fastModeFallbackNoticeShown = false;
+			return;
+		}
+		if (this.fastModeFallbackNoticeShown) return;
+		this.fastModeFallbackNoticeShown = true;
+		const fallback = message.diagnostics?.find((d) => d.type === "anthropic_fast_mode_fallback");
+		const reason = fallback?.details?.reason;
+		const apiMessage = typeof fallback?.details?.message === "string" ? fallback.details.message : undefined;
+		const cooldownMs = typeof fallback?.details?.cooldownMs === "number" ? fallback.details.cooldownMs : undefined;
+		const retry = cooldownMs ? ` Fast mode is retried in ~${Math.max(1, Math.round(cooldownMs / 1000))}s.` : "";
+		let text: string;
+		if (reason === "disabled") {
+			this.session.setFastMode(false);
+			text =
+				`Fast mode OFF: ${apiMessage ?? "fast mode is not enabled for your Anthropic organization"} ` +
+				"(Claude Team/Enterprise: Admin settings > Claude Code on claude.ai; Console: Claude Code preferences on platform.claude.com, plus provisioned access). " +
+				"This turn ran at standard speed and price; run /fast again once it is enabled.";
+		} else if (reason === "unsupported") {
+			text = `Fast mode unavailable: ${apiMessage ?? `${message.model} rejected fast mode`}. Served at standard speed and price.${retry}`;
+		} else if (reason === "capacity") {
+			text = `Fast mode unavailable (fast-mode rate limit or capacity${apiMessage ? `: ${apiMessage}` : ""}). Served at standard speed and price.${retry}`;
+		} else {
+			text = "Fast mode requested, but the provider served this turn at standard speed and price.";
+		}
+		this.chatContainer.addChild(new Spacer(1));
+		this.chatContainer.addChild(new Text(theme.fg("warning", text), 1, 0));
+		this.footer.invalidate();
+	}
+
+	/**
+	 * `/fast [on|off|status]`: toggle the session's fast tier. Anthropic fast
+	 * mode on Claude Opus 5.5 / 5 / 4.8, the fast (priority) tier on OpenAI-style
+	 * APIs. Session-scoped by design: never written to settings, so it does not
+	 * leak into subagents or later sessions; `--service-tier fast` or
+	 * `/settings` are the always-on paths.
+	 */
+	private handleFastCommand(arg: string): void {
+		const current = this.session.fastMode;
+		let next: boolean;
+		switch (arg.toLowerCase()) {
+			case "":
+			case "toggle":
+				next = !current;
+				break;
+			case "on":
+				next = true;
+				break;
+			case "off":
+				next = false;
+				break;
+			case "status":
+				this.showStatus(this.describeFastMode(current));
+				this.ui.requestRender();
+				return;
+			default:
+				this.showWarning("Usage: /fast [on|off|status]");
+				return;
+		}
+		if (next !== current) {
+			this.session.setFastMode(next);
+		}
+		this.fastModeFallbackNoticeShown = false;
+		this.chatContainer.addChild(new Spacer(1));
+		this.chatContainer.addChild(new Text(this.describeFastMode(next), 1, 0));
+		if (next && this.session.isStreaming) {
+			this.chatContainer.addChild(
+				new Text(
+					theme.fg(
+						"dim",
+						"The running request finishes at its current speed; fast mode applies from the next request.",
+					),
+					1,
+					0,
+				),
+			);
+		}
+		this.footer.invalidate();
+		this.ui.requestRender();
+	}
+
+	private describeFastMode(enabled: boolean): string {
+		const model = this.session.model;
+		const modelName = model ? `${model.provider}/${model.id}` : "no model";
+		if (!enabled) {
+			return `${theme.bold("Fast mode OFF")} ${theme.fg("dim", `— ${modelName} at standard speed and price`)}`;
+		}
+		const kind = this.session.fastTierKind;
+		if (kind === "anthropic" && model) {
+			const multiplier =
+				(model.compat as { fastModeCostMultiplier?: number } | undefined)?.fastModeCostMultiplier ?? 2;
+			const price = `$${(model.cost.input * multiplier).toFixed(0)}/$${(model.cost.output * multiplier).toFixed(0)} per MTok in/out`;
+			return `${theme.bold("Fast mode ON")} ${theme.fg("dim", `— ${modelName}: Anthropic fast mode, up to 2.5× output speed at ${multiplier}× price (${price})`)}`;
+		}
+		if (kind === "openai") {
+			return `${theme.bold("Fast mode ON")} ${theme.fg("dim", `— ${modelName}: fast (priority) processing tier at ~2× price`)}`;
+		}
+		return `${theme.bold("Fast mode ON")} ${theme.fg("warning", `— ${modelName} has no fast tier; requests run at standard speed until you switch to Claude Opus 5.5 / 5 / 4.8 on Anthropic (or an OpenAI model)`)}`;
 	}
 
 	private addCacheMissNotice(miss: CacheMiss): void {
@@ -4853,7 +4976,11 @@ export class InteractiveMode {
 					},
 					onServiceTierChange: (tier) => {
 						this.settingsManager.setServiceTier(tier);
+						// The setting is the new default; drop any `/fast` or --service-tier
+						// override so the change is what the session actually sends.
+						this.session.setServiceTier(undefined);
 						this.showStatus(`Service tier: ${tier}`);
+						this.footer.invalidate();
 						this.ui.requestRender();
 					},
 					onThemeChange: (themeSetting) => {

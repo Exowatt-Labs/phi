@@ -42,6 +42,9 @@ type _ProtocolModelInputsFitAi = Assert<ProtocolModelInput extends AiModelInput 
  *
  * `routing` (Exowatt gateway `auto` served-model/cost metadata) stays server-side for now: the
  * TUI renders it from the session transcript, and no remote client consumes it yet.
+ *
+ * `speed` (Anthropic fast mode: which inference speed served the turn) stays server-side for the
+ * same reason: it drives the TUI's fast-mode indicator and is already priced into `usage.cost`.
  */
 type _AiTextContentFieldsAccountedFor = Assert<ExactKeys<AiTextContent, "type" | "text" | "textSignature">>;
 type _AiThinkingContentFieldsAccountedFor = Assert<
@@ -105,6 +108,7 @@ type _AiAssistantMessageFieldsAccountedFor = Assert<
 		| "providerErrorMessage"
 		| "refusal"
 		| "rawStopReason"
+		| "speed"
 		| "timestamp"
 	>
 >;

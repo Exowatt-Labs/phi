@@ -20,6 +20,9 @@ function createSession(options: {
 	provider?: string;
 	reasoning?: boolean;
 	thinkingLevel?: string;
+	serviceTier?: "default" | "flex" | "fast";
+	fastTierKind?: "anthropic" | "openai";
+	lastResponseSpeed?: "fast" | "standard";
 	usage?: AssistantUsage;
 	branchUsage?: AssistantUsage;
 	compactionUsage?: AssistantUsage;
@@ -81,9 +84,9 @@ function createSession(options: {
 		modelRuntime: {
 			isUsingOAuth: () => false,
 		},
-		settingsManager: {
-			getServiceTierForModel: () => "default",
-		},
+		serviceTier: options.serviceTier ?? "default",
+		fastTierKind: options.fastTierKind,
+		lastResponseSpeed: options.lastResponseSpeed,
 	};
 
 	return session as unknown as AgentSession;
@@ -215,12 +218,39 @@ describe("FooterComponent width handling", () => {
 			modelId: "luna",
 			reasoning: true,
 			thinkingLevel: "max",
+			serviceTier: "fast",
+			fastTierKind: "openai",
 		});
-		(session.settingsManager as unknown as { getServiceTierForModel(): string }).getServiceTierForModel = () =>
-			"fast";
 		const footer = new FooterComponent(session, createFooterData(1));
 
-		expect(stripAnsi(footer.render(120)[1])).toContain("luna • fast • max");
+		expect(stripAnsi(footer.render(120)[1])).toContain("luna • ↯ fast • max");
+	});
+
+	it("shows the default tier plainly", () => {
+		const session = createSession({ sessionName: "", modelId: "claude-opus-5-5" });
+		const footer = new FooterComponent(session, createFooterData(1));
+
+		expect(stripAnsi(footer.render(120)[1])).toContain("claude-opus-5-5 • default");
+	});
+
+	it("marks fast mode that the last response downgraded to standard speed", () => {
+		const session = createSession({
+			sessionName: "",
+			modelId: "claude-opus-5-5",
+			serviceTier: "fast",
+			fastTierKind: "anthropic",
+			lastResponseSpeed: "standard",
+		});
+		const footer = new FooterComponent(session, createFooterData(1));
+
+		expect(stripAnsi(footer.render(120)[1])).toContain("claude-opus-5-5 • ↯ fast (standard)");
+	});
+
+	it("marks fast mode as n/a on a model without a fast tier", () => {
+		const session = createSession({ sessionName: "", modelId: "claude-sonnet-5", serviceTier: "fast" });
+		const footer = new FooterComponent(session, createFooterData(1));
+
+		expect(stripAnsi(footer.render(120)[1])).toContain("claude-sonnet-5 • fast (n/a)");
 	});
 
 	it("marks Kimi Coding costs as subscription estimates", () => {

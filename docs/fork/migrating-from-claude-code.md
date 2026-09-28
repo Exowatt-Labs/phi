@@ -176,3 +176,4 @@ Two practical corollaries:
 | Global `~/.claude/skills/` | `~/.pi/agent/settings.json` `skills` | Yes |
 | `.claude/agent-memory/` tree | phi memory dir (`/memory path`) — index auto-loaded; or reference skills for curated shareable knowledge | Index yes; bodies on demand |
 | Claude Code MCP config | `~/.pi/agent/mcp.json` | Tools load on demand — re-check the auth identity |
+| `/fast` (Anthropic fast mode on Opus) | `/fast` — same API feature, session-scoped; `--service-tier fast` for always-on. See [Service tiers](service-tiers.md#anthropic-fast-mode) | n/a |

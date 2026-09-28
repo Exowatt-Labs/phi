@@ -10,7 +10,7 @@ import {
 import { getAgentDir } from "../config.ts";
 import { enabledModelBundlePaths } from "../extensions/hub/model-bundles.ts";
 import { resolvePath } from "../utils/paths.ts";
-import { AgentSession } from "./agent-session.ts";
+import { AgentSession, type ServiceTierRef } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
@@ -55,7 +55,7 @@ export interface CreateAgentSessionOptions {
 	model?: Model<any>;
 	/** Thinking level. Default: from settings, else 'medium' (clamped to model capabilities) */
 	thinkingLevel?: ThinkingLevel;
-	/** OpenAI processing tier. Default: from settings, else 'default'. */
+	/** Processing tier (OpenAI fast/flex, Anthropic fast mode). Default: from settings, else 'default'. */
 	serviceTier?: ServiceTier;
 	/** Models available for cycling (Ctrl+P in interactive mode) */
 	scopedModels?: Array<{ model: Model<any>; thinkingLevel?: ThinkingLevel }>;
@@ -305,7 +305,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	};
 
 	const extensionRunnerRef: { current?: ExtensionRunner } = {};
-	const serviceTierOverride = options.serviceTier;
+	// `--service-tier` seeds the session override; `/fast` mutates it later.
+	const serviceTierRef: ServiceTierRef = { override: options.serviceTier };
 
 	agent = new Agent({
 		initialState: {
@@ -328,7 +329,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const headerRunner = extensionRunnerRef.current;
 			// Omit the tier when it resolves to "default": the wire param is a no-op
 			// there, and providers without tiers (e.g. GitHub Copilot) reject it.
-			const resolvedServiceTier = serviceTierOverride ?? settingsManager.getServiceTierForModel(model.id);
+			const resolvedServiceTier = serviceTierRef.override ?? settingsManager.getServiceTierForModel(model.id);
 			return modelRuntime.streamSimple(model, context, {
 				...options,
 				serviceTier: resolvedServiceTier === "default" ? undefined : resolvedServiceTier,
@@ -409,6 +410,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		allowedToolNames,
 		excludedToolNames,
 		extensionRunnerRef,
+		serviceTierRef,
 		sessionStartEvent: options.sessionStartEvent,
 	});
 	const extensionsResult = resourceLoader.getExtensions();

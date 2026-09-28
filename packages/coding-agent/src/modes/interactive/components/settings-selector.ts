@@ -602,7 +602,8 @@ export class SettingsSelectorComponent extends Container {
 			{
 				id: "service-tier",
 				label: "Service tier",
-				description: "OpenAI processing mode; Fast costs more and Flex may wait longer",
+				description:
+					"Default processing tier for new sessions; Fast (OpenAI fast tier / Anthropic fast mode) costs ~2x, Flex may wait longer. /fast toggles one session",
 				currentValue: config.serviceTier,
 				values: ["default", "fast", "flex"],
 			},

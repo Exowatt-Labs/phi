@@ -318,9 +318,21 @@ export type ProviderImagesOptions = ImagesOptions & Record<string, unknown>;
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export type ServiceTier = "default" | "flex" | "fast";
 
+/**
+ * Inference speed a provider reports for a response. Anthropic fast mode reports
+ * `usage.speed`; "fast" means the premium fast-mode configuration served the
+ * request, "standard" means it ran (or fell back to) the regular configuration.
+ */
+export type InferenceSpeed = "standard" | "fast";
+
 export interface SimpleStreamOptions extends StreamOptions {
 	reasoning?: ThinkingLevel;
-	/** OpenAI processing tier. Unsupported providers ignore this option. */
+	/**
+	 * Processing tier. "fast" maps to OpenAI's fast (priority) tier and, on
+	 * first-party Claude Opus models that support it, to Anthropic fast mode
+	 * (`speed: "fast"`, 2.5x output speed at a per-token premium). "flex" is
+	 * OpenAI-only. Providers and models without tiers ignore this option.
+	 */
 	serviceTier?: ServiceTier;
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
@@ -499,6 +511,13 @@ export interface AssistantMessage {
 	 */
 	refusal?: RefusalDetails;
 	rawStopReason?: string;
+	/**
+	 * Inference speed the provider reported for this response (Anthropic
+	 * `usage.speed`). Set only when fast mode was requested or the provider
+	 * reported a speed; consumers use it to tell a fast-mode turn from one that
+	 * fell back to standard speed, and cost is billed against this value.
+	 */
+	speed?: InferenceSpeed;
 	timestamp: number; // Unix timestamp in milliseconds
 }
 
@@ -750,6 +769,25 @@ export interface AnthropicMessagesCompat {
 	 * except Haiku and models older than Claude 4.5; false for other providers.
 	 */
 	supportsToolReferences?: boolean;
+	/**
+	 * Whether the model accepts Anthropic fast mode (`speed: "fast"` with the
+	 * `fast-mode-2026-02-01` beta). When false, a "fast" service tier is ignored
+	 * for this model instead of producing an API error.
+	 * Default: true for first-party Anthropic Claude Opus 5.5, Opus 5, and
+	 * Opus 4.8 (the models the Claude API serves in fast mode); false otherwise,
+	 * including Opus 4.7 (rejects the parameter) and Opus 4.6 (silently runs at
+	 * standard speed).
+	 */
+	supportsFastMode?: boolean;
+	/**
+	 * Multiplier applied to every `cost` rate when a response reports
+	 * `usage.speed: "fast"`. Anthropic prices fast mode as a flat multiple of the
+	 * standard rates across the full context window, with prompt-caching
+	 * multipliers stacking on top, so the same factor applies to input, output,
+	 * cache read, and cache write.
+	 * Default: 2 (Opus 5.5 $8/$40, Opus 5 and Opus 4.8 $10/$50 per MTok).
+	 */
+	fastModeCostMultiplier?: number;
 }
 
 /** Compatibility settings for Amazon Bedrock models. */

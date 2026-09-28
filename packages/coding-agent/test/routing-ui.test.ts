@@ -64,7 +64,9 @@ function createFooterSession(modelId: string, provider: string, entries: unknown
 		},
 		getContextUsage: () => ({ contextWindow: 200_000, percent: 12.3 }),
 		modelRuntime: { isUsingOAuth: () => false },
-		settingsManager: { getServiceTierForModel: () => "default" },
+		serviceTier: "default",
+		fastTierKind: undefined,
+		lastResponseSpeed: undefined,
 	} as unknown as AgentSession;
 }
 

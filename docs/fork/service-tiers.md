@@ -1,13 +1,47 @@
-# Service tiers (OpenAI Fast mode)
+# Service tiers (fast mode)
 
-OpenAI sells the same model at different processing speeds. phi and the LiteLLM gateway both
-expose that choice, and this page is the contract between them: what the tiers cost, the two
-ways to select one, which wins, and how phi accounts for the bill.
+OpenAI and Anthropic both sell the same model at a faster processing speed for a per-token
+premium. phi exposes that as one **service tier** (`fast` / `default` / `flex`) with one toggle,
+`/fast`, and this page is the contract: what the tiers cost, the ways to select one, which wins,
+and how phi accounts for the bill.
 
-Applies to direct OpenAI GPT-5.6 requests and the gateway's `*-fast` aliases. The plain canonical
-Exowatt aliases (`sol`, `terra`, `luna`) are a separate AWS Bedrock Mantle route: they use a 1M
-context window and Mantle pricing, but are not Fast-mode aliases. Bedrock-backed aliases such as
-`sonnet`, `opus`, `fable`, and `kimi` otherwise have no such concept and ignore the setting.
+- **OpenAI Fast mode** applies to direct OpenAI GPT-5.6 requests and the gateway's `*-fast`
+  aliases. The plain canonical Exowatt aliases (`sol`, `terra`, `luna`) are a separate AWS
+  Bedrock Mantle route: they use a 1M context window and Mantle pricing, but are not Fast-mode
+  aliases.
+- **Anthropic fast mode** applies to first-party `anthropic/claude-opus-5-5`, `claude-opus-5`,
+  and `claude-opus-4-8` — see [Anthropic fast mode](#anthropic-fast-mode) below. It is not
+  available on Bedrock, so the gateway's `opus` / `fable` / `sonnet` aliases ignore the tier.
+- Everything else (`kimi`, Google, Copilot, …) has no such concept and ignores the setting.
+
+## `/fast` — toggle it for this session
+
+```
+/fast            toggle
+/fast on|off     set
+/fast status     say what the session will send, and what it costs
+```
+
+`/fast` flips the session between the `fast` tier and `default`. It is the phi equivalent of
+Claude Code's `/fast`, with one deliberate difference: **it is session-scoped.** The toggle is
+recorded in the session file (so `/resume`, `/fork`, and `/clone` keep it) but is never written
+to `settings.json`, so it cannot leak into the fresh `phi` processes the `subagent` tool spawns or
+into tomorrow's session. If you want fast mode always on, use `--service-tier fast` or
+`/settings → Service tier`; `/fast off` still wins over both for the current session.
+
+The footer says what will actually happen:
+
+| Footer | Meaning |
+|---|---|
+| `claude-opus-5-5 • ↯ fast • high` | fast mode requested and the model supports it |
+| `claude-opus-5-5 • ↯ fast (standard) • high` | requested, but the **last response was served at standard speed** (rate limit, capacity, org policy) |
+| `claude-sonnet-5 • fast (n/a) • high` | requested, but this model has no fast tier — requests run at standard speed until you switch to one that does |
+| `luna • default • max` | off |
+
+Turning fast mode on while a turn is streaming takes effect from the next request; the running
+request finishes at its current speed. For the best cache economics enable it at the start of a
+session: the first fast request after a switch re-writes the whole context at the fast cache-write
+rate (2× on Anthropic), once per conversation.
 
 ## The tiers
 
@@ -61,7 +95,7 @@ The plain `sol` / `terra` / `luna` aliases are deliberately **not** fast. They r
 Bedrock Mantle with a 1M-token context window; Fast mode is only for the separate direct-OpenAI
 `*-fast` routes. Fast mode doubles the bill, so it is opt-in by name rather than a silent default.
 
-### 2. `--service-tier` / `/settings` — client-side, whole session
+### 2. `--service-tier` / `/settings` / `/fast` — client-side, whole session
 
 ```sh
 phi --service-tier fast     # this run only
@@ -85,8 +119,9 @@ not break a hop over to `sonnet`.
 
 | Situation | Tier sent |
 |---|---|
-| `--service-tier X` given | **X** — the flag beats everything for that process |
-| Model id ends in `-fast`, no flag | **fast** — the alias is an explicit request, so a `default` setting cannot quietly undo it |
+| `/fast` used in this session | **what it set** — the latest explicit action in the session wins, over the flag included |
+| `--service-tier X` given | **X** — the flag beats the setting and the persisted session toggle for that process |
+| Model id ends in `-fast`, no flag, no `/fast` | **fast** — the alias is an explicit request, so a `default` setting cannot quietly undo it |
 | Neither | the `serviceTier` setting, else `default` |
 
 The middle row is the load-bearing one: selecting `luna-fast` and getting standard processing
@@ -136,12 +171,86 @@ and footer totals should say so too.
 | Response says `priority` when you asked for `fast` | Expected for GPT-5.6 | Nothing — see the callout above |
 | Response says `default` when you asked for `fast` | Ramp rate limit downgraded it, or the alias/flag never reached the provider | Check volume ramp first; then confirm with `task litellm:diff` on CT 129 that the alias still carries `service_tier: fast` |
 
+## Anthropic fast mode
+
+Anthropic serves Claude Opus 5.5, Opus 5, and Opus 4.8 at up to **2.5× output tokens per second**
+(same weights, same quality; the gain is output speed, not time-to-first-token) when a request
+carries `speed: "fast"` with the `fast-mode-2026-02-01` beta header. It is a research preview on
+the first-party Claude API only — not Bedrock, Vertex, or Foundry — and the organization has to
+have it switched on (see [Requirements](#requirements-anthropic)).
+
+With the tier set to `fast`, phi sends `speed: "fast"` on those three models and **only** those
+three (with or without a date suffix). Every other model on the `anthropic-messages` API — Sonnet,
+Haiku, Fable, Opus 4.7 (which rejects the parameter) and Opus 4.6 (which silently ignores it) —
+gets a normal request instead of a 400, and the footer shows `fast (n/a)`. A custom `models.json`
+entry can override the gate with `compat.supportsFastMode: true|false`, e.g. for a gateway
+`anthropic-messages` route that passes `speed` through.
+
+### Pricing
+
+Anthropic prices fast mode as a flat multiple of the standard rates, across the whole 1M context
+(no long-context tier), with the prompt-caching multipliers stacking on top:
+
+| Model | Standard in / out | Fast in / out | Fast cache write (5m) / read |
+|---|---|---|---|
+| `claude-opus-5-5` | $4.00 / $20.00 | **$8.00 / $40.00** | $10.00 / $0.40 |
+| `claude-opus-5` | $5.00 / $25.00 | **$10.00 / $50.00** | $12.50 / $1.00 |
+| `claude-opus-4-8` | $5.00 / $25.00 | **$10.00 / $50.00** | $12.50 / $1.00 |
+
+phi applies `compat.fastModeCostMultiplier` (default **2**) to all four of the model's `cost`
+rates when — and only when — the response says fast mode served it. Fast mode also has its own
+rate limit pool, separate from the standard Opus limits and shared by all three models.
+
+### Reading the speed back
+
+With the beta header on, every response reports `usage.speed`: `"fast"` or `"standard"`. phi
+records it as `speed` on the assistant message in the session file and bills against **that**,
+not against the request — a request that was downgraded is charged standard rates and the footer
+switches to `↯ fast (standard)`.
+
+### When the API says no
+
+A fast request can be turned down for reasons that would not apply at standard speed. phi never
+lets that fail the turn: it retries the same request **once at standard speed**, attaches an
+`anthropic_fast_mode_fallback` diagnostic (with the API's own message) to the assistant message,
+prints a one-time notice, and starts a process-wide cooldown during which fast requests go
+straight out at standard speed instead of paying a rejected round trip per call:
+
+| API answer | Diagnostic `reason` | Cooldown | Notice |
+|---|---|---|---|
+| `429` / `529` — fast-mode rate limit, capacity, or usage credits exhausted | `capacity` | `retry-after`, else 60 s (max 5 min); shared by all Opus models | "Fast mode unavailable (fast-mode rate limit or capacity)…" |
+| `400 Fast mode is not enabled for your organization` | `disabled` | 5 min, provider-wide | "Fast mode OFF: …" — phi also turns `/fast` **off** for the session, as Claude Code does, because only an admin can change it |
+| `400` rejecting `speed` for this model | `unsupported` | 1 h, that model only | "Fast mode unavailable: …" |
+
+Anything else — auth errors, malformed requests, 5xx — follows the normal retry path at fast speed,
+because it would fail at standard speed too.
+
+### Requirements (Anthropic)
+
+- **Organization enablement.** Until an admin enables fast mode, every fast request answers
+  `400 Fast mode is not enabled for your organization. An organization admin must enable this
+  feature.` (phi handles it as above; you still get your answer at standard speed). Where the
+  switch is depends on how you sign in to `anthropic/*`:
+    - **Claude subscription (OAuth login — Team / Enterprise):** an Owner enables it at
+      [Admin settings → Claude Code](https://claude.ai/admin-settings/claude-code). Fast mode is
+      then billed from **usage credits**, which must be turned on, not from the plan's included
+      usage.
+    - **API key (Console):** an admin enables it in
+      [Claude Code preferences](https://platform.claude.com/claude-code/preferences), and the
+      organization must have fast mode access provisioned (research preview — account manager or
+      [waitlist](https://claude.com/fast-mode)).
+- **First-party only.** `exowatt/opus` and the other Bedrock-backed gateway aliases cannot do
+  fast mode; the tier is dropped on that hop.
+
 ## Where the pieces live
 
 | Piece | Location |
 |---|---|
+| `/fast` command, notices, `describeFastMode` | `packages/coding-agent/src/modes/interactive/interactive-mode.ts` |
+| Session-scoped tier (`serviceTier`, `setFastMode`, `fastTierKind`, `lastResponseSpeed`, persisted `service_tier` custom entry) | `packages/coding-agent/src/core/agent-session.ts`, seeded from `--service-tier` in `core/sdk.ts` |
 | CLI flag, settings, footer, cost accounting | `packages/coding-agent/src/{cli/args.ts,core/settings-manager.ts,core/sdk.ts,modes/interactive/components/footer.ts}` |
-| Wire serialization + tier-aware pricing | `packages/ai/src/api/openai-{completions,responses}.ts`, `SimpleStreamOptions.serviceTier` in `packages/ai/src/types.ts` |
+| OpenAI wire serialization + tier-aware pricing | `packages/ai/src/api/openai-{completions,responses}.ts`, `SimpleStreamOptions.serviceTier` in `packages/ai/src/types.ts` |
+| Anthropic fast mode: `speed` param, beta header, `usage.speed`, fallback + cooldown, 2× pricing | `packages/ai/src/api/anthropic-messages.ts`; model gate `supportsFastMode()` in `packages/ai/src/models.ts`; `compat.supportsFastMode` / `compat.fastModeCostMultiplier` in `packages/ai/src/types.ts` |
 | `*-fast` gateway aliases | `litellm/config.yaml` in [proxmox-management](https://github.com/Exowatt-Labs/proxmox-management); runbook: [LLM gateway](https://proxmox-management.docs.exowatt.com/services/infrastructure/llm-gateway/) |
 | Managed model catalog written into `~/.pi/agent/models.json` | `src/shared/phi-agent-gateway.ts` in [forca](https://github.com/Exowatt-Labs/forca) (Settings → Agents → phi) |
 

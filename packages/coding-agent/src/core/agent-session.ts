@@ -31,8 +31,10 @@ import type {
 	AssistantMessage,
 	AuthResult,
 	ImageContent,
+	InferenceSpeed,
 	Model,
 	ProviderHeaders,
+	ServiceTier,
 	TextContent,
 	Usage,
 } from "@earendil-works/pi-ai/compat";
@@ -49,6 +51,7 @@ import {
 	type RetryCallbacks,
 	resetApiProviders,
 	streamSimple,
+	supportsFastMode,
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -184,6 +187,7 @@ export type AgentSessionEvent =
 	| { type: "entry_appended"; entry: SessionEntry }
 	| { type: "session_info_changed"; name: string | undefined }
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
+	| { type: "service_tier_changed"; tier: ServiceTier }
 	| {
 			type: "compaction_end";
 			reason: "manual" | "threshold" | "overflow";
@@ -314,8 +318,50 @@ export interface AgentSessionConfig {
 	baseToolsOverride?: Record<string, AgentTool>;
 	/** Mutable ref used by Agent to access the current ExtensionRunner */
 	extensionRunnerRef?: { current?: ExtensionRunner };
+	/**
+	 * Mutable ref shared with the Agent's stream function. `override` is the
+	 * session's processing tier (`--service-tier`, `/fast`); undefined follows the
+	 * `serviceTier` setting and `*-fast` model ids.
+	 */
+	serviceTierRef?: ServiceTierRef;
 	/** Session start event metadata emitted when extensions bind to this runtime. */
 	sessionStartEvent?: SessionStartEvent;
+}
+
+export interface ServiceTierRef {
+	override?: ServiceTier;
+}
+
+/** Session entry recording a `/fast`-style tier change so `/resume` restores it. */
+const SERVICE_TIER_ENTRY_TYPE = "service_tier";
+
+const SERVICE_TIERS: ReadonlySet<string> = new Set<ServiceTier>(["default", "flex", "fast"]);
+
+function readServiceTierEntry(data: unknown): ServiceTier | undefined {
+	const tier = (data as { tier?: unknown } | undefined)?.tier;
+	return typeof tier === "string" && SERVICE_TIERS.has(tier) ? (tier as ServiceTier) : undefined;
+}
+
+/** Which fast tier, if any, a model can be served at. */
+export type FastTierKind = "anthropic" | "openai";
+
+const OPENAI_TIERED_APIS: ReadonlySet<string> = new Set([
+	"openai-completions",
+	"openai-responses",
+	"azure-openai-responses",
+	"openai-codex-responses",
+]);
+
+/**
+ * "anthropic" for Claude Opus models the Claude API serves in fast mode,
+ * "openai" for OpenAI-style APIs that take `service_tier` (GitHub Copilot
+ * rejects it), undefined when a fast tier would be ignored or refused.
+ */
+export function getFastTierKind(model: Model<any> | undefined): FastTierKind | undefined {
+	if (!model) return undefined;
+	if (model.api === "anthropic-messages") return supportsFastMode(model) ? "anthropic" : undefined;
+	if (OPENAI_TIERED_APIS.has(model.api) && model.provider !== "github-copilot") return "openai";
+	return undefined;
 }
 
 export interface ExtensionBindings {
@@ -517,6 +563,7 @@ export class AgentSession {
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	private _cwd: string;
 	private _extensionRunnerRef?: { current?: ExtensionRunner };
+	private _serviceTierRef: ServiceTierRef;
 	private _initialActiveToolNames?: string[];
 	private _allowedToolNames?: Set<string>;
 	private _excludedToolNames?: Set<string>;
@@ -558,6 +605,10 @@ export class AgentSession {
 		this._cwd = config.cwd;
 		this._modelRuntime = config.modelRuntime;
 		this._extensionRunnerRef = config.extensionRunnerRef;
+		this._serviceTierRef = config.serviceTierRef ?? {};
+		if (this._serviceTierRef.override === undefined) {
+			this._serviceTierRef.override = this._readPersistedServiceTier();
+		}
 		this._initialActiveToolNames = config.initialActiveToolNames;
 		this._allowedToolNames = config.allowedToolNames ? new Set(config.allowedToolNames) : undefined;
 		this._excludedToolNames = config.excludedToolNames ? new Set(config.excludedToolNames) : undefined;
@@ -2346,6 +2397,75 @@ export class AgentSession {
 		await this._emitModelSelect(nextModel, currentModel, "cycle");
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
+	}
+
+	// =========================================================================
+	// Service Tier / Fast Mode
+	// =========================================================================
+
+	/**
+	 * Processing tier the next request will ask for: the session override
+	 * (`--service-tier`, `/fast`) when set, else the `serviceTier` setting and
+	 * `*-fast` model ids.
+	 */
+	get serviceTier(): ServiceTier {
+		return this._serviceTierRef.override ?? this.settingsManager.getServiceTierForModel(this.model?.id);
+	}
+
+	/**
+	 * Set the session's processing tier. Undefined clears the override so the
+	 * setting applies again. Recorded in the session so `/resume` restores it; the
+	 * `serviceTier` setting is never written here (see `/settings` for that), so a
+	 * `/fast` toggle stays with this session and never leaks into subagents or
+	 * later sessions.
+	 */
+	setServiceTier(tier: ServiceTier | undefined): void {
+		const previous = this.serviceTier;
+		this._serviceTierRef.override = tier;
+		this.sessionManager.appendCustomEntry(SERVICE_TIER_ENTRY_TYPE, { tier: tier ?? null });
+		const next = this.serviceTier;
+		if (next !== previous) {
+			this._emit({ type: "service_tier_changed", tier: next });
+		}
+	}
+
+	/** Whether the session asks for the fast tier (Anthropic fast mode / OpenAI fast processing). */
+	get fastMode(): boolean {
+		return this.serviceTier === "fast";
+	}
+
+	/** Turn fast mode on or off for this session. Off pins "default" so a `serviceTier: fast` setting is also overridden. */
+	setFastMode(enabled: boolean): void {
+		this.setServiceTier(enabled ? "fast" : "default");
+	}
+
+	/** Fast tier the current model can actually be served at, if any. */
+	get fastTierKind(): FastTierKind | undefined {
+		return getFastTierKind(this.model);
+	}
+
+	/**
+	 * Speed the provider reported for the most recent assistant response, when it
+	 * reported one. "standard" while fast mode is on means the last request was
+	 * downgraded (fast-mode rate limit, capacity, or an unsupported model).
+	 */
+	get lastResponseSpeed(): InferenceSpeed | undefined {
+		const messages = this.agent.state.messages;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (message.role === "assistant") return message.speed;
+		}
+		return undefined;
+	}
+
+	private _readPersistedServiceTier(): ServiceTier | undefined {
+		let tier: ServiceTier | undefined;
+		for (const entry of this.sessionManager.getBranch()) {
+			if (entry.type === "custom" && entry.customType === SERVICE_TIER_ENTRY_TYPE) {
+				tier = readServiceTierEntry(entry.data);
+			}
+		}
+		return tier;
 	}
 
 	// =========================================================================

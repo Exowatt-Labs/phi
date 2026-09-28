@@ -294,7 +294,8 @@ ${chalk.bold("Options:")}
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names to disable
                                  Applies to built-in, extension, and custom tools
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
-  --service-tier <tier>          OpenAI processing tier: fast, default, or flex
+  --service-tier <tier>          Processing tier: fast, default, or flex. fast = OpenAI fast tier or
+                                 Anthropic fast mode (Claude Opus 5.5/5/4.8); flex is OpenAI-only
   --extension, -e <path>         Load an extension file (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery (explicit -e paths still work)
   --skill <path>                 Load a skill file or directory (can be used multiple times)
@@ -368,8 +369,9 @@ ${chalk.bold("Examples:")}
   # Start with a specific thinking level
   ${APP_NAME} --thinking high "Solve this complex problem"
 
-  # Use OpenAI Fast mode for this run
+  # Use fast mode for this run (OpenAI fast tier / Anthropic fast mode); /fast toggles it in a session
   ${APP_NAME} --service-tier fast --model openai/gpt-5.6-sol "Solve this quickly"
+  ${APP_NAME} --service-tier fast --model anthropic/claude-opus-5-5   # Anthropic fast mode from the start
 
   # Read-only mode (no file modifications possible)
   ${APP_NAME} --tools read,grep,find,ls -p "Review the code in src/"

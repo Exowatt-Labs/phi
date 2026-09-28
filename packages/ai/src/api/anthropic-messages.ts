@@ -7,7 +7,7 @@ import type {
 	RawMessageStreamEvent,
 	RefusalStopDetails,
 } from "@anthropic-ai/sdk/resources/messages.js";
-import { calculateCost } from "../models.ts";
+import { calculateCost, supportsFastMode } from "../models.ts";
 import type {
 	AnthropicMessagesCompat,
 	Api,
@@ -15,6 +15,7 @@ import type {
 	CacheRetention,
 	Context,
 	ImageContent,
+	InferenceSpeed,
 	Message,
 	Model,
 	ProviderEnv,
@@ -31,12 +32,13 @@ import type {
 	ToolResultMessage,
 } from "../types.ts";
 import { splitDeferredTools } from "../utils/deferred-tools.ts";
+import { appendAssistantMessageDiagnostic, createAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { attributeProviderError, extractResponseModelFromError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
-import { retryProviderRequest } from "../utils/provider-retry.ts";
+import { isRetryableProviderError, retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 
 import { resolveJsonSchemaStrictSampling } from "./constrained-sampling.ts";
@@ -177,6 +179,141 @@ export type AnthropicThinkingDisplay = "summarized" | "omitted";
 const FINE_GRAINED_TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14";
 const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
+const FAST_MODE_BETA = "fast-mode-2026-02-01";
+
+/** Fast-mode requests rejected for capacity (429/529) skip fast mode for this long when no retry-after is given. */
+const FAST_MODE_DEFAULT_COOLDOWN_MS = 60_000;
+/** Upper bound on a server-requested fast-mode cooldown; a longer retry-after is clamped. */
+const FAST_MODE_MAX_COOLDOWN_MS = 5 * 60_000;
+/** An organization with fast mode switched off is re-probed this often (an admin may enable it any time). */
+const FAST_MODE_DISABLED_COOLDOWN_MS = 5 * 60_000;
+/** A model that rejects `speed` outright stays at standard speed for this long before fast mode is retried. */
+const FAST_MODE_UNSUPPORTED_COOLDOWN_MS = 60 * 60_000;
+
+/**
+ * Why a fast-mode request was turned down:
+ * - "capacity": the fast-mode rate limit or capacity (429/529); also how the API
+ *   answers when usage credits run out. Shared by every Opus model on the account.
+ * - "disabled": fast mode is not enabled for the organization (400). An admin
+ *   has to turn it on; nothing the session does changes that.
+ * - "unsupported": the API rejected `speed` for this model (400).
+ */
+export type AnthropicFastModeRejection = "capacity" | "disabled" | "unsupported";
+
+/**
+ * Process-wide fast-mode cooldowns, keyed by provider (capacity: the fast-mode
+ * rate limit is one pool shared by every Opus model on the account) or by
+ * provider+model (the API rejected `speed` for that model). While a key is
+ * cooling down, requests that ask for fast mode go out at standard speed
+ * immediately instead of paying a rejected round trip per call, mirroring
+ * Claude Code's fallback-and-cooldown behavior.
+ */
+const fastModeCooldowns = new Map<string, number>();
+
+function fastModeProviderKey(model: Model<"anthropic-messages">): string {
+	return `${model.provider}@${model.baseUrl}`;
+}
+
+function fastModeModelKey(model: Model<"anthropic-messages">): string {
+	return `${fastModeProviderKey(model)}#${model.id}`;
+}
+
+function isFastModeCoolingDown(model: Model<"anthropic-messages">, now = Date.now()): boolean {
+	for (const key of [fastModeProviderKey(model), fastModeModelKey(model)]) {
+		const until = fastModeCooldowns.get(key);
+		if (until === undefined) continue;
+		if (until > now) return true;
+		fastModeCooldowns.delete(key);
+	}
+	return false;
+}
+
+/** Test hook: forget every fast-mode cooldown recorded in this process. */
+export function resetAnthropicFastModeCooldowns(): void {
+	fastModeCooldowns.clear();
+}
+
+/**
+ * The API's own error text, without the SDK's `400 {json}` wrapping: the parsed
+ * body the Anthropic SDK attaches to the error, else the JSON inside the
+ * message, else the message itself.
+ */
+function anthropicErrorMessage(error: Error): string {
+	const parsed = (error as { error?: { error?: { message?: unknown } } }).error?.error?.message;
+	if (typeof parsed === "string" && parsed.length > 0) return parsed;
+	const start = error.message.indexOf("{");
+	if (start >= 0) {
+		try {
+			const body = JSON.parse(error.message.slice(start)) as { error?: { message?: unknown } };
+			if (typeof body.error?.message === "string") return body.error.message;
+		} catch {
+			// Not a JSON body; fall through to the raw message.
+		}
+	}
+	return error.message;
+}
+
+/**
+ * A fast-mode request the API turned down for reasons that do not apply at
+ * standard speed. Anything else (auth, malformed request, server error) would
+ * fail at standard speed too and follows the normal retry path.
+ */
+function classifyFastModeRejection(error: unknown): AnthropicFastModeRejection | undefined {
+	if (!(error instanceof Error) || !("status" in error)) return undefined;
+	const status = (error as { status?: unknown }).status;
+	if (status === 429 || status === 529) return "capacity";
+	if (status !== 400) return undefined;
+	const message = anthropicErrorMessage(error);
+	// "Fast mode is not enabled for your organization. An organization admin must enable this feature."
+	if (/not enabled for your organization|organization admin/i.test(message)) return "disabled";
+	if (/\bspeed\b|fast[ -]mode/i.test(message)) return "unsupported";
+	return undefined;
+}
+
+function fastModeCooldownMs(error: unknown, kind: AnthropicFastModeRejection): number {
+	if (kind === "unsupported") return FAST_MODE_UNSUPPORTED_COOLDOWN_MS;
+	if (kind === "disabled") return FAST_MODE_DISABLED_COOLDOWN_MS;
+	const headers = (error as { headers?: Headers }).headers;
+	const retryAfterMs = Number.parseFloat(headers?.get?.("retry-after-ms") ?? "");
+	if (Number.isFinite(retryAfterMs) && retryAfterMs > 0) return Math.min(retryAfterMs, FAST_MODE_MAX_COOLDOWN_MS);
+	const retryAfter = headers?.get?.("retry-after");
+	if (retryAfter) {
+		const seconds = Number.parseFloat(retryAfter);
+		const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000;
+		if (Number.isFinite(delayMs) && delayMs > 0) return Math.min(delayMs, FAST_MODE_MAX_COOLDOWN_MS);
+	}
+	return FAST_MODE_DEFAULT_COOLDOWN_MS;
+}
+
+function readReportedSpeed(usage: unknown): InferenceSpeed | undefined {
+	const speed = (usage as { speed?: unknown } | null | undefined)?.speed;
+	return speed === "fast" || speed === "standard" ? speed : undefined;
+}
+
+/**
+ * Cost for an Anthropic response. Fast-mode responses (`usage.speed: "fast"`)
+ * bill every rate at `compat.fastModeCostMultiplier` and ignore long-context
+ * tiers: Anthropic prices fast mode flat across the full context window.
+ */
+function calculateAnthropicCost(model: Model<"anthropic-messages">, output: AssistantMessage): void {
+	if (output.speed !== "fast") {
+		calculateCost(model, output.usage);
+		return;
+	}
+	const multiplier = getAnthropicCompat(model).fastModeCostMultiplier;
+	calculateCost(
+		{
+			...model,
+			cost: {
+				input: model.cost.input * multiplier,
+				output: model.cost.output * multiplier,
+				cacheRead: model.cost.cacheRead * multiplier,
+				cacheWrite: model.cost.cacheWrite * multiplier,
+			},
+		},
+		output.usage,
+	);
+}
 
 type AnthropicFallbacks = "default" | Array<{ model: string }>;
 
@@ -220,6 +357,8 @@ function getAnthropicCompat(
 	model: Model<"anthropic-messages">,
 ): Required<Omit<AnthropicMessagesCompat, "forceAdaptiveThinking">> {
 	return {
+		supportsFastMode: supportsFastMode(model),
+		fastModeCostMultiplier: model.compat?.fastModeCostMultiplier ?? 2,
 		supportsEagerToolInputStreaming: model.compat?.supportsEagerToolInputStreaming ?? true,
 		supportsLongCacheRetention: model.compat?.supportsLongCacheRetention ?? true,
 		sendSessionAffinityHeaders: model.compat?.sendSessionAffinityHeaders ?? false,
@@ -305,6 +444,19 @@ export interface AnthropicOptions extends StreamOptions {
 	 * `AnthropicVertex` that shares the same messaging API.
 	 */
 	client?: Anthropic;
+	/**
+	 * Anthropic fast mode (`speed: "fast"` with the `fast-mode-2026-02-01` beta):
+	 * the same model served at up to 2.5x output tokens per second for a
+	 * per-token premium. Sent only when the model supports it (see
+	 * `supportsFastMode`); otherwise the request goes out at standard speed.
+	 * When the API turns a fast request down for fast-mode capacity (429/529) or
+	 * rejects `speed` for the model (400), the request is retried once at standard
+	 * speed, the response records `speed: "standard"` plus a diagnostic, and fast
+	 * mode is skipped for a cooldown. Cost follows the speed the response reports.
+	 * Default: omitted (standard speed). `streamSimple()` maps
+	 * `serviceTier: "fast"` to this option.
+	 */
+	speed?: InferenceSpeed;
 	/**
 	 * Server-side refusal fallback (Claude API beta). When the model's safety
 	 * classifier declines a request, the API retries it on another model within
@@ -575,6 +727,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			let client: Anthropic;
 			let isOAuth: boolean;
 			let fallbacks: AnthropicFallbacks | undefined;
+			// Fast mode is requested for the model, so the beta rides on the client; the
+			// `speed` parameter itself is withheld while a cooldown from an earlier
+			// rejection is still running.
+			const fastModeRequested = options?.speed === "fast" && supportsFastMode(model);
+			let sendFast = fastModeRequested && !isFastModeCoolingDown(model);
 
 			if (options?.client) {
 				client = options.client;
@@ -602,6 +759,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					options?.interleavedThinking ?? true,
 					shouldUseFineGrainedToolStreamingBeta(model, context),
 					fallbacks !== undefined,
+					fastModeRequested,
 					options?.headers,
 					options?.fetch,
 					copilotDynamicHeaders,
@@ -610,29 +768,74 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
-			let params = buildParams(model, context, isOAuth, options);
+			let params: MessageCreateParamsStreaming & { fallbacks?: AnthropicFallbacks; speed?: InferenceSpeed } =
+				buildParams(model, context, isOAuth, options);
 			if (fallbacks !== undefined) {
 				// The pinned SDK predates the server-side-fallback beta, so the parameter
 				// rides through a narrow cast (same pattern as output_tokens_details).
-				(params as MessageCreateParamsStreaming & { fallbacks?: AnthropicFallbacks }).fallbacks = fallbacks;
+				params.fallbacks = fallbacks;
+			}
+			if (sendFast) {
+				// SDK 0.91.1 types `speed` only on the beta surface; the wire accepts it on
+				// /v1/messages with the fast-mode beta header.
+				params.speed = "fast";
 			}
 			const nextParams = await options?.onPayload?.(params, model);
 			if (nextParams !== undefined) {
-				params = nextParams as MessageCreateParamsStreaming;
+				params = nextParams as typeof params;
 			}
+			sendFast = params.speed === "fast";
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 				maxRetries: 0,
 			};
-			const response = await retryProviderRequest(
-				() => client.messages.create({ ...params, stream: true }, requestOptions).asResponse(),
-				{
-					maxRetries: options?.maxRetries,
-					maxRetryDelayMs: options?.maxRetryDelayMs,
-					signal: options?.signal,
-				},
-			);
+			const retryOptions = {
+				maxRetries: options?.maxRetries,
+				maxRetryDelayMs: options?.maxRetryDelayMs,
+				signal: options?.signal,
+			};
+			const send = () => client.messages.create({ ...params, stream: true }, requestOptions).asResponse();
+			let response: Response;
+			if (sendFast) {
+				try {
+					// A fast-mode rejection is handled below by dropping to standard speed,
+					// not by waiting out the fast-mode limit with the generic backoff.
+					response = await retryProviderRequest(send, {
+						...retryOptions,
+						shouldRetry: (error) =>
+							isRetryableProviderError(error) && classifyFastModeRejection(error) === undefined,
+					});
+				} catch (error) {
+					const rejection = classifyFastModeRejection(error);
+					if (rejection === undefined || options?.signal?.aborted) throw error;
+					const cooldownMs = fastModeCooldownMs(error, rejection);
+					// Only a per-model rejection is scoped to the model; capacity and org
+					// policy apply to every fast-mode model on this provider.
+					fastModeCooldowns.set(
+						rejection === "unsupported" ? fastModeModelKey(model) : fastModeProviderKey(model),
+						Date.now() + cooldownMs,
+					);
+					appendAssistantMessageDiagnostic(
+						output,
+						createAssistantMessageDiagnostic("anthropic_fast_mode_fallback", error, {
+							reason: rejection,
+							status: (error as { status?: number }).status,
+							message: error instanceof Error ? anthropicErrorMessage(error) : String(error),
+							cooldownMs,
+						}),
+					);
+					delete params.speed;
+					sendFast = false;
+					response = await retryProviderRequest(send, retryOptions);
+				}
+			} else {
+				response = await retryProviderRequest(send, retryOptions);
+			}
+			// The response's own `usage.speed` overrides this below when present. Until
+			// then a successful fast request is billed as fast (the API contract), and a
+			// fast request that was withheld or downgraded is recorded as standard.
+			if (fastModeRequested) output.speed = sendFast ? "fast" : "standard";
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			stream.push({ type: "start", partial: output });
 
@@ -668,10 +871,14 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					output.usage.cacheRead = event.message.usage.cache_read_input_tokens || 0;
 					output.usage.cacheWrite = event.message.usage.cache_creation_input_tokens || 0;
 					output.usage.cacheWrite1h = event.message.usage.cache_creation?.ephemeral_1h_input_tokens || 0;
+					// With the fast-mode beta the API reports which speed actually served
+					// the request; that value, not the request, is what gets billed.
+					const reportedSpeed = readReportedSpeed(event.message.usage);
+					if (reportedSpeed) output.speed = reportedSpeed;
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(model, output.usage);
+					calculateAnthropicCost(model, output);
 				} else if (event.type === "content_block_start") {
 					if (event.content_block.type === "text") {
 						const block: Block = {
@@ -840,11 +1047,13 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						if (thinkingTokens != null) {
 							output.usage.reasoning = thinkingTokens;
 						}
+						const reportedSpeed = readReportedSpeed(event.usage);
+						if (reportedSpeed) output.speed = reportedSpeed;
 					}
 					// Anthropic doesn't provide total_tokens, compute from components
 					output.usage.totalTokens =
 						output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-					calculateCost(model, output.usage);
+					calculateAnthropicCost(model, output);
 				}
 			}
 
@@ -942,7 +1151,12 @@ export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOpti
 ): AssistantMessageEventStream => {
 	assertRequestAuth(model.provider, options?.apiKey, options?.headers);
 
-	const base = buildBaseOptions(model, context, options, options?.apiKey);
+	// The "fast" processing tier is Anthropic fast mode here; "flex" has no
+	// Anthropic equivalent and is ignored.
+	const base: AnthropicOptions = {
+		...buildBaseOptions(model, context, options, options?.apiKey),
+		...(options?.serviceTier === "fast" ? { speed: "fast" as const } : {}),
+	};
 	if (!options?.reasoning) {
 		return stream(model, context, { ...base, thinkingEnabled: false } satisfies AnthropicOptions);
 	}
@@ -987,6 +1201,7 @@ function createClient(
 	interleavedThinking: boolean,
 	useFineGrainedToolStreamingBeta: boolean,
 	useServerSideFallbackBeta: boolean,
+	useFastModeBeta: boolean,
 	optionsHeaders?: ProviderHeaders,
 	fetch?: typeof globalThis.fetch,
 	dynamicHeaders?: Record<string, string>,
@@ -1005,6 +1220,11 @@ function createClient(
 		// Grants the `fallbacks` request parameter and applies fallback credit
 		// automatically on server-side retries (no separate credit header needed).
 		betaFeatures.push(SERVER_SIDE_FALLBACK_BETA);
+	}
+	if (useFastModeBeta) {
+		// Grants the `speed` request parameter and makes the response report
+		// `usage.speed`. Harmless on a request that ends up without `speed`.
+		betaFeatures.push(FAST_MODE_BETA);
 	}
 
 	// Copilot: Bearer auth, selective betas.
