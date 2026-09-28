@@ -74,6 +74,8 @@ describe("FeadsPresencePublisher", () => {
 		vi.stubEnv("FEADS_AGENT_TOKEN", "test-token");
 		vi.stubEnv("FEADS_TOKEN", undefined);
 		vi.stubEnv("FEADS_URL", "http://feads.test");
+		vi.stubEnv("PHI_CLIENT", undefined);
+		vi.stubEnv("TERM_PROGRAM", undefined);
 		feadsSessionState.startSession(`session-${Math.random()}`);
 		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
 	});
@@ -216,6 +218,30 @@ describe("FeadsPresencePublisher", () => {
 		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
 		await settle();
 		expect(bodyOf(vi.mocked(fetch).mock.calls[0]).rows).toEqual([expect.objectContaining({ display_name: "" })]);
+	});
+
+	it.each([
+		[{ PHI_CLIENT: "p3" }, "p3"],
+		[{ PHI_CLIENT: " Forca ", TERM_PROGRAM: "iTerm.app" }, "forca"],
+		[{ TERM_PROGRAM: "Orca" }, "forca"],
+		[{ PHI_CLIENT: "P3 Code" }, undefined],
+		[{ PHI_CLIENT: "a".repeat(33) }, undefined],
+		[{}, undefined],
+	])("attributes the launching ADE from %o", async (env, client) => {
+		for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+		const publisher = new FeadsPresencePublisher();
+		publishers.push(publisher);
+		publisher.publish(mainEvent());
+		publisher.publish(childEvent());
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		await settle();
+
+		const rows = bodyOf(vi.mocked(fetch).mock.calls[0]).rows as Array<Record<string, unknown>>;
+		expect(rows).toHaveLength(2);
+		for (const row of rows) {
+			if (client === undefined) expect("client" in row).toBe(false);
+			else expect(row.client).toBe(client);
+		}
 	});
 
 	it("skips legacy children without a stable runId and only maps allowlisted phases", async () => {

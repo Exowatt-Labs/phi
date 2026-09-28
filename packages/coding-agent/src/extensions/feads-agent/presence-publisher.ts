@@ -46,6 +46,8 @@ export interface FeadsPresenceRow {
 	activity: string;
 	context_percent: number;
 	started_at: number;
+	/** Launching ADE (e.g. `p3`, `forca`); omitted when unknown. */
+	client?: string;
 }
 
 export interface FeadsPresencePublisherOptions {
@@ -77,6 +79,14 @@ function usableToken(value: string | undefined): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const token = value.trim();
 	return token.length > 0 ? token : undefined;
+}
+
+type PresenceClientEnvironment = Partial<Pick<NodeJS.ProcessEnv, "PHI_CLIENT" | "TERM_PROGRAM">>;
+
+function resolvePresenceClient(environment: PresenceClientEnvironment = process.env): string | undefined {
+	const explicit = environment.PHI_CLIENT?.trim().toLowerCase();
+	if (explicit && explicit.length <= 32 && /^[a-z0-9][a-z0-9-]*$/u.test(explicit)) return explicit;
+	return environment.TERM_PROGRAM === "Orca" ? "forca" : undefined;
 }
 
 function resolvePresenceCredential(environment: FeadsCredentialEnvironment = process.env): FeadsCredential {
@@ -369,6 +379,7 @@ function runtimeEvent(event: unknown): { agent: AgentRecord; terminal: boolean }
 function projectEvent(
 	event: unknown,
 	snapshot: FeadsSessionSnapshot,
+	client?: string,
 ): { row: FeadsPresenceRow; terminal: boolean } | undefined {
 	if (snapshot.disabled || !snapshot.sessionId || !snapshot.runtimeId) return undefined;
 	const parsed = runtimeEvent(event);
@@ -398,6 +409,7 @@ function projectEvent(
 			activity: activityForAgent(agent, status),
 			context_percent: contextPercent,
 			started_at: startedAt,
+			...(client ? { client } : {}),
 		},
 		terminal,
 	};
@@ -426,6 +438,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	private readonly debounceMs: number;
 	private readonly heartbeatMs: number;
 	private readonly timeoutMs: number;
+	private readonly client = resolvePresenceClient();
 	private readonly active = new Map<string, FeadsPresenceRow>();
 	private readonly pending = new Map<string, FeadsPresenceRow>();
 	private readonly terminalRuns = new Set<string>();
@@ -464,7 +477,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 	publish(event: unknown): void {
 		if (this.disposed || !this.token) return;
 		const snapshot = feadsSessionState.current;
-		const projected = projectEvent(event, snapshot);
+		const projected = projectEvent(event, snapshot, this.client);
 		if (!projected) return;
 		const key = rowKey(projected.row);
 		if (this.terminalRuns.has(key)) return;
@@ -748,5 +761,6 @@ export const __testing = {
 	failureCategoryForError,
 	effectiveHost,
 	resolvePresenceCredential,
+	resolvePresenceClient,
 	resetPresenceStatus,
 };
