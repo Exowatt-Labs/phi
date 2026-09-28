@@ -4,6 +4,7 @@
 
 ### Added
 
+- Feads runtime-presence rows now carry an optional `client` field naming the launching ADE, from `PHI_CLIENT` (sanitized) or `TERM_PROGRAM=Orca` (`forca`). The key is omitted when neither resolves. See [Feads agent extension](docs/feads-agent.md#environment-contract).
 - Added privacy-safe subagent recovery diagnostics to persisted run snapshots and their board/status summaries. Child JSON `auto_retry_*` and `error_fallback*` events now expose bounded retry/fallback metadata, and assistant `responseModel` is retained as the served model without replacing the requested model. Raw provider errors, prompts, credentials, and stack traces are excluded.
 - Added routing visibility for Jev-routed `exowatt/auto` turns: the footer shows the last served model, assistant replies include a compact routing trailer, `/routing` reports served-model usage, estimated costs, and counterfactual savings, and served-model cost re-pricing plus `/session` cost breakdowns keyed `exowatt/auto → <served-model>` show real spend rather than the virtual model's placeholder price.
 - Added `phi auth token` for read-only, on-demand export of the configured Exowatt gateway API key, with TTY protection, exact text/JSON output, and no startup migrations or credential refresh.

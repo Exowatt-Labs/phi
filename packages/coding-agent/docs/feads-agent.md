@@ -9,6 +9,7 @@ The built-in `feads-agent` extension connects phi subagents to Feads identities 
 - The token is per user. Feads attributes each request to the identity that owns the bearer token. Each user must run phi with that user's own token; sharing one token makes the runs appear under the token owner's identity.
 - phi reads the selected token when the process starts. Changing or adding the variable requires restarting phi (and starting a new child process); `/feads-status` does not reload credentials.
 - `FEADS_URL` selects the Feads base URL. It defaults to `https://feads.apps.exowatt.com`. The status command reports only its parsed host, never credentials, paths, query strings, or fragments.
+- `PHI_CLIENT` names the ADE that launched phi (P3 Code sets `p3`, Forca sets `forca`). It is trimmed and lowercased, and must match `^[a-z0-9][a-z0-9-]*$` with at most 32 characters. Without a valid value, `TERM_PROGRAM=Orca` implies `forca`. phi reads it once at startup and sends it as each runtime-presence row's optional `client` field; when it resolves to nothing, rows omit the `client` key entirely.
 - `BEADS_ACTOR` is set in a delegated child environment to the actor returned by Feads. The extension does not invent or overwrite it in the parent.
 - `FEADS_BOARD` is an optional fallback board id when a touched issue does not provide a `board` argument and its id does not contain a usable prefix.
 
