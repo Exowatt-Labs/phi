@@ -119,6 +119,22 @@ describe("AgentSession image attachments", () => {
 		expect(getUserTexts(harness)).toEqual(["start", "A with image", "B text only"]);
 	});
 
+	it("steers a prompt sent while an earlier image prompt is still starting into that run", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("handled A"), fauxAssistantMessage("handled B")]);
+		const image = await makePng(2600, 100);
+
+		// Back to back, as P3 sends a quick second message while the first image is still being fitted.
+		const promptA = harness.session.prompt("A with image", {
+			images: [{ type: "image", data: image.toString("base64"), mimeType: "image/png" }],
+		});
+		const promptB = harness.session.prompt("B text only", { streamingBehavior: "steer" });
+		await Promise.all([promptA, promptB]);
+
+		expect(getUserTexts(harness)).toEqual(["A with image", "B text only"]);
+	});
+
 	it("fits an oversized supplied image to Claude's native view", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

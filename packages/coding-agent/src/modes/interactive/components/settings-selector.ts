@@ -683,7 +683,7 @@ export class SettingsSelectorComponent extends Container {
 		items.splice(supportsImages ? 3 : 1, 0, {
 			id: "auto-resize-images",
 			label: "Auto-resize images",
-			description: "Fit large images to the model's native resolution (2576px long edge) before sending",
+			description: "Fit large images to Claude's native resolution (2576px long edge) before sending",
 			currentValue: config.autoResizeImages ? "true" : "false",
 			values: ["true", "false"],
 		});

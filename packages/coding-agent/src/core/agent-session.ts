@@ -495,6 +495,8 @@ export class AgentSession {
 	/** Inputs whose images are still being prepared; later inputs queue behind them (see _inCallOrder). */
 	private _inputsPreparing = 0;
 	private _inputPreparation: Promise<unknown> = Promise.resolve();
+	/** Prompts admitted to start a run that has not started yet; later prompts treat them as streaming. */
+	private _promptsStarting = 0;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Provider-bound inputs waiting until request preparation can no longer add a context boundary. */
@@ -1791,6 +1793,7 @@ export class AgentSession {
 		const preflightResult = options?.preflightResult;
 		let preflightAcknowledged = false;
 		let messages: AgentMessage[] | undefined;
+		let starting = false;
 
 		try {
 			// Handle extension commands first (execute immediately, even during streaming)
@@ -1845,8 +1848,10 @@ export class AgentSession {
 					currentImages = await this._prepareImages(expandedText, currentImages);
 				}
 
-				// If streaming, queue via steer() or followUp() based on option
-				if (this.isStreaming) {
+				// If streaming, queue via steer() or followUp() based on option. A prompt that
+				// passed this point but has not started its run yet counts as streaming, so an
+				// input admitted behind it steers or queues into that run instead of starting another.
+				if (this.isStreaming || (this._promptsStarting > 0 && !this.isCompacting)) {
 					if (!options?.streamingBehavior) {
 						throw new Error(
 							"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
@@ -1868,6 +1873,9 @@ export class AgentSession {
 					await this._queueFollowUp(expandedText, currentImages);
 					return true;
 				}
+				// Counted inside the ordered section, so the next admitted input sees it.
+				this._promptsStarting++;
+				starting = true;
 				return false;
 			};
 			// Prompts with no images and no paths keep their original timing unless an earlier
@@ -1939,6 +1947,7 @@ export class AgentSession {
 
 			messages.push(...(await this._prepareAgentStart(expandedText, currentImages)));
 		} catch (error) {
+			if (starting) this._promptsStarting--;
 			if (!preflightAcknowledged) {
 				preflightResult?.(false);
 			}
@@ -1946,10 +1955,14 @@ export class AgentSession {
 		}
 
 		if (!messages) {
+			if (starting) this._promptsStarting--;
 			return;
 		}
 
-		await this._runAgentPrompt(messages);
+		// _runAgentPrompt marks the run active synchronously, so the handoff from "starting" has no gap.
+		const run = this._runAgentPrompt(messages);
+		if (starting) this._promptsStarting--;
+		await run;
 	}
 
 	/**

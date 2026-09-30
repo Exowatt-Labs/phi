@@ -31,6 +31,8 @@ export interface ImageRequestLimits {
 	manyImageMaxDimension: number;
 	/** Most images one request may carry; older ones beyond it are dropped. */
 	maxImagesPerRequest: number;
+	/** Most images one message may carry; older ones in that message are dropped. */
+	maxImagesPerMessage: number;
 	/** Total base64 image payload per request. */
 	requestImageBudgetBytes: number;
 }
@@ -42,6 +44,8 @@ export const DEFAULT_IMAGE_REQUEST_LIMITS: ImageRequestLimits = {
 	manyImageMaxDimension: 2000,
 	// Anthropic allows 100 images per request on 200K-context models and 600 on the rest.
 	maxImagesPerRequest: 100,
+	// Bedrock Converse accepts at most 20 images in one message's content.
+	maxImagesPerMessage: 20,
 	// Bedrock caps the whole InvokeModel body at 25,000,000 bytes; leave room for text, tools, and JSON.
 	requestImageBudgetBytes: 16 * 1024 * 1024,
 };
@@ -176,9 +180,10 @@ async function compactImage(image: ImageContent): Promise<RequestImage> {
 
 /**
  * Return `messages` with every image inside provider limits for one request: per-image
- * size and dimensions, the stricter dimension limit for many-image requests, an image
- * count cap, and a total payload budget. Only violations are touched; the input is never
- * mutated, and when nothing needs fixing the same array is returned.
+ * size and dimensions, the stricter dimension limit for many-image requests, image count
+ * caps per request and per message, and a total payload budget. Only violations and
+ * images whose dimensions cannot be read are touched; the input is never mutated, and
+ * when nothing needs fixing the same array is returned.
  */
 export async function fitImagesToProviderLimits(
 	messages: Message[],
@@ -194,15 +199,32 @@ export async function fitImagesToProviderLimits(
 		});
 		if (refs.length === 0) return messages;
 
-		const dropped = Math.max(0, refs.length - limits.maxImagesPerRequest);
+		// The oldest images past the per-request cap, then past the per-message cap, are dropped.
+		const dropped = new Set<number>();
+		for (let index = 0; index < refs.length - limits.maxImagesPerRequest; index++) dropped.add(index);
+		const keptByMessage = new Map<number, number[]>();
+		refs.forEach((ref, index) => {
+			if (dropped.has(index)) return;
+			keptByMessage.set(ref.messageIndex, [...(keptByMessage.get(ref.messageIndex) ?? []), index]);
+		});
+		for (const indices of keptByMessage.values()) {
+			for (const index of indices.slice(0, Math.max(0, indices.length - limits.maxImagesPerMessage)))
+				dropped.add(index);
+		}
+
 		const maxDimension =
-			refs.length - dropped > limits.manyImageThreshold ? limits.manyImageMaxDimension : limits.maxDimension;
-		const fitted: RequestImage[] = refs.map(({ image }, index) => (index < dropped ? { ...OMITTED_EARLIER } : image));
+			refs.length - dropped.size > limits.manyImageThreshold ? limits.manyImageMaxDimension : limits.maxDimension;
+		const fitted: RequestImage[] = refs.map(({ image }, index) =>
+			dropped.has(index) ? { ...OMITTED_EARLIER } : image,
+		);
+		// An image whose dimensions cannot be read (corrupt data or an unsupported format) is fitted too:
+		// that converts what it can and replaces the rest with a note instead of sending it as is.
 		const oversized = refs.flatMap(({ image }, index) => {
-			if (index < dropped) return [];
+			if (dropped.has(index)) return [];
 			const dimensions = imageDimensions(image);
-			return image.data.length >= limits.maxImageBytes ||
-				(dimensions !== null && Math.max(dimensions.width, dimensions.height) > maxDimension)
+			return dimensions === null ||
+				image.data.length >= limits.maxImageBytes ||
+				Math.max(dimensions.width, dimensions.height) > maxDimension
 				? [index]
 				: [];
 		});

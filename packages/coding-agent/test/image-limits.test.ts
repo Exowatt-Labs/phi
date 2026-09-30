@@ -182,6 +182,33 @@ describe("fitImagesToProviderLimits", () => {
 		expect(blocks.slice(1)).toEqual(images.slice(1));
 	});
 
+	it("drops the oldest images in a message beyond the per-message image count", async () => {
+		const images = await Promise.all([1, 2, 3].map((seed) => makeImage(32, 32, "noise", seed)));
+		const other = await makeImage(32, 32, "noise", 4);
+		const fitted = await fitImagesToProviderLimits(
+			[user(other), user(...images)],
+			limits({ maxImagesPerMessage: 2 }),
+		);
+		const crowded = fitted[1].content as (TextContent | ImageContent)[];
+
+		expect(fitted[0].content).toEqual([other]);
+		expect(crowded[0].type).toBe("text");
+		expect(crowded.slice(1)).toEqual(images.slice(1));
+	});
+
+	it("replaces a small image it cannot read with a note instead of sending it as is", async () => {
+		const corrupt: ImageContent = {
+			type: "image",
+			data: Buffer.alloc(64, 7).toString("base64"),
+			mimeType: "image/png",
+		};
+		const fitted = await fitImagesToProviderLimits([user(corrupt)]);
+		const block = (fitted[0].content as (TextContent | ImageContent)[])[0];
+
+		expect(block.type).toBe("text");
+		expect((block as TextContent).text).toContain("Image omitted");
+	});
+
 	it("fits an image past the 8000px hard limit even in a small request", async () => {
 		const tall = await makeImage(8100, 8, "bands");
 		const fitted = await fitImagesToProviderLimits([user(tall)]);
