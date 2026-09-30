@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added optional per-model `compaction.softCeilingTokens` metadata for host context-budget policies.
 - Added `AssistantMessage.routing` (`RoutingInfo`): for the Exowatt gateway's `auto` model group, the openai-completions API captures the served model group, upstream model, call id, gateway-reported cost and optional Jev tier/intent/confidence from response headers.
 - Added typed `AssistantMessage.authRequired` recovery metadata for terminal OAuth failures, including the provider, reason, safe login instructions, and whether the stale credential was invalidated.
 - Added `AssistantMessage.providerErrorMessage`, carrying the provider's own error text when phi prefixed `errorMessage` with the model the request was addressed to. Every text classifier in the library (`isContextOverflow`, `isRetryableAssistantError`, `isProviderUnavailableAssistantError`, `isRefusalAssistantError`) now keys on it, so attribution stays a presentation concern and cannot widen or narrow what a pattern matches.
@@ -19,6 +20,8 @@
 
 ### Fixed
 
+- Updated Anthropic OAuth request user-agent compatibility to Claude CLI 2.1.280 so current Opus models no longer reject requests with `claude_code_version_too_old`.
+- Fixed Codex `streamSimple()` dropping `serviceTier`, so session Fast mode and `--service-tier fast` now reach HTTP and WebSocket requests as `service_tier: "priority"`, the wire name accepted by the ChatGPT Codex endpoint. Fast responses apply premium cost estimates and report `AssistantMessage.speed`; explicit provider downgrades to `default` retain standard speed and pricing.
 - Fixed opaque Exowatt gateway failures on the OpenAI Responses path: a 5xx surfaced mid-stream (HTTP 200 followed by an SSE `error` event) now yields an actionable headline naming the requested model, upstream status, deployment/model/region, gateway retry/fallback attempts when LiteLLM exposes them, retry advice, the call ID and the gateway status dashboard. Client, authentication, abort and local errors keep their previous messages, and the raw provider text stays in `providerErrorMessage`.
 - Fixed OpenAI Responses streams losing a turn to a transient upstream 5xx that arrives after `response.created` but before any text, reasoning or tool-call output: phi now retries such a stream once (honouring `Retry-After`), without duplicating the `start` event. Streams that already emitted semantic output are never replayed.
 - Fixed Kimi Coding disappearing from freshly generated model catalogs after models.dev renamed its source provider key to `kimi-code-plan-global`.

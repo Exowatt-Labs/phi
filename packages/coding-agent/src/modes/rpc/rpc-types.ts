@@ -7,10 +7,11 @@
 
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, Model } from "@earendil-works/pi-ai";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type ServiceTier } from "@earendil-works/pi-ai";
 import type { SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
+import { getSupportedServiceTiers } from "../../core/service-tier.ts";
 import type { SessionEntry, SessionTreeNode } from "../../core/session-manager.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 
@@ -24,11 +25,15 @@ import type { SourceInfo } from "../../core/source-info.ts";
  * reimplement. Hosts that did not reimplement them offered every level in their
  * picker, including ones the provider rejects.
  */
-export type RpcModelInfo = Model<any> & { thinkingLevels: ThinkingLevel[] };
+export type RpcModelInfo = Model<any> & { thinkingLevels: ThinkingLevel[]; serviceTiers: readonly ServiceTier[] };
 
 /** Decorate a catalog model for the wire. See {@link RpcModelInfo}. */
 export function toRpcModelInfo(model: Model<any>): RpcModelInfo {
-	return { ...model, thinkingLevels: getSupportedThinkingLevels(model) as ThinkingLevel[] };
+	return {
+		...model,
+		thinkingLevels: getSupportedThinkingLevels(model) as ThinkingLevel[],
+		serviceTiers: getSupportedServiceTiers(model),
+	};
 }
 
 // ============================================================================
@@ -49,7 +54,8 @@ export type RpcCommand =
 	// Model
 	| { id?: string; type: "set_model"; provider: string; modelId: string; persist?: boolean }
 	| { id?: string; type: "cycle_model" }
-	| { id?: string; type: "get_available_models" }
+	| { id?: string; type: "get_available_models"; scope?: "configured" | "all" }
+	| { id?: string; type: "set_service_tier"; tier: ServiceTier }
 
 	// Thinking
 	| { id?: string; type: "set_thinking_level"; level: ThinkingLevel }
@@ -113,6 +119,7 @@ export interface RpcSlashCommand {
 export interface RpcSessionState {
 	model?: Model<any>;
 	thinkingLevel: ThinkingLevel;
+	serviceTier?: ServiceTier;
 	isStreaming: boolean;
 	isCompacting: boolean;
 	steeringMode: "all" | "one-at-a-time";
@@ -163,6 +170,7 @@ export type RpcResponse =
 			success: true;
 			data: { models: RpcModelInfo[] };
 	  }
+	| { id?: string; type: "response"; command: "set_service_tier"; success: true; data: { serviceTier: ServiceTier } }
 
 	// Thinking
 	| { id?: string; type: "response"; command: "set_thinking_level"; success: true }

@@ -30,12 +30,16 @@ Use `/trust` in interactive mode to save a project trust decision for future ses
 | `defaultProvider` | string | - | Default provider (e.g., `"anthropic"`, `"openai"`) |
 | `defaultModel` | string | - | Default model ID |
 | `defaultThinkingLevel` | string | - | `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` |
-| `serviceTier` | string | `"default"` | OpenAI processing tier: `"fast"`, `"default"`, or `"flex"`. Unsupported providers ignore it. |
+| `serviceTier` | string | `"default"` | Processing tier: `"fast"`, `"default"`, or OpenAI-only `"flex"`. Fast also enables Anthropic fast mode on supported first-party Opus models. |
 | `hideThinkingBlock` | boolean | `false` | Hide thinking blocks in output |
 | `showCacheMissNotices` | boolean | `false` | Show transcript notices for significant prompt-cache misses |
 | `thinkingBudgets` | object | - | Custom token budgets per thinking level |
 
 Select **Service tier** in `/settings` to persist the default, or use `--service-tier` for one process. Fast mode has premium pricing; Flex is discounted but can have longer or variable latency. Providers report the tier actually used, and phi uses that response tier for local cost accounting when available.
+
+Use `/fast on`, `/fast off`, or `/fast status` in interactive mode for a session-only choice, restored by `/resume` without changing the default for other sessions. Codex sessions map Phi's `fast` choice to `service_tier: "priority"` on both HTTP and WebSocket requests, as required by the ChatGPT Codex endpoint. GPT-6 Astra, GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna support Fast where your account and workspace allow it; account refusals remain visible, and a response downgraded to `default` is recorded at standard speed and price. Local token-cost estimates use the 2× paid-credit rate; included subscription limits can be consumed at a different multiplier. See [OpenAI's Fast availability and billing](https://learn.chatgpt.com/docs/agent-configuration/speed).
+
+Anthropic Fast is available on Claude Opus 5.5, Opus 5, and Opus 4.8 through the Claude API, subject to organization access. Fable, Sonnet, Haiku, and the cloud-provider Claude endpoints do not offer this mode. Phi retries an eligible Fast request at standard speed when capacity or organization access prevents Fast, and reports the fallback. See [Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
 
 #### thinkingBudgets
 

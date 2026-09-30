@@ -20,6 +20,7 @@ import type {
 	Context,
 	ImageContent,
 	Model,
+	ServiceTier,
 	StopReason,
 	TextContent,
 	TextSignatureV1,
@@ -102,17 +103,16 @@ function convertToolResultOutput<TApi extends Api>(
 	return output;
 }
 
+export type OpenAIResponsesServiceTier = ResponseCreateParamsStreaming["service_tier"] | ServiceTier;
+
 export interface OpenAIResponsesStreamOptions {
-	serviceTier?: ResponseCreateParamsStreaming["service_tier"];
+	serviceTier?: OpenAIResponsesServiceTier;
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
 	resolveServiceTier?: (
-		responseServiceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
-		requestServiceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
-	) => ResponseCreateParamsStreaming["service_tier"] | undefined;
-	applyServiceTierPricing?: (
-		usage: Usage,
-		serviceTier: ResponseCreateParamsStreaming["service_tier"] | undefined,
-	) => void;
+		responseServiceTier: OpenAIResponsesServiceTier | undefined,
+		requestServiceTier: OpenAIResponsesServiceTier | undefined,
+	) => OpenAIResponsesServiceTier | undefined;
+	applyServiceTierPricing?: (usage: Usage, serviceTier: OpenAIResponsesServiceTier | undefined) => void;
 	/** HTTP response headers to preserve for errors emitted inside an SSE stream. */
 	responseHeaders?: Headers;
 }
@@ -654,6 +654,9 @@ export async function processResponsesStream<TApi extends Api>(
 				? options.resolveServiceTier(response?.service_tier, options.serviceTier)
 				: (response?.service_tier ?? options.serviceTier);
 			options.applyServiceTierPricing(output.usage, serviceTier);
+			if (options.serviceTier === "fast" || serviceTier === "fast" || serviceTier === "priority") {
+				output.speed = serviceTier === "fast" || serviceTier === "priority" ? "fast" : "standard";
+			}
 		}
 		// Map status to stop reason
 		const status = response?.status;

@@ -19,12 +19,14 @@ import type {
 	ExtensionWidgetOptions,
 	WorkingIndicatorOptions,
 } from "../../core/extensions/index.ts";
+import { resolveModelScope } from "../../core/model-resolver.ts";
 import {
 	flushRawStdout,
 	takeOverStdout,
 	waitForRawStdoutBackpressure,
 	writeRawStdout,
 } from "../../core/output-guard.ts";
+import { getSupportedServiceTiers } from "../../core/service-tier.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
@@ -462,6 +464,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				const state: RpcSessionState = {
 					model: session.model,
 					thinkingLevel: session.thinkingLevel,
+					serviceTier: session.serviceTier ?? "default",
 					isStreaming: session.isStreaming,
 					isCompacting: session.isCompacting,
 					steeringMode: session.steeringMode,
@@ -502,11 +505,29 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "get_available_models": {
-				const models = await session.modelRuntime.getAvailable();
+				if (command.scope !== undefined && command.scope !== "configured" && command.scope !== "all") {
+					return error(id, "get_available_models", "Invalid scope: expected configured or all");
+				}
+				const patterns =
+					session.scopedModels.length > 0
+						? session.scopedModels.map(({ model }) => `${model.provider}/${model.id}`)
+						: session.settingsManager.getEnabledModels();
+				const models =
+					command.scope !== "all" && patterns && patterns.length > 0
+						? (await resolveModelScope(patterns, session.modelRuntime)).map(({ model }) => model)
+						: await session.modelRuntime.getAvailable();
 				// Decorated with the resolved level list rather than leaving every host to
 				// reimplement `thinkingLevelMap` semantics; a host that did not reimplement
 				// them offered every level in its picker, including ones the provider rejects.
 				return success(id, "get_available_models", { models: models.map(toRpcModelInfo) });
+			}
+
+			case "set_service_tier": {
+				if (!session.model || !getSupportedServiceTiers(session.model).includes(command.tier)) {
+					return error(id, "set_service_tier", `Service tier is not supported by this model: ${command.tier}`);
+				}
+				session.setServiceTier(command.tier);
+				return success(id, "set_service_tier", { serviceTier: session.serviceTier ?? "default" });
 			}
 
 			// =================================================================

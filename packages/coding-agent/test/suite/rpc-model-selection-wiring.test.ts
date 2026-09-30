@@ -172,4 +172,117 @@ describe("RPC model selection wiring", () => {
 			cleanup();
 		}
 	});
+
+	test("model discovery respects configured patterns and preserves their order", async () => {
+		const { harness, lineHandler, cleanup } = await startRpcMode();
+		try {
+			harness.settingsManager.setEnabledModels(["faux-plain", "*thinker*"]);
+			const response = await sendCommand(lineHandler, { id: "scoped", type: "get_available_models" });
+			expect(response).toMatchObject({ success: true });
+			const models = (response.data as { models: { id: string }[] }).models;
+			expect(models.map((model) => model.id)).toEqual(["faux-plain", "faux-thinker"]);
+			harness.settingsManager.setEnabledModels(["faux-plain"]);
+			const narrowed = await sendCommand(lineHandler, { id: "narrowed", type: "get_available_models" });
+			expect((narrowed.data as { models: { id: string }[] }).models.map((model) => model.id)).toEqual([
+				"faux-plain",
+			]);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("explicit all scope bypasses a curated picker", async () => {
+		const { harness, lineHandler, cleanup } = await startRpcMode();
+		try {
+			harness.settingsManager.setEnabledModels(["faux-plain"]);
+			const response = await sendCommand(lineHandler, { id: "all", type: "get_available_models", scope: "all" });
+			expect((response.data as { models: { id: string }[] }).models.map((model) => model.id)).toEqual(
+				expect.arrayContaining(["faux-plain", "faux-thinker"]),
+			);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("an unmatched configured scope does not expose the full catalog", async () => {
+		const { harness, lineHandler, cleanup } = await startRpcMode();
+		try {
+			harness.settingsManager.setEnabledModels(["missing-provider/missing-model"]);
+			const response = await sendCommand(lineHandler, { id: "missing", type: "get_available_models" });
+			expect(response).toMatchObject({ success: true, data: { models: [] } });
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("an explicit session scope takes precedence over settings", async () => {
+		const { harness, lineHandler, cleanup } = await startRpcMode();
+		try {
+			harness.settingsManager.setEnabledModels(["faux-plain"]);
+			harness.session.setScopedModels([{ model: harness.getModel("faux-thinker")! }]);
+			const response = await sendCommand(lineHandler, { id: "cli-scope", type: "get_available_models" });
+			expect((response.data as { models: { id: string }[] }).models.map((model) => model.id)).toEqual([
+				"faux-thinker",
+			]);
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("rejects an unknown discovery scope", async () => {
+		const { lineHandler, cleanup } = await startRpcMode();
+		try {
+			const response = await sendCommand(lineHandler, {
+				id: "invalid-scope",
+				type: "get_available_models",
+				scope: "invalid",
+			});
+			expect(response).toMatchObject({ success: false, error: "Invalid scope: expected configured or all" });
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("reports tiers and rejects Fast on an unsupported model", async () => {
+		const { harness, lineHandler, cleanup } = await startRpcMode();
+		try {
+			const models = await sendCommand(lineHandler, { id: "tiers", type: "get_available_models" });
+			expect((models.data as { models: { serviceTiers: string[] }[] }).models).toEqual(
+				expect.arrayContaining([expect.objectContaining({ id: "faux-plain", serviceTiers: ["default"] })]),
+			);
+			const response = await sendCommand(lineHandler, { id: "fast", type: "set_service_tier", tier: "fast" });
+			expect(response).toMatchObject({ success: false, error: "Service tier is not supported by this model: fast" });
+			expect(harness.session.serviceTier).not.toBe("fast");
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("service-tier commands update session state without changing global settings", async () => {
+		const { harness, lineHandler, cleanup } = await startRpcMode();
+		try {
+			harness.settingsManager.setServiceTier("fast");
+			const persist = vi.spyOn(harness.settingsManager, "setServiceTier");
+			const response = await sendCommand(lineHandler, { id: "standard", type: "set_service_tier", tier: "default" });
+			expect(response).toMatchObject({ success: true, data: { serviceTier: "default" } });
+			const state = await sendCommand(lineHandler, { id: "state", type: "get_state" });
+			expect(state).toMatchObject({ success: true, data: { serviceTier: "default" } });
+			expect(persist).not.toHaveBeenCalled();
+			expect(harness.settingsManager.getServiceTier()).toBe("fast");
+		} finally {
+			cleanup();
+		}
+	});
+
+	test("rejects an unknown service tier without changing the session", async () => {
+		const { harness, lineHandler, cleanup } = await startRpcMode();
+		try {
+			const previous = harness.session.serviceTier;
+			const response = await sendCommand(lineHandler, { id: "bad-tier", type: "set_service_tier", tier: "turbo" });
+			expect(response).toMatchObject({ success: false });
+			expect(harness.session.serviceTier).toBe(previous);
+		} finally {
+			cleanup();
+		}
+	});
 });

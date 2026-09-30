@@ -8,6 +8,7 @@ should be offered upstream instead of growing private divergence.
 
 | Change | Commit / PR | Why |
 |---|---|---|
+| Scoped RPC model discovery and service-tier controls (`get_available_models`, `scope: "all"`, `serviceTiers`, `set_service_tier`) plus Codex Fast forwarding in `streamSimple()` | this repo | P3 and other hosts now see the configured Phi shortlist instead of every authenticated catalog model. Supported Claude and Codex models advertise Fast capability; a host can change it per session without changing global settings. Codex Fast reaches both transports, and speed/cost reflect the served tier. |
 | Removed all upstream GitHub Actions workflows | `2976043` | Upstream CI (release, publish, skill round-trip matrix) isn't applicable to the private fork; it ran red and consumed runners. Exowatt adds back only what we need (docs deploy). |
 | Added Exowatt docs site (`mkdocs.yml`, `docs/`, `Taskfile.yml`, `docs-requirements.txt`, deploy workflow) | this repo | House-standard docs + proposals home at [phi.docs.exowatt.com](https://phi.docs.exowatt.com). |
 | Rebranded the CLI to **phi** (`piConfig.name`, `bin: {phi, pi}`, hardcoded display strings → `APP_NAME`) | this repo | The product name at Exowatt. Storage and protocol identity stay `pi`-shaped — the rule and the full display/functional table live in [Branding](branding.md). |

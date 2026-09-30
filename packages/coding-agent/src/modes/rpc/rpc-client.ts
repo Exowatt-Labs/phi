@@ -6,7 +6,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { ImageContent, ServiceTier } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent, SessionStats } from "../../core/agent-session.ts";
 import type { BashResult } from "../../core/bash-executor.ts";
 import type { CompactionResult } from "../../core/compaction/index.ts";
@@ -46,6 +46,8 @@ export interface ModelInfo {
 	reasoning: boolean;
 	/** Thinking levels this model actually supports, best offered as-is in a host's picker. */
 	thinkingLevels: ThinkingLevel[];
+	/** Service tiers supported by this model; account eligibility is provider-controlled. */
+	serviceTiers: readonly ServiceTier[];
 }
 
 export type RpcEventListener = (event: AgentSessionEvent) => void;
@@ -266,11 +268,19 @@ export class RpcClient {
 	}
 
 	/**
-	 * Get list of available models.
+	 * Get available models in the configured picker scope, or the full catalog.
 	 */
-	async getAvailableModels(): Promise<ModelInfo[]> {
-		const response = await this.send({ type: "get_available_models" });
+	async getAvailableModels(scope?: "configured" | "all"): Promise<ModelInfo[]> {
+		const response = await this.send({ type: "get_available_models", ...(scope === undefined ? {} : { scope }) });
 		return this.getData<{ models: ModelInfo[] }>(response).models;
+	}
+
+	/**
+	 * Set the service tier for this session without changing global settings.
+	 */
+	async setServiceTier(tier: ServiceTier): Promise<ServiceTier> {
+		const response = await this.send({ type: "set_service_tier", tier });
+		return this.getData<{ serviceTier: ServiceTier }>(response).serviceTier;
 	}
 
 	/**

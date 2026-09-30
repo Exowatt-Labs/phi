@@ -176,6 +176,7 @@ Response:
   "data": {
     "model": {...},
     "thinkingLevel": "medium",
+    "serviceTier": "default",
     "isStreaming": false,
     "isCompacting": false,
     "steeringMode": "all",
@@ -266,13 +267,15 @@ The `model` field is a full [Model](#model) object.
 
 #### get_available_models
 
-List all configured models.
+List models in the configured picker scope, in configured order. An explicit session scope (`--models`) takes precedence over `enabledModels` in settings. With neither configured, discovery returns all available models. An unmatched configured scope returns an empty list.
 
 ```json
 {"type": "get_available_models"}
 ```
 
-Response contains an array of full [Model](#model) objects, each with an extra `thinkingLevels` array:
+Hosts that need the complete catalog can explicitly request it with `{"type": "get_available_models", "scope": "all"}`. The default scope is `"configured"`.
+
+Response contains an array of full [Model](#model) objects, each with extra `thinkingLevels` and `serviceTiers` arrays:
 ```json
 {
   "type": "response",
@@ -284,7 +287,8 @@ Response contains an array of full [Model](#model) objects, each with an extra `
         "provider": "anthropic",
         "id": "claude-fable-5",
         "reasoning": true,
-        "thinkingLevels": ["minimal", "low", "medium", "high", "xhigh", "max"]
+        "thinkingLevels": ["minimal", "low", "medium", "high", "xhigh", "max"],
+        "serviceTiers": ["default"]
       }
     ]
   }
@@ -292,6 +296,22 @@ Response contains an array of full [Model](#model) objects, each with an extra `
 ```
 
 `thinkingLevels` is the resolved list of levels the model actually supports — use it directly for a model picker. Deriving it from the raw `thinkingLevelMap` requires reimplementing its asymmetric semantics (an absent key means *supported* for `off`…`high` but *unsupported* for `xhigh`/`max`, an explicit `null` means unsupported), and a host that does not reimplement it offers levels the provider rejects. A non-reasoning model reports `["off"]`.
+
+`serviceTiers` lists documented model support. Eligible first-party Anthropic Opus and Codex models advertise `["default", "fast"]`; other models advertise `["default"]`. The provider still controls account and workspace access to Fast mode.
+
+#### set_service_tier
+
+Set the selected model's service tier for the current session. This records the override in session history without changing global settings. Unsupported tiers return an error.
+
+```json
+{"type": "set_service_tier", "tier": "fast"}
+```
+
+```json
+{"type": "response", "command": "set_service_tier", "success": true, "data": {"serviceTier": "fast"}}
+```
+
+Send `"tier": "default"` to turn Fast mode off. `get_state` reports the current `serviceTier`, and `RpcClient.setServiceTier(tier)` returns the applied tier.
 
 ### Thinking
 

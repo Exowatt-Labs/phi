@@ -1,7 +1,7 @@
 {
   "name": "pi-extension-custom-provider-anthropic",
   "private": true,
-  "version": "0.83.0-exo.55",
+  "version": "0.83.0-exo.56",
   "type": "module",
   "scripts": {
     "clean": "echo 'nothing to clean'",
