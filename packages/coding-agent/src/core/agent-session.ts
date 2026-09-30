@@ -55,6 +55,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
+import { fitSuppliedImages } from "../utils/image-limits.ts";
 import { collectImageAttachmentsFromText, hasImagePathCandidates } from "../utils/image-path-attach.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
@@ -1832,12 +1833,13 @@ export class AgentSession {
 				expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 			}
 
-			// Attach images referenced by path in the message text. Pasted
-			// screenshots arrive as temp-file paths; without this the model only
-			// sees them if it volunteers a read-tool call on the path. Guarded by
-			// a sync pre-check so pathless prompts keep their original timing.
-			if (hasImagePathCandidates(expandedText)) {
-				currentImages = await this._attachImagePathsFromText(expandedText, currentImages);
+			// Fit supplied images to provider limits and attach images referenced
+			// by path in the message text. Pasted screenshots arrive as temp-file
+			// paths; without this the model only sees them if it volunteers a
+			// read-tool call on the path. Guarded by a sync pre-check so prompts
+			// with no images and no paths keep their original timing.
+			if (currentImages?.length || hasImagePathCandidates(expandedText)) {
+				currentImages = await this._prepareImages(expandedText, currentImages);
 			}
 
 			// If streaming, queue via steer() or followUp() based on option
@@ -2024,8 +2026,8 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		// Sync pre-check: steering must enqueue synchronously when no images are involved.
-		if (hasImagePathCandidates(expandedText)) {
-			images = await this._attachImagePathsFromText(expandedText, images);
+		if (images?.length || hasImagePathCandidates(expandedText)) {
+			images = await this._prepareImages(expandedText, images);
 		}
 		await this._queueSteer(expandedText, images);
 	}
@@ -2048,8 +2050,8 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		// Sync pre-check: follow-ups must enqueue synchronously when no images are involved.
-		if (hasImagePathCandidates(expandedText)) {
-			images = await this._attachImagePathsFromText(expandedText, images);
+		if (images?.length || hasImagePathCandidates(expandedText)) {
+			images = await this._prepareImages(expandedText, images);
 		}
 		await this._queueFollowUp(expandedText, images);
 	}
@@ -2089,20 +2091,25 @@ export class AgentSession {
 	}
 
 	/**
-	 * Best-effort auto-attach of images referenced by file path in the message
-	 * text (e.g. terminal-pasted screenshots). Returns the combined attachments;
-	 * failures never block the prompt.
+	 * Fit supplied images (RPC/SDK `images`) to provider limits, then best-effort
+	 * auto-attach images referenced by file path in the message text (e.g.
+	 * terminal-pasted screenshots). A referenced file byte-identical to a supplied
+	 * image is not attached again: hosts such as P3 Code send an attachment's
+	 * bytes and also name its saved path. Failures never block the prompt.
 	 */
-	private async _attachImagePathsFromText(
-		text: string,
-		images: ImageContent[] | undefined,
-	): Promise<ImageContent[] | undefined> {
+	private async _prepareImages(text: string, images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
+		const supplied = images?.length
+			? await fitSuppliedImages(images, { autoResizeImages: this.settingsManager.getImageAutoResize() })
+			: images;
+		if (!hasImagePathCandidates(text)) return supplied;
 		try {
-			const { images: detected } = await collectImageAttachmentsFromText(text, this._cwd);
-			if (detected.length === 0) return images;
-			return [...(images ?? []), ...detected];
+			const { images: detected } = await collectImageAttachmentsFromText(text, this._cwd, {
+				skipIdenticalTo: images,
+			});
+			if (detected.length === 0) return supplied;
+			return [...(supplied ?? []), ...detected];
 		} catch {
-			return images;
+			return supplied;
 		}
 	}
 

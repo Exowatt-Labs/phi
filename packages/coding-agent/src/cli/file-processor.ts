@@ -16,7 +16,7 @@ export interface ProcessedFiles {
 }
 
 export interface ProcessFileOptions {
-	/** Whether to auto-resize images to 2000x2000 max. Default: true */
+	/** Whether to fit images to Claude's native resolution (2576px long edge, 4784 visual tokens). Default: true */
 	autoResizeImages?: boolean;
 }
 

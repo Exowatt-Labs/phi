@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
 import { enabledModelBundlePaths } from "../extensions/hub/model-bundles.ts";
+import { fitImagesToProviderLimits } from "../utils/image-limits.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, type ServiceTierRef } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
@@ -267,12 +268,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	let agent: Agent;
 
-	// Create convertToLlm wrapper that filters images if blockImages is enabled (defense-in-depth)
-	const convertToLlmWithBlockImages = (messages: AgentMessage[]): Message[] => {
+	// Create convertToLlm wrapper that filters images if blockImages is enabled (defense-in-depth),
+	// and otherwise keeps every image within provider limits for this request
+	const convertToLlmWithBlockImages = async (messages: AgentMessage[]): Promise<Message[]> => {
 		const converted = convertToLlm(messages);
 		// Check setting dynamically so mid-session changes take effect
 		if (!settingsManager.getBlockImages()) {
-			return converted;
+			return fitImagesToProviderLimits(converted);
 		}
 		// Filter out ImageContent from all messages, replacing with text placeholder
 		return converted.map((msg) => {

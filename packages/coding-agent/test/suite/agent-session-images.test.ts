@@ -1,0 +1,85 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fauxAssistantMessage, type ImageContent } from "@earendil-works/pi-ai";
+import { getImageDimensions } from "@earendil-works/pi-tui";
+import { afterEach, describe, expect, it } from "vitest";
+import { loadPhoton } from "../../src/utils/photon.ts";
+import { createHarness, type Harness } from "./harness.ts";
+
+async function makePng(width: number, height: number, band = 0): Promise<Buffer> {
+	const photon = await loadPhoton();
+	if (!photon) throw new Error("Photon failed to load");
+	const pixels = new Uint8Array(width * height * 4);
+	for (let i = 0; i < width * height; i++) {
+		pixels[i * 4 + ((Math.floor((i % width) / 30) + band) % 3)] = 200;
+		pixels[i * 4 + 3] = 255;
+	}
+	const image = new photon.PhotonImage(pixels, width, height);
+	try {
+		return Buffer.from(image.get_bytes());
+	} finally {
+		image.free();
+	}
+}
+
+function userImages(harness: Harness): ImageContent[] {
+	const userMessage = harness.session.messages.find((message) => message.role === "user");
+	if (!userMessage || !Array.isArray(userMessage.content)) return [];
+	return userMessage.content.filter((block): block is ImageContent => block.type === "image");
+}
+
+describe("AgentSession image attachments", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) {
+			harnesses.pop()?.cleanup();
+		}
+	});
+
+	it("sends a pasted image once when the host supplies its bytes and also names its saved path", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("seen")]);
+		const bytes = await makePng(120, 80);
+		const savedPath = join(harness.tempDir, "0acbceb2-attachment.png");
+		writeFileSync(savedPath, bytes);
+
+		// The shape P3 Code sends: the bytes in `images`, the saved path in the text.
+		await harness.session.prompt(
+			`what is this?\n\n[Attached image "Screenshot 2026-09-30 at 10.14.46 AM.png" is saved at: ${savedPath}]`,
+			{ images: [{ type: "image", data: bytes.toString("base64"), mimeType: "image/png" }] },
+		);
+
+		expect(userImages(harness)).toHaveLength(1);
+	});
+
+	it("fits an oversized supplied image to Claude's native view", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("seen")]);
+		const bytes = await makePng(3376, 1788);
+
+		await harness.session.prompt("what is this?", {
+			images: [{ type: "image", data: bytes.toString("base64"), mimeType: "image/png" }],
+		});
+
+		const [image] = userImages(harness);
+		expect(getImageDimensions(image.data, image.mimeType)).toEqual({ widthPx: 2576, heightPx: 1364 });
+	});
+
+	it("still attaches a referenced file that differs from the supplied images", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("seen")]);
+		const supplied = await makePng(60, 40);
+		const otherPath = join(harness.tempDir, "other.png");
+		writeFileSync(otherPath, await makePng(60, 40, 1));
+
+		await harness.session.prompt(`compare with ${otherPath}`, {
+			images: [{ type: "image", data: supplied.toString("base64"), mimeType: "image/png" }],
+		});
+
+		expect(userImages(harness)).toHaveLength(2);
+	});
+});

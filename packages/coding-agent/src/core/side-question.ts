@@ -10,6 +10,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, AssistantMessage, Message, Model, ThinkingLevel, Usage } from "@earendil-works/pi-ai";
+import { fitImagesToProviderLimits } from "../utils/image-limits.ts";
 import { convertToLlm } from "./messages.ts";
 import type { ModelRuntime } from "./model-runtime.ts";
 import type { SessionEntry } from "./session-manager.ts";
@@ -197,7 +198,7 @@ export async function runSideQuestion(
 			model,
 			{
 				systemPrompt,
-				messages,
+				messages: await fitImagesToProviderLimits(messages),
 				tools: [],
 			},
 			{
