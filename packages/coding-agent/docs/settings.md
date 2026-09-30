@@ -288,7 +288,7 @@ The Exowatt Bedrock Mantle gateway uses the raw-byte OpenAI/Anthropic-compatible
 | `terminal.showImages` | boolean | `true` | Show images in terminal (if supported) |
 | `terminal.imageWidthCells` | number | `60` | Preferred inline image width in terminal cells |
 | `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when content shrinks (can cause flicker) |
-| `images.autoResize` | boolean | `true` | Fit images to Claude's native resolution (2576px long edge, 4784 visual tokens) before sending; smaller images pass through untouched |
+| `images.autoResize` | boolean | `true` | Fit images to Claude's native resolution (2576px long edge, 4784 visual tokens) before sending; smaller images pass through untouched. Hard provider limits are enforced per request even when off |
 | `images.blockImages` | boolean | `false` | Block all images from being sent to LLM |
 
 ### Shell

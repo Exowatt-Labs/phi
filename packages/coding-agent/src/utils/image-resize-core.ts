@@ -8,8 +8,8 @@ export interface ImageResizeOptions {
 	maxVisualTokens?: number;
 	maxBytes?: number; // Default: 4.5MB of base64 payload (below the 5MB per-image limit on Bedrock and Vertex)
 	/**
-	 * Lossless output (the smaller of PNG and lossless WebP) is used when it encodes below this size;
-	 * heavier images, typically photographic ones, use high-quality JPEG instead. Default: 2MB of base64
+	 * Lossless PNG is used when it encodes below this size; heavier images, typically photographic ones,
+	 * use high-quality JPEG instead. Default: 2MB of base64
 	 */
 	preferLosslessBelowBytes?: number;
 	jpegQuality?: number; // Default: 92
@@ -128,9 +128,12 @@ export function fitImageDimensions(
  * Images already within every limit are returned untouched. Otherwise, to keep as much of the image as
  * the model can see:
  * 1. Downscale only to the dimension and visual-token limits (Claude's native view by default)
- * 2. Encode losslessly (the smaller of PNG and lossless WebP) when that stays below preferLosslessBelowBytes
- * 3. Otherwise use high-quality JPEG (stepping down from jpegQuality to 75), or lossless if it fits and is smaller
+ * 2. Encode as PNG when that stays below preferLosslessBelowBytes
+ * 3. Otherwise use high-quality JPEG (stepping down from jpegQuality to 75), or PNG if it fits and is smaller
  * 4. If still too large, progressively reduce dimensions until 1x1
+ *
+ * Output is PNG or JPEG only: some providers (xAI, llama.cpp) cannot decode WebP, and a stored image
+ * a provider rejects would fail every later request in the session.
  */
 export async function resizeImageInProcess(
 	inputBytes: Uint8Array,
@@ -181,13 +184,7 @@ export async function resizeImageInProcess(
 			const source = resized ?? image!;
 
 			try {
-				let lossless = encodeCandidate(source.get_bytes(), "image/png");
-				try {
-					const webp = encodeCandidate(source.get_bytes_webp(), "image/webp");
-					if (webp.encodedSize < lossless.encodedSize) lossless = webp;
-				} catch {
-					// Keep PNG when the WebP encoder rejects the image.
-				}
+				const lossless = encodeCandidate(source.get_bytes(), "image/png");
 				if (lossless.encodedSize < Math.min(opts.maxBytes, opts.preferLosslessBelowBytes)) {
 					return lossless;
 				}

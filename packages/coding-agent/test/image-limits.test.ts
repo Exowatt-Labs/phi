@@ -136,10 +136,65 @@ describe("fitImagesToProviderLimits", () => {
 		expect(fitted.slice(2)).toEqual(messages.slice(2));
 		expect(blocks.reduce((sum, block) => sum + block.data.length, 0)).toBeLessThanOrEqual(requestImageBudgetBytes);
 
-		// Deterministic across turns: the same replacement objects come back, so the prompt cache holds.
-		const again = imagesOf(await fitImagesToProviderLimits(messages, limits({ requestImageBudgetBytes })));
+		// Production hands the guard a structured clone on every request (the extension runner's context
+		// pass), so reuse must survive new objects: the cached replacements come back, and the prompt cache holds.
+		const again = imagesOf(
+			await fitImagesToProviderLimits(structuredClone(messages), limits({ requestImageBudgetBytes })),
+		);
 		expect(again[0]).toBe(blocks[0]);
 		expect(again[1]).toBe(blocks[1]);
+	});
+
+	it("reuses a fitted oversized image across cloned requests", async () => {
+		const big = await makeImage(200, 150, "noise", 9);
+		const messages = [user(big)];
+		const maxImageBytes = Math.floor(big.data.length / 2);
+
+		const first = await fitImagesToProviderLimits(structuredClone(messages), limits({ maxImageBytes }));
+		const second = await fitImagesToProviderLimits(structuredClone(messages), limits({ maxImageBytes }));
+
+		expect((second[0].content as ImageContent[])[0]).toBe((first[0].content as ImageContent[])[0]);
+	});
+
+	it("never shrinks an image to meet the payload budget; it drops the oldest instead", async () => {
+		// Flat bands encode far smaller as PNG than as JPEG, so no same-size re-encode helps.
+		const images = await Promise.all([1, 2, 3, 4].map((seed) => makeImage(400, 300, "bands", seed)));
+		const total = images.reduce((sum, image) => sum + image.data.length, 0);
+		const fitted = await fitImagesToProviderLimits(
+			images.map((image) => user(image)),
+			limits({ requestImageBudgetBytes: total - 1 }),
+		);
+		const blocks = imagesOf(fitted);
+
+		expect(blocks[0].type).toBe("text");
+		expect(blocks.slice(1)).toEqual(images.slice(1));
+	});
+
+	it("drops the oldest images beyond the per-request image count", async () => {
+		const images = await Promise.all([1, 2, 3].map((seed) => makeImage(32, 32, "bands", seed)));
+		const fitted = await fitImagesToProviderLimits(
+			images.map((image) => user(image)),
+			limits({ maxImagesPerRequest: 2 }),
+		);
+		const blocks = imagesOf(fitted);
+
+		expect(blocks[0].type).toBe("text");
+		expect(blocks.slice(1)).toEqual(images.slice(1));
+	});
+
+	it("fits an image past the 8000px hard limit even in a small request", async () => {
+		const tall = await makeImage(8100, 8, "bands");
+		const fitted = await fitImagesToProviderLimits([user(tall)]);
+		const block = (fitted[0].content as ImageContent[])[0];
+		const dimensions = getImageDimensions(block.data, block.mimeType);
+
+		expect(dimensions).not.toBeNull();
+		expect(Math.max(dimensions!.widthPx, dimensions!.heightPx)).toBeLessThanOrEqual(8000);
+	});
+
+	it("returns the messages unchanged instead of throwing on malformed content", async () => {
+		const malformed = [{ role: "user", content: [null], timestamp: 0 }] as unknown as Message[];
+		await expect(fitImagesToProviderLimits(malformed)).resolves.toBe(malformed);
 	});
 
 	it("drops the oldest images when compaction alone cannot meet the payload budget", async () => {
@@ -165,6 +220,7 @@ describe("fitSuppliedImages", () => {
 
 		const dimensions = getImageDimensions(fittedLarge.data, fittedLarge.mimeType);
 		expect(dimensions).toEqual({ widthPx: 2576, heightPx: 1288 });
+		expect(["image/png", "image/jpeg"]).toContain(fittedLarge.mimeType);
 		expect(fittedSmall).toBe(small);
 	});
 

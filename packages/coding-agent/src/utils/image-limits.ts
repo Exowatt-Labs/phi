@@ -8,8 +8,13 @@
  * session is replayed on every turn, so a single oversized image would fail
  * every request after it. The guard fixes violations in the outgoing copy only;
  * the session keeps the originals.
+ *
+ * The limits are the strictest common ones (Anthropic on Bedrock and Vertex) and
+ * apply to every provider. They are hard limits, so they hold even when
+ * `images.autoResize` is off; images within them are never touched.
  */
 
+import { createHash } from "node:crypto";
 import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
 import { getImageDimensions } from "@earendil-works/pi-tui";
 import { processImage } from "./image-process.ts";
@@ -24,6 +29,8 @@ export interface ImageRequestLimits {
 	/** Past this many images in one request, every image must fit manyImageMaxDimension. */
 	manyImageThreshold: number;
 	manyImageMaxDimension: number;
+	/** Most images one request may carry; older ones beyond it are dropped. */
+	maxImagesPerRequest: number;
 	/** Total base64 image payload per request. */
 	requestImageBudgetBytes: number;
 }
@@ -33,6 +40,8 @@ export const DEFAULT_IMAGE_REQUEST_LIMITS: ImageRequestLimits = {
 	maxDimension: 8000,
 	manyImageThreshold: 20,
 	manyImageMaxDimension: 2000,
+	// Anthropic allows 100 images per request on 200K-context models and 600 on the rest.
+	maxImagesPerRequest: 100,
 	// Bedrock caps the whole InvokeModel body at 25,000,000 bytes; leave room for text, tools, and JSON.
 	requestImageBudgetBytes: 16 * 1024 * 1024,
 };
@@ -42,14 +51,19 @@ const UNTOUCHED_NEWEST_IMAGES = 3;
 const COMPACT_JPEG_QUALITY = 85;
 /** Enough base64 to reach the dimensions in any PNG, GIF, or WebP header and in most JPEGs. */
 const HEADER_SCAN_CHARS = 256 * 1024;
+/** Upper bound on the fitted and compacted images kept for reuse across requests. */
+const VARIANT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+/** Images fitted at once; each fit runs in its own worker thread. */
+const FIT_CONCURRENCY = 4;
 
+// Placeholders are copied at each use so no two content arrays share a block object.
 const OMITTED_OVERSIZED: TextContent = {
 	type: "text",
 	text: "[Image omitted from this request: it exceeds provider image limits and could not be reduced.]",
 };
-const OMITTED_FOR_BUDGET: TextContent = {
+const OMITTED_EARLIER: TextContent = {
 	type: "text",
-	text: "[Earlier image omitted from this request to stay within the provider's request size limit.]",
+	text: "[Earlier image omitted from this request to stay within the provider's request limits.]",
 };
 
 type RequestImage = ImageContent | TextContent;
@@ -60,34 +74,65 @@ interface ImageRef {
 	image: ImageContent;
 }
 
-// Image blocks are stable objects across turns (convertToLlm passes user and tool-result messages through),
-// so per-block caches make repeat requests cheap and keep the bytes identical for prompt caching.
-const dimensionsCache = new WeakMap<ImageContent, { width: number; height: number } | null>();
-const variantCache = new WeakMap<ImageContent, Map<string, Promise<RequestImage>>>();
+interface CachedVariant {
+	promise: Promise<RequestImage>;
+	bytes: number;
+}
+
+// Keyed by content, not object identity: the extension runner hands convertToLlm a structured clone of
+// the context on every call. Reuse makes repeat requests cheap and keeps their bytes identical for
+// prompt caching. Map order is least recently used first.
+const variantCache = new Map<string, CachedVariant>();
+let variantCacheBytes = 0;
+
+function contentKey(image: ImageContent): string {
+	return `${image.mimeType}:${createHash("sha1").update(image.data).digest("base64")}`;
+}
+
+function payloadBytes(image: RequestImage): number {
+	return image.type === "image" ? image.data.length : 0;
+}
+
+function cachedVariant(key: string, make: () => Promise<RequestImage>): Promise<RequestImage> {
+	const hit = variantCache.get(key);
+	if (hit) {
+		variantCache.delete(key);
+		variantCache.set(key, hit);
+		return hit.promise;
+	}
+	const entry: CachedVariant = { promise: make(), bytes: 0 };
+	variantCache.set(key, entry);
+	void entry.promise.then(
+		(image) => {
+			if (variantCache.get(key) !== entry) return;
+			entry.bytes = payloadBytes(image);
+			variantCacheBytes += entry.bytes;
+			for (const [oldKey, old] of variantCache) {
+				if (variantCacheBytes <= VARIANT_CACHE_MAX_BYTES || old === entry) break;
+				variantCache.delete(oldKey);
+				variantCacheBytes -= old.bytes;
+			}
+		},
+		() => {
+			if (variantCache.get(key) === entry) variantCache.delete(key);
+		},
+	);
+	return entry.promise;
+}
+
+async function forEachConcurrently(indices: number[], run: (index: number) => Promise<void>): Promise<void> {
+	let next = 0;
+	const worker = async () => {
+		while (next < indices.length) await run(indices[next++]);
+	};
+	await Promise.all(Array.from({ length: Math.min(FIT_CONCURRENCY, indices.length) }, worker));
+}
 
 function imageDimensions(image: ImageContent): { width: number; height: number } | null {
-	const cached = dimensionsCache.get(image);
-	if (cached !== undefined) return cached;
 	const parsed =
 		getImageDimensions(image.data.slice(0, HEADER_SCAN_CHARS), image.mimeType) ??
 		(image.data.length > HEADER_SCAN_CHARS ? getImageDimensions(image.data, image.mimeType) : null);
-	const dimensions = parsed ? { width: parsed.widthPx, height: parsed.heightPx } : null;
-	dimensionsCache.set(image, dimensions);
-	return dimensions;
-}
-
-function cachedVariant(image: ImageContent, key: string, make: () => Promise<RequestImage>): Promise<RequestImage> {
-	let variants = variantCache.get(image);
-	if (!variants) {
-		variants = new Map();
-		variantCache.set(image, variants);
-	}
-	let variant = variants.get(key);
-	if (!variant) {
-		variant = make();
-		variants.set(key, variant);
-	}
-	return variant;
+	return parsed ? { width: parsed.widthPx, height: parsed.heightPx } : null;
 }
 
 async function fitToHardLimits(image: ImageContent, maxDimension: number, maxBytes: number): Promise<RequestImage> {
@@ -99,9 +144,9 @@ async function fitToHardLimits(image: ImageContent, maxDimension: number, maxByt
 				maxBytes,
 			},
 		});
-		return result.ok ? { type: "image", data: result.data, mimeType: result.mimeType } : OMITTED_OVERSIZED;
+		return result.ok ? { type: "image", data: result.data, mimeType: result.mimeType } : { ...OMITTED_OVERSIZED };
 	} catch {
-		return OMITTED_OVERSIZED;
+		return { ...OMITTED_OVERSIZED };
 	}
 }
 
@@ -110,16 +155,18 @@ async function compactImage(image: ImageContent): Promise<RequestImage> {
 	if (image.mimeType === "image/jpeg") return image;
 	try {
 		const dimensions = imageDimensions(image);
+		if (!dimensions) return image;
 		const result = await resizeImage(Buffer.from(image.data, "base64"), image.mimeType, {
-			maxWidth: dimensions?.width ?? CLAUDE_NATIVE_IMAGE_LIMITS.maxWidth,
-			maxHeight: dimensions?.height ?? CLAUDE_NATIVE_IMAGE_LIMITS.maxHeight,
+			maxWidth: dimensions.width,
+			maxHeight: dimensions.height,
 			maxVisualTokens: Number.POSITIVE_INFINITY,
 			// A cap equal to the current size forces a re-encode of an image that already fits.
 			maxBytes: image.data.length,
 			preferLosslessBelowBytes: 0,
 			jpegQuality: COMPACT_JPEG_QUALITY,
 		});
-		return result && result.data.length < image.data.length
+		// Only a same-size re-encode counts; resizeImage shrinks dimensions when no encoding is smaller.
+		return result && !result.wasResized && result.data.length < image.data.length
 			? { type: "image", data: result.data, mimeType: result.mimeType }
 			: image;
 	} catch {
@@ -127,62 +174,64 @@ async function compactImage(image: ImageContent): Promise<RequestImage> {
 	}
 }
 
-function payloadBytes(image: RequestImage): number {
-	return image.type === "image" ? image.data.length : 0;
-}
-
 /**
  * Return `messages` with every image inside provider limits for one request: per-image
- * size and dimensions, the stricter dimension limit for many-image requests, and a total
- * payload budget. Only violations are touched; the input is never mutated, and when
- * nothing needs fixing the same array is returned.
+ * size and dimensions, the stricter dimension limit for many-image requests, an image
+ * count cap, and a total payload budget. Only violations are touched; the input is never
+ * mutated, and when nothing needs fixing the same array is returned.
  */
 export async function fitImagesToProviderLimits(
 	messages: Message[],
 	limits: ImageRequestLimits = DEFAULT_IMAGE_REQUEST_LIMITS,
 ): Promise<Message[]> {
-	const refs: ImageRef[] = [];
-	messages.forEach((message, messageIndex) => {
-		if ((message.role !== "user" && message.role !== "toolResult") || !Array.isArray(message.content)) return;
-		message.content.forEach((block, blockIndex) => {
-			if (block.type === "image") refs.push({ messageIndex, blockIndex, image: block });
-		});
-	});
-	if (refs.length === 0) return messages;
-
 	try {
-		const maxDimension = refs.length > limits.manyImageThreshold ? limits.manyImageMaxDimension : limits.maxDimension;
-		const fitted: RequestImage[] = [];
-		for (const { image } of refs) {
+		const refs: ImageRef[] = [];
+		messages.forEach((message, messageIndex) => {
+			if ((message.role !== "user" && message.role !== "toolResult") || !Array.isArray(message.content)) return;
+			message.content.forEach((block, blockIndex) => {
+				if (block?.type === "image") refs.push({ messageIndex, blockIndex, image: block });
+			});
+		});
+		if (refs.length === 0) return messages;
+
+		const dropped = Math.max(0, refs.length - limits.maxImagesPerRequest);
+		const maxDimension =
+			refs.length - dropped > limits.manyImageThreshold ? limits.manyImageMaxDimension : limits.maxDimension;
+		const fitted: RequestImage[] = refs.map(({ image }, index) => (index < dropped ? { ...OMITTED_EARLIER } : image));
+		const oversized = refs.flatMap(({ image }, index) => {
+			if (index < dropped) return [];
 			const dimensions = imageDimensions(image);
-			const oversized =
-				image.data.length >= limits.maxImageBytes ||
-				(dimensions !== null && Math.max(dimensions.width, dimensions.height) > maxDimension);
-			fitted.push(
-				oversized
-					? await cachedVariant(image, `fit:${maxDimension}:${limits.maxImageBytes}`, () =>
-							fitToHardLimits(image, maxDimension, limits.maxImageBytes),
-						)
-					: image,
+			return image.data.length >= limits.maxImageBytes ||
+				(dimensions !== null && Math.max(dimensions.width, dimensions.height) > maxDimension)
+				? [index]
+				: [];
+		});
+		await forEachConcurrently(oversized, async (index) => {
+			const image = refs[index].image;
+			fitted[index] = await cachedVariant(`fit:${maxDimension}:${limits.maxImageBytes}:${contentKey(image)}`, () =>
+				fitToHardLimits(image, maxDimension, limits.maxImageBytes),
 			);
-		}
+		});
 
 		// Decided on the uncompacted total, so the choice only changes when images enter or leave the
 		// context. Compacting everything but the newest few keeps later changes near the end of the
 		// request, where they invalidate the least of the prompt cache.
 		let total = fitted.reduce((sum, image) => sum + payloadBytes(image), 0);
 		if (total > limits.requestImageBudgetBytes) {
-			for (let i = 0; i < fitted.length - UNTOUCHED_NEWEST_IMAGES; i++) {
-				const image = fitted[i];
-				if (image.type !== "image") continue;
-				const compacted = await cachedVariant(image, "compact", () => compactImage(image));
-				total += payloadBytes(compacted) - payloadBytes(image);
-				fitted[i] = compacted;
-			}
+			const compactable = fitted.flatMap((image, index) =>
+				index < fitted.length - UNTOUCHED_NEWEST_IMAGES && image.type === "image" && image.mimeType !== "image/jpeg"
+					? [index]
+					: [],
+			);
+			await forEachConcurrently(compactable, async (index) => {
+				const image = fitted[index] as ImageContent;
+				fitted[index] = await cachedVariant(`compact:${contentKey(image)}`, () => compactImage(image));
+			});
+			total = fitted.reduce((sum, image) => sum + payloadBytes(image), 0);
 			for (let i = 0; i < fitted.length && total > limits.requestImageBudgetBytes; i++) {
 				if (fitted[i].type !== "image") continue;
 				total -= payloadBytes(fitted[i]);
-				fitted[i] = OMITTED_FOR_BUDGET;
+				fitted[i] = { ...OMITTED_EARLIER };
 			}
 		}
 

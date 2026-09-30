@@ -492,6 +492,9 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
+	/** Inputs whose images are still being prepared; later inputs queue behind them (see _inCallOrder). */
+	private _inputsPreparing = 0;
+	private _inputPreparation: Promise<unknown> = Promise.resolve();
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Provider-bound inputs waiting until request preparation can no longer add a context boundary. */
@@ -1833,37 +1836,47 @@ export class AgentSession {
 				expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 			}
 
-			// Fit supplied images to provider limits and attach images referenced
-			// by path in the message text. Pasted screenshots arrive as temp-file
-			// paths; without this the model only sees them if it volunteers a
-			// read-tool call on the path. Guarded by a sync pre-check so prompts
-			// with no images and no paths keep their original timing.
-			if (currentImages?.length || hasImagePathCandidates(expandedText)) {
-				currentImages = await this._prepareImages(expandedText, currentImages);
-			}
-
-			// If streaming, queue via steer() or followUp() based on option
-			if (this.isStreaming) {
-				if (!options?.streamingBehavior) {
-					throw new Error(
-						"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-					);
+			const prepareAndQueue = async (): Promise<boolean> => {
+				// Fit supplied images to provider limits and attach images referenced
+				// by path in the message text. Pasted screenshots arrive as temp-file
+				// paths; without this the model only sees them if it volunteers a
+				// read-tool call on the path.
+				if (currentImages?.length || hasImagePathCandidates(expandedText)) {
+					currentImages = await this._prepareImages(expandedText, currentImages);
 				}
-				if (options.streamingBehavior === "followUp") {
+
+				// If streaming, queue via steer() or followUp() based on option
+				if (this.isStreaming) {
+					if (!options?.streamingBehavior) {
+						throw new Error(
+							"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+						);
+					}
+					if (options.streamingBehavior === "followUp") {
+						await this._queueFollowUp(expandedText, currentImages);
+					} else {
+						await this._queueSteer(expandedText, currentImages);
+					}
+					return true;
+				}
+
+				// A compaction is rewriting agent state while the agent is idle. Starting
+				// a run now would race it (the compaction's context rebuild replaces
+				// agent.state.messages mid-run). Queue the prompt; it is delivered when
+				// compaction finishes.
+				if (this.isCompacting) {
 					await this._queueFollowUp(expandedText, currentImages);
-				} else {
-					await this._queueSteer(expandedText, currentImages);
+					return true;
 				}
-				preflightResult?.(true);
-				return;
-			}
-
-			// A compaction is rewriting agent state while the agent is idle. Starting
-			// a run now would race it (the compaction's context rebuild replaces
-			// agent.state.messages mid-run). Queue the prompt; it is delivered when
-			// compaction finishes.
-			if (this.isCompacting) {
-				await this._queueFollowUp(expandedText, currentImages);
+				return false;
+			};
+			// Prompts with no images and no paths keep their original timing unless an earlier
+			// input is still preparing images, in which case they queue behind it.
+			const queued =
+				currentImages?.length || hasImagePathCandidates(expandedText) || this._inputsPreparing > 0
+					? await this._inCallOrder(prepareAndQueue)
+					: await prepareAndQueue();
+			if (queued) {
 				preflightResult?.(true);
 				return;
 			}
@@ -2026,8 +2039,11 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		// Sync pre-check: steering must enqueue synchronously when no images are involved.
-		if (images?.length || hasImagePathCandidates(expandedText)) {
-			images = await this._prepareImages(expandedText, images);
+		if (images?.length || hasImagePathCandidates(expandedText) || this._inputsPreparing > 0) {
+			await this._inCallOrder(async () =>
+				this._queueSteer(expandedText, await this._prepareImages(expandedText, images)),
+			);
+			return;
 		}
 		await this._queueSteer(expandedText, images);
 	}
@@ -2050,8 +2066,11 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		// Sync pre-check: follow-ups must enqueue synchronously when no images are involved.
-		if (images?.length || hasImagePathCandidates(expandedText)) {
-			images = await this._prepareImages(expandedText, images);
+		if (images?.length || hasImagePathCandidates(expandedText) || this._inputsPreparing > 0) {
+			await this._inCallOrder(async () =>
+				this._queueFollowUp(expandedText, await this._prepareImages(expandedText, images)),
+			);
+			return;
 		}
 		await this._queueFollowUp(expandedText, images);
 	}
@@ -2088,6 +2107,24 @@ export class AgentSession {
 			content,
 			timestamp: Date.now(),
 		});
+	}
+
+	/**
+	 * Run `task` after every earlier input whose images are still being prepared.
+	 * Preparation is async, so without this an image message could be queued after
+	 * a later text-only one, and hosts that match deliveries by order would
+	 * acknowledge the wrong message.
+	 */
+	private _inCallOrder<T>(task: () => Promise<T>): Promise<T> {
+		this._inputsPreparing++;
+		const run = this._inputPreparation.then(task).finally(() => {
+			this._inputsPreparing--;
+		});
+		this._inputPreparation = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
 	}
 
 	/**

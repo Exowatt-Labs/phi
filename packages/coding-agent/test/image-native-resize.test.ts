@@ -84,7 +84,7 @@ describe("resizeImage defaults", () => {
 			fitImageDimensions(3000, 1500, CLAUDE_NATIVE_IMAGE_LIMITS),
 		);
 		expect(result!.wasResized).toBe(true);
-		expect(["image/png", "image/webp"]).toContain(result!.mimeType);
+		expect(result!.mimeType).toBe("image/png");
 
 		// Lossless: the output decodes to exactly the resampled pixels.
 		const original = p.PhotonImage.new_from_byteslice(source);

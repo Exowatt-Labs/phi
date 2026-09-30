@@ -1,10 +1,12 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fauxAssistantMessage, type ImageContent } from "@earendil-works/pi-ai";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall, type ImageContent } from "@earendil-works/pi-ai";
 import { getImageDimensions } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadPhoton } from "../../src/utils/photon.ts";
-import { createHarness, type Harness } from "./harness.ts";
+import { createHarness, getUserTexts, type Harness } from "./harness.ts";
 
 async function makePng(width: number, height: number, band = 0): Promise<Buffer> {
 	const photon = await loadPhoton();
@@ -52,6 +54,69 @@ describe("AgentSession image attachments", () => {
 		);
 
 		expect(userImages(harness)).toHaveLength(1);
+	});
+
+	it("sends a Retina-size pasted image once, fitted, when the host also names its saved path", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("seen")]);
+		const bytes = await makePng(3376, 1788);
+		const savedPath = join(harness.tempDir, "0acbceb2-retina.png");
+		writeFileSync(savedPath, bytes);
+
+		await harness.session.prompt(`what is this?\n\n[Attached image "Screenshot.png" is saved at: ${savedPath}]`, {
+			images: [{ type: "image", data: bytes.toString("base64"), mimeType: "image/png" }],
+		});
+
+		const images = userImages(harness);
+		expect(images).toHaveLength(1);
+		expect(getImageDimensions(images[0].data, images[0].mimeType)).toEqual({ widthPx: 2576, heightPx: 1364 });
+	});
+
+	it("keeps steering order when an earlier steer carries images still being fitted", async () => {
+		let releaseTool = () => {};
+		const toolRelease = new Promise<void>((resolve) => {
+			releaseTool = resolve;
+		});
+		const waitTool: AgentTool = {
+			name: "wait",
+			label: "Wait",
+			description: "Wait for release",
+			parameters: Type.Object({}),
+			execute: async () => {
+				await toolRelease;
+				return { content: [{ type: "text", text: "released" }], details: {} };
+			},
+		};
+		const harness = await createHarness({ tools: [waitTool] });
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage("handled A"),
+			fauxAssistantMessage("handled B"),
+		]);
+		const toolStarted = new Promise<void>((resolve) => {
+			const unsubscribe = harness.session.subscribe((event) => {
+				if (event.type === "tool_execution_start") {
+					unsubscribe();
+					resolve();
+				}
+			});
+		});
+		const promptPromise = harness.session.prompt("start");
+		await toolStarted;
+		const image = await makePng(2600, 100);
+
+		// Issued back to back, as concurrent RPC lines are.
+		const steerA = harness.session.steer("A with image", [
+			{ type: "image", data: image.toString("base64"), mimeType: "image/png" },
+		]);
+		const steerB = harness.session.steer("B text only");
+		await Promise.all([steerA, steerB]);
+		releaseTool();
+		await promptPromise;
+
+		expect(getUserTexts(harness)).toEqual(["start", "A with image", "B text only"]);
 	});
 
 	it("fits an oversized supplied image to Claude's native view", async () => {
