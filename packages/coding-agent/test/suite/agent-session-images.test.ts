@@ -135,6 +135,35 @@ describe("AgentSession image attachments", () => {
 		expect(getUserTexts(harness)).toEqual(["A with image", "B text only"]);
 	});
 
+	it("leaves nothing stranded when a starting image prompt fails its auth check", async () => {
+		const harness = await createHarness({ withConfiguredAuth: false });
+		harnesses.push(harness);
+		const image = await makePng(2600, 100);
+
+		const promptA = harness.session.prompt("A with image", {
+			images: [{ type: "image", data: image.toString("base64"), mimeType: "image/png" }],
+		});
+		const promptB = harness.session.prompt("B text only", { streamingBehavior: "steer" });
+		const [resultA, resultB] = await Promise.allSettled([promptA, promptB]);
+
+		expect(resultA.status).toBe("rejected");
+		expect(resultB.status).toBe("rejected");
+		expect(harness.session.pendingMessageCount).toBe(0);
+	});
+
+	it("attaches a pasted path at full size when auto-resize is off", async () => {
+		const harness = await createHarness({ settings: { images: { autoResize: false } } });
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("seen")]);
+		const imagePath = join(harness.tempDir, "big.png");
+		writeFileSync(imagePath, await makePng(3000, 1500));
+
+		await harness.session.prompt(`look at ${imagePath}`);
+
+		const [image] = userImages(harness);
+		expect(getImageDimensions(image.data, image.mimeType)).toEqual({ widthPx: 3000, heightPx: 1500 });
+	});
+
 	it("fits an oversized supplied image to Claude's native view", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);

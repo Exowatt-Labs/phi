@@ -1873,6 +1873,27 @@ export class AgentSession {
 					await this._queueFollowUp(expandedText, currentImages);
 					return true;
 				}
+				// Validate model and auth before this prompt counts as starting, so a failure here
+				// leaves nothing queued against a run that will never start.
+				if (!this.model) {
+					throw new Error(formatNoModelSelectedMessage());
+				}
+
+				const hasConfiguredAuth =
+					this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
+					(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
+				if (!hasConfiguredAuth) {
+					const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
+					if (isOAuth) {
+						throw new Error(
+							`Authentication failed for "${this.model.provider}". ` +
+								`Credentials may have expired or network is unavailable. ` +
+								`Run '/login ${this.model.provider}' to re-authenticate.`,
+						);
+					}
+					throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
+				}
+
 				// Counted inside the ordered section, so the next admitted input sees it.
 				this._promptsStarting++;
 				starting = true;
@@ -1891,26 +1912,6 @@ export class AgentSession {
 
 			// Flush any pending bash messages before the new prompt
 			this._flushPendingBashMessages();
-
-			// Validate model
-			if (!this.model) {
-				throw new Error(formatNoModelSelectedMessage());
-			}
-
-			const hasConfiguredAuth =
-				this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
-				(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
-			if (!hasConfiguredAuth) {
-				const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
-				if (isOAuth) {
-					throw new Error(
-						`Authentication failed for "${this.model.provider}". ` +
-							`Credentials may have expired or network is unavailable. ` +
-							`Run '/login ${this.model.provider}' to re-authenticate.`,
-					);
-				}
-				throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
-			}
 
 			// Acknowledge after the cheap validations above, before any work that can await.
 			// Both compaction and before_agent_start extension hooks may involve slow LLM or
@@ -1947,7 +1948,11 @@ export class AgentSession {
 
 			messages.push(...(await this._prepareAgentStart(expandedText, currentImages)));
 		} catch (error) {
-			if (starting) this._promptsStarting--;
+			if (starting) {
+				this._promptsStarting--;
+				// Inputs admitted behind this prompt queued into the run it was starting; deliver them anyway.
+				this._maybeStartQueuedRun();
+			}
 			if (!preflightAcknowledged) {
 				preflightResult?.(false);
 			}
@@ -2154,6 +2159,7 @@ export class AgentSession {
 		if (!hasImagePathCandidates(text)) return supplied;
 		try {
 			const { images: detected } = await collectImageAttachmentsFromText(text, this._cwd, {
+				autoResizeImages: this.settingsManager.getImageAutoResize(),
 				skipIdenticalTo: images,
 			});
 			if (detected.length === 0) return supplied;
