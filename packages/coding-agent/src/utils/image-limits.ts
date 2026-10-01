@@ -31,7 +31,7 @@ export interface ImageRequestLimits {
 	manyImageMaxDimension: number;
 	/** Most images one request may carry; older ones beyond it are dropped. */
 	maxImagesPerRequest: number;
-	/** Most images one message may carry; older ones in that message are dropped. */
+	/** Most images one provider message may carry (a run of user and tool-result messages between assistant turns); older ones are dropped. */
 	maxImagesPerMessage: number;
 	/** Total base64 image payload per request. */
 	requestImageBudgetBytes: number;
@@ -199,15 +199,24 @@ export async function fitImagesToProviderLimits(
 		});
 		if (refs.length === 0) return messages;
 
-		// The oldest images past the per-request cap, then past the per-message cap, are dropped.
+		// The oldest images past the per-request cap, then past the per-message cap, are dropped. Providers
+		// merge consecutive tool results (and, through the gateway, adjacent user turns) into one message, so
+		// the per-message cap counts each run of messages between assistant turns as one.
 		const dropped = new Set<number>();
 		for (let index = 0; index < refs.length - limits.maxImagesPerRequest; index++) dropped.add(index);
-		const keptByMessage = new Map<number, number[]>();
+		const providerMessageOf: number[] = [];
+		let providerMessage = 0;
+		messages.forEach((message, messageIndex) => {
+			if (message.role === "assistant") providerMessage++;
+			providerMessageOf[messageIndex] = providerMessage;
+		});
+		const keptByProviderMessage = new Map<number, number[]>();
 		refs.forEach((ref, index) => {
 			if (dropped.has(index)) return;
-			keptByMessage.set(ref.messageIndex, [...(keptByMessage.get(ref.messageIndex) ?? []), index]);
+			const key = providerMessageOf[ref.messageIndex];
+			keptByProviderMessage.set(key, [...(keptByProviderMessage.get(key) ?? []), index]);
 		});
-		for (const indices of keptByMessage.values()) {
+		for (const indices of keptByProviderMessage.values()) {
 			for (const index of indices.slice(0, Math.max(0, indices.length - limits.maxImagesPerMessage)))
 				dropped.add(index);
 		}

@@ -185,15 +185,40 @@ describe("fitImagesToProviderLimits", () => {
 	it("drops the oldest images in a message beyond the per-message image count", async () => {
 		const images = await Promise.all([1, 2, 3].map((seed) => makeImage(32, 32, "noise", seed)));
 		const other = await makeImage(32, 32, "noise", 4);
+		// An assistant turn keeps the two user messages separate provider messages.
+		const assistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			timestamp: 0,
+		} as unknown as Message;
 		const fitted = await fitImagesToProviderLimits(
-			[user(other), user(...images)],
+			[user(other), assistant, user(...images)],
 			limits({ maxImagesPerMessage: 2 }),
 		);
-		const crowded = fitted[1].content as (TextContent | ImageContent)[];
+		const crowded = fitted[2].content as (TextContent | ImageContent)[];
 
 		expect(fitted[0].content).toEqual([other]);
 		expect(crowded[0].type).toBe("text");
 		expect(crowded.slice(1)).toEqual(images.slice(1));
+	});
+
+	it("counts consecutive tool results as one provider message for the per-message cap", async () => {
+		const images = await Promise.all([1, 2, 3, 4].map((seed) => makeImage(32, 32, "noise", seed)));
+		const merged = [toolResult(images[0], images[1]), toolResult(images[2], images[3])];
+
+		const blocks = imagesOf(await fitImagesToProviderLimits(merged, limits({ maxImagesPerMessage: 3 })));
+
+		expect(blocks[0].type).toBe("text");
+		expect(blocks.slice(1)).toEqual(images.slice(1));
+
+		// An assistant turn in between starts a new provider message.
+		const assistant = {
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			timestamp: 0,
+		} as unknown as Message;
+		const separated = [toolResult(images[0], images[1]), assistant, toolResult(images[2], images[3])];
+		expect(await fitImagesToProviderLimits(separated, limits({ maxImagesPerMessage: 3 }))).toBe(separated);
 	});
 
 	it("replaces a small image it cannot read with a note instead of sending it as is", async () => {
