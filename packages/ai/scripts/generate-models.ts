@@ -2255,10 +2255,17 @@ async function generateModels() {
 			candidate.cost.output = 1.9;
 			candidate.cost.cacheRead = 0.119;
 		}
-		if (candidate.provider === "fireworks" && candidate.id.includes("glm-5p2")) {
+		// Every Fireworks GLM model and router (glm-5p3, glm-5p3-flash, glm-*-latest) uses the OpenAI-compatible API, as GLM 5.2 did.
+		if (candidate.provider === "fireworks" && candidate.id.includes("glm-")) {
 			candidate.api = "openai-completions";
 			candidate.baseUrl = "https://api.fireworks.ai/inference/v1";
-			candidate.compat = { supportsStore: false, supportsDeveloperRole: false };
+			// Keep Fireworks' cache behaviour from the base entry: replica affinity, and no 24h retention field.
+			candidate.compat = {
+				supportsStore: false,
+				supportsDeveloperRole: false,
+				sendSessionAffinityHeaders: true,
+				supportsLongCacheRetention: false,
+			};
 		}
 		if (candidate.provider === "fireworks" && candidate.id.includes("kimi-k3")) {
 			candidate.api = "openai-completions";

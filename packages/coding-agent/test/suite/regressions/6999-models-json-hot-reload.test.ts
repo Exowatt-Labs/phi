@@ -1,17 +1,30 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setKeybindings, type TUI } from "@earendil-works/pi-tui";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { KeybindingsManager } from "../../../src/core/keybindings.ts";
 import { ModelSelectorComponent } from "../../../src/modes/interactive/components/model-selector.ts";
 import { initTheme } from "../../../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../../../src/utils/ansi.ts";
 import { createHarness, type Harness } from "../harness.ts";
 
-function createFakeTui(): TUI {
+// The selector requests one render for its initial snapshot and one when the background
+// refresh finishes; waiting for the second replaces a timing-dependent poll.
+function observeRefreshRender(): { tui: TUI; renderedAfterRefresh: Promise<void> } {
+	let renderCount = 0;
+	let resolveRefreshRender = () => {};
+	const renderedAfterRefresh = new Promise<void>((resolve) => {
+		resolveRefreshRender = resolve;
+	});
 	return {
-		requestRender: () => {},
-	} as unknown as TUI;
+		tui: {
+			requestRender: () => {
+				renderCount++;
+				if (renderCount === 2) resolveRefreshRender();
+			},
+		} as unknown as TUI,
+		renderedAfterRefresh,
+	};
 }
 
 function modelsJson(provider: string, model: string): Record<string, unknown> {
@@ -48,8 +61,9 @@ describe("issue #6999 models.json hot reload", () => {
 		expect(harness.session.modelRuntime.getModel("old-provider", "old-model")).toBeDefined();
 
 		writeFileSync(join(harness.tempDir, "models.json"), JSON.stringify(modelsJson("new-provider", "new-model")));
+		const { tui, renderedAfterRefresh } = observeRefreshRender();
 		const selector = new ModelSelectorComponent(
-			createFakeTui(),
+			tui,
 			harness.getModel(),
 			harness.settingsManager,
 			harness.session.modelRuntime,
@@ -58,11 +72,10 @@ describe("issue #6999 models.json hot reload", () => {
 			() => {},
 		);
 
-		await vi.waitFor(() => {
-			const rendered = stripAnsi(selector.render(120).join("\n"));
-			expect(rendered).toContain("new-model [new-provider]");
-			expect(rendered).toContain("Model catalogs refreshed.");
-		});
+		await renderedAfterRefresh;
+		const rendered = stripAnsi(selector.render(120).join("\n"));
+		expect(rendered).toContain("new-model [new-provider]");
+		expect(rendered).not.toContain("old-model [old-provider]");
 		expect(harness.session.modelRuntime.getModel("old-provider", "old-model")).toBeUndefined();
 	});
 });
