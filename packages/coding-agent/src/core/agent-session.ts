@@ -55,6 +55,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
+import { fitSuppliedImages } from "../utils/image-limits.ts";
 import { collectImageAttachmentsFromText, hasImagePathCandidates } from "../utils/image-path-attach.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { sleep } from "../utils/sleep.ts";
@@ -491,6 +492,11 @@ export class AgentSession {
 	private _steeringMessages: string[] = [];
 	/** Tracks pending follow-up messages for UI display. Removed when delivered. */
 	private _followUpMessages: string[] = [];
+	/** Inputs whose images are still being prepared; later inputs queue behind them (see _inCallOrder). */
+	private _inputsPreparing = 0;
+	private _inputPreparation: Promise<unknown> = Promise.resolve();
+	/** Prompts admitted to start a run that has not started yet; later prompts treat them as streaming. */
+	private _promptsStarting = 0;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: CustomMessage[] = [];
 	/** Provider-bound inputs waiting until request preparation can no longer add a context boundary. */
@@ -1787,6 +1793,7 @@ export class AgentSession {
 		const preflightResult = options?.preflightResult;
 		let preflightAcknowledged = false;
 		let messages: AgentMessage[] | undefined;
+		let starting = false;
 
 		try {
 			// Handle extension commands first (execute immediately, even during streaming)
@@ -1832,62 +1839,79 @@ export class AgentSession {
 				expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 			}
 
-			// Attach images referenced by path in the message text. Pasted
-			// screenshots arrive as temp-file paths; without this the model only
-			// sees them if it volunteers a read-tool call on the path. Guarded by
-			// a sync pre-check so pathless prompts keep their original timing.
-			if (hasImagePathCandidates(expandedText)) {
-				currentImages = await this._attachImagePathsFromText(expandedText, currentImages);
-			}
-
-			// If streaming, queue via steer() or followUp() based on option
-			if (this.isStreaming) {
-				if (!options?.streamingBehavior) {
-					throw new Error(
-						"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-					);
+			const prepareAndQueue = async (): Promise<boolean> => {
+				// Fit supplied images to provider limits and attach images referenced
+				// by path in the message text. Pasted screenshots arrive as temp-file
+				// paths; without this the model only sees them if it volunteers a
+				// read-tool call on the path.
+				if (currentImages?.length || hasImagePathCandidates(expandedText)) {
+					currentImages = await this._prepareImages(expandedText, currentImages);
 				}
-				if (options.streamingBehavior === "followUp") {
+
+				// If streaming, queue via steer() or followUp() based on option. A prompt that
+				// passed this point but has not started its run yet counts as streaming, so an
+				// input admitted behind it steers or queues into that run instead of starting another.
+				if (this.isStreaming || (this._promptsStarting > 0 && !this.isCompacting)) {
+					if (!options?.streamingBehavior) {
+						throw new Error(
+							"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+						);
+					}
+					if (options.streamingBehavior === "followUp") {
+						await this._queueFollowUp(expandedText, currentImages);
+					} else {
+						await this._queueSteer(expandedText, currentImages);
+					}
+					return true;
+				}
+
+				// A compaction is rewriting agent state while the agent is idle. Starting
+				// a run now would race it (the compaction's context rebuild replaces
+				// agent.state.messages mid-run). Queue the prompt; it is delivered when
+				// compaction finishes.
+				if (this.isCompacting) {
 					await this._queueFollowUp(expandedText, currentImages);
-				} else {
-					await this._queueSteer(expandedText, currentImages);
+					return true;
 				}
-				preflightResult?.(true);
-				return;
-			}
+				// Validate model and auth before this prompt counts as starting, so a failure here
+				// leaves nothing queued against a run that will never start.
+				if (!this.model) {
+					throw new Error(formatNoModelSelectedMessage());
+				}
 
-			// A compaction is rewriting agent state while the agent is idle. Starting
-			// a run now would race it (the compaction's context rebuild replaces
-			// agent.state.messages mid-run). Queue the prompt; it is delivered when
-			// compaction finishes.
-			if (this.isCompacting) {
-				await this._queueFollowUp(expandedText, currentImages);
+				const hasConfiguredAuth =
+					this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
+					(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
+				if (!hasConfiguredAuth) {
+					const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
+					if (isOAuth) {
+						throw new Error(
+							`Authentication failed for "${this.model.provider}". ` +
+								`Credentials may have expired or network is unavailable. ` +
+								`Run '/login ${this.model.provider}' to re-authenticate.`,
+						);
+					}
+					throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
+				}
+
+				// Counted inside the ordered section, so the next admitted input sees it.
+				this._promptsStarting++;
+				starting = true;
+				return false;
+			};
+			// Prompts with no images and no paths keep their original timing unless an earlier
+			// input is still preparing images, in which case they queue behind it.
+			const queued =
+				currentImages?.length || hasImagePathCandidates(expandedText) || this._inputsPreparing > 0
+					? await this._inCallOrder(prepareAndQueue)
+					: await prepareAndQueue();
+			if (queued) {
 				preflightResult?.(true);
 				return;
 			}
 
 			// Flush any pending bash messages before the new prompt
 			this._flushPendingBashMessages();
-
-			// Validate model
-			if (!this.model) {
-				throw new Error(formatNoModelSelectedMessage());
-			}
-
-			const hasConfiguredAuth =
-				this._modelRuntime.hasConfiguredAuth(this.model.provider) ||
-				(await this._modelRuntime.checkAuth(this.model.provider)) !== undefined;
-			if (!hasConfiguredAuth) {
-				const isOAuth = this._modelRuntime.isUsingOAuth(this.model.provider);
-				if (isOAuth) {
-					throw new Error(
-						`Authentication failed for "${this.model.provider}". ` +
-							`Credentials may have expired or network is unavailable. ` +
-							`Run '/login ${this.model.provider}' to re-authenticate.`,
-					);
-				}
-				throw new Error(formatNoApiKeyFoundMessage(this.model.provider));
-			}
 
 			// Acknowledge after the cheap validations above, before any work that can await.
 			// Both compaction and before_agent_start extension hooks may involve slow LLM or
@@ -1924,6 +1948,11 @@ export class AgentSession {
 
 			messages.push(...(await this._prepareAgentStart(expandedText, currentImages)));
 		} catch (error) {
+			if (starting) {
+				this._promptsStarting--;
+				// Inputs admitted behind this prompt queued into the run it was starting; deliver them anyway.
+				this._maybeStartQueuedRun();
+			}
 			if (!preflightAcknowledged) {
 				preflightResult?.(false);
 			}
@@ -1931,10 +1960,14 @@ export class AgentSession {
 		}
 
 		if (!messages) {
+			if (starting) this._promptsStarting--;
 			return;
 		}
 
-		await this._runAgentPrompt(messages);
+		// _runAgentPrompt marks the run active synchronously, so the handoff from "starting" has no gap.
+		const run = this._runAgentPrompt(messages);
+		if (starting) this._promptsStarting--;
+		await run;
 	}
 
 	/**
@@ -2024,8 +2057,11 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		// Sync pre-check: steering must enqueue synchronously when no images are involved.
-		if (hasImagePathCandidates(expandedText)) {
-			images = await this._attachImagePathsFromText(expandedText, images);
+		if (images?.length || hasImagePathCandidates(expandedText) || this._inputsPreparing > 0) {
+			await this._inCallOrder(async () =>
+				this._queueSteer(expandedText, await this._prepareImages(expandedText, images)),
+			);
+			return;
 		}
 		await this._queueSteer(expandedText, images);
 	}
@@ -2048,8 +2084,11 @@ export class AgentSession {
 		expandedText = expandPromptTemplate(expandedText, [...this.promptTemplates]);
 
 		// Sync pre-check: follow-ups must enqueue synchronously when no images are involved.
-		if (hasImagePathCandidates(expandedText)) {
-			images = await this._attachImagePathsFromText(expandedText, images);
+		if (images?.length || hasImagePathCandidates(expandedText) || this._inputsPreparing > 0) {
+			await this._inCallOrder(async () =>
+				this._queueFollowUp(expandedText, await this._prepareImages(expandedText, images)),
+			);
+			return;
 		}
 		await this._queueFollowUp(expandedText, images);
 	}
@@ -2089,20 +2128,44 @@ export class AgentSession {
 	}
 
 	/**
-	 * Best-effort auto-attach of images referenced by file path in the message
-	 * text (e.g. terminal-pasted screenshots). Returns the combined attachments;
-	 * failures never block the prompt.
+	 * Run `task` after every earlier input whose images are still being prepared.
+	 * Preparation is async, so without this an image message could be queued after
+	 * a later text-only one, and hosts that match deliveries by order would
+	 * acknowledge the wrong message.
 	 */
-	private async _attachImagePathsFromText(
-		text: string,
-		images: ImageContent[] | undefined,
-	): Promise<ImageContent[] | undefined> {
+	private _inCallOrder<T>(task: () => Promise<T>): Promise<T> {
+		this._inputsPreparing++;
+		const run = this._inputPreparation.then(task).finally(() => {
+			this._inputsPreparing--;
+		});
+		this._inputPreparation = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	/**
+	 * Fit supplied images (RPC/SDK `images`) to provider limits, then best-effort
+	 * auto-attach images referenced by file path in the message text (e.g.
+	 * terminal-pasted screenshots). A referenced file byte-identical to a supplied
+	 * image is not attached again: hosts such as P3 Code send an attachment's
+	 * bytes and also name its saved path. Failures never block the prompt.
+	 */
+	private async _prepareImages(text: string, images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
+		const supplied = images?.length
+			? await fitSuppliedImages(images, { autoResizeImages: this.settingsManager.getImageAutoResize() })
+			: images;
+		if (!hasImagePathCandidates(text)) return supplied;
 		try {
-			const { images: detected } = await collectImageAttachmentsFromText(text, this._cwd);
-			if (detected.length === 0) return images;
-			return [...(images ?? []), ...detected];
+			const { images: detected } = await collectImageAttachmentsFromText(text, this._cwd, {
+				autoResizeImages: this.settingsManager.getImageAutoResize(),
+				skipIdenticalTo: images,
+			});
+			if (detected.length === 0) return supplied;
+			return [...(supplied ?? []), ...detected];
 		} catch {
-			return images;
+			return supplied;
 		}
 	}
 

@@ -214,7 +214,7 @@ export interface TerminalSettings {
 }
 
 export interface ImageSettings {
-	autoResize?: boolean; // default: true (resize images to 2000x2000 max for better model compatibility)
+	autoResize?: boolean; // default: true (fit images to Claude's native resolution, 2576px long edge, before sending)
 	blockImages?: boolean; // default: false - when true, prevents all images from being sent to LLM providers
 }
 

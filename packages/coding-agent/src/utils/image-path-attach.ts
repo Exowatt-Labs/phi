@@ -8,6 +8,7 @@
  * it skips that, it answers about a screenshot it never saw.
  */
 
+import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { resolveReadPath } from "../core/tools/path-utils.ts";
@@ -68,21 +69,43 @@ export function extractImagePathCandidates(text: string): string[] {
 	return candidates;
 }
 
+function sha256(bytes: Uint8Array): string {
+	return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Digests of the supplied images' decoded bytes, keyed by byte length so non-matching files are never hashed. */
+function indexSuppliedImages(images: readonly ImageContent[]): Map<number, Set<string>> {
+	const index = new Map<number, Set<string>>();
+	for (const image of images) {
+		const bytes = Buffer.from(image.data, "base64");
+		const digests = index.get(bytes.byteLength) ?? new Set<string>();
+		digests.add(sha256(bytes));
+		index.set(bytes.byteLength, digests);
+	}
+	return index;
+}
+
 /**
  * Load the images referenced by path in `text` as attachments. Best-effort:
  * candidates that don't exist, aren't actually images (magic-byte sniff, never
  * the extension alone), or fail processing are silently skipped — this must
  * never block or fail a prompt.
+ *
+ * `skipIdenticalTo` names images the caller already sends with the message. A
+ * referenced file byte-identical to one of them is not attached again: hosts
+ * such as P3 Code send an attachment's bytes and also name its saved path in the
+ * text, which otherwise put every pasted image in the request twice.
  */
 export async function collectImageAttachmentsFromText(
 	text: string,
 	cwd: string,
-	options?: { autoResizeImages?: boolean; maxImages?: number },
+	options?: { autoResizeImages?: boolean; maxImages?: number; skipIdenticalTo?: readonly ImageContent[] },
 ): Promise<AutoAttachedImages> {
 	const maxImages = options?.maxImages ?? MAX_AUTO_ATTACHED_IMAGES;
 	const images: ImageContent[] = [];
 	const attachedPaths: string[] = [];
 	const visited = new Set<string>();
+	const supplied = options?.skipIdenticalTo?.length ? indexSuppliedImages(options.skipIdenticalTo) : undefined;
 
 	for (const candidate of extractImagePathCandidates(text)) {
 		if (images.length >= maxImages) break;
@@ -98,6 +121,8 @@ export async function collectImageAttachmentsFromText(
 			if (!mimeType) continue;
 
 			const bytes = await readFile(absolutePath);
+			if (supplied?.get(bytes.byteLength)?.has(sha256(bytes))) continue;
+
 			const processed = await processImage(bytes, mimeType, {
 				autoResizeImages: options?.autoResizeImages ?? true,
 			});

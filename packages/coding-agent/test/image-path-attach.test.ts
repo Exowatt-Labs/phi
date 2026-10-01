@@ -8,6 +8,10 @@ const ONE_BY_ONE_PNG = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
 	"base64",
 );
+const OTHER_PNG = Buffer.from(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+	"base64",
+);
 
 describe("extractImagePathCandidates", () => {
 	test("finds a bare pasted path", () => {
@@ -88,6 +92,26 @@ describe("collectImageAttachmentsFromText", () => {
 	test("attaches a repeated path only once", async () => {
 		const result = await collectImageAttachmentsFromText(`${realPng} and again ${realPng}`, dir);
 		expect(result.attachedPaths).toEqual([realPng]);
+	});
+
+	test("skips a referenced file byte-identical to an image the caller already supplies", async () => {
+		const supplied = [{ type: "image" as const, data: ONE_BY_ONE_PNG.toString("base64"), mimeType: "image/png" }];
+		const result = await collectImageAttachmentsFromText(
+			`[Attached image "orca-paste.png" is saved at: ${realPng}]`,
+			dir,
+			{ skipIdenticalTo: supplied },
+		);
+		expect(result.images).toEqual([]);
+	});
+
+	test("still attaches a referenced file that differs from the supplied images", async () => {
+		const other = join(dir, "other.png");
+		await writeFile(other, OTHER_PNG);
+		const supplied = [{ type: "image" as const, data: ONE_BY_ONE_PNG.toString("base64"), mimeType: "image/png" }];
+		const result = await collectImageAttachmentsFromText(`${realPng} and ${other}`, dir, {
+			skipIdenticalTo: supplied,
+		});
+		expect(result.attachedPaths).toEqual([other]);
 	});
 
 	test("caps the number of attachments", async () => {
