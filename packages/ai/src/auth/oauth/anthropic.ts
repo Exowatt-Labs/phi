@@ -34,6 +34,8 @@ const CALLBACK_HOST = getProviderEnvValue("PI_OAUTH_CALLBACK_HOST") || "127.0.0.
 const CALLBACK_PORT = 53692;
 const CALLBACK_PATH = "/callback";
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`;
+/** Claude Code's manual flow: the browser lands on a page that shows `code#state` to paste back. */
+const MANUAL_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
 const SCOPES =
 	"org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 async function getNodeApis(): Promise<NodeApis> {
@@ -50,15 +52,20 @@ async function getNodeApis(): Promise<NodeApis> {
 	return nodeApis;
 }
 
-function parseAuthorizationInput(input: string): { code?: string; state?: string } {
-	const value = input.trim();
-	if (!value) return {};
+type ParsedAuthorizationInput = { code?: string; state?: string; redirectUri: string };
+
+function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
+	// Codes and URLs never contain whitespace; a URL copied out of a wrapped terminal line does.
+	const value = input.replace(/\s+/g, "");
+	if (!value) return { redirectUri: MANUAL_REDIRECT_URI };
 
 	try {
 		const url = new URL(value);
+		const isLocalCallback = url.hostname === "localhost" || url.hostname === "127.0.0.1";
 		return {
 			code: url.searchParams.get("code") ?? undefined,
 			state: url.searchParams.get("state") ?? undefined,
+			redirectUri: isLocalCallback ? REDIRECT_URI : MANUAL_REDIRECT_URI,
 		};
 	} catch {
 		// not a URL
@@ -66,7 +73,7 @@ function parseAuthorizationInput(input: string): { code?: string; state?: string
 
 	if (value.includes("#")) {
 		const [code, state] = value.split("#", 2);
-		return { code, state };
+		return { code, state, redirectUri: MANUAL_REDIRECT_URI };
 	}
 
 	if (value.includes("code=")) {
@@ -74,10 +81,11 @@ function parseAuthorizationInput(input: string): { code?: string; state?: string
 		return {
 			code: params.get("code") ?? undefined,
 			state: params.get("state") ?? undefined,
+			redirectUri: MANUAL_REDIRECT_URI,
 		};
 	}
 
-	return { code: value };
+	return { code: value, redirectUri: MANUAL_REDIRECT_URI };
 }
 
 /** Token transport failures may carry response data in messages, stacks, or causes. */
@@ -280,77 +288,85 @@ async function exchangeAuthorizationCode(
 
 async function loginAnthropic(interaction: AuthInteraction): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
-	const server = await startCallbackServer(verifier);
+	// The callback server only makes the same-machine browser path automatic. If the port is taken
+	// (another login in flight), fall back to the paste-the-code flow instead of failing.
+	const server = await startCallbackServer(verifier).catch(() => undefined);
 	const manualAbort = new AbortController();
 	let code: string | undefined;
 	let state: string | undefined;
+	let redirectUri = REDIRECT_URI;
 	let manualInput: string | undefined;
 	let manualError: Error | undefined;
 
-	try {
-		const authParams = new URLSearchParams({
+	const buildAuthUrl = (redirect: string) =>
+		`${AUTHORIZE_URL}?${new URLSearchParams({
 			code: "true",
 			client_id: CLIENT_ID,
 			response_type: "code",
-			redirect_uri: REDIRECT_URI,
+			redirect_uri: redirect,
 			scope: SCOPES,
 			code_challenge: challenge,
 			code_challenge_method: "S256",
 			state: verifier,
-		});
+		}).toString()}`;
+
+	const applyManualInput = (input: string) => {
+		const parsed = parseAuthorizationInput(input);
+		if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
+		code = parsed.code;
+		state = parsed.state ?? verifier;
+		redirectUri = parsed.redirectUri;
+	};
+
+	try {
+		const manualUrl = buildAuthUrl(MANUAL_REDIRECT_URI);
 		interaction.notify({
 			type: "auth_url",
-			url: `${AUTHORIZE_URL}?${authParams.toString()}`,
-			instructions:
-				"Complete login in your browser. If the browser is on another machine, paste the final redirect URL here.",
+			url: server ? buildAuthUrl(REDIRECT_URI) : manualUrl,
+			copyUrl: manualUrl,
+			instructions: "Finish login in the browser. If it shows a code, paste it below.",
 		});
 
 		const manualPromise = interaction
 			.prompt({
 				type: "manual_code",
-				message: "Complete login in your browser, or paste the authorization code / redirect URL here:",
-				placeholder: REDIRECT_URI,
+				message: "Paste the authorization code here:",
+				placeholder: "code#state",
 				signal: manualAbort.signal,
 			})
 			.then((input) => {
 				manualInput = input;
-				server.cancelWait();
+				server?.cancelWait();
 			})
 			.catch((error) => {
 				manualError = error instanceof Error ? error : new Error(String(error));
-				server.cancelWait();
+				server?.cancelWait();
 			});
 
-		const result = await server.waitForCode();
+		const result = server ? await server.waitForCode() : null;
+		if (!server) await manualPromise;
 		if (manualError) throw manualError;
 		if (result?.code) {
 			code = result.code;
 			state = result.state;
+			redirectUri = REDIRECT_URI;
 		} else if (manualInput) {
-			const parsed = parseAuthorizationInput(manualInput);
-			if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
-			code = parsed.code;
-			state = parsed.state ?? verifier;
+			applyManualInput(manualInput);
 		}
 
 		if (!code) {
 			await manualPromise;
 			if (manualError) throw manualError;
-			if (manualInput) {
-				const parsed = parseAuthorizationInput(manualInput);
-				if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
-				code = parsed.code;
-				state = parsed.state ?? verifier;
-			}
+			if (manualInput) applyManualInput(manualInput);
 		}
 
 		if (!code) throw new Error("Missing authorization code");
 		if (!state) throw new Error("Missing OAuth state");
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
-		return exchangeAuthorizationCode(code, state, verifier, REDIRECT_URI);
+		return exchangeAuthorizationCode(code, state, verifier, redirectUri);
 	} finally {
 		manualAbort.abort();
-		server.server.close();
+		server?.server.close();
 	}
 }
 

@@ -106,6 +106,64 @@ describe.sequential("Anthropic OAuth", () => {
 		expect(fetchMock).toHaveBeenCalledOnce();
 	});
 
+	it("exchanges a pasted code#state with the manual redirect_uri, ignoring copy whitespace", async () => {
+		let copyUrl = "";
+		let autoUrl = "";
+		const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit): Promise<Response> => {
+			const body = getJsonBody(init);
+			expect(body.code).toBe("pasted-code");
+			expect(body.redirect_uri).toBe("https://platform.claude.com/oauth/code/callback");
+			return jsonResponse({ access_token: "access-token", refresh_token: "refresh-token", expires_in: 3600 });
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		await anthropicOAuth.login({
+			notify: (event) => {
+				if (event.type === "auth_url") {
+					autoUrl = event.url;
+					copyUrl = event.copyUrl ?? "";
+				}
+			},
+			prompt: async (prompt) => {
+				if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
+				const state = new URL(copyUrl).searchParams.get("state");
+				return `  pasted-\n  code#${state}  `;
+			},
+		});
+
+		expect(new URL(autoUrl).searchParams.get("redirect_uri")).toBe("http://localhost:53692/callback");
+		expect(new URL(copyUrl).searchParams.get("redirect_uri")).toBe("https://platform.claude.com/oauth/code/callback");
+		expect(fetchMock).toHaveBeenCalledOnce();
+	});
+
+	it("falls back to the paste-the-code flow when the callback port is taken", async () => {
+		const { createServer } = await import("node:http");
+		const blocker = createServer();
+		await new Promise<void>((resolve) => blocker.listen(53692, "127.0.0.1", resolve));
+		try {
+			let autoUrl = "";
+			vi.stubGlobal(
+				"fetch",
+				vi.fn(async (_input: unknown, init?: RequestInit) => {
+					expect(getJsonBody(init).redirect_uri).toBe("https://platform.claude.com/oauth/code/callback");
+					return jsonResponse({ access_token: "a", refresh_token: "r", expires_in: 3600 });
+				}),
+			);
+			const credential = await anthropicOAuth.login({
+				notify: (event) => {
+					if (event.type === "auth_url") autoUrl = event.url;
+				},
+				prompt: async () => "the-code",
+			});
+			expect(credential.access).toBe("a");
+			expect(new URL(autoUrl).searchParams.get("redirect_uri")).toBe(
+				"https://platform.claude.com/oauth/code/callback",
+			);
+		} finally {
+			await new Promise((resolve) => blocker.close(resolve));
+		}
+	});
+
 	it("omits scope from refresh token requests", async () => {
 		const fetchMock = vi.fn(async (input: unknown, init?: RequestInit): Promise<Response> => {
 			expect(getUrl(input)).toBe("https://platform.claude.com/v1/oauth/token");

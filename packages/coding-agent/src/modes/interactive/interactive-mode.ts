@@ -6060,7 +6060,7 @@ export class InteractiveMode {
 
 	private notifyAuthDialog(dialog: LoginDialogComponent, event: AuthEvent): void {
 		if (event.type === "auth_url") {
-			dialog.showAuth(event.url, event.instructions);
+			dialog.showAuth(event.url, event.instructions, event.copyUrl);
 		} else if (event.type === "device_code") {
 			dialog.showDeviceCode(event);
 			dialog.showWaiting("Waiting for authentication...");

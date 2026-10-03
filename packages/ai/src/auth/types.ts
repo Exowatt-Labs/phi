@@ -133,7 +133,17 @@ export interface AuthInfoLink {
 
 export type AuthEvent =
 	| { type: "info"; message: string; links?: readonly AuthInfoLink[] }
-	| { type: "auth_url"; url: string; instructions?: string }
+	| {
+			type: "auth_url";
+			/** URL opened automatically in the local browser. */
+			url: string;
+			instructions?: string;
+			/**
+			 * URL to display and copy instead of `url` when the browser may not reach the local
+			 * callback server; finishing it there shows a code the user pastes back.
+			 */
+			copyUrl?: string;
+	  }
 	| {
 			type: "device_code";
 			userCode: string;

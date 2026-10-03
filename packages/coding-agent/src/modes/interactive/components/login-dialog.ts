@@ -1,5 +1,6 @@
 import type { AuthInfoLink, OAuthDeviceCodeInfo } from "@earendil-works/pi-ai";
 import { Container, type Focusable, getKeybindings, Input, Spacer, Text, type TUI } from "@earendil-works/pi-tui";
+import { copyToClipboard } from "../../../utils/clipboard.ts";
 import { openBrowser } from "../../../utils/open-browser.ts";
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
@@ -16,6 +17,8 @@ export class LoginDialogComponent extends Container implements Focusable {
 	private inputResolver?: (value: string) => void;
 	private inputRejecter?: (error: Error) => void;
 	private onComplete: (success: boolean, message?: string) => void;
+	private copyTarget?: string;
+	private copyStatus?: Text;
 
 	// Focusable implementation - propagate to input for IME cursor positioning
 	private _focused = false;
@@ -93,17 +96,28 @@ export class LoginDialogComponent extends Container implements Focusable {
 	}
 
 	/**
-	 * Called by onAuth callback - show URL and optional instructions
+	 * Called by onAuth callback - show URL and optional instructions.
+	 * `url` opens in the local browser; `copyUrl` (when given) is what the user sees, clicks, and copies.
 	 */
-	showAuth(url: string, instructions?: string): void {
+	showAuth(url: string, instructions?: string, copyUrl?: string): void {
+		const shownUrl = copyUrl ?? url;
+		this.copyTarget = shownUrl;
 		this.contentContainer.clear();
 		this.contentContainer.addChild(new Spacer(1));
-		const linkedUrl = `\x1b]8;;${url}\x07${url}\x1b]8;;\x07`;
+		const linkedUrl = `\x1b]8;;${shownUrl}\x07${shownUrl}\x1b]8;;\x07`;
 		this.contentContainer.addChild(new Text(theme.fg("accent", linkedUrl), 1, 0));
 
 		const clickHint = process.platform === "darwin" ? "Cmd+click to open" : "Ctrl+click to open";
-		const hyperlink = `\x1b]8;;${url}\x07${clickHint}\x1b]8;;\x07`;
-		this.contentContainer.addChild(new Text(theme.fg("dim", hyperlink), 1, 0));
+		const hyperlink = `\x1b]8;;${shownUrl}\x07${clickHint}\x1b]8;;\x07`;
+		this.contentContainer.addChild(
+			new Text(
+				`${theme.fg("accent", theme.bold("c"))} ${theme.fg("dim", "to copy link ·")} ${theme.fg("dim", hyperlink)}`,
+				1,
+				0,
+			),
+		);
+		this.copyStatus = new Text("", 1, 0);
+		this.contentContainer.addChild(this.copyStatus);
 
 		if (instructions) {
 			this.contentContainer.addChild(new Spacer(1));
@@ -111,6 +125,21 @@ export class LoginDialogComponent extends Container implements Focusable {
 		}
 
 		openBrowser(url);
+		this.tui.requestRender();
+	}
+
+	private copyLink(): void {
+		const target = this.copyTarget;
+		if (!target) return;
+		copyToClipboard(target).then(
+			() =>
+				this.setCopyStatus(theme.fg("success", "Link copied. Open it in your browser, then paste the code below.")),
+			() => this.setCopyStatus(theme.fg("error", "Could not copy to the clipboard. Cmd+click the link instead.")),
+		);
+	}
+
+	private setCopyStatus(text: string): void {
+		this.copyStatus?.setText(text);
 		this.tui.requestRender();
 	}
 
@@ -226,6 +255,12 @@ export class LoginDialogComponent extends Container implements Focusable {
 
 		if (kb.matches(data, "tui.select.cancel")) {
 			this.cancel();
+			return;
+		}
+
+		// "c" copies the login link while the code field is still empty; pasted codes arrive as one chunk.
+		if ((data === "c" || data === "C") && this.copyTarget && this.input.getValue() === "") {
+			this.copyLink();
 			return;
 		}
 
