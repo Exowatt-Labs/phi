@@ -27,7 +27,9 @@ human scanning a sidebar or a board can act on.
 ## The `session_state` tool
 
 phi registers a tool named `session_state` for the agent to record its own end state as
-part of a final message.
+part of a final message. The contract: the agent writes its final message and makes
+`session_state` the only tool call of that same response, and **the call ends the turn**.
+The final message stays ordinary assistant text; the call carries only the state.
 
 | Parameter | Type | Meaning |
 | --- | --- | --- |
@@ -42,23 +44,42 @@ The four states mean:
 - **`awaiting-human`** — the final message asks the human to decide, choose, approve, or
   answer something. This is the state the whole contract exists for, and the only one that
   comments on a Feads epic or blocks it.
-- **`mid-work`** — work is still in flight and the agent intends to continue.
+- **`mid-work`** — the agent is handing back while background work it launched
+  (subagents, watchers) is still running and will report back.
 - **`blocked-approval`** — the agent is stopped waiting for permission it cannot grant
   itself.
 
-Calling the tool changes nothing about the session; it only records the assertion, and
-returns a one-line confirmation. `awaiting-human` without a `question` is recorded, but
-the confirmation says so, because every consumer would otherwise render an empty ask.
+Beyond ending the turn, calling the tool changes nothing about the session; it records the
+assertion and returns a one-line confirmation. How the turn ends depends on the shape of
+the calling message:
+
+- **Text and the call in one response** (the shape models produce on their own) — the
+  tool result carries `terminate: true`, the loop stops, and that text is the final
+  message. No follow-up model request.
+- **A bare call, no text in the same response** — the turn stays open and the
+  confirmation tells the model to write the final message now.
+- **`awaiting-human` without a `question`** — recorded, but the turn stays open and the
+  confirmation says so, because every consumer would otherwise render an empty ask.
+
+`terminate` is honoured only when every tool result in a batch sets it, so the description
+asks for `session_state` as the *sole* call of the final response. Batched with another
+tool it degrades to the open-turn behaviour, never to anything worse.
+
+This replaced an earlier contract that asked for a bare call *before* the final message
+and warned that chat UIs fold text written before the last tool call. Models produced that
+shape about half the time; otherwise they wrote the answer and the call together and then,
+following the warning, restated the answer after the tool result — and P3 Code, which
+treats a turn's last assistant message as the one to show, folded the real answer under
+"Worked for …".
 
 ## Terminal mode — `PI_TUI_MODE`
 
-The tool's description is written for embedders whose chat UI shows only the assistant text
-after the turn's last tool call and folds everything before it behind "Worked for…" (P3
-Code). It tells the model that `question` "is what their workspace card and the work
-tracker will show". A model reads that as permission to put the ask *in the argument* and
-end the turn on a throwaway line — `Waiting for "saved".` — which is fine on a card and
-invisible in phi's own terminal, where the tool row collapses to `session_state · 2 lines,
-ctrl+o to expand`.
+The tool's default description is written for embedders whose chat UI surfaces `question`
+on a card (P3 Code): it tells the model that `question` "is what their workspace card and
+the work tracker will show". A model reads that as permission to put the ask *in the
+argument* and end the turn on a throwaway line — `Waiting for "saved".` — which is fine on
+a card and invisible in phi's own terminal, where the tool row collapses to `session_state
+· 2 lines, ctrl+o to expand`.
 
 Set `PI_TUI_MODE=1` (also `true`, `on`, `yes`) when the human reads phi's terminal directly
 — a Forca pane, a plain shell. Two things change, and nothing else:
@@ -70,9 +91,10 @@ Set `PI_TUI_MODE=1` (also `true`, `on`, `yes`) when the human reads phi's termin
   `Waiting on you: <question>` in the warning color regardless of `toolDisplay`; other
   states print a muted `session state: <state>` line, or the raw result when expanded.
 
-The variable is off by default so every embedder keeps today's wording and rendering
-byte-for-byte (pinned by `test/tui-mode.test.ts`). It is read once per process at
-extension registration; export it from your shell profile so Forca-spawned sessions get it.
+The variable is off by default so embedders keep the default wording and rendering
+(`test/tui-mode.test.ts` pins the `loop_control` wording byte-for-byte and the
+`session_state` contract sentences). It is read once per process at extension
+registration; export it from your shell profile so Forca-spawned sessions get it.
 
 ## What gets recorded
 

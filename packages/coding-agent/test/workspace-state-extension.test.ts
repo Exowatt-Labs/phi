@@ -307,8 +307,10 @@ describe("workspace-state extension", () => {
 
 	it("describes the contract: final text and the call in one response, which ends the turn", async () => {
 		const tool = sessionStateTool(await load());
-		expect(tool.description).toContain("make this the last tool call of that same response");
+		expect(tool.description).toContain("make this the only tool call of that same response");
 		expect(tool.description).toContain("it ends the turn");
+		// The loop ends a batch only when every result terminates, so the contract is "sole call".
+		expect(tool.description).toContain("the turn only ends when it is the sole call");
 		expect(tool.description).toContain("write nothing after it");
 		// The wording that made models restate their answer after the tool result is gone.
 		expect(tool.description).not.toContain("text that follows your final tool call");

@@ -11,7 +11,7 @@ import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 // The ordering sentence both session_state variants share: the final message and the call go
 // in one response, and the call ends the turn.
 const SESSION_STATE_ORDERING =
-	"Write the final message, then make this the last tool call of that same response: it ends the turn, so " +
+	"Write the final message, then make this the only tool call of that same response: it ends the turn, so " +
 	"write nothing after it and never call it mid-work.";
 
 // The exact loop_control wording embedders (P3 Code) shipped against before PI_TUI_MODE

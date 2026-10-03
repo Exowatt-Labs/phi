@@ -56,10 +56,11 @@ type Hooks = {
  */
 export function sessionStateDescription(tuiMode: boolean): string {
 	const ordering =
-		"Write the final message, then make this the last tool call of that same response: it ends the turn, so " +
+		"Write the final message, then make this the only tool call of that same response: it ends the turn, so " +
 		"write nothing after it and never call it mid-work. The final message stays ordinary text — this call " +
-		"carries only the state. Called on its own, with no text in the same response, it does not end the turn; " +
-		"write the final message next. ";
+		"carries only the state. Do not batch other tool calls with it; the turn only ends when it is the sole call. " +
+		"Called on its own, with no text in the same response, it does not end the turn; write the final message " +
+		"next. ";
 	const surface = tuiMode
 		? "The human reads your final text in the terminal; `question` is metadata for the sidebar and the work " +
 			"tracker and is never shown to them in the transcript, so the final message itself must carry the full " +
@@ -129,6 +130,12 @@ export function renderSessionStateResult(
  * answer for a chat UI to show in place of the real one. A bare call (no text in the same
  * message) keeps the loop running so the model can still write its final message; the
  * result text tells it to.
+ *
+ * `terminate` is a per-result hint and the loop honours it only when every result in the
+ * batch sets it (`shouldTerminateToolBatch` in packages/agent). So the contract asks for
+ * `session_state` as the *sole* call of the final response; batched with another tool it
+ * degrades to the pre-terminate behaviour (the loop continues and the model writes another
+ * message), never to anything worse.
  */
 export function registerSessionStateTool(pi: ExtensionAPI, hooks: Hooks): void {
 	const tuiMode = isTuiMode();
