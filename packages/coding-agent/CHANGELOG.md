@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude (Anthropic) login: press `c` to copy the login link, then paste the code the browser shows. The copied link uses the paste-the-code redirect, pasted input ignores wrap whitespace (no more `Redirect URI http://localhost:53692/ callback is not supported`), and a busy callback port falls back to pasting instead of failing.
+
 ### Added
 
 - Added Linux child-subagent resource isolation through per-run systemd scopes, with configurable memory and CPU ceilings, worker-cap hints, OOM diagnostics, scope cleanup, and parent-exit handling. Unsupported hosts continue using the existing launch path. See [Subagent isolation](../../docs/fork/subagents.md).
