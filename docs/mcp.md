@@ -60,7 +60,10 @@ references instead.
 
 ### Web access: fetch and Brave Search
 
-The standard web-access pair is:
+The standard web-access pair is documented here as the single source of truth.
+The `exowatt/phi-first-run-setup` hub skill carries the setup workflow and safe
+`phi.env.op` generator; it links here rather than bundling another copy of these
+entries.
 
 - `fetch`, the official Model Context Protocol reference server, for retrieving a
   known URL as Markdown. Its `fetch` tool supports pagination through `start_index`.

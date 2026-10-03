@@ -139,17 +139,17 @@ list for you, and its managed extensions and per-pane overlays are already wired
 **Shared-catalog path:** sign in with `/hub login`, then run:
 
 ```text
-/hub install farce/phi-config
+/hub install exowatt/gateway-models
 ```
 
-That bundle includes the credential-free Exowatt catalog for the bare `sol`, `terra`, and `luna`
-routes. Those GPT-5.6 aliases use AWS Bedrock Mantle through the native Responses path, a 1M-token
-context window, request-wide long-context pricing above 272K input tokens, and explicit 30-minute
-prompt caching. phi derives the cache key from the session and places the breakpoint at the end of
-the stable instruction prefix. Set the environment variable referenced by the catalog or provide
-recipient-local auth; the hub never distributes API keys. An existing
+That credential-free catalog is generated from the deployed gateway configuration and republished
+after every gateway apply. It includes the supported Claude, GPT role, and open-model routes with
+their client metadata. Provide recipient-local auth; the hub never distributes API keys. An existing
 `~/.pi/agent/models.json` has higher precedence than imported catalogs. See
 [Sharing config with the phi hub](fork/hub-sharing.md#sharing-model-catalogs-safely).
+
+For the complete guided setup—including MCP servers, per-developer secret delivery, and internal
+telemetry—install `/hub install exowatt/phi-first-run-setup` and invoke that skill.
 
 **Manual path:** edit the files under `~/.pi/agent/`:
 
