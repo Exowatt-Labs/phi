@@ -64,6 +64,34 @@ const assistant = (text: string) => ({
 	},
 });
 
+const sessionStateCall = (args: Record<string, unknown>) => ({
+	type: "toolCall",
+	id: "c-session-state",
+	name: "session_state",
+	arguments: args,
+});
+
+/** The message shape models produce on their own: the answer, then the call, in one response. */
+const assistantWithSessionState = (text: string, args: Record<string, unknown>) => ({
+	type: "message_end",
+	message: {
+		role: "assistant",
+		content: [{ type: "text", text }, sessionStateCall(args)],
+		usage: { input: 1, output: 1, cost: { total: 0 } },
+	},
+});
+
+const bareSessionStateCall = (args: Record<string, unknown>) => ({
+	type: "message_end",
+	message: {
+		role: "assistant",
+		content: [sessionStateCall(args)],
+		usage: { input: 1, output: 1, cost: { total: 0 } },
+	},
+});
+
+type ToolResult = { content: Array<{ text: string }>; terminate?: boolean };
+
 const record = (): WorkspaceStateRecord => {
 	const entry = appended.at(-1);
 	expect(entry?.customType).toBe(WORKSPACE_STATE_ENTRY);
@@ -277,19 +305,28 @@ describe("workspace-state extension", () => {
 		expect(tool.description).toContain("awaiting-human");
 	});
 
-	it("emits a tool-sourced record when session_state was called during the turn", async () => {
+	it("describes the contract: final text and the call in one response, which ends the turn", async () => {
+		const tool = sessionStateTool(await load());
+		expect(tool.description).toContain("make this the only tool call of that same response");
+		expect(tool.description).toContain("it ends the turn");
+		// The loop ends a batch only when every result terminates, so the contract is "sole call".
+		expect(tool.description).toContain("the turn only ends when it is the sole call");
+		expect(tool.description).toContain("write nothing after it");
+		// The wording that made models restate their answer after the tool result is gone.
+		expect(tool.description).not.toContain("text that follows your final tool call");
+		expect(tool.description).not.toContain("before you write the final message");
+	});
+
+	it("ends the turn when the calling message carries the final text, so the answer is not restated", async () => {
 		const extension = await load();
 		const tool = sessionStateTool(extension);
+		const args = { end_state: "awaiting-human", question: "Promote or hold?", feads_epic: "forca-w8u" };
 		await invoke(extension, "agent_start", { type: "agent_start" });
-		const result = (await tool.execute(
-			"t1",
-			{ end_state: "awaiting-human", question: "Promote or hold?", feads_epic: "forca-w8u" },
-			undefined,
-			undefined,
-			context,
-		)) as { content: Array<{ text: string }> };
-		expect(result.content[0].text).toBe("Session state recorded: awaiting-human — Promote or hold?.");
-		await invoke(extension, "message_end", assistant("Ready. Promote or hold?"));
+		// The loop emits message_end for the calling message before it executes its tool calls.
+		await invoke(extension, "message_end", assistantWithSessionState("Ready. Promote or hold?", args));
+		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
+		expect(result.terminate).toBe(true);
+		expect(result.content[0].text).toBe("Session state recorded: awaiting-human — Promote or hold?. Turn ended.");
 		await invoke(extension, "agent_settled", { type: "agent_settled" });
 
 		const emitted = record();
@@ -301,6 +338,59 @@ describe("workspace-state extension", () => {
 		expect(emitted.cwd).toBe("/tmp/project");
 		expect(emitted.host).toEqual(expect.any(String));
 		expect(workspaceStateStore.current?.question).toBe("Promote or hold?");
+	});
+
+	it("keeps the turn open after a bare call so the model can still write its final message", async () => {
+		const extension = await load();
+		const tool = sessionStateTool(extension);
+		const args = { end_state: "complete" };
+		await invoke(extension, "agent_start", { type: "agent_start" });
+		await invoke(extension, "message_end", bareSessionStateCall(args));
+		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
+		expect(result.terminate).toBeUndefined();
+		expect(result.content[0].text).toBe(
+			"Session state recorded: complete. This call carried no text, so the turn continues — write the final message now.",
+		);
+		await invoke(extension, "message_end", assistant("Landed the fix."));
+		await invoke(extension, "agent_settled", { type: "agent_settled" });
+		expect(record()).toMatchObject({ source: "tool", end_state: "complete" });
+	});
+
+	it("reads the calling message's finalized content, so a later message_end replacement counts", async () => {
+		const extension = await load();
+		const tool = sessionStateTool(extension);
+		const args = { end_state: "complete" };
+		await invoke(extension, "agent_start", { type: "agent_start" });
+		const event = bareSessionStateCall(args);
+		await invoke(extension, "message_end", event);
+		// The session applies a later handler's replacement by mutating the message object in
+		// place after every handler has returned; the tool must see that, not an early snapshot.
+		const message = event.message as { content: unknown[] };
+		message.content = [{ type: "text", text: "Done; nothing left to decide." }, sessionStateCall(args)];
+		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
+		expect(result.terminate).toBe(true);
+	});
+
+	it("does not treat text from an earlier message in the turn as the final text of a bare call", async () => {
+		const extension = await load();
+		const tool = sessionStateTool(extension);
+		const args = { end_state: "complete" };
+		await invoke(extension, "agent_start", { type: "agent_start" });
+		await invoke(extension, "message_end", assistant("Checking the branch first."));
+		await invoke(extension, "message_end", bareSessionStateCall(args));
+		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
+		expect(result.terminate).toBeUndefined();
+	});
+
+	it("keeps the turn open for awaiting-human without a question, even alongside final text", async () => {
+		const extension = await load();
+		const tool = sessionStateTool(extension);
+		const args = { end_state: "awaiting-human" };
+		await invoke(extension, "agent_start", { type: "agent_start" });
+		await invoke(extension, "message_end", assistantWithSessionState("Which one?", args));
+		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
+		expect(result.terminate).toBeUndefined();
+		expect(result.content[0].text).toContain("no question given");
 	});
 
 	it("falls back to the classifier when the tool was not called", async () => {

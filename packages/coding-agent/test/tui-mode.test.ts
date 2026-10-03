@@ -8,22 +8,14 @@ import workspaceStateExtension from "../src/extensions/workspace-state/index.ts"
 import { sessionStateDescription } from "../src/extensions/workspace-state/session-state-tool.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
-// The exact wording embedders (P3 Code) shipped against before PI_TUI_MODE existed. Pinned
-// verbatim so the default path is provably unchanged, not merely "similar".
-const LEGACY_SESSION_STATE_DESCRIPTION =
-	"Record how this turn ends, when you are handing control back to the human. " +
-	"Call it as your last tool call, immediately before you write the final message — never after it or " +
-	"between its paragraphs, and not mid-work. Chat UIs show only the text that follows your final tool call; " +
-	"anything written before it is folded away as work. " +
-	"Use end_state 'awaiting-human' with `question` set to the exact decision you need whenever your final " +
-	"message asks the human to decide, choose, approve, or answer something — that question is what their " +
-	"workspace card and the work tracker will show, so write it as one self-contained sentence. " +
-	"Use 'complete' when the work is finished and nothing is asked of them, 'mid-work' when work is still in " +
-	"flight and you intend to continue, and 'blocked-approval' when you are stopped waiting for permission " +
-	"you cannot grant yourself. Add `open_items` for follow-ups you flagged but did not file anywhere, and " +
-	"`feads_epic` for the session's tracking epic id. Recording state changes nothing about the session; when " +
-	"you do not call it, phi classifies your final message instead, which is less accurate than telling it.";
+// The ordering sentence both session_state variants share: the final message and the call go
+// in one response, and the call ends the turn.
+const SESSION_STATE_ORDERING =
+	"Write the final message, then make this the only tool call of that same response: it ends the turn, so " +
+	"write nothing after it and never call it mid-work.";
 
+// The exact loop_control wording embedders (P3 Code) shipped against before PI_TUI_MODE
+// existed. Pinned verbatim so the default path is provably unchanged, not merely "similar".
 const LEGACY_LOOP_CONTROL_DESCRIPTION =
 	"Record the bounded loop decision for this iteration. It cannot change loop limits or configuration. " +
 	"Call it as your last tool call, immediately before you write the iteration's final message — never after " +
@@ -102,9 +94,18 @@ describe("isTuiMode", () => {
 });
 
 describe("tool descriptions", () => {
-	it("keeps the legacy session_state and loop_control wording byte-for-byte when off", () => {
-		expect(sessionStateDescription(false)).toBe(LEGACY_SESSION_STATE_DESCRIPTION);
+	it("keeps the legacy loop_control wording byte-for-byte when off", () => {
 		expect(loopControlDescription(false)).toBe(LEGACY_LOOP_CONTROL_DESCRIPTION);
+	});
+
+	it("tells the model session_state ends the turn and that `question` goes on a card when off", () => {
+		const session = sessionStateDescription(false);
+		expect(session).toContain(SESSION_STATE_ORDERING);
+		expect(session).toContain("workspace card and the work tracker will show");
+		// The old surface sentence told the model only text after its last tool call is shown,
+		// which is what made it restate its answer after the tool result.
+		expect(session).not.toContain("Chat UIs");
+		expect(session).not.toContain("folded away");
 	});
 
 	it("tells the model the terminal shows its final text and `question` is metadata when on", () => {
@@ -115,7 +116,7 @@ describe("tool descriptions", () => {
 		expect(session).toContain("`question` is metadata");
 		expect(session).toContain("repeats the ask from your final message");
 		// The parts that are not about the display surface are shared with the default.
-		expect(session).toContain("Call it as your last tool call, immediately before you write the final message");
+		expect(session).toContain(SESSION_STATE_ORDERING);
 		expect(session).toContain("Use 'complete' when the work is finished");
 
 		const loop = loopControlDescription(true);
@@ -126,9 +127,9 @@ describe("tool descriptions", () => {
 });
 
 describe("session_state tool under PI_TUI_MODE", () => {
-	it("registers the legacy description and no custom result renderer when off", async () => {
+	it("registers the default description and no custom result renderer when off", async () => {
 		const tool = await loadWorkspaceState();
-		expect(tool.description).toBe(LEGACY_SESSION_STATE_DESCRIPTION);
+		expect(tool.description).toBe(sessionStateDescription(false));
 		expect(tool.renderResult).toBeUndefined();
 	});
 

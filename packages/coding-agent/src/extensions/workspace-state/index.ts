@@ -1,4 +1,5 @@
 import os from "node:os";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
 import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
@@ -34,16 +35,25 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 
 	let assertion: WorkspaceStateAssertion | undefined;
 	let finalMessage: string | undefined;
+	// The most recent assistant message. The agent loop emits its `message_end` before it
+	// executes the message's tool calls, so when `session_state` runs this is the message
+	// that called it. Held by reference and read at execution time, not snapshotted here: a
+	// later `message_end` handler may replace the content, and the session applies that
+	// replacement by mutating this object in place after every handler has returned.
+	let lastAssistantMessage: AgentMessage | undefined;
 
 	registerSessionStateTool(pi, {
 		record: (value) => {
 			assertion = value;
 		},
+		callingMessageHasText: () =>
+			lastAssistantMessage?.role === "assistant" && contentText(lastAssistantMessage.content).trim().length > 0,
 	});
 
 	const newTurn = (): void => {
 		assertion = undefined;
 		finalMessage = undefined;
+		lastAssistantMessage = undefined;
 		// Supersession: the previous record stops applying the moment a turn starts.
 		workspaceStateStore.clear();
 	};
@@ -53,6 +63,7 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 
 	pi.on("message_end", (event) => {
 		if (event.message.role !== "assistant") return;
+		lastAssistantMessage = event.message;
 		const text = contentText(event.message.content).trim();
 		// An assistant message that is only tool calls carries no text; keep the last one
 		// that actually said something, which is what the human reads as the final message.

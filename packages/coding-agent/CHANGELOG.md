@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `session_state` now ends the turn when the calling message also carries text: that text is the final message and no follow-up model request is made. Previously the tool asked to be called before the final message, and models that wrote the answer and the call together restated the answer after the tool result, which chat embedders (P3 Code) showed in place of the real one. A bare call (no text in the same response) still keeps the turn open. The description now states the contract. See [Workspace state](../../docs/workspace-state.md#the-session_state-tool).
 - Claude (Anthropic) login: press `c` to copy the login link, then paste the code the browser shows. The copied link uses the paste-the-code redirect, pasted input ignores wrap whitespace (no more `Redirect URI http://localhost:53692/ callback is not supported`), and a busy callback port falls back to pasting instead of failing.
 
 ### Added
