@@ -61,7 +61,7 @@ idle subagents generate no heartbeat traffic.
 
 phi optionally publishes a sanitized projection of its local Superview feed to
 `PUT /api/runtime-presence` using `FEADS_AGENT_TOKEN`. For compatibility with the published
-`tchild/phi-first-run-setup@10` environment pattern, the presence publisher falls back to
+`exowatt/phi-first-run-setup` environment pattern, the presence publisher falls back to
 `FEADS_TOKEN` only when `FEADS_AGENT_TOKEN` is unset or blank; the canonical variable always
 wins. `FEADS_URL` selects the Feads service and defaults to `https://feads.apps.exowatt.com`.
 A runtime incarnation gets one

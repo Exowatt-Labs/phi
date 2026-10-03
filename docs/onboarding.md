@@ -93,9 +93,12 @@ Then point it at the gateway:
 - **Easy path:** Forca → **Settings → Agents → phi** writes the gateway
   credentials and model list into `~/.pi/agent/` for you.
 - **Shared-catalog path:** after `/hub login`, run
-  `/hub install farce/phi-config`. Its credential-free model catalog adds the
-  bare `sol`, `terra`, and `luna` routes; set the referenced environment key or
-  provide recipient-local auth. Your own `~/.pi/agent/models.json` always wins.
+  `/hub install exowatt/gateway-models`. The credential-free catalog is generated
+  from the deployed gateway configuration and republished after every gateway
+  apply. Provide recipient-local auth; your own `~/.pi/agent/models.json` keeps
+  its documented higher precedence.
+- **Guided setup:** `/hub install exowatt/phi-first-run-setup` adds the team setup
+  workflow for MCP servers, per-developer secret delivery, and telemetry.
 - **Manual path:** edit `~/.pi/agent/models.json` and [`auth.json`](auth-token.md#credential-store-boundary) yourself. External tools should use [`phi auth token`](auth-token.md), not read the file directly.
 
 Details, uninstall, and the npm warning: [Install phi](install.md).
