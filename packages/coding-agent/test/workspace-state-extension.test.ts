@@ -356,6 +356,21 @@ describe("workspace-state extension", () => {
 		expect(record()).toMatchObject({ source: "tool", end_state: "complete" });
 	});
 
+	it("reads the calling message's finalized content, so a later message_end replacement counts", async () => {
+		const extension = await load();
+		const tool = sessionStateTool(extension);
+		const args = { end_state: "complete" };
+		await invoke(extension, "agent_start", { type: "agent_start" });
+		const event = bareSessionStateCall(args);
+		await invoke(extension, "message_end", event);
+		// The session applies a later handler's replacement by mutating the message object in
+		// place after every handler has returned; the tool must see that, not an early snapshot.
+		const message = event.message as { content: unknown[] };
+		message.content = [{ type: "text", text: "Done; nothing left to decide." }, sessionStateCall(args)];
+		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
+		expect(result.terminate).toBe(true);
+	});
+
 	it("does not treat text from an earlier message in the turn as the final text of a bare call", async () => {
 		const extension = await load();
 		const tool = sessionStateTool(extension);
