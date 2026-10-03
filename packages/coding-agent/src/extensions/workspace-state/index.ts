@@ -34,16 +34,22 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 
 	let assertion: WorkspaceStateAssertion | undefined;
 	let finalMessage: string | undefined;
+	// Whether the most recent assistant message carried text. The agent loop emits that
+	// message's `message_end` before it executes the message's tool calls, so when
+	// `session_state` runs this describes the message that called it.
+	let lastAssistantMessageHadText = false;
 
 	registerSessionStateTool(pi, {
 		record: (value) => {
 			assertion = value;
 		},
+		callingMessageHasText: () => lastAssistantMessageHadText,
 	});
 
 	const newTurn = (): void => {
 		assertion = undefined;
 		finalMessage = undefined;
+		lastAssistantMessageHadText = false;
 		// Supersession: the previous record stops applying the moment a turn starts.
 		workspaceStateStore.clear();
 	};
@@ -54,6 +60,7 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", (event) => {
 		if (event.message.role !== "assistant") return;
 		const text = contentText(event.message.content).trim();
+		lastAssistantMessageHadText = text.length > 0;
 		// An assistant message that is only tool calls carries no text; keep the last one
 		// that actually said something, which is what the human reads as the final message.
 		if (text.length > 0) finalMessage = text;
