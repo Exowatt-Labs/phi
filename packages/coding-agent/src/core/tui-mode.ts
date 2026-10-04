@@ -1,17 +1,15 @@
 /**
  * `PI_TUI_MODE` — the human reads phi's own terminal UI, not an embedding chat UI.
  *
- * The `session_state` and `loop_control` tool descriptions are written for embedders whose
- * chat UI (P3 Code) shows only the assistant text after the turn's last tool call and folds
- * everything before it behind "Worked for…". That wording teaches a model that the tool's
- * `question` argument is the delivery channel for its ask. In phi's own TUI that argument is
- * collapsed into a one-line tool row, so the human never sees the ask — measured on this
- * machine at 12 of the last 40 `awaiting-human` turns ending on a line like `Waiting for
- * "saved".` with the real request hidden in the tool call.
+ * The `loop_control` tool description defaults to embedding chat UIs (such as P3 Code),
+ * which fold assistant text written before the last tool call. In terminal mode its
+ * description instead tells the model to put the iteration result in its final message.
+ * Workspace-state classification also uses this flag to render an awaiting-human question
+ * as a visible `Waiting on you: …` line in phi's TUI.
  *
- * Off by default so every embedder keeps today's behavior byte-for-byte. A terminal user
- * (Forca pane, plain shell) sets `PI_TUI_MODE=1` to get terminal-appropriate wording and a
- * visible awaiting-human line. Read once per process at extension registration.
+ * Off by default so embedders keep their current behavior. A terminal user
+ * (Forca pane, plain shell) sets `PI_TUI_MODE=1`. The loop tool reads the flag at
+ * registration; workspace state reads it when rendering a settled turn.
  */
 export const TUI_MODE_ENV = "PI_TUI_MODE";
 

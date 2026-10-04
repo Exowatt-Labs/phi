@@ -11,8 +11,8 @@ import stallGuardExtension, {
 
 /**
  * v4 is calibrated against ten days of sessions: reports and handoffs are
- * structurally safe, while only mid-work assertions, telegraphic self-talk,
- * and short commitments/bare promises/status lines trigger a quiet capped continuation.
+ * structurally safe, while empty output, telegraphic self-talk, and short
+ * commitments/bare promises/status lines trigger a quiet capped continuation.
  */
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
@@ -116,7 +116,7 @@ describe("stall guard v4 detection", () => {
 	it.each([
 		"Need maybe mobile screenshot… Then close… Need maybe inspect… let's.",
 		"Need maybe inspect screenshot. Then close. Need maybe check browser console. Let's.",
-		"Fine. Need cleanup. Then final with COMPLETE and verification output. But before final, call session_state as part final. Need maybe user says mtd only. Need ensure all work finished. Cleanup now.",
+		"Fine. Need cleanup. Then final with COMPLETE and verification output. But before final, check the rollout. Need maybe user says mtd only. Need ensure all work finished. Cleanup now.",
 		"Continuing.",
 		"I'm at the final shipping stage now.",
 		"You have 65388 tokens left",
@@ -131,29 +131,20 @@ describe("stall guard v4 detection", () => {
 		});
 	});
 
-	it("recognizes a session_state mid-work assertion, including JSON-string arguments", () => {
-		const verdict = detectStall(
-			assistantWithBlocks([toolCall("session_state", JSON.stringify({ end_state: "mid-work" }))]),
-		);
-		expect(verdict).toMatchObject({
-			stalled: true,
-			reason: expect.stringContaining("self-declared mid-work with no tool call"),
-		});
+	it("treats a session_notes call as an ordinary tool call", () => {
+		expect(
+			detectStall(
+				assistantWithBlocks([toolCall("session_notes", { epic: "ex-123" }), { type: "text", text: "Continuing." }]),
+			),
+		).toEqual({ stalled: false, reason: "stop included a tool call" });
 	});
 
-	it.each(["complete", "awaiting-human", "blocked-approval"])(
-		"does not stall a terminal session_state assertion: %s",
-		(endState) => {
-			expect(
-				detectStall(
-					assistantWithBlocks([
-						toolCall("session_state", { end_state: endState }),
-						{ type: "text", text: "Continuing." },
-					]),
-				),
-			).toMatchObject({ stalled: false });
-		},
-	);
+	it("does not nudge an empty stop containing an ordinary tool call", () => {
+		expect(detectStall(assistantWithBlocks([toolCall("bash", {})]))).toEqual({
+			stalled: false,
+			reason: "stop included a tool call",
+		});
+	});
 
 	it.each(["complete", "pause"])("does not stall a terminal loop_control action: %s", (action) => {
 		expect(detectStall(assistantWithBlocks([toolCall("loop_control", JSON.stringify({ action }))]))).toMatchObject({
@@ -168,7 +159,7 @@ describe("stall guard v4 detection", () => {
 		});
 	});
 
-	it("ignores any non-control tool call before reading text", () => {
+	it("ignores any ordinary tool call before reading text", () => {
 		expect(
 			detectStall(assistantWithBlocks([toolCall("bash", {}), { type: "text", text: "Continuing." }])),
 		).toMatchObject({
@@ -213,7 +204,7 @@ describe("stall guard v4 detection", () => {
 		expect(
 			detectStall(
 				assistant(
-					"Fine. Need cleanup. Then final with COMPLETE and verification output. But before final, call session_state as part final. Need maybe user says mtd only. Need ensure all work finished. Cleanup now.",
+					"Fine. Need cleanup. Then final with COMPLETE and verification output. But before final, check the rollout. Need maybe user says mtd only. Need ensure all work finished. Cleanup now.",
 				),
 			),
 		).toMatchObject({ stalled: true });

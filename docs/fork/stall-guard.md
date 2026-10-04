@@ -5,10 +5,9 @@ runs for every model; it does not use `usage.reasoning` as a gate.
 
 ## Detection
 
-A turn is eligible only when it ended without a tool call, or with only a `session_state`
-call asserting `mid-work`. It must also be short and unstructured: no block-level Markdown,
-fewer than three paragraphs, and fewer than 1,200 characters. A final question or decision
-request is not a stall.
+A turn is eligible only when it ended without a tool call. For nonempty text, it must
+also be short and unstructured: no block-level Markdown, fewer than three paragraphs,
+and fewer than 1,200 characters. A final question or decision request is not a stall.
 
 Within that shape, the guard fires for one of three cases:
 
