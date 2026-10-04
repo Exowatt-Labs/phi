@@ -1,5 +1,5 @@
 import type { Classification } from "./classify.ts";
-import type { WorkspaceStateAssertion, WorkspaceStateRecord, WorkspaceStateSource } from "./types.ts";
+import type { WorkspaceStateNotes, WorkspaceStateRecord } from "./types.ts";
 
 /** Longest `question` written into a record; the field is a card line, not a report. */
 const MAX_QUESTION_CHARS = 500;
@@ -29,11 +29,8 @@ export interface BuildRecordInput {
 	cwd: string;
 	host: string;
 	ts: number;
-	source: WorkspaceStateSource;
-	/** The agent's own assertion, when `session_state` was called this turn. */
-	assertion?: WorkspaceStateAssertion;
-	/** The fallback classification, when it was not. */
-	classification?: Classification;
+	notes?: WorkspaceStateNotes;
+	classification: Classification;
 }
 
 /**
@@ -46,15 +43,14 @@ export interface BuildRecordInput {
  * consumer can use presence as the test.
  */
 export function buildWorkspaceStateRecord(input: BuildRecordInput): WorkspaceStateRecord {
-	const asserted = input.assertion;
-	const endState = asserted?.end_state ?? input.classification?.end_state ?? "complete";
-	const rawQuestion = asserted ? asserted.question : input.classification?.question;
+	const endState = input.classification.end_state;
+	const rawQuestion = input.classification.question;
 	const question =
 		endState === "awaiting-human" && typeof rawQuestion === "string" && rawQuestion.trim().length > 0
 			? bounded(rawQuestion, MAX_QUESTION_CHARS)
 			: undefined;
-	const items = openItems(asserted?.open_items);
-	const epic = typeof asserted?.feads_epic === "string" ? asserted.feads_epic.trim() : "";
+	const items = openItems(input.notes?.open_items);
+	const epic = typeof input.notes?.feads_epic === "string" ? input.notes.feads_epic.trim() : "";
 	return {
 		v: 1,
 		session_id: input.sessionId,
@@ -65,7 +61,7 @@ export function buildWorkspaceStateRecord(input: BuildRecordInput): WorkspaceSta
 		...(question ? { question } : {}),
 		...(items ? { open_items: items } : {}),
 		...(epic.length > 0 ? { feads: { epic } } : {}),
-		source: input.source,
+		source: "classifier",
 		ts: input.ts,
 	};
 }

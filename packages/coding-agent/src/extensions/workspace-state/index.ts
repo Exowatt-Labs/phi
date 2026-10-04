@@ -1,83 +1,133 @@
 import os from "node:os";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { contentText } from "@earendil-works/pi-ai";
 import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
+import { isTuiMode } from "../../core/tui-mode.ts";
 import { isNestedSubagent } from "../subagents/index.ts";
 import { classifyHeuristic, classifyWithLlm } from "./classify.ts";
 import { buildWorkspaceStateRecord } from "./record.ts";
-import { registerSessionStateTool } from "./session-state-tool.ts";
+import { registerSessionNotesTool } from "./session-notes-tool.ts";
 import { workspaceStateStore } from "./state.ts";
-import { WORKSPACE_STATE_ENTRY, type WorkspaceStateAssertion } from "./types.ts";
+import {
+	WORKSPACE_STATE_ENTRY,
+	WORKSPACE_STATE_NOTES_ENTRY,
+	type WorkspaceStateNotes,
+	type WorkspaceStateRecord,
+} from "./types.ts";
 
-/**
- * How long an opt-in LLM classification may take before the emitter falls back to the
- * heuristic. `agent_settled` is awaited by the session, so an unbounded call here would
- * hold the session in "working" after the model has stopped.
- */
+/** `agent_settled` is awaited; an unavailable side call must not hold the turn indefinitely. */
 const CLASSIFIER_TIMEOUT_MS = 15_000;
+const RECENT_MESSAGES = 8;
+const MAX_TOOL_RESULT_CHARS = 600;
+const MAX_CONTEXT_CHARS = 12_000;
 
-/**
- * The workspace-state emitter — contract v1.
- *
- * Source of truth: https://dev-tools.docs.exowatt.com/proposals/workspace-state-contract/
- *
- * One record per hand-back, appended to the session at `agent_settled` and published to
- * {@link workspaceStateStore} for the in-process sinks (`superview-feed`, `feads-agent`).
- * The record is superseded at the next `agent_start`.
- */
+/** Use the active session branch, not raw JSONL, so abandoned branches cannot leak notes. */
+function recentEvidence(ctx: ExtensionContext, notes: WorkspaceStateNotes, finalMessage: string | undefined): string {
+	const entries = ctx.sessionManager.getEntries();
+	const messages = entries.filter((entry) => entry.type === "message").slice(-RECENT_MESSAGES);
+	const transcript = messages
+		.map((entry) => {
+			if (entry.type !== "message") return "";
+			const message = entry.message;
+			const limit = message.role === "toolResult" ? MAX_TOOL_RESULT_CHARS : 4_000;
+			let content = "";
+			if ("content" in message && Array.isArray(message.content)) {
+				for (const part of message.content) {
+					if (part.type !== "text" || content.length >= limit) continue;
+					content += `${content ? "\n" : ""}${part.text.slice(0, limit - content.length)}`;
+				}
+			}
+			return `${message.role}${message.role === "toolResult" ? ` (${message.toolName})` : ""}: ${content}`;
+		})
+		.join("\n");
+	const prior = entries
+		.filter((entry) => entry.type === "custom" && entry.customType === WORKSPACE_STATE_ENTRY)
+		.slice(-3)
+		.map((entry) => (entry.type === "custom" ? (entry.data as WorkspaceStateRecord) : undefined));
+	const evidence = `## Recent messages\n${transcript}\n## Prior workspace-state records\n${JSON.stringify(prior)}\n## Sticky session notes\n${JSON.stringify(notes)}`;
+	// Reserve space for the final message, which the classifier appends separately.
+	const budget = MAX_CONTEXT_CHARS - Math.min(finalMessage?.trim().length ?? 0, 4_000) - 100;
+	return evidence.length > budget ? evidence.slice(-budget) : evidence;
+}
+
+/** One record per main-session hand-back, with sticky facts independent of classification. */
 export default function workspaceStateExtension(pi: ExtensionAPI): void {
-	// A subagent's turn ending is not a hand-back to a human: nobody reads its card, and
-	// letting one assert `awaiting-human` would block the parent's epic on a question the
-	// human never sees. The parent session owns the record, exactly as it owns the feed row.
 	if (isNestedSubagent()) return;
 
-	let assertion: WorkspaceStateAssertion | undefined;
+	let notes: WorkspaceStateNotes = {};
 	let finalMessage: string | undefined;
-	// The most recent assistant message. The agent loop emits its `message_end` before it
-	// executes the message's tool calls, so when `session_state` runs this is the message
-	// that called it. Held by reference and read at execution time, not snapshotted here: a
-	// later `message_end` handler may replace the content, and the session applies that
-	// replacement by mutating this object in place after every handler has returned.
-	let lastAssistantMessage: AgentMessage | undefined;
-
-	registerSessionStateTool(pi, {
-		record: (value) => {
-			assertion = value;
-		},
-		callingMessageHasText: () =>
-			lastAssistantMessage?.role === "assistant" && contentText(lastAssistantMessage.content).trim().length > 0,
-	});
-
-	const newTurn = (): void => {
-		assertion = undefined;
-		finalMessage = undefined;
-		lastAssistantMessage = undefined;
-		// Supersession: the previous record stops applying the moment a turn starts.
-		workspaceStateStore.clear();
+	const updateNotes = (change: WorkspaceStateNotes): void => {
+		notes = {
+			...notes,
+			...change,
+			...(change.open_items
+				? {
+						open_items: change.open_items
+							.map((item) => item.trim().slice(0, 300))
+							.filter(Boolean)
+							.slice(0, 20),
+					}
+				: {}),
+		};
+		pi.appendEntry(WORKSPACE_STATE_NOTES_ENTRY, {
+			...notes,
+			...(notes.open_items ? { open_items: [...notes.open_items] } : {}),
+		});
 	};
+	registerSessionNotesTool(pi, updateNotes);
 
-	pi.on("session_start", () => newTurn());
-	pi.on("agent_start", () => newTurn());
-
+	pi.on("session_start", (_event, ctx) => {
+		notes = {};
+		const previous = ctx.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === WORKSPACE_STATE_NOTES_ENTRY)
+			.at(-1);
+		if (previous?.type === "custom" && previous.data && typeof previous.data === "object") {
+			const data = previous.data as Record<string, unknown>;
+			if (typeof data.feads_epic === "string") notes.feads_epic = data.feads_epic;
+			if (Array.isArray(data.open_items))
+				notes.open_items = data.open_items.filter((item): item is string => typeof item === "string");
+		}
+		finalMessage = undefined;
+		workspaceStateStore.clear();
+	});
+	pi.on("agent_start", () => {
+		finalMessage = undefined;
+		workspaceStateStore.clear();
+	});
 	pi.on("message_end", (event) => {
 		if (event.message.role !== "assistant") return;
-		lastAssistantMessage = event.message;
 		const text = contentText(event.message.content).trim();
-		// An assistant message that is only tool calls carries no text; keep the last one
-		// that actually said something, which is what the human reads as the final message.
 		if (text.length > 0) finalMessage = text;
+	});
+	pi.on("tool_result", (event) => {
+		if (
+			notes.feads_epic ||
+			event.isError ||
+			!/feads.*create$/i.test(event.toolName) ||
+			event.input.issue_type !== "epic"
+		)
+			return;
+		for (const part of event.content) {
+			if (part.type !== "text") continue;
+			const id = /"id"\s*:\s*"([a-z][\w-]*-[\w-]+)"/i.exec(part.text)?.[1];
+			if (id) {
+				updateNotes({ feads_epic: id });
+				break;
+			}
+		}
 	});
 
 	pi.on("agent_settled", async (_event, ctx: ExtensionContext) => {
-		const source = assertion ? "tool" : "classifier";
-		let classification = assertion ? undefined : classifyHeuristic(finalMessage);
-		if (!assertion && classifierMode(ctx) === "llm" && ctx.sideQuestion) {
+		let classification = classifyHeuristic(finalMessage);
+		const settings = sessionStateSettings(ctx);
+		if ((settings.classifier ?? "llm") === "llm" && ctx.sideQuestion) {
 			const outcome = await classifyWithLlm({
 				finalMessage,
+				context: recentEvidence(ctx, notes, finalMessage),
 				sideQuestion: ctx.sideQuestion,
-				model: classifierModel(ctx),
+				model: settings.model ?? "exowatt/luna",
 				signal: AbortSignal.timeout(CLASSIFIER_TIMEOUT_MS),
 			});
 			classification = outcome.classification;
@@ -89,21 +139,17 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 			cwd: ctx.cwd,
 			host: os.hostname(),
 			ts: Date.now(),
-			source,
-			assertion,
 			classification,
+			notes,
 		});
-		// Appended first: the session entry is the durable, offline-recoverable copy, and a
-		// throwing consumer must not be able to cost it.
 		pi.appendEntry(WORKSPACE_STATE_ENTRY, record);
 		workspaceStateStore.publish(record);
+		if (isTuiMode() && ctx.mode === "tui" && record.end_state === "awaiting-human") {
+			ctx.ui.notify(`Waiting on you: ${record.question ?? "(no question given)"}`, "warning");
+		}
 	});
 }
 
-/**
- * Settings are read fresh per settle so a `settings.json` edit applies without a restart,
- * matching how the subagents extension reads its watchdog config.
- */
 function sessionStateSettings(ctx: ExtensionContext): { classifier?: string; model?: string } {
 	try {
 		return SettingsManager.create(ctx.cwd, getAgentDir()).getSessionStateSettings();
@@ -112,12 +158,4 @@ function sessionStateSettings(ctx: ExtensionContext): { classifier?: string; mod
 	}
 }
 
-function classifierMode(ctx: ExtensionContext): string {
-	return sessionStateSettings(ctx).classifier ?? "heuristic";
-}
-
-function classifierModel(ctx: ExtensionContext): string | undefined {
-	return sessionStateSettings(ctx).model;
-}
-
-export const __testing = { CLASSIFIER_TIMEOUT_MS };
+export const __testing = { CLASSIFIER_TIMEOUT_MS, RECENT_MESSAGES, MAX_TOOL_RESULT_CHARS, MAX_CONTEXT_CHARS };

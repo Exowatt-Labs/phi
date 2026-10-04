@@ -197,12 +197,11 @@ export interface LoopSettings {
  */
 export interface SessionStateSettings {
 	/**
-	 * How the end state is decided when the agent did not call `session_state`.
-	 * "heuristic" (default) inspects the final message locally; "llm" spends an isolated
-	 * side-question call on it and falls back to the heuristic on any failure.
+	 * How the end state is classified. "llm" (default) spends an isolated side-question
+	 * call; "heuristic" inspects the final message locally and handles side-call failures.
 	 */
 	classifier?: "heuristic" | "llm";
-	/** Model for the "llm" classifier. Format: "provider/modelId". Default: the session model. */
+	/** Model for the "llm" classifier. Format: "provider/modelId". Default: exowatt/luna. */
 	model?: string;
 }
 
@@ -1062,9 +1061,9 @@ export class SettingsManager {
 		return this.settings.subagents ?? {};
 	}
 
-	/** Raw workspace-state emitter settings; the extension resolves the classifier default. */
+	/** Resolved workspace-state classifier settings. */
 	getSessionStateSettings(): SessionStateSettings {
-		return this.settings.sessionState ?? {};
+		return { classifier: "llm", model: "exowatt/luna", ...this.settings.sessionState };
 	}
 
 	/**
