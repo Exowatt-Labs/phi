@@ -59,6 +59,9 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 
 	let notes: WorkspaceStateNotes = {};
 	let finalMessage: string | undefined;
+	// The session is idle while agent_settled is awaited, so a new prompt can start
+	// mid-classification; a result from a superseded turn is dropped.
+	let turn = 0;
 	const updateNotes = (change: WorkspaceStateNotes): void => {
 		notes = {
 			...notes,
@@ -95,6 +98,7 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 		workspaceStateStore.clear();
 	});
 	pi.on("agent_start", () => {
+		turn += 1;
 		finalMessage = undefined;
 		workspaceStateStore.clear();
 	});
@@ -122,6 +126,8 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_settled", async (_event, ctx: ExtensionContext) => {
+		const settledTurn = turn;
+		const settledNotes = notes;
 		let classification = classifyHeuristic(finalMessage);
 		const settings = sessionStateSettings(ctx);
 		if ((settings.classifier ?? "llm") === "llm" && ctx.sideQuestion) {
@@ -132,6 +138,7 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 				model: settings.model ?? "exowatt/luna",
 				signal: AbortSignal.timeout(CLASSIFIER_TIMEOUT_MS),
 			});
+			if (turn !== settledTurn) return;
 			classification = outcome.classification;
 			// stderr would scribble over the TUI; the record's heuristic fallback is visible in the session anyway.
 			if (outcome.error && ctx.mode !== "tui")
@@ -144,7 +151,7 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 			host: os.hostname(),
 			ts: Date.now(),
 			classification,
-			notes,
+			notes: settledNotes,
 		});
 		pi.appendEntry(WORKSPACE_STATE_ENTRY, record);
 		workspaceStateStore.publish(record);

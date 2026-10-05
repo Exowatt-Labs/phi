@@ -308,6 +308,22 @@ describe("workspace-state extension", () => {
 		await invoke(extension, "agent_settled", { type: "agent_settled" }, { ...(context as object), mode: "rpc" });
 		expect(warn).toHaveBeenCalledTimes(1);
 	});
+	it("drops a classification that returns after the next turn has started", async () => {
+		const extension = await load();
+		await invoke(extension, "message_end", assistant("Should I ship?"));
+		let answer: ((value: { answer: string; usage: undefined }) => void) | undefined;
+		sideQuestion = () =>
+			new Promise((resolve) => {
+				answer = resolve;
+			});
+		const settling = invoke(extension, "agent_settled");
+		await Promise.resolve();
+		await invoke(extension, "agent_start");
+		answer?.({ answer: '{"end_state":"awaiting-human","question":"Should I ship?"}', usage: undefined });
+		await settling;
+		expect(appended.filter((item) => item.customType === WORKSPACE_STATE_ENTRY)).toHaveLength(0);
+		expect(workspaceStateStore.current).toBeUndefined();
+	});
 	it("uses heuristic on explicit opt-out or unavailable side channel", async () => {
 		settings = { classifier: "heuristic" };
 		llmAnswer("blocked-approval");
