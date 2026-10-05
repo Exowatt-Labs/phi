@@ -94,6 +94,16 @@ record is superseded and cleared from in-process consumers; notes remain.
 
 ## Consumers
 
+**P3 Code** reads the `workspace-state` entry off the RPC `entry_appended`
+event (`apps/server/src/provider/phi/PhiWorkspaceState.ts`, `PhiAdapterV2.ts`)
+and persists it as a `workspace_state` turn item: the never-folded timeline
+card, the header chip, the sidebar **Input** badge and the threads MCP
+`needs-you` status all derive from it. `awaiting-human` is a **passive**
+hand-back there — never a pending question that blocks the composer; see
+p3code `docs/internals/exowatt-delta.md`. The record shape above is the
+contract between the two repos: change both or neither, and keep the field
+names stable (`end_state`, `question`, `open_items`, `feads.epic`, `source`).
+
 **Superview / Forca** receives `endState` and `question` (camelCase in the feed)
 while the record applies, and clears them at supersession.
 
