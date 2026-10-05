@@ -33,6 +33,7 @@ const context = {
 		getSessionId: () => "session-main",
 		getSessionFile: () => "/tmp/project/session.jsonl",
 		getEntries: () => entries,
+		getBranch: () => entries,
 	},
 	get sideQuestion() {
 		return sideQuestion;
@@ -52,8 +53,13 @@ const load = async () => {
 		"<inline:workspace-state>",
 	);
 };
-const invoke = async (extension: Awaited<ReturnType<typeof load>>, name: string, event: unknown = { type: name }) => {
-	for (const handler of (extension.handlers as Handlers).get(name) ?? []) await handler(event, context);
+const invoke = async (
+	extension: Awaited<ReturnType<typeof load>>,
+	name: string,
+	event: unknown = { type: name },
+	ctx: unknown = context,
+) => {
+	for (const handler of (extension.handlers as Handlers).get(name) ?? []) await handler(event, ctx);
 };
 const tool = (extension: Awaited<ReturnType<typeof load>>): ToolDefinition => {
 	const definition = extension.tools.get("session_notes")?.definition;
@@ -217,9 +223,13 @@ describe("workspace-state extension", () => {
 			return { answer: '{"end_state":"complete","question":null}', usage: undefined };
 		};
 		for (let i = 0; i < 12; i++) {
+			// Persisted user prompts are usually plain strings; alternate so both shapes are read.
 			entries.push({
 				type: "message",
-				message: { role: "user", content: [{ type: "text", text: `message-${i}` }] },
+				message:
+					i % 2 === 0
+						? { role: "user", content: `message-${i}` }
+						: { role: "user", content: [{ type: "text", text: `message-${i}` }] },
 			});
 		}
 		for (let i = 0; i < 5; i++) {
@@ -289,7 +299,14 @@ describe("workspace-state extension", () => {
 		await vi.advanceTimersByTimeAsync(__testing.CLASSIFIER_TIMEOUT_MS);
 		await settling;
 		expect(record().end_state).toBe("awaiting-human");
-		expect(warn).toHaveBeenCalled();
+		// The warning goes to stderr, which would scribble over the TUI; it is logged only in other modes.
+		expect(warn).not.toHaveBeenCalled();
+		vi.useRealTimers();
+		sideQuestion = async () => {
+			throw new Error("gateway down");
+		};
+		await invoke(extension, "agent_settled", { type: "agent_settled" }, { ...(context as object), mode: "rpc" });
+		expect(warn).toHaveBeenCalledTimes(1);
 	});
 	it("uses heuristic on explicit opt-out or unavailable side channel", async () => {
 		settings = { classifier: "heuristic" };

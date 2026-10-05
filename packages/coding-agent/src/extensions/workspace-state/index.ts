@@ -22,9 +22,9 @@ const RECENT_MESSAGES = 8;
 const MAX_TOOL_RESULT_CHARS = 600;
 const MAX_CONTEXT_CHARS = 12_000;
 
-/** Use the active session branch, not raw JSONL, so abandoned branches cannot leak notes. */
+/** Use the active session branch, not the whole file, so forked-off branches cannot leak in. */
 function recentEvidence(ctx: ExtensionContext, notes: WorkspaceStateNotes, finalMessage: string | undefined): string {
-	const entries = ctx.sessionManager.getEntries();
+	const entries = ctx.sessionManager.getBranch();
 	const messages = entries.filter((entry) => entry.type === "message").slice(-RECENT_MESSAGES);
 	const transcript = messages
 		.map((entry) => {
@@ -32,7 +32,9 @@ function recentEvidence(ctx: ExtensionContext, notes: WorkspaceStateNotes, final
 			const message = entry.message;
 			const limit = message.role === "toolResult" ? MAX_TOOL_RESULT_CHARS : 4_000;
 			let content = "";
-			if ("content" in message && Array.isArray(message.content)) {
+			if ("content" in message && typeof message.content === "string") {
+				content = message.content.slice(0, limit);
+			} else if ("content" in message && Array.isArray(message.content)) {
 				for (const part of message.content) {
 					if (part.type !== "text" || content.length >= limit) continue;
 					content += `${content ? "\n" : ""}${part.text.slice(0, limit - content.length)}`;
@@ -80,7 +82,7 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		notes = {};
 		const previous = ctx.sessionManager
-			.getEntries()
+			.getBranch()
 			.filter((entry) => entry.type === "custom" && entry.customType === WORKSPACE_STATE_NOTES_ENTRY)
 			.at(-1);
 		if (previous?.type === "custom" && previous.data && typeof previous.data === "object") {
@@ -131,7 +133,9 @@ export default function workspaceStateExtension(pi: ExtensionAPI): void {
 				signal: AbortSignal.timeout(CLASSIFIER_TIMEOUT_MS),
 			});
 			classification = outcome.classification;
-			if (outcome.error) console.warn(`[workspace-state] classifier fell back to the heuristic: ${outcome.error}`);
+			// stderr would scribble over the TUI; the record's heuristic fallback is visible in the session anyway.
+			if (outcome.error && ctx.mode !== "tui")
+				console.warn(`[workspace-state] classifier fell back to the heuristic: ${outcome.error}`);
 		}
 		const record = buildWorkspaceStateRecord({
 			sessionId: ctx.sessionManager.getSessionId(),

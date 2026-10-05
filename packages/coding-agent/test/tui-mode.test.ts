@@ -37,7 +37,12 @@ const context = (notify: ReturnType<typeof vi.fn>, mode: string = "tui") => ({
 	mode,
 	ui: { notify },
 	sideQuestion: async () => ({ answer: '{"end_state":"awaiting-human","question":"Approve DNS?"}', usage: undefined }),
-	sessionManager: { getSessionId: () => "s", getSessionFile: () => undefined, getEntries: () => [] },
+	sessionManager: {
+		getSessionId: () => "s",
+		getSessionFile: () => undefined,
+		getEntries: () => [],
+		getBranch: () => [],
+	},
 });
 
 beforeEach(() => {
