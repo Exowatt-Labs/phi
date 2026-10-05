@@ -17,10 +17,11 @@ export const WORKSPACE_END_STATES: readonly WorkspaceEndState[] = [
 	"blocked-approval",
 ];
 
-/** Session entry customType the record is appended under. */
+/** Session entry customTypes for hand-back records and sticky session metadata. */
 export const WORKSPACE_STATE_ENTRY = "workspace-state";
+export const WORKSPACE_STATE_NOTES_ENTRY = "workspace-state-notes";
 
-/** What produced the record: the agent's own `session_state` call, or phi's fallback. */
+/** What produced the record. `tool` remains in the wire type for older records. */
 export type WorkspaceStateSource = "tool" | "classifier";
 
 /** The feads coordinates of the session, when the agent named an epic. */
@@ -51,10 +52,8 @@ export interface WorkspaceStateRecord {
 	ts: number;
 }
 
-/** What the `session_state` tool asserted during the current turn. */
-export interface WorkspaceStateAssertion {
-	end_state: WorkspaceEndState;
-	question?: string;
+/** Sticky facts updated by `session_notes`, independent of turn classification. */
+export interface WorkspaceStateNotes {
 	open_items?: string[];
 	feads_epic?: string;
 }

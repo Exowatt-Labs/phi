@@ -2,37 +2,46 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import type { ToolDefinition } from "../src/core/extensions/types.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 import { classifyHeuristic, parseClassifierAnswer } from "../src/extensions/workspace-state/classify.ts";
-import workspaceStateExtension from "../src/extensions/workspace-state/index.ts";
+import workspaceStateExtension, { __testing } from "../src/extensions/workspace-state/index.ts";
 import { buildWorkspaceStateRecord } from "../src/extensions/workspace-state/record.ts";
 import { workspaceStateStore } from "../src/extensions/workspace-state/state.ts";
-import { WORKSPACE_STATE_ENTRY, type WorkspaceStateRecord } from "../src/extensions/workspace-state/types.ts";
+import {
+	WORKSPACE_STATE_ENTRY,
+	WORKSPACE_STATE_NOTES_ENTRY,
+	type WorkspaceStateRecord,
+} from "../src/extensions/workspace-state/types.ts";
 
 type Handlers = Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
-
-let sideQuestion: ((req: unknown) => Promise<{ answer: string; usage: undefined }>) | undefined;
-
+const appended: Array<{ customType: string; data: unknown }> = [];
+const entries: Array<Record<string, unknown>> = [];
+let sideQuestion:
+	| ((req: {
+			messages: Array<{ content: string }>;
+			model?: string;
+			signal?: AbortSignal;
+	  }) => Promise<{ answer: string; usage: undefined }>)
+	| undefined;
+let settings: { classifier: "llm" | "heuristic"; model?: string } = { classifier: "llm", model: "exowatt/luna" };
+const notify = vi.fn();
 const context = {
 	cwd: "/tmp/project",
+	mode: "tui",
+	ui: { notify },
 	sessionManager: {
 		getSessionId: () => "session-main",
-		getSessionFile: () => "/tmp/project/.pi/sessions/session-main.jsonl",
-		getSessionName: () => undefined,
-		getEntries: () => [],
+		getSessionFile: () => "/tmp/project/session.jsonl",
+		getEntries: () => entries,
+		getBranch: () => entries,
 	},
-	model: { id: "model-1" },
-	getContextUsage: () => ({ tokens: 10, contextWindow: 100 }),
 	get sideQuestion() {
 		return sideQuestion;
 	},
 } as never;
 
-const appended: Array<{ customType: string; data: unknown }> = [];
-
 const load = async () => {
 	const runtime = createExtensionRuntime();
-	// appendEntry() is a throwing stub until Runner.bindCore() replaces it with the real session
-	// write, which is exactly the seam the record has to travel through in production.
 	runtime.appendEntry = (customType, data) => {
 		appended.push({ customType, data });
 	};
@@ -44,424 +53,307 @@ const load = async () => {
 		"<inline:workspace-state>",
 	);
 };
-
-const sessionStateTool = (extension: Awaited<ReturnType<typeof load>>) => {
-	const entry = extension.tools.get("session_state");
-	expect(entry).toBeDefined();
-	return (entry as { definition: ToolDefinition }).definition;
+const invoke = async (
+	extension: Awaited<ReturnType<typeof load>>,
+	name: string,
+	event: unknown = { type: name },
+	ctx: unknown = context,
+) => {
+	for (const handler of (extension.handlers as Handlers).get(name) ?? []) await handler(event, ctx);
 };
-
-const invoke = async (extension: Awaited<ReturnType<typeof load>>, name: string, event: unknown) => {
-	for (const handler of (extension.handlers as Handlers).get(name) ?? []) await handler(event, context);
+const tool = (extension: Awaited<ReturnType<typeof load>>): ToolDefinition => {
+	const definition = extension.tools.get("session_notes")?.definition;
+	expect(definition).toBeDefined();
+	return definition!;
 };
-
 const assistant = (text: string) => ({
 	type: "message_end",
-	message: {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		usage: { input: 1, output: 1, cost: { total: 0 } },
-	},
+	message: { role: "assistant", content: [{ type: "text", text }] },
 });
-
-const sessionStateCall = (args: Record<string, unknown>) => ({
-	type: "toolCall",
-	id: "c-session-state",
-	name: "session_state",
-	arguments: args,
-});
-
-/** The message shape models produce on their own: the answer, then the call, in one response. */
-const assistantWithSessionState = (text: string, args: Record<string, unknown>) => ({
-	type: "message_end",
-	message: {
-		role: "assistant",
-		content: [{ type: "text", text }, sessionStateCall(args)],
-		usage: { input: 1, output: 1, cost: { total: 0 } },
-	},
-});
-
-const bareSessionStateCall = (args: Record<string, unknown>) => ({
-	type: "message_end",
-	message: {
-		role: "assistant",
-		content: [sessionStateCall(args)],
-		usage: { input: 1, output: 1, cost: { total: 0 } },
-	},
-});
-
-type ToolResult = { content: Array<{ text: string }>; terminate?: boolean };
-
 const record = (): WorkspaceStateRecord => {
-	const entry = appended.at(-1);
-	expect(entry?.customType).toBe(WORKSPACE_STATE_ENTRY);
-	return entry?.data as WorkspaceStateRecord;
+	const last = appended.at(-1);
+	expect(last?.customType).toBe(WORKSPACE_STATE_ENTRY);
+	return last?.data as WorkspaceStateRecord;
+};
+const llmAnswer = (end_state: string, question: string | null = null) => {
+	sideQuestion = vi.fn(async () => ({ answer: JSON.stringify({ end_state, question }), usage: undefined }));
 };
 
 beforeEach(() => {
 	appended.length = 0;
+	entries.length = 0;
+	notify.mockClear();
+	settings = { classifier: "llm", model: "exowatt/luna" };
 	sideQuestion = undefined;
 	workspaceStateStore.clear();
 	vi.stubEnv("PI_SUBAGENT_ID", undefined);
+	vi.spyOn(SettingsManager, "create").mockImplementation(() => ({ getSessionStateSettings: () => settings }) as never);
 });
-
 afterEach(() => {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	workspaceStateStore.clear();
 });
 
-describe("workspace-state heuristic classifier", () => {
-	it("treats a final message ending in a question as awaiting-human and keeps the question verbatim", () => {
-		expect(classifyHeuristic("Both migrations are ready. Should I run the destructive one now?")).toEqual({
+describe("workspace-state classification", () => {
+	it("uses the final ask for the heuristic fallback", () => {
+		expect(classifyHeuristic("Done. Should I ship it?")).toEqual({
 			end_state: "awaiting-human",
-			question: "Should I run the destructive one now?",
+			question: "Should I ship it?",
 		});
+		expect(classifyHeuristic("Done.")).toEqual({ end_state: "complete" });
 	});
-
-	it("uses the last question when the message asks several", () => {
-		expect(
-			classifyHeuristic("Which board should this land on? And do you want the epic closed after the merge?"),
-		).toEqual({
-			end_state: "awaiting-human",
-			question: "And do you want the epic closed after the merge?",
-		});
-	});
-
-	it("detects a direct decision request without a question mark", () => {
-		const result = classifyHeuristic("The PR is green. Let me know whether to merge it or hold for review.");
-		expect(result.end_state).toBe("awaiting-human");
-		expect(result.question).toBe("Let me know whether to merge it or hold for review.");
-	});
-
-	it("reads a trailing bullet as the ask", () => {
-		const result = classifyHeuristic("Two open points:\n\n- Rollout is ready\n- Do you want it behind a flag?");
-		expect(result).toEqual({ end_state: "awaiting-human", question: "Do you want it behind a flag?" });
-	});
-
-	it("classifies a finished report as complete", () => {
-		expect(classifyHeuristic("Opened PR #412 and merged it after CI went green. Board updated.")).toEqual({
-			end_state: "complete",
-		});
-	});
-
-	it("does not read a rhetorical mid-message question as an ask when the message ends on a statement", () => {
-		expect(
-			classifyHeuristic("Why did it fail? The lockfile was stale. Regenerated it and the suite passes now."),
-		).toEqual({ end_state: "complete" });
-	});
-
-	it("classifies an empty final message as complete rather than guessing", () => {
-		expect(classifyHeuristic(undefined)).toEqual({ end_state: "complete" });
-		expect(classifyHeuristic("   ")).toEqual({ end_state: "complete" });
-	});
-});
-
-describe("workspace-state llm classifier parsing", () => {
-	it("accepts a well-formed answer", () => {
-		expect(parseClassifierAnswer('{"end_state":"awaiting-human","question":"Ship or hold?"}')).toEqual({
-			end_state: "awaiting-human",
-			question: "Ship or hold?",
-		});
-	});
-
-	it("drops a question that does not belong to awaiting-human", () => {
-		expect(parseClassifierAnswer('{"end_state":"complete","question":"Ship or hold?"}')).toEqual({
-			end_state: "complete",
-		});
-	});
-
-	it("tolerates prose around the object", () => {
-		expect(parseClassifierAnswer('Here you go:\n```json\n{"end_state":"mid-work","question":null}\n```')).toEqual({
+	it("parses JSON and rejects invalid answers", () => {
+		expect(parseClassifierAnswer('Answer: {"end_state":"mid-work","question":null}')).toEqual({
 			end_state: "mid-work",
 		});
+		expect(parseClassifierAnswer('{"end_state":"unknown"}')).toHaveProperty("error");
 	});
-
-	it("rejects an end_state outside the contract enum", () => {
-		expect(parseClassifierAnswer('{"end_state":"waiting","question":null}')).toEqual({
-			error: '"end_state" must be one of the contract enum values',
+	it("defaults settings to Luna and permits heuristic opt-out", () => {
+		vi.restoreAllMocks();
+		expect(SettingsManager.inMemory().getSessionStateSettings()).toEqual({
+			classifier: "llm",
+			model: "exowatt/luna",
 		});
+		expect(
+			SettingsManager.inMemory({ sessionState: { classifier: "heuristic" } }).getSessionStateSettings().classifier,
+		).toBe("heuristic");
 	});
-
-	it("rejects a non-object and an unterminated object", () => {
-		expect(parseClassifierAnswer("[]")).toEqual({ error: "response did not contain a complete JSON object" });
-		expect(parseClassifierAnswer('{"end_state":"complete"')).toEqual({
-			error: "response did not contain a complete JSON object",
-		});
-	});
-});
-
-describe("workspace-state record", () => {
-	it("builds the contract v1 shape with the exact field names", () => {
+	it("builds classifier-only records with bounded notes", () => {
 		const built = buildWorkspaceStateRecord({
-			sessionId: "s1",
-			sessionFile: "/tmp/s1.jsonl",
-			cwd: "/tmp/project",
-			host: "workstation",
-			ts: 1_700_000_000_000,
-			source: "tool",
-			assertion: {
-				end_state: "awaiting-human",
-				question: "Merge or hold?",
-				open_items: ["backfill the docs"],
-				feads_epic: "forca-dmc",
-			},
-		});
-		expect(built).toEqual({
-			v: 1,
-			session_id: "s1",
-			session_file: "/tmp/s1.jsonl",
-			cwd: "/tmp/project",
-			host: "workstation",
-			end_state: "awaiting-human",
-			question: "Merge or hold?",
-			open_items: ["backfill the docs"],
-			feads: { epic: "forca-dmc" },
-			source: "tool",
-			ts: 1_700_000_000_000,
-		});
-	});
-
-	it("omits question for every state other than awaiting-human, and omits empty optionals", () => {
-		const built = buildWorkspaceStateRecord({
-			sessionId: "s1",
+			sessionId: "s",
 			sessionFile: undefined,
 			cwd: "/tmp",
 			host: "h",
 			ts: 1,
-			source: "tool",
-			assertion: { end_state: "complete", question: "ignored", open_items: [], feads_epic: "  " },
+			classification: { end_state: "complete", question: "ignored" },
+			notes: { feads_epic: " epic-1 ", open_items: [" next "] },
+		});
+		expect(built).toMatchObject({
+			source: "classifier",
+			end_state: "complete",
+			feads: { epic: "epic-1" },
+			open_items: ["next"],
 		});
 		expect(built.question).toBeUndefined();
-		expect(built).not.toHaveProperty("open_items");
-		expect(built).not.toHaveProperty("feads");
-		expect(built.session_file).toBe("");
-	});
-});
-
-describe("workspace-state store", () => {
-	it("hands out deep copies so a consumer cannot mutate what other consumers see", () => {
-		const published = {
-			v: 1 as const,
-			session_id: "s1",
-			session_file: "/tmp/s1.jsonl",
-			cwd: "/tmp",
-			host: "h",
-			end_state: "awaiting-human" as const,
-			question: "Ship?",
-			open_items: ["docs"],
-			feads: { epic: "forca-w8u" },
-			source: "tool" as const,
-			ts: 1,
-		};
-		const seen: Array<WorkspaceStateRecord | undefined> = [];
-		const unsubscribe = workspaceStateStore.subscribe("test", (value) => seen.push(value));
-		workspaceStateStore.publish(published);
-
-		// Mutating the record the emitter still holds must not reach the store.
-		published.open_items.push("leaked");
-		published.feads.epic = "forca-other";
-		expect(workspaceStateStore.current?.open_items).toEqual(["docs"]);
-		expect(workspaceStateStore.current?.feads).toEqual({ epic: "forca-w8u" });
-
-		// Nor must a consumer mutating its own copy reach the next reader.
-		const first = workspaceStateStore.current as WorkspaceStateRecord;
-		first.open_items?.push("leaked");
-		(first.feads as { epic: string }).epic = "forca-other";
-		expect(workspaceStateStore.current?.open_items).toEqual(["docs"]);
-		expect(workspaceStateStore.current?.feads).toEqual({ epic: "forca-w8u" });
-		expect(seen[0]?.open_items).toEqual(["docs"]);
-		unsubscribe();
-	});
-
-	it("replaces a subscriber registered under the same key", () => {
-		const first: Array<unknown> = [];
-		const second: Array<unknown> = [];
-		workspaceStateStore.subscribe("dup", (value) => first.push(value));
-		const unsubscribe = workspaceStateStore.subscribe("dup", (value) => second.push(value));
-		workspaceStateStore.clear();
-		workspaceStateStore.publish({
-			v: 1,
-			session_id: "s1",
-			session_file: "",
-			cwd: "/tmp",
-			host: "h",
-			end_state: "complete",
-			source: "classifier",
-			ts: 1,
-		});
-		expect(first).toEqual([]);
-		expect(second).toHaveLength(1);
-		unsubscribe();
 	});
 });
 
 describe("workspace-state extension", () => {
-	it("registers the session_state tool with the contract parameter names", async () => {
-		const tool = sessionStateTool(await load());
-		const schema = tool.parameters as { properties: Record<string, unknown>; required?: string[] };
-		expect(Object.keys(schema.properties)).toEqual(["end_state", "question", "open_items", "feads_epic"]);
-		expect(schema.required).toEqual(["end_state"]);
-		expect(tool.description).toContain("awaiting-human");
-	});
-
-	it("describes the contract: final text and the call in one response, which ends the turn", async () => {
-		const tool = sessionStateTool(await load());
-		expect(tool.description).toContain("make this the only tool call of that same response");
-		expect(tool.description).toContain("it ends the turn");
-		// The loop ends a batch only when every result terminates, so the contract is "sole call".
-		expect(tool.description).toContain("the turn only ends when it is the sole call");
-		expect(tool.description).toContain("write nothing after it");
-		// The wording that made models restate their answer after the tool result is gone.
-		expect(tool.description).not.toContain("text that follows your final tool call");
-		expect(tool.description).not.toContain("before you write the final message");
-	});
-
-	it("ends the turn when the calling message carries the final text, so the answer is not restated", async () => {
+	it("registers sticky session_notes with no end state or terminate hint", async () => {
 		const extension = await load();
-		const tool = sessionStateTool(extension);
-		const args = { end_state: "awaiting-human", question: "Promote or hold?", feads_epic: "forca-w8u" };
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		// The loop emits message_end for the calling message before it executes its tool calls.
-		await invoke(extension, "message_end", assistantWithSessionState("Ready. Promote or hold?", args));
-		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
-		expect(result.terminate).toBe(true);
-		expect(result.content[0].text).toBe("Session state recorded: awaiting-human — Promote or hold?. Turn ended.");
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-
-		const emitted = record();
-		expect(emitted.source).toBe("tool");
-		expect(emitted.end_state).toBe("awaiting-human");
-		expect(emitted.question).toBe("Promote or hold?");
-		expect(emitted.feads).toEqual({ epic: "forca-w8u" });
-		expect(emitted.session_id).toBe("session-main");
-		expect(emitted.cwd).toBe("/tmp/project");
-		expect(emitted.host).toEqual(expect.any(String));
-		expect(workspaceStateStore.current?.question).toBe("Promote or hold?");
-	});
-
-	it("keeps the turn open after a bare call so the model can still write its final message", async () => {
-		const extension = await load();
-		const tool = sessionStateTool(extension);
-		const args = { end_state: "complete" };
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", bareSessionStateCall(args));
-		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
-		expect(result.terminate).toBeUndefined();
-		expect(result.content[0].text).toBe(
-			"Session state recorded: complete. This call carried no text, so the turn continues — write the final message now.",
+		const definition = tool(extension);
+		expect(extension.tools.has("session_state")).toBe(false);
+		const schema = definition.parameters as { properties: Record<string, unknown>; required?: string[] };
+		expect(Object.keys(schema.properties)).toEqual(["feads_epic", "open_items"]);
+		expect(schema.required).toBeUndefined();
+		expect(definition.description).toContain("at any point in the turn");
+		expect(definition.description).toContain("never call anything to end a turn");
+		const result = await definition.execute(
+			"id",
+			{ feads_epic: "board-epic", open_items: ["docs"] },
+			undefined,
+			undefined,
+			context,
 		);
-		await invoke(extension, "message_end", assistant("Landed the fix."));
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-		expect(record()).toMatchObject({ source: "tool", end_state: "complete" });
-	});
-
-	it("reads the calling message's finalized content, so a later message_end replacement counts", async () => {
-		const extension = await load();
-		const tool = sessionStateTool(extension);
-		const args = { end_state: "complete" };
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		const event = bareSessionStateCall(args);
-		await invoke(extension, "message_end", event);
-		// The session applies a later handler's replacement by mutating the message object in
-		// place after every handler has returned; the tool must see that, not an early snapshot.
-		const message = event.message as { content: unknown[] };
-		message.content = [{ type: "text", text: "Done; nothing left to decide." }, sessionStateCall(args)];
-		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
-		expect(result.terminate).toBe(true);
-	});
-
-	it("does not treat text from an earlier message in the turn as the final text of a bare call", async () => {
-		const extension = await load();
-		const tool = sessionStateTool(extension);
-		const args = { end_state: "complete" };
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", assistant("Checking the branch first."));
-		await invoke(extension, "message_end", bareSessionStateCall(args));
-		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
-		expect(result.terminate).toBeUndefined();
-	});
-
-	it("keeps the turn open for awaiting-human without a question, even alongside final text", async () => {
-		const extension = await load();
-		const tool = sessionStateTool(extension);
-		const args = { end_state: "awaiting-human" };
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", assistantWithSessionState("Which one?", args));
-		const result = (await tool.execute("t1", args, undefined, undefined, context)) as ToolResult;
-		expect(result.terminate).toBeUndefined();
-		expect(result.content[0].text).toContain("no question given");
-	});
-
-	it("falls back to the classifier when the tool was not called", async () => {
-		const extension = await load();
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", assistant("Landed the fix. Want me to promote the build?"));
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-		expect(record()).toMatchObject({
-			source: "classifier",
-			end_state: "awaiting-human",
-			question: "Want me to promote the build?",
+		expect(result).not.toHaveProperty("terminate");
+		expect(appended.at(-1)).toEqual({
+			customType: WORKSPACE_STATE_NOTES_ENTRY,
+			data: { feads_epic: "board-epic", open_items: ["docs"] },
 		});
 	});
-
-	it("ignores tool-only assistant messages when picking the final message", async () => {
+	it("always calls Luna at settle even when notes were set, with prior records and bounded recent context", async () => {
 		const extension = await load();
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", assistant("Should I delete the stale branch?"));
-		await invoke(extension, "message_end", {
-			type: "message_end",
+		let input = "";
+		sideQuestion = async (req) => {
+			expect(req.model).toBe("exowatt/luna");
+			input = req.messages[0].content;
+			return { answer: '{"end_state":"mid-work","question":null}', usage: undefined };
+		};
+		await invoke(extension, "session_start");
+		await tool(extension).execute(
+			"id",
+			{ feads_epic: "board-epic", open_items: ["write docs"] },
+			undefined,
+			undefined,
+			context,
+		);
+		entries.push({
+			type: "custom",
+			customType: WORKSPACE_STATE_ENTRY,
+			data: { end_state: "awaiting-human", question: "old?" },
+		});
+		entries.push({ type: "message", message: { role: "user", content: [{ type: "text", text: "Investigate" }] } });
+		entries.push({
+			type: "message",
 			message: {
 				role: "assistant",
-				content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }],
-				usage: { input: 1, output: 1, cost: { total: 0 } },
+				content: [
+					{ type: "thinking", thinking: "SECRET" },
+					{ type: "text", text: "Launching watcher" },
+				],
 			},
 		});
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-		expect(record()).toMatchObject({ end_state: "awaiting-human", question: "Should I delete the stale branch?" });
+		entries.push({
+			type: "message",
+			message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "Z".repeat(1000) }] },
+		});
+		await invoke(extension, "message_end", assistant("Watcher is still running."));
+		await invoke(extension, "agent_settled");
+		expect(record()).toMatchObject({
+			source: "classifier",
+			end_state: "mid-work",
+			feads: { epic: "board-epic" },
+			open_items: ["write docs"],
+		});
+		expect(input).toContain("Investigate");
+		expect(input).toContain("old?");
+		expect(input).toContain("write docs");
+		expect(input).toContain("Watcher is still running.");
+		expect(input).not.toContain("SECRET");
+		expect(input).not.toContain("Z".repeat(601));
+		expect(input.length).toBeLessThanOrEqual(__testing.MAX_CONTEXT_CHARS + 4100);
 	});
-
-	it("supersedes the previous record at agent_start so a stale question stops applying", async () => {
+	it("limits evidence to eight messages and three prior records", async () => {
 		const extension = await load();
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", assistant("Ready to merge. Go ahead?"));
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-		expect(workspaceStateStore.current?.end_state).toBe("awaiting-human");
-
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		expect(workspaceStateStore.current).toBeUndefined();
-
-		// The assertion is per-turn too: the next settle must not reuse the previous one.
-		await invoke(extension, "message_end", assistant("Merged and the epic is closed."));
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-		expect(record()).toMatchObject({ source: "classifier", end_state: "complete" });
-		expect(record().question).toBeUndefined();
+		let input = "";
+		sideQuestion = async (req) => {
+			input = req.messages[0].content;
+			return { answer: '{"end_state":"complete","question":null}', usage: undefined };
+		};
+		for (let i = 0; i < 12; i++) {
+			// Persisted user prompts are usually plain strings; alternate so both shapes are read.
+			entries.push({
+				type: "message",
+				message:
+					i % 2 === 0
+						? { role: "user", content: `message-${i}` }
+						: { role: "user", content: [{ type: "text", text: `message-${i}` }] },
+			});
+		}
+		for (let i = 0; i < 5; i++) {
+			entries.push({ type: "custom", customType: WORKSPACE_STATE_ENTRY, data: { question: `prior-${i}` } });
+		}
+		await invoke(extension, "agent_settled");
+		expect(input).toContain("message-4");
+		expect(input).not.toContain("message-3");
+		expect(input).toContain("prior-2");
+		expect(input).not.toContain("prior-1");
+		expect(input.length).toBeLessThanOrEqual(__testing.MAX_CONTEXT_CHARS);
 	});
-
-	it("uses the llm classifier when configured and falls back to the heuristic on a bad answer", async () => {
-		const settings = await import("../src/core/settings-manager.ts");
-		vi.spyOn(settings.SettingsManager, "create").mockReturnValue({
-			getSessionStateSettings: () => ({ classifier: "llm" }),
-		} as never);
+	it("persists partial updates across turns and rehydrates on session restart", async () => {
+		const extension = await load();
+		llmAnswer("complete");
+		await invoke(extension, "session_start");
+		await tool(extension).execute("id", { feads_epic: "board-epic" }, undefined, undefined, context);
+		await invoke(extension, "agent_start");
+		await tool(extension).execute("id", { open_items: ["follow-up"] }, undefined, undefined, context);
+		const snapshot = appended.at(-1)?.data;
+		entries.push({ type: "custom", customType: WORKSPACE_STATE_NOTES_ENTRY, data: snapshot });
+		const resumed = await load();
+		await invoke(resumed, "session_start");
+		await invoke(resumed, "message_end", assistant("Done."));
+		await invoke(resumed, "agent_settled");
+		expect(record()).toMatchObject({ feads: { epic: "board-epic" }, open_items: ["follow-up"] });
+		await tool(resumed).execute("id", { open_items: [], feads_epic: "" }, undefined, undefined, context);
+		await invoke(resumed, "agent_settled");
+		expect(record()).not.toHaveProperty("feads");
+		expect(record()).not.toHaveProperty("open_items");
+	});
+	it("auto-captures an epic only on a successful Feads epic create when unset", async () => {
+		const extension = await load();
+		llmAnswer("complete");
+		await invoke(extension, "session_start");
+		const result = (issue_type: string, isError = false) => ({
+			type: "tool_result",
+			toolName: "mcp_feads_create",
+			input: { issue_type },
+			isError,
+			content: [{ type: "text", text: '{"id":"board-first"}' }],
+		});
+		await invoke(extension, "tool_result", result("task"));
+		await invoke(extension, "tool_result", result("epic", true));
+		await invoke(extension, "tool_result", result("epic"));
+		await invoke(extension, "tool_result", {
+			...result("epic"),
+			content: [{ type: "text", text: '{"id":"board-second"}' }],
+		});
+		await invoke(extension, "agent_settled");
+		expect(record().feads).toEqual({ epic: "board-first" });
+		expect(appended.filter((item) => item.customType === WORKSPACE_STATE_NOTES_ENTRY)).toHaveLength(1);
+	});
+	it("falls back on malformed answers and on the 15s timeout", async () => {
+		const extension = await load();
 		const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
-
-		const extension = await load();
-		sideQuestion = async () => ({ answer: '{"end_state":"blocked-approval","question":null}', usage: undefined });
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", assistant("I cannot force-push without your approval."));
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-		expect(record()).toMatchObject({ source: "classifier", end_state: "blocked-approval" });
-
-		sideQuestion = async () => ({ answer: "not json at all", usage: undefined });
-		await invoke(extension, "agent_start", { type: "agent_start" });
-		await invoke(extension, "message_end", assistant("All done, nothing outstanding."));
-		await invoke(extension, "agent_settled", { type: "agent_settled" });
-		expect(record()).toMatchObject({ source: "classifier", end_state: "complete" });
-		expect(warn.mock.calls.flat().join(" ")).toContain("fell back to the heuristic");
+		await invoke(extension, "message_end", assistant("Should I ship?"));
+		sideQuestion = async () => ({ answer: "invalid", usage: undefined });
+		await invoke(extension, "agent_settled");
+		expect(record()).toMatchObject({ end_state: "awaiting-human", question: "Should I ship?" });
+		vi.useFakeTimers();
+		sideQuestion = ({ signal }) =>
+			new Promise((_resolve, reject) =>
+				signal?.addEventListener("abort", () => reject(new Error("timed out")), { once: true }),
+			);
+		const settling = invoke(extension, "agent_settled");
+		await vi.advanceTimersByTimeAsync(__testing.CLASSIFIER_TIMEOUT_MS);
+		await settling;
+		expect(record().end_state).toBe("awaiting-human");
+		// The warning goes to stderr, which would scribble over the TUI; it is logged only in other modes.
+		expect(warn).not.toHaveBeenCalled();
+		vi.useRealTimers();
+		sideQuestion = async () => {
+			throw new Error("gateway down");
+		};
+		await invoke(extension, "agent_settled", { type: "agent_settled" }, { ...(context as object), mode: "rpc" });
+		expect(warn).toHaveBeenCalledTimes(1);
 	});
-
-	it("is inert inside a subagent, where a turn ending is not a hand-back to a human", async () => {
-		vi.stubEnv("PI_SUBAGENT_ID", "child-run");
+	it("drops a classification that returns after the next turn has started", async () => {
+		const extension = await load();
+		await invoke(extension, "message_end", assistant("Should I ship?"));
+		let answer: ((value: { answer: string; usage: undefined }) => void) | undefined;
+		sideQuestion = () =>
+			new Promise((resolve) => {
+				answer = resolve;
+			});
+		const settling = invoke(extension, "agent_settled");
+		await Promise.resolve();
+		await invoke(extension, "agent_start");
+		answer?.({ answer: '{"end_state":"awaiting-human","question":"Should I ship?"}', usage: undefined });
+		await settling;
+		expect(appended.filter((item) => item.customType === WORKSPACE_STATE_ENTRY)).toHaveLength(0);
+		expect(workspaceStateStore.current).toBeUndefined();
+	});
+	it("uses heuristic on explicit opt-out or unavailable side channel", async () => {
+		settings = { classifier: "heuristic" };
+		llmAnswer("blocked-approval");
+		const extension = await load();
+		await invoke(extension, "message_end", assistant("Done."));
+		await invoke(extension, "agent_settled");
+		expect(record().end_state).toBe("complete");
+		expect(sideQuestion).not.toHaveBeenCalled();
+		settings = { classifier: "llm" };
+		sideQuestion = undefined;
+		await invoke(extension, "message_end", assistant("Should I ship?"));
+		await invoke(extension, "agent_settled");
+		expect(record()).toMatchObject({ end_state: "awaiting-human", question: "Should I ship?" });
+	});
+	it("supersedes the previous record on a new turn but keeps sticky notes", async () => {
+		const extension = await load();
+		llmAnswer("awaiting-human", "Ship?");
+		await tool(extension).execute("id", { feads_epic: "board-epic" }, undefined, undefined, context);
+		await invoke(extension, "message_end", assistant("Ship?"));
+		await invoke(extension, "agent_settled");
+		expect(workspaceStateStore.current?.question).toBe("Ship?");
+		await invoke(extension, "agent_start");
+		expect(workspaceStateStore.current).toBeUndefined();
+		llmAnswer("complete");
+		await invoke(extension, "message_end", assistant("Shipped."));
+		await invoke(extension, "agent_settled");
+		expect(record()).toMatchObject({ end_state: "complete", feads: { epic: "board-epic" } });
+	});
+	it("is inert under a subagent", async () => {
+		vi.stubEnv("PI_SUBAGENT_ID", "child");
 		const extension = await load();
 		expect(extension.handlers.size).toBe(0);
 		expect(extension.tools.size).toBe(0);

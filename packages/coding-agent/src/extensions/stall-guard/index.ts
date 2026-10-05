@@ -4,8 +4,8 @@
  *
  * Ten days of sessions showed that broad commitment prose was mostly healthy
  * final reports. v4 therefore judges structure first, then handoff shape, and
- * only fires for four degenerate forms: a self-declared mid-work stop, an empty
- * stop, a telegraphic self-talk wall, or a short commitment/bare promise.
+ * only fires for three degenerate forms: an empty stop, a telegraphic
+ * self-talk wall, or a short commitment/bare promise.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -84,22 +84,6 @@ function reasoningTelemetry(message: AssistantMessage): string {
 
 function stalledReason(message: AssistantMessage, reason: string): string {
 	return `${reason} (reasoning=${reasoningTelemetry(message)})`;
-}
-
-function parseArguments(value: unknown): Record<string, unknown> | undefined {
-	if (typeof value === "string") {
-		try {
-			return parseArguments(JSON.parse(value));
-		} catch {
-			return undefined;
-		}
-	}
-	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
-	return value as Record<string, unknown>;
-}
-
-function toolArguments(call: ToolCallBlock): Record<string, unknown> | undefined {
-	return parseArguments(call.arguments);
 }
 
 function textOf(message: AssistantMessage): string {
@@ -259,10 +243,6 @@ function isShortCommitment(text: string): boolean {
 	return false;
 }
 
-function isControlCall(call: ToolCallBlock, name: string): boolean {
-	return call.name === name;
-}
-
 /** Judge the final message of a finished run. */
 export function detectStall(finalMessage: AgentMessage | undefined): StallVerdict {
 	if (!finalMessage || finalMessage.role !== "assistant") return { stalled: false };
@@ -271,39 +251,14 @@ export function detectStall(finalMessage: AgentMessage | undefined): StallVerdic
 	if (!Array.isArray(message.content)) return { stalled: false };
 
 	const toolCalls = message.content.filter((block): block is ToolCallBlock => block.type === "toolCall");
-	const loopControlCalls = toolCalls.filter((call) => isControlCall(call, "loop_control"));
-	if (loopControlCalls.length > 0) {
+	if (toolCalls.some((call) => call.name === "loop_control")) {
 		return { stalled: false, reason: "loop_control owns continuation" };
 	}
-	if (toolCalls.some((call) => call.name !== "session_state" && call.name !== "loop_control")) {
-		return { stalled: false, reason: "stop included a non-control tool call" };
-	}
-
-	const sessionStateCalls = toolCalls.filter((call) => isControlCall(call, "session_state"));
-	if (
-		sessionStateCalls.some((call) => {
-			const args = toolArguments(call);
-			return (
-				args?.end_state === "complete" ||
-				args?.end_state === "awaiting-human" ||
-				args?.end_state === "blocked-approval"
-			);
-		})
-	) {
-		return { stalled: false, reason: "session_state declared a terminal end state" };
-	}
-	if (
-		sessionStateCalls.some((call) => toolArguments(call)?.end_state === "mid-work") &&
-		toolCalls.length === sessionStateCalls.length
-	) {
-		return { stalled: true, reason: stalledReason(message, "self-declared mid-work with no tool call") };
+	if (toolCalls.length > 0) {
+		return { stalled: false, reason: "stop included a tool call" };
 	}
 	const text = textOf(message);
-	if (!text.trim()) {
-		return toolCalls.length === 0
-			? { stalled: true, reason: stalledReason(message, "empty stop") }
-			: { stalled: false, reason: "control call ended without text" };
-	}
+	if (!text.trim()) return { stalled: true, reason: stalledReason(message, "empty stop") };
 
 	if (hasBlockLevelMarkdown(text) || isReportShaped(text) || text.length > 1200) {
 		return { stalled: false, reason: "report-shaped text" };

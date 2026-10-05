@@ -16,8 +16,8 @@ type Hooks = {
 };
 
 /**
- * Same split as `sessionStateDescription`: the default wording assumes an embedding chat UI
- * that folds pre-tool text; `PI_TUI_MODE` tells the model the terminal shows everything, so
+ * The default wording assumes an embedding chat UI that folds pre-tool text;
+ * `PI_TUI_MODE` tells the model the terminal shows everything, so
  * the iteration's result belongs in the final message rather than in this tool's arguments.
  */
 export function loopControlDescription(tuiMode: boolean): string {

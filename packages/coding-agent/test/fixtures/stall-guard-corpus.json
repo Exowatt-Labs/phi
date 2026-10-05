@@ -478,12 +478,12 @@
   },
   {
     "id": "synthetic-session-state-mid-work",
-    "label": "stall",
+    "label": "not-stall",
     "source": "synthetic",
     "model": "test",
     "reasoning": null,
     "text": "Continuing with the rollout.",
-    "note": "Historically observed lone session_state call claiming work is continuing.",
+    "note": "Historical session_state call is now treated as an ordinary tool call, not a stall assertion.",
     "toolCalls": [
       {
         "name": "session_state",
