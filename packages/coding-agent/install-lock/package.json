@@ -1,10 +1,10 @@
 {
 	"name": "@earendil-works/pi-coding-agent-install",
-	"version": "0.83.0-exo.57",
+	"version": "0.83.0-exo.58",
 	"private": true,
 	"description": "Lockfile root used by the Pi installer and updater.",
 	"dependencies": {
-		"@earendil-works/pi-coding-agent": "0.83.0-exo.57"
+		"@earendil-works/pi-coding-agent": "0.83.0-exo.58"
 	},
 	"overrides": {
 		"protobufjs": "7.6.5",
