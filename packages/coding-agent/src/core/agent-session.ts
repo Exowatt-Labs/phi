@@ -967,7 +967,13 @@ export class AgentSession {
 					await this._runAutoCompaction("manual", false, manualRequest.customInstructions);
 				} else {
 					// Tier 1 (LLM-free): elide old tool results once past half the window.
-					const prune = preparePruning(this.sessionManager.getBranch(), settings, contextWindow, contextTokens);
+					const prune = preparePruning(
+						this.sessionManager.getBranch(),
+						settings,
+						contextWindow,
+						contextTokens,
+						this._compactionCeilingModel(),
+					);
 					if (prune) {
 						this._applyPruning(prune);
 						contextTokens = Math.max(0, contextTokens - prune.estimatedSavingsTokens);
@@ -2675,7 +2681,12 @@ export class AgentSession {
 			const pathEntries = this.sessionManager.getBranch();
 			const settings = this.settingsManager.getCompactionSettings();
 
-			const preparation = prepareCompaction(pathEntries, settings, this.model.contextWindow);
+			const preparation = prepareCompaction(
+				pathEntries,
+				settings,
+				this.model.contextWindow,
+				this._compactionCeilingModel(),
+			);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -3036,7 +3047,12 @@ export class AgentSession {
 				({ apiKey, headers, env } = await this._getSummarizationRequestAuth(summarizer.model));
 			}
 
-			const preparation = prepareCompaction(pathEntries, settings, this.model.contextWindow);
+			const preparation = prepareCompaction(
+				pathEntries,
+				settings,
+				this.model.contextWindow,
+				this._compactionCeilingModel(),
+			);
 			if (!preparation) {
 				return false;
 			}
@@ -3313,6 +3329,11 @@ export class AgentSession {
 		});
 	}
 
+	/** The model whose `compaction.softCeilingTokens` applies; per-model ceilings are a context-aware ladder feature. */
+	private _compactionCeilingModel(): Model<any> | undefined {
+		return contextAwareCompactionEnabled() ? this.model : undefined;
+	}
+
 	/**
 	 * Start summarizing the current branch in the background. Unlike the
 	 * blocking paths this never sets a compaction abort controller, so
@@ -3351,7 +3372,7 @@ export class AgentSession {
 					}
 				}
 
-				const preparation = prepareCompaction(pathEntries, settings, contextWindow);
+				const preparation = prepareCompaction(pathEntries, settings, contextWindow, this._compactionCeilingModel());
 				if (!preparation) return;
 				let extensionCompaction: CompactionResult | undefined;
 				let extensionPinned: string[] | undefined;

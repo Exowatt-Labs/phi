@@ -58,6 +58,12 @@ describe("adaptive keep-recent budget", () => {
 	it("respects an explicit override", () => {
 		expect(resolveKeepRecentTokens({ ...SETTINGS, keepRecentTokens: 42_000 }, 1_000_000)).toBe(42_000);
 	});
+
+	it("uses a model's per-model soft ceiling when one is passed", () => {
+		const settings = { ...SETTINGS, keepRecentTokens: undefined };
+		const model = { compaction: { softCeilingTokens: 500_000 } } as never;
+		expect(resolveKeepRecentTokens(settings, 1_000_000, model)).toBe(50_000); // 10% of 500k, not 300k
+	});
 });
 
 describe("tool-result elision", () => {
@@ -142,6 +148,14 @@ describe("prune preparation and context masking", () => {
 		}
 		return manager;
 	}
+
+	it("measures the prune trigger against a model's per-model soft ceiling", () => {
+		const entries = buildBigSession().getBranch();
+		// ~300k tokens: past half of the global 300k ceiling, but under half of a 1M per-model ceiling.
+		expect(preparePruning(entries, SETTINGS, 1_000_000)).toBeDefined();
+		const model = { compaction: { softCeilingTokens: 1_000_000 } } as never;
+		expect(preparePruning(entries, SETTINGS, 1_000_000, undefined, model)).toBeUndefined();
+	});
 
 	it("proposes a watermark on an oversized session and masks only old tool results", () => {
 		const manager = buildBigSession();

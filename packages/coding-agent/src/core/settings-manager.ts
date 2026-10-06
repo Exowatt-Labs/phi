@@ -12,7 +12,7 @@ import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
-import { contextAwareCompactionEnabled } from "./context-aware-compaction.ts";
+import { contextAwareCompactionEnabled, softCeilingTokensFromEnv } from "./context-aware-compaction.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 
 export interface CompactionSettings {
@@ -987,9 +987,9 @@ export class SettingsManager {
 		return this.settings.compaction?.keepRecentTokens;
 	}
 
-	/** Soft ceiling for compaction thresholds; 0 disables. Default 300k. */
+	/** Soft ceiling for compaction thresholds; 0 disables. Settings, then PI_COMPACTION_SOFT_CEILING_TOKENS, then 300k. */
 	getCompactionSoftCeilingTokens(): number {
-		return this.settings.compaction?.softCeilingTokens ?? 300_000;
+		return this.settings.compaction?.softCeilingTokens ?? softCeilingTokensFromEnv() ?? 300_000;
 	}
 
 	/** Model override for summarization requests, as "provider/modelId[:thinkingLevel]". */
