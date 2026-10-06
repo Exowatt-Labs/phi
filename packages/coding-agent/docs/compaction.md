@@ -26,9 +26,11 @@ Both use the same structured summary format and track file operations cumulative
 
 ### The Context-Management Ladder (Exowatt fork)
 
-The context-aware ladder is a continuation aid for TUI sessions. It computes every line from the
+The context-aware ladder is a continuation aid for TUI sessions and for hosts that set
+`PI_CONTEXT_BUDGET=on` (P3 Code). It computes every line from the
 **effective window**: `min(raw contextWindow, softCeilingTokens)`. The global
-`compaction.softCeilingTokens` defaults to 300k (`0` uses the raw window), while a model entry's
+`compaction.softCeilingTokens` defaults to `PI_COMPACTION_SOFT_CEILING_TOKENS` when a host sets it,
+else 300k (`0` uses the raw window), while a model entry's
 `compaction.softCeilingTokens` in `models.json` overrides the global value for that model. The
 **hard line** is `effectiveWindow - reserveTokens`; `reserveTokens` defaults to 16,384 and leaves
 room for the next prompt and response.

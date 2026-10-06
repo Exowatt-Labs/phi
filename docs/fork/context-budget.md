@@ -1,9 +1,10 @@
 # Context budget and checkpoints
 
 The built-in `context-budget` extension makes long-running TUI sessions predictable without
-asking the model to stop work early. It is active only when `PI_TUI_MODE=1`; set
-`PI_CONTEXT_BUDGET=off` (or `0`/`false`) to opt out. Embedders and non-TUI modes do not get the
-extension, its budget messages, or the `checkpoint` tool.
+asking the model to stop work early. It is active when `PI_TUI_MODE=1`, or when an embedding host
+such as P3 Code sets `PI_CONTEXT_BUDGET=on`; set `PI_CONTEXT_BUDGET=off` (or `0`/`false`) to opt
+out. Embedders that set neither flag do not get the extension, its budget messages, or the
+`checkpoint` tool.
 
 ## The compaction ladder
 
@@ -65,8 +66,16 @@ returned as `pinned` by `session_before_compact`, they are re-emitted verbatim i
 
 ## Environment flags
 
-- `PI_TUI_MODE=1` is required. Accepted truthy spellings are `1`, `true`, `on`, and `yes`.
-- `PI_CONTEXT_BUDGET=off` disables the extension. `0` and `false` are accepted aliases.
+- `PI_CONTEXT_BUDGET=on` enables the ladder in any mode, so an embedding chat UI can opt in
+  without `PI_TUI_MODE`, which also switches tool descriptions and rendering to the terminal.
+  `1`, `true`, and `yes` are accepted aliases. P3 Code sets it for the sessions it launches.
+- `PI_CONTEXT_BUDGET=off` disables the extension, including in TUI mode. `0` and `false` are
+  accepted aliases.
+- With `PI_CONTEXT_BUDGET` unset, the ladder follows `PI_TUI_MODE=1`. Accepted truthy spellings
+  are `1`, `true`, `on`, and `yes`.
+- `PI_COMPACTION_SOFT_CEILING_TOKENS=<n>` sets the default soft ceiling for hosts that launch phi
+  (P3 Code uses 500000). A model's `compaction.softCeilingTokens` in `models.json` and the
+  `compaction.softCeilingTokens` setting both take precedence; `0` uses the raw window.
 
 ## Compaction statistics
 

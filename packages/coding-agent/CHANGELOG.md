@@ -4,10 +4,12 @@
 
 ### Fixed
 
+- Pruning and the adaptive keep-recent tail now honor a model's `compaction.softCeilingTokens` under context-aware compaction. On a 500k-ceiling model, tool-result pruning waited for 150k instead of 250k and compaction kept a 30k recent tail instead of 50k, because both read only the global ceiling.
 - Claude (Anthropic) login: press `c` to copy the login link, then paste the code the browser shows. The copied link uses the paste-the-code redirect, pasted input ignores wrap whitespace (no more `Redirect URI http://localhost:53692/ callback is not supported`), and a busy callback port falls back to pasting instead of failing.
 
 ### Added
 
+- `PI_CONTEXT_BUDGET=on` enables context-aware compaction outside TUI mode, so embedding hosts such as P3 Code can opt in over RPC without `PI_TUI_MODE`'s terminal-only tool descriptions. `PI_COMPACTION_SOFT_CEILING_TOKENS` sets the host default for `compaction.softCeilingTokens`; models.json and settings.json values still win. See [Context budget and checkpoints](../../docs/fork/context-budget.md#environment-flags).
 - Added Linux child-subagent resource isolation through per-run systemd scopes, with configurable memory and CPU ceilings, worker-cap hints, OOM diagnostics, scope cleanup, and parent-exit handling. Unsupported hosts continue using the existing launch path. See [Subagent isolation](../../docs/fork/subagents.md).
 - Added the opt-in TUI context-budget ladder, checkpoint tool, background compaction, verbatim pinned constraints, per-model soft ceilings, and recorded compaction triggers/statistics. `PI_TUI_MODE=1` enables the ladder; `PI_CONTEXT_BUDGET=off` disables it. See [Context budget and checkpoints](../../docs/fork/context-budget.md).
 - Added `PI_TUI_MODE` terminal display of the `Waiting on you` question line for awaiting-human workspace-state records.
