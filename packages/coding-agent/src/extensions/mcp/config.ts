@@ -21,6 +21,7 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { CONFIG_DIR_NAME } from "../../config.ts";
 import { enablementConfigKey, loadEnablementRecords } from "./enablement.ts";
 import {
 	asArray,
@@ -164,6 +165,8 @@ export interface BridgeConfig {
 	servers: ServerEntry[];
 	/** All configured names, including disabled and invalid entries. */
 	manifest: ServerManifestEntry[];
+	/** Names explicitly selected by the trusted project's overlay. */
+	projectOverrides: string[];
 	/** Top-level defaults, after applying the built-in ones. */
 	defaults: { toolMode: ToolMode; injectInstructions: boolean };
 	/** Non-fatal problems: a malformed entry, or a file readable by other users. */
@@ -174,7 +177,10 @@ export function resolveConfigPath(agentDir: string): string {
 	return process.env[CONFIG_PATH_ENV_VAR] ?? join(agentDir, CONFIG_FILE_NAME);
 }
 
-export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> {
+export async function loadBridgeConfig(
+	agentDir: string,
+	project?: { cwd: string; trusted: boolean },
+): Promise<BridgeConfig> {
 	const path = resolveConfigPath(agentDir);
 	const warnings: string[] = [];
 
@@ -184,7 +190,16 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 	try {
 		raw = await readFile(path, "utf-8");
 	} catch {
-		return { path, present: false, servers: [], manifest: [], defaults: builtInDefaults, warnings };
+		if (project?.trusted) await loadProjectEnablement(project.cwd, [], warnings);
+		return {
+			path,
+			present: false,
+			servers: [],
+			manifest: [],
+			projectOverrides: [],
+			defaults: builtInDefaults,
+			warnings,
+		};
 	}
 
 	await checkPermissions(path, warnings);
@@ -206,6 +221,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 			present: true,
 			servers: [],
 			manifest: [],
+			projectOverrides: [],
 			defaults,
 			warnings: [...warnings, `${path} has no "mcpServers" object.`],
 		};
@@ -214,6 +230,9 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 	const entries: ServerEntry[] = [];
 	const manifest: ServerManifestEntry[] = [];
 	const overrides = await loadEnablementRecords(agentDir);
+	const projectOverrides = project?.trusted
+		? await loadProjectEnablement(project.cwd, Object.keys(servers), warnings)
+		: new Map<string, boolean>();
 	for (const [name, value] of Object.entries(servers)) {
 		const record = asRecord(value);
 		const fingerprint = serverConfigFingerprint(name, record ?? {});
@@ -228,7 +247,7 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 				entry.serverName === name &&
 				entry.fingerprint === fingerprint,
 		);
-		const enabled = override?.enabled ?? !rawDisabled;
+		const enabled = projectOverrides.get(name) ?? override?.enabled ?? !rawDisabled;
 
 		if (!record) {
 			if (!enabled) {
@@ -312,7 +331,52 @@ export async function loadBridgeConfig(agentDir: string): Promise<BridgeConfig> 
 		}
 	}
 
-	return { path, present: true, servers: entries, manifest, defaults, warnings };
+	return {
+		path,
+		present: true,
+		servers: entries,
+		manifest,
+		projectOverrides: [...projectOverrides.keys()],
+		defaults,
+		warnings,
+	};
+}
+
+/* A trusted project may select only names already defined in the global configuration.
+ * Reject the whole overlay on malformed data, rather than partly enabling servers. */
+async function loadProjectEnablement(
+	cwd: string,
+	serverNames: string[],
+	warnings: string[],
+): Promise<Map<string, boolean>> {
+	const path = join(cwd, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
+	let raw: string;
+	try {
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return new Map();
+		warnings.push(`Cannot read project MCP enablement at ${path}; using global enablement.`);
+		return new Map();
+	}
+	const payload = asRecord(safeJsonParse(raw));
+	const servers = asRecord(payload?.mcpServers);
+	if (!payload || Object.keys(payload).some((key) => key !== "mcpServers") || !servers) {
+		warnings.push(
+			`Invalid project MCP enablement at ${path}; expected {"mcpServers":{"name":true|false}}. Using global enablement.`,
+		);
+		return new Map();
+	}
+	const selected = new Map<string, boolean>();
+	for (const [name, value] of Object.entries(servers)) {
+		if (!serverNames.includes(name) || typeof value !== "boolean") {
+			warnings.push(
+				`Invalid project MCP enablement at ${path}: unknown server or non-boolean entry "${name}". Using global enablement.`,
+			);
+			return new Map();
+		}
+		selected.set(name, value);
+	}
+	return selected;
 }
 
 function manifestTransport(record: Record<string, unknown>): ManifestTransport {

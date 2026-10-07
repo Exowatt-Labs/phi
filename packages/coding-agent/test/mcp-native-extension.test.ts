@@ -51,6 +51,7 @@ const notify = vi.fn();
 const setStatus = vi.fn();
 const context = {
 	cwd: "/tmp/mcp-native-test",
+	isProjectTrusted: () => true,
 	mode: "print",
 	hasUI: true,
 	ui: { notify, setStatus, custom: vi.fn() },
