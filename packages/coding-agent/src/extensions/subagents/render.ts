@@ -68,6 +68,7 @@ export function buildRunRow(
 	if (ctx !== undefined) stats.push(`ctx ${ctx}%`);
 	const diagnostics = subagentDiagnostics(run);
 	if (diagnostics) stats.push(diagnostics);
+	if (run.pendingQuestion) stats.push("? asking");
 
 	let line = `${glyph} ${stepPrefix}${name}  ${theme.fg("muted", stats.join(" · "))}`;
 
@@ -75,8 +76,14 @@ export function buildRunRow(
 	if (isRunFailed(run) && (run.errorMessage || run.stopReason)) {
 		const reason = run.errorMessage ?? `stopped: ${run.stopReason}`;
 		line += `  ${theme.fg("error", truncateText(reason.replace(/\s+/g, " "), activityWidth))}`;
-	} else if (run.activity && isRunActive(run)) {
-		line += `  ${theme.fg("toolOutput", truncateText(run.activity, activityWidth))}`;
+	} else if (isRunActive(run)) {
+		const report = run.lastReport;
+		const reportText =
+			report && !run.pendingQuestion
+				? `last report: ${report.kind} ${truncateText(report.message.replace(/\s+/g, " "), 28)}`
+				: undefined;
+		const activity = reportText ? [reportText, run.activity].filter(Boolean).join(" · ") : run.activity;
+		if (activity) line += `  ${theme.fg("toolOutput", truncateText(activity, activityWidth))}`;
 	}
 	return line;
 }
@@ -146,6 +153,9 @@ export function fitSubagentLines(lines: string[], width: number): string[] {
 }
 
 interface SubagentCallArgs {
+	action?: "run" | "status" | "kill" | "message";
+	target?: string;
+	message?: string;
 	agent?: string;
 	model?: string;
 	name?: string;
@@ -164,6 +174,11 @@ function taskLabel(item: { agent?: string; model?: string; name?: string }, them
 export function renderSubagentCall(args: SubagentCallArgs, theme: Theme): Text {
 	const title = theme.fg("toolTitle", theme.bold("subagent "));
 	const scope = args.agentScope && args.agentScope !== "user" ? theme.fg("muted", ` [${args.agentScope}]`) : "";
+	if (args.action && args.action !== "run") {
+		const target = args.target ? ` ${truncateText(args.target, 40)}` : "";
+		const preview = args.message ? `\n  ${theme.fg("dim", truncateText(args.message.replace(/\s+/g, " "), 72))}` : "";
+		return new Text(`${title}${theme.fg("accent", args.action)}${theme.fg("muted", target)}${preview}`, 0, 0);
+	}
 
 	const list = (items: { agent?: string; model?: string; name?: string; task: string }[], kind: string) => {
 		let text = title + theme.fg("accent", `${kind} (${items.length} task${items.length === 1 ? "" : "s"})`) + scope;

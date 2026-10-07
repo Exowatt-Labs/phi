@@ -41,6 +41,11 @@ export interface RetrySettings {
 	provider?: ProviderRetrySettings;
 }
 
+export interface AgentMailSettings {
+	/** Join other local UI sessions and offer agent_list/agent_message. Default: true. */
+	enabled?: boolean;
+}
+
 /**
  * Liveness watchdog + budgets for subagent child processes (the `subagent`
  * tool). All thresholds are minutes; see `extensions/subagents/watchdog.ts`
@@ -267,6 +272,7 @@ export interface Settings {
 	branchSummary?: BranchSummarySettings;
 	retry?: RetrySettings;
 	subagents?: SubagentsSettings;
+	agentMail?: AgentMailSettings;
 	refusalFallback?: RefusalFallbackSettings;
 	errorFallback?: ErrorFallbackSettings;
 	hideThinkingBlock?: boolean;
@@ -1059,6 +1065,10 @@ export class SettingsManager {
 	/** Raw subagent watchdog/budget settings (minutes); resolution happens in the subagents extension. */
 	getSubagentsSettings(): SubagentsSettings {
 		return this.settings.subagents ?? {};
+	}
+
+	getAgentMailEnabled(): boolean {
+		return this.settings.agentMail?.enabled !== false;
 	}
 
 	/** Resolved workspace-state classifier settings. */

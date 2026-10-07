@@ -209,11 +209,13 @@ export class SubagentDashboard {
 		const failed = runs.filter(isRunFailed).length;
 		const totals = aggregateUsage(runs);
 		const costPart = totals.cost > 0 ? ` · ${formatCost(totals.cost)}` : "";
+		const asking = runs.filter((run) => run.pendingQuestion && isRunActive(run)).length;
+		const askingPart = asking > 0 ? ` · ? ${asking} asking` : "";
 		if (running > 0) {
 			const oldest = Math.min(...Array.from(this.groups.values(), (group) => group.startedAt));
 			this.ui.setStatus(
 				STATUS_KEY,
-				`⚒ ${running} subagent${running === 1 ? "" : "s"} ${formatDuration(now - oldest)}${costPart}`,
+				`⚒ ${running} subagent${running === 1 ? "" : "s"} ${formatDuration(now - oldest)}${askingPart}${costPart}`,
 			);
 		} else {
 			const summary = failed > 0 ? `${failed} failed` : "done";

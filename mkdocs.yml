@@ -37,6 +37,7 @@ nav:
       - Stall guard: fork/stall-guard.md
       - Context budget: fork/context-budget.md
       - Subagents and watchdog: fork/subagents.md
+      - Agent messaging: fork/agent-messaging.md
       - Upstream sync: fork/upstream-sync.md
   - Proposals:
       - Overview: proposals/index.md

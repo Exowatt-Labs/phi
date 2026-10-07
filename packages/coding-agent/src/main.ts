@@ -63,6 +63,7 @@ import {
 } from "./core/session-cwd.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
+import { isSubagentControlEnabled } from "./core/subagent-control.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { migrateHubPackageLinks } from "./extensions/hub/link-repair.ts";
@@ -138,6 +139,11 @@ function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: boolean)
 
 function toPrintOutputMode(appMode: AppMode): Exclude<Mode, "rpc"> {
 	return appMode === "json" ? "json" : "text";
+}
+
+/** Reserve stdin for JSONL subagent commands only in opt-in JSON mode. */
+export function shouldReadPipedStdin(appMode: AppMode, env: NodeJS.ProcessEnv = process.env): boolean {
+	return appMode !== "rpc" && !(appMode === "json" && isSubagentControlEnabled(env));
 }
 
 function isPlainRuntimeMetadataCommand(parsed: Args): boolean {
@@ -918,9 +924,9 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exit(0);
 	}
 
-	// Read piped stdin content (if any) - skip for RPC mode which uses stdin for JSON-RPC
+	// RPC and opt-in JSON subagents reserve stdin for commands, not prompt content.
 	let stdinContent: string | undefined;
-	if (appMode !== "rpc") {
+	if (shouldReadPipedStdin(appMode)) {
 		stdinContent = await readPipedStdin();
 		if (stdinContent !== undefined && appMode === "interactive") {
 			appMode = "print";

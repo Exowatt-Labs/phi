@@ -10,6 +10,7 @@
 
 ### Added
 
+- Added two-way messaging for built-in subagents (`subagent {"action":"message"}` and child `message_parent`) and local cross-thread `agent_list`/`agent_message`, with bounded waits, delivery receipts, and an opt-in JSONL child control channel. Sessions with remote-pi's `agent_send` do not join agent mail; `agentMail.enabled: false` disables it. See [Agent messaging](../../docs/fork/agent-messaging.md).
 - Trusted projects can select enablement for globally configured MCP servers in `<cwd>/.pi/mcp.json`, overriding the machine sidecar without copying endpoints or credentials. Untrusted, malformed, and unknown-server selections cannot activate a server. See [MCP in phi](../../docs/mcp.md#project-enablement).
 - `PI_CONTEXT_BUDGET=on` enables context-aware compaction outside TUI mode, so embedding hosts such as P3 Code can opt in over RPC without `PI_TUI_MODE`'s terminal-only tool descriptions. `PI_COMPACTION_SOFT_CEILING_TOKENS` sets the host default for `compaction.softCeilingTokens`; models.json and settings.json values still win. See [Context budget and checkpoints](../../docs/fork/context-budget.md#environment-flags).
 - Added Linux child-subagent resource isolation through per-run systemd scopes, with configurable memory and CPU ceilings, worker-cap hints, OOM diagnostics, scope cleanup, and parent-exit handling. Unsupported hosts continue using the existing launch path. See [Subagent isolation](../../docs/fork/subagents.md).
