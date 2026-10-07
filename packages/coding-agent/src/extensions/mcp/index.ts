@@ -236,7 +236,11 @@ export class McpManager implements McpFinderRuntime {
 			if (!this.currentAgentDir || !this.currentConfigPath) throw new Error("MCP configuration is not loaded.");
 			const context = this.reportContext;
 			if (!context) throw new Error("MCP session is not active.");
-			if (this.projectOverrides.has(manifest.name)) {
+			const project = { cwd: context.cwd, trusted: context.isProjectTrusted() };
+			// A project may add an overlay after session start. Do not write a global
+			// sidecar choice that a newly added project selection already overrides.
+			const current = await loadBridgeConfig(this.currentAgentDir, project);
+			if (this.projectOverrides.has(manifest.name) || current.projectOverrides.includes(manifest.name)) {
 				throw new Error(
 					`MCP server "${manifest.name}" is selected by the project .pi/mcp.json; edit that file instead.`,
 				);
@@ -248,10 +252,7 @@ export class McpManager implements McpFinderRuntime {
 				manifest.fingerprint,
 				enabled,
 			);
-			const config = await loadBridgeConfig(this.currentAgentDir, {
-				cwd: context.cwd,
-				trusted: context.isProjectTrusted(),
-			});
+			const config = await loadBridgeConfig(this.currentAgentDir, project);
 			await this.beginSession(config, context);
 			const updated = this.findManifest(manifest.name);
 			if (enabled && (!updated?.enabled || updated.error)) {
@@ -757,8 +758,8 @@ export default function mcpExtension(pi: ExtensionAPI): void {
 		}
 		configPath = config.path;
 		configDefaults = config.defaults;
+		for (const warning of config.warnings) report(ctx, `mcp: ${warning}`, "warning");
 		if (config.present && config.manifest.length > 0) {
-			for (const warning of config.warnings) report(ctx, `mcp: ${warning}`, "warning");
 			if (config.servers.length > 0) {
 				const serverLabel = config.servers.length === 1 ? "server" : "servers";
 				report(ctx, `mcp: connecting ${config.servers.length} ${serverLabel} in the background`, "info");

@@ -190,6 +190,7 @@ export async function loadBridgeConfig(
 	try {
 		raw = await readFile(path, "utf-8");
 	} catch {
+		if (project?.trusted) await loadProjectEnablement(project.cwd, [], warnings);
 		return {
 			path,
 			present: false,

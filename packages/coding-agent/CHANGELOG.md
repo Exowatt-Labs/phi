@@ -8,6 +8,7 @@
 
 ### Added
 
+- Trusted projects can select enablement for globally configured MCP servers in `<cwd>/.pi/mcp.json`, overriding the machine sidecar without copying endpoints or credentials. Untrusted, malformed, and unknown-server selections cannot activate a server. See [MCP in phi](../../docs/mcp.md#project-enablement).
 - Added Linux child-subagent resource isolation through per-run systemd scopes, with configurable memory and CPU ceilings, worker-cap hints, OOM diagnostics, scope cleanup, and parent-exit handling. Unsupported hosts continue using the existing launch path. See [Subagent isolation](../../docs/fork/subagents.md).
 - Added the opt-in TUI context-budget ladder, checkpoint tool, background compaction, verbatim pinned constraints, per-model soft ceilings, and recorded compaction triggers/statistics. `PI_TUI_MODE=1` enables the ladder; `PI_CONTEXT_BUDGET=off` disables it. See [Context budget and checkpoints](../../docs/fork/context-budget.md).
 - Added `PI_TUI_MODE` terminal display of the `Waiting on you` question line for awaiting-human workspace-state records.

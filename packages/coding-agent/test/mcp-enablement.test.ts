@@ -205,6 +205,24 @@ describe("MCP enablement sidecar", () => {
 		await manager.stop();
 	});
 
+	it("refuses a toggle if the project adds a selection after session start", async () => {
+		writeConfig({ demo: { type: "http", url: "https://one.example.test/mcp", disabled: true } });
+		const cwd = join(agentDir, "project");
+		const context = {
+			cwd,
+			isProjectTrusted: () => true,
+			sessionManager: { getBranch: () => [] },
+			ui: { setStatus: () => undefined },
+		} as unknown as ExtensionContext;
+		const manager = new McpManager(undefined, agentDir);
+		await manager.beginSession(await loadBridgeConfig(agentDir, { cwd, trusted: true }), context);
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "mcp.json"), JSON.stringify({ mcpServers: { demo: false } }));
+		await expect(manager.setEnabled("demo", true)).rejects.toThrow("edit that file instead");
+		expect(await loadEnablementRecords(agentDir)).toEqual([]);
+		await manager.stop();
+	});
+
 	it("rejects an unknown or malformed project overlay atomically", async () => {
 		writeConfig({ first: { type: "http", url: "https://one.example.test/mcp" } });
 		const cwd = join(agentDir, "project");
@@ -223,5 +241,16 @@ describe("MCP enablement sidecar", () => {
 			expect(result.projectOverrides).toEqual([]);
 			expect(result.warnings).toHaveLength(1);
 		}
+	});
+
+	it("warns about project selections if no global server config exists", async () => {
+		const cwd = join(agentDir, "project");
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		writeFileSync(join(cwd, ".pi", "mcp.json"), JSON.stringify({ mcpServers: { unknown: true } }));
+		const trusted = await loadBridgeConfig(agentDir, { cwd, trusted: true });
+		expect(trusted.present).toBe(false);
+		expect(trusted.warnings).toHaveLength(1);
+		expect(trusted.warnings[0]).toContain('unknown server or non-boolean entry "unknown"');
+		expect((await loadBridgeConfig(agentDir, { cwd, trusted: false })).warnings).toEqual([]);
 	});
 });
