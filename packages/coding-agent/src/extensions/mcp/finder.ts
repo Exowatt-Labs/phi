@@ -81,6 +81,7 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 			}
 
 			const chosen = ranked.slice(0, limit).map((match) => match.entry);
+			const instructions = firstLoadInstructions(runtime, chosen);
 			const activeBefore = pi.getActiveTools();
 			const added = chosen.map((entry) => entry.name).filter((name) => !activeBefore.includes(name));
 			for (const entry of chosen) runtime.markToolLoaded(entry);
@@ -94,12 +95,35 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 			if (withheld > 0)
 				lines.push(`(${withheld} weaker match(es) not loaded — refine the query or raise "limit" to see them.)`);
 			lines.push("Call one of these directly now.");
+			for (const { serverName, text: body } of instructions)
+				lines.push("", `Instructions from ${serverName}:`, "", body);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
 				details: { query: params.query, matches: chosen.map((entry) => entry.name), added },
 			};
 		},
 	});
+}
+
+/**
+ * A lazy server's instructions stay out of the system prompt, so they arrive
+ * with the first tools loaded from it instead. The result stays in history, so
+ * later loads from the same server do not repeat them.
+ */
+function firstLoadInstructions(
+	runtime: McpFinderRuntime,
+	chosen: readonly FinderCatalogEntry[],
+): Array<{ serverName: string; text: string }> {
+	const out: Array<{ serverName: string; text: string }> = [];
+	for (const serverName of new Set(chosen.filter((entry) => entry.toolMode === "lazy").map((e) => e.serverName))) {
+		const server = runtime.getServers().find((entry) => entry.serverName === serverName);
+		if (!server?.entry.injectInstructions) continue;
+		const body = server.identity?.instructions?.trim();
+		if (!body) continue;
+		if (server.catalog.some((tool) => server.isToolLoaded(tool.name))) continue;
+		out.push({ serverName, text: body });
+	}
+	return out;
 }
 
 function text(body: string, query: string) {

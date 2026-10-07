@@ -426,7 +426,9 @@ export class McpManager implements McpFinderRuntime {
 			// A cached identity with no instructions is still authoritative: the
 			// server returned no instructions when that catalog was recorded. Only
 			// wait when no cached/live identity exists at all.
-			.filter((state) => state.entry.injectInstructions && !state.identity)
+			// Lazy servers' instructions arrive with their first loaded tools,
+			// so the first turn never waits on their handshakes.
+			.filter((state) => state.entry.injectInstructions && state.entry.toolMode !== "lazy" && !state.identity)
 			.map((state) => state.ensureConnection().catch(() => undefined));
 		if (waits.length === 0) return;
 		const configured = process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS;
@@ -450,14 +452,11 @@ export class McpManager implements McpFinderRuntime {
 	buildInstructionsBlock(): string | undefined {
 		const sections: string[] = [];
 		for (const state of this.states.values()) {
-			if (!state.entry.injectInstructions) continue;
+			// Lazy servers' instructions are delivered by the finder on first load.
+			if (!state.entry.injectInstructions || state.entry.toolMode === "lazy") continue;
 			const instructions = state.identity?.instructions?.trim();
 			if (!instructions) continue;
-			const heading =
-				state.entry.toolMode === "lazy"
-					? `### ${state.serverName}\n\n_Its tools are not in your tool list yet — call \`${FINDER_TOOL_NAME}\` to load the ones you need, then call them._`
-					: `### ${state.serverName}`;
-			sections.push(`${heading}\n\n${instructions}`);
+			sections.push(`### ${state.serverName}\n\n${instructions}`);
 		}
 		if (sections.length === 0) return undefined;
 		return [

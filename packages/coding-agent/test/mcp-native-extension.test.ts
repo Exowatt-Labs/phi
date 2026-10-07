@@ -404,7 +404,7 @@ describe("native MCP extension", () => {
 	});
 
 	it("bounds first-prompt instruction wait and includes a late server on the next turn", async () => {
-		writeConfig();
+		writeConfig({ type: "http", url: "http://mcp.test/mcp", toolMode: "eager" });
 		let release!: () => void;
 		const gate = new Promise<void>((resolve) => {
 			release = resolve;
@@ -444,8 +444,30 @@ describe("native MCP extension", () => {
 		expect((nextTurn[0] as { systemPrompt: string }).systemPrompt).toContain("Read the live MCP contract.");
 	});
 
-	it("skips the instruction wait entirely when configured to zero", async () => {
+	it("delivers a lazy server's instructions with its first loaded tool, not the system prompt", async () => {
 		writeConfig();
+		installFakeServer({ instructions: "Read the lazy MCP contract." });
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+
+		const firstTurn = await invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "first",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		expect(firstTurn).toEqual([undefined]);
+
+		const finder = definition(extension, FINDER_TOOL_NAME);
+		const first = await finder.execute("find", { query: "ping" } as never, undefined, undefined, context);
+		expect(first.content[0]).toMatchObject({ text: expect.stringContaining("Read the lazy MCP contract.") });
+		const again = await finder.execute("find", { query: "ping" } as never, undefined, undefined, context);
+		expect(again.content[0]).toMatchObject({ text: expect.not.stringContaining("Read the lazy MCP contract.") });
+	});
+
+	it("skips the instruction wait entirely when configured to zero", async () => {
+		writeConfig({ type: "http", url: "http://mcp.test/mcp", toolMode: "eager" });
 		installFakeServer({ gate: new Promise<void>(() => undefined), instructions: "Pending MCP instructions." });
 		process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS = "0";
 		const extension = await load();
@@ -564,8 +586,8 @@ describe("native MCP extension", () => {
 	});
 
 	it("uses a valid cached catalogue and cached instructions before refresh completes", async () => {
-		writeConfig();
-		const entry = { type: "http", url: "http://mcp.test/mcp" };
+		const entry = { type: "http", url: "http://mcp.test/mcp", toolMode: "eager" };
+		writeConfig(entry);
 		const fingerprint = serverConfigFingerprint("demo", entry);
 		const cache = await CatalogCache.open(agentDir);
 		await cache.put({
