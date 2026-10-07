@@ -16,6 +16,8 @@ import {
 	DEFAULT_CATALOG_CACHE_TTL_MS,
 	loadCatalogCache,
 } from "../src/extensions/mcp/cache.ts";
+import type { McpClient } from "../src/extensions/mcp/client.ts";
+import * as mcpClient from "../src/extensions/mcp/client.ts";
 import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp/config.ts";
 import { FINDER_TOOL_NAME } from "../src/extensions/mcp/finder.ts";
 import mcpExtension, { McpManager } from "../src/extensions/mcp/index.ts";
@@ -40,6 +42,7 @@ let previousAgentDir: string | undefined;
 let previousBrandedAgentDir: string | undefined;
 let previousConfigPath: string | undefined;
 let previousAuthDir: string | undefined;
+let previousInstructionsWait: string | undefined;
 const persistedEntries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
 let branchEntries: Array<{ type: "custom"; customType: string; data: unknown }> = persistedEntries;
 let extensionActiveTools: string[] = [];
@@ -63,6 +66,8 @@ beforeEach(() => {
 	previousBrandedAgentDir = process.env.PHI_CODING_AGENT_DIR;
 	previousConfigPath = process.env.PHI_MCP_CONFIG;
 	previousAuthDir = process.env.PHI_MCP_AUTH_DIR;
+	previousInstructionsWait = process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS;
+	delete process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS;
 	agentDir = mkdtempSync(join(tmpdir(), "phi-mcp-native-"));
 	configPath = join(agentDir, "mcp.json");
 	process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -79,6 +84,7 @@ beforeEach(() => {
 
 afterEach(async () => {
 	for (const extension of loaded) await invoke(extension, "session_shutdown", { type: "session_shutdown" });
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
@@ -88,6 +94,8 @@ afterEach(async () => {
 	else process.env.PHI_MCP_CONFIG = previousConfigPath;
 	if (previousAuthDir === undefined) delete process.env.PHI_MCP_AUTH_DIR;
 	else process.env.PHI_MCP_AUTH_DIR = previousAuthDir;
+	if (previousInstructionsWait === undefined) delete process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS;
+	else process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS = previousInstructionsWait;
 	try {
 		chmodSync(agentDir, 0o755);
 	} catch {
@@ -351,6 +359,119 @@ describe("native MCP extension", () => {
 		expect(extension.tools.has(FINDER_TOOL_NAME)).toBe(true);
 		expect(extension.tools.has("mcp_demo_ping")).toBe(false);
 		release();
+	});
+
+	it("bounds first-prompt instruction wait and includes a late server on the next turn", async () => {
+		writeConfig();
+		let release!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		installFakeServer({ gate, instructions: "Read the live MCP contract." });
+		process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS = "120";
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+
+		vi.useFakeTimers();
+		const firstTurn = invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "first",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		let settled = false;
+		void firstTurn.then(() => {
+			settled = true;
+		});
+		await vi.advanceTimersByTimeAsync(119);
+		expect(settled).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(await firstTurn).toEqual([undefined]);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		vi.useRealTimers();
+
+		release();
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+		const nextTurn = await invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "next",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		expect((nextTurn[0] as { systemPrompt: string }).systemPrompt).toContain("Read the live MCP contract.");
+	});
+
+	it("skips the instruction wait entirely when configured to zero", async () => {
+		writeConfig();
+		installFakeServer({ gate: new Promise<void>(() => undefined), instructions: "Pending MCP instructions." });
+		process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS = "0";
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		const firstTurn = await invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "first",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		expect(firstTurn).toEqual([undefined]);
+	});
+
+	it("switches sessions before an in-flight connect settles and closes its late client", async () => {
+		writeConfig();
+		let release!: (client: McpClient) => void;
+		const pending = new Promise<McpClient>((resolve) => {
+			release = resolve;
+		});
+		const staleClose = vi.fn(async () => undefined);
+		const staleClient: McpClient = {
+			serverName: "demo",
+			endpoint: "fake",
+			identity: {
+				protocolVersion: "2025-06-18",
+				serverName: "stale",
+				instructions: "STALE INSTRUCTIONS",
+			},
+			tools: [{ name: "stale", inputSchema: { type: "object" } }],
+			callTool: vi.fn(),
+			close: staleClose,
+		};
+		const liveClient: McpClient = {
+			...staleClient,
+			identity: { protocolVersion: "2025-06-18", serverName: "current" },
+			tools: [{ name: "current", inputSchema: { type: "object" } }],
+			close: vi.fn(async () => undefined),
+		};
+		vi.spyOn(mcpClient, "connectServer")
+			.mockImplementationOnce(() => pending)
+			.mockImplementationOnce(async () => liveClient);
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		const switched = invoke(extension, "session_start", { type: "session_start" });
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const outcome = Promise.race([
+				switched.then(() => "switched"),
+				new Promise<string>((resolve) => {
+					timer = setTimeout(() => resolve("blocked"), 1_000);
+				}),
+			]);
+			expect(await outcome).toBe("switched");
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+
+		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_current")).toBe(true));
+		release(staleClient);
+		await vi.waitFor(() => expect(staleClose).toHaveBeenCalledOnce());
+		expect(extension.tools.has("mcp_demo_stale")).toBe(false);
+		const instructions = await invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "next",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		expect(instructions).toEqual([undefined]);
 	});
 
 	it("updates progress and announces when every server is connected", async () => {
