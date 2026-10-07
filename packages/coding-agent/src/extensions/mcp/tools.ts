@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import type { ToolDefinition } from "../../core/extensions/types.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../../core/tools/truncate.ts";
+import { effectiveToolMode } from "./config.ts";
 import { errorMessage } from "./json.ts";
 import type { McpCallResult, McpToolInfo } from "./protocol.ts";
 import type { McpServerRuntime } from "./runtime.ts";
@@ -93,7 +94,7 @@ export function buildServerTools(
 			name,
 			serverName: host.serverName,
 			mcpName: tool.name,
-			toolMode: host.entry.toolMode,
+			toolMode: effectiveToolMode(host.entry, tool.name),
 			description: describeTool(host.serverName, tool),
 		};
 		tools.push(registered);
@@ -107,7 +108,7 @@ function toolDefinition(host: McpServerRuntime, tool: McpToolInfo, registered: R
 		name: registered.name,
 		label: tool.title ?? `${host.serverName}: ${tool.name}`,
 		description: registered.description,
-		autoActivateOnCall: () => host.entry.toolMode === "eager" || host.isToolLoaded(tool.name),
+		autoActivateOnCall: () => registered.toolMode === "eager" || host.isToolLoaded(tool.name),
 		parameters: Type.Unsafe<Record<string, unknown>>(tool.inputSchema),
 		async execute(_toolCallId, params, signal) {
 			host.markToolLoaded(tool.name);

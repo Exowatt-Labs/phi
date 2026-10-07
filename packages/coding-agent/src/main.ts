@@ -22,6 +22,7 @@ import {
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
+import { PIPED_STDIN_FIRST_DATA_TIMEOUT_MS, readPipedStdin } from "./cli/piped-stdin.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
 import {
@@ -77,29 +78,6 @@ import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
 const EXTENSION_LOAD_FAILURE_HINT = `Hint: Start without extensions using "${APP_NAME} -ne".`;
-
-/**
- * Read all content from piped stdin.
- * Returns undefined if stdin is a TTY (interactive terminal).
- */
-async function readPipedStdin(): Promise<string | undefined> {
-	// If stdin is a TTY, we're running interactively - don't read stdin
-	if (process.stdin.isTTY) {
-		return undefined;
-	}
-
-	return new Promise((resolve) => {
-		let data = "";
-		process.stdin.setEncoding("utf8");
-		process.stdin.on("data", (chunk) => {
-			data += chunk;
-		});
-		process.stdin.on("end", () => {
-			resolve(data.trim() || undefined);
-		});
-		process.stdin.resume();
-	});
-}
 
 function collectSettingsDiagnostics(
 	settingsManager: SettingsManager,
@@ -927,7 +905,19 @@ export async function main(args: string[], options?: MainOptions) {
 	// RPC and opt-in JSON subagents reserve stdin for commands, not prompt content.
 	let stdinContent: string | undefined;
 	if (shouldReadPipedStdin(appMode)) {
-		stdinContent = await readPipedStdin();
+		// With a prompt already on the command line, stdin is optional context. Do not
+		// block forever on a caller that leaves stdin open but never writes or closes it.
+		const hasCliPrompt = parsed.messages.length > 0 || parsed.fileArgs.length > 0;
+		stdinContent = await readPipedStdin(process.stdin, {
+			firstDataTimeoutMs: hasCliPrompt ? PIPED_STDIN_FIRST_DATA_TIMEOUT_MS : undefined,
+			onTimeout: () => {
+				console.error(
+					chalk.dim(
+						`No stdin data received in ${PIPED_STDIN_FIRST_DATA_TIMEOUT_MS / 1000}s; continuing without it. Redirect stdin (< /dev/null) to skip the wait.`,
+					),
+				);
+			},
+		});
 		if (stdinContent !== undefined && appMode === "interactive") {
 			appMode = "print";
 		}

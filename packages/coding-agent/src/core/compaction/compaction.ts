@@ -296,6 +296,41 @@ export interface ContextEstimateOptions {
 }
 
 /**
+ * Calibrated chars-per-token ratios for the fixed per-request overhead (system prompt and tool
+ * definitions). Source: a real anthropic/claude-sonnet-5-5 request with an empty conversation sent a
+ * 46,097-char system prompt and 63 tool definitions totalling 64,895 chars of JSON, and was billed
+ * 40,845 input tokens. Prose tokenizes at ~3.5 chars/token; JSON schemas (quoted keys, braces, short
+ * identifiers) at ~2.0-2.3 chars/token. A flat chars/4 estimated that request at 22,933 tokens.
+ */
+export const PROSE_CHARS_PER_TOKEN = 3.5;
+export const JSON_CHARS_PER_TOKEN = 2.3;
+
+/** Estimate tokens for a system prompt (prose). */
+export function estimateSystemPromptTokens(systemPrompt: string | undefined): number {
+	return Math.ceil((systemPrompt?.length ?? 0) / PROSE_CHARS_PER_TOKEN);
+}
+
+/**
+ * Estimate tokens for tool definitions, measured on the compact JSON a provider receives
+ * (name, description, and parameter schema per tool; keys and escaping included).
+ */
+export function estimateToolDefinitionTokens(
+	tools: readonly Pick<Tool, "name" | "description" | "parameters">[],
+): number {
+	let tokens = 0;
+	for (const tool of tools) {
+		let json = "";
+		try {
+			json = JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }) ?? "";
+		} catch {
+			json = `${tool.name}${tool.description}`;
+		}
+		tokens += Math.ceil(json.length / JSON_CHARS_PER_TOKEN);
+	}
+	return tokens;
+}
+
+/**
  * Estimate context tokens from messages, using the last assistant usage when available.
  * If there are messages after the last usage, estimate their tokens with estimateTokens.
  * Without usable usage, the system prompt and tool definitions are estimated too.
@@ -308,12 +343,8 @@ export function estimateContextTokens(
 		options.useReportedUsage === false ? undefined : getLastAssistantUsageInfo(messages, options.model);
 
 	if (!usageInfo) {
-		let estimated = Math.ceil((options.systemPrompt?.length ?? 0) / 4);
-		for (const tool of options.tools ?? []) {
-			estimated += Math.ceil(
-				JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }).length / 4,
-			);
-		}
+		let estimated =
+			estimateSystemPromptTokens(options.systemPrompt) + estimateToolDefinitionTokens(options.tools ?? []);
 		for (const message of messages) {
 			estimated += estimateTokens(message);
 		}

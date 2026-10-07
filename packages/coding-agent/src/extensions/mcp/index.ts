@@ -4,6 +4,7 @@ import { type CachedCatalog, CatalogCache } from "./cache.ts";
 import { connectServer, type McpClient } from "./client.ts";
 import {
 	type BridgeConfig,
+	effectiveToolMode,
 	loadBridgeConfig,
 	resolveConfigPath,
 	type ServerEntry,
@@ -77,7 +78,7 @@ class ServerState implements McpServerRuntime {
 	}
 
 	markToolLoaded(mcpName: string): void {
-		this.owner.markToolLoaded(this.serverName, mcpName, this.entry.toolMode);
+		this.owner.markToolLoaded(this.serverName, mcpName, effectiveToolMode(this.entry, mcpName));
 	}
 }
 
@@ -104,6 +105,8 @@ export class McpManager implements McpFinderRuntime {
 	private currentDefaults: BridgeConfig["defaults"] | undefined;
 	private projectOverrides = new Set<string>();
 	private readonly loadedTools = new Set<string>();
+	/** `eagerTools` names already reported as absent from a live catalogue this session. */
+	private readonly warnedEagerTools = new Set<string>();
 	private enablementChange: Promise<void> = Promise.resolve();
 
 	constructor(pi: ExtensionAPI | undefined, agentDir: string) {
@@ -154,6 +157,7 @@ export class McpManager implements McpFinderRuntime {
 				status,
 				transport: manifest.transport,
 				toolMode: manifest.toolMode,
+				eagerToolCount: manifest.eagerTools.length,
 				injectInstructions: manifest.injectInstructions,
 				toolCount: tools.length,
 				loadedToolCount: loadedNames.size,
@@ -294,6 +298,7 @@ export class McpManager implements McpFinderRuntime {
 		this.restoreLoadedTools(ctx);
 		this.report = report;
 		this.announcedReadyEpoch = -1;
+		this.warnedEagerTools.clear();
 		this.cache = undefined;
 		this.states.clear();
 		this.registered.clear();
@@ -427,8 +432,14 @@ export class McpManager implements McpFinderRuntime {
 			// server returned no instructions when that catalog was recorded. Only
 			// wait when no cached/live identity exists at all.
 			// Lazy servers' instructions arrive with their first loaded tools,
-			// so the first turn never waits on their handshakes.
-			.filter((state) => state.entry.injectInstructions && state.entry.toolMode !== "lazy" && !state.identity)
+			// so the first turn never waits on their handshakes, unless the server
+			// lists `eagerTools`: those put its instructions in the first prompt.
+			.filter(
+				(state) =>
+					state.entry.injectInstructions &&
+					(state.entry.toolMode !== "lazy" || state.entry.eagerTools.length > 0) &&
+					!state.identity,
+			)
 			.map((state) => state.ensureConnection().catch(() => undefined));
 		if (waits.length === 0) return;
 		const configured = process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS;
@@ -454,16 +465,28 @@ export class McpManager implements McpFinderRuntime {
 		for (const state of this.states.values()) {
 			// A lazy server's instructions first arrive with the finder result that
 			// loads one of its tools, then join the system prompt from the next turn
-			// so pruning or compaction of that result cannot lose them.
+			// so pruning or compaction of that result cannot lose them. A lazy server
+			// whose `eagerTools` are already in the tool list has no finder result to
+			// carry them, so its instructions are in the prompt from the first turn.
 			if (!state.entry.injectInstructions) continue;
+			const preloaded =
+				state.entry.toolMode === "lazy"
+					? (this.registered.get(state) ?? []).filter((tool) => tool.toolMode === "eager")
+					: [];
 			if (
 				state.entry.toolMode === "lazy" &&
+				preloaded.length === 0 &&
 				!state.catalog.some((tool) => this.isToolLoaded(state.serverName, tool.name))
 			)
 				continue;
 			const instructions = state.identity?.instructions?.trim();
 			if (!instructions) continue;
-			sections.push(`### ${state.serverName}\n\n${instructions}`);
+			// Worded to stay true as more tools load, so the prompt prefix stays stable.
+			const heading =
+				preloaded.length > 0
+					? `### ${state.serverName}\n\n_Already in your tool list: ${preloaded.map((tool) => `\`${tool.name}\``).join(", ")}. Call \`${FINDER_TOOL_NAME}\` to load its other tools._`
+					: `### ${state.serverName}`;
+			sections.push(`${heading}\n\n${instructions}`);
 		}
 		if (sections.length === 0) return undefined;
 		return [
@@ -490,19 +513,19 @@ export class McpManager implements McpFinderRuntime {
 		for (const manifest of this.manifest) {
 			const state = this.states.get(manifest.name);
 			if (manifest.error) {
-				lines.push(`✗ ${manifest.name} — invalid — 0 tools — ${manifest.toolMode}, 0/0 loaded`);
+				lines.push(`✗ ${manifest.name} — invalid — 0 tools — ${toolModeLabel(manifest)}, 0/0 loaded`);
 				lines.push(`    error: ${manifest.error}`);
 				continue;
 			}
 			if (!manifest.enabled || !state) {
-				lines.push(`– ${manifest.name} — disabled — 0 tools — ${manifest.toolMode}, 0/0 loaded`);
+				lines.push(`– ${manifest.name} — disabled — 0 tools — ${toolModeLabel(manifest)}, 0/0 loaded`);
 				continue;
 			}
 			const tools = this.registered.get(state) ?? [];
 			const loaded = `${tools.filter((tool) => active.has(tool.name)).length}/${tools.length} loaded`;
 			const identity = state.identity;
 			lines.push(
-				`${state.status === "ready" || state.status === "cached" ? "✓" : "✗"} ${state.serverName} — ${state.status} — ${tools.length} tools — ${state.entry.toolMode}, ${loaded}${
+				`${state.status === "ready" || state.status === "cached" ? "✓" : "✗"} ${state.serverName} — ${state.status} — ${tools.length} tools — ${toolModeLabel(state.entry)}, ${loaded}${
 					identity
 						? ` — ${identity.serverName ?? "unknown"} ${identity.serverVersion ?? ""} (MCP ${identity.protocolVersion})`
 						: ""
@@ -629,6 +652,7 @@ export class McpManager implements McpFinderRuntime {
 				const tools = buildServerTools(state, state.catalog, usedNames, this.names, definitions);
 				this.registered.set(state, tools);
 				for (const tool of tools) this.owned.add(tool.name);
+				this.warnUnknownEagerTools(state);
 			}
 			// One registry refresh for the whole catalogue; see buildServerTools.
 			pi.registerTools(definitions);
@@ -640,6 +664,22 @@ export class McpManager implements McpFinderRuntime {
 			// must not turn a late background handshake into an unhandled rejection.
 			if (!this.closing) console.error(`mcp: could not register catalogue — ${errorMessage(error)}`);
 		}
+	}
+
+	/** Only a live catalogue is authoritative; a cached one may predate a server upgrade. */
+	private warnUnknownEagerTools(state: ServerState): void {
+		if (state.status !== "ready" || state.entry.eagerTools.length === 0) return;
+		const known = new Set(state.catalog.map((tool) => tool.name));
+		const unknown = state.entry.eagerTools.filter(
+			(name) => !known.has(name) && !this.warnedEagerTools.has(this.toolKey(state.serverName, name)),
+		);
+		if (unknown.length === 0) return;
+		for (const name of unknown) this.warnedEagerTools.add(this.toolKey(state.serverName, name));
+		this.report(
+			this.reportContext as ExtensionContext,
+			`mcp: ${state.serverName} "eagerTools" names unknown tool(s): ${unknown.join(", ")}`,
+			"warning",
+		);
 	}
 
 	private updateConnectionStatus(): void {
@@ -744,7 +784,7 @@ export class McpManager implements McpFinderRuntime {
 		if (this.finderRegistered && this.states.size > 0) eager.add(FINDER_TOOL_NAME);
 		for (const state of this.states.values()) {
 			for (const tool of this.registered.get(state) ?? []) {
-				if (state.entry.toolMode === "eager" || this.loadedTools.has(this.toolKey(tool.serverName, tool.mcpName))) {
+				if (tool.toolMode === "eager" || this.loadedTools.has(this.toolKey(tool.serverName, tool.mcpName))) {
 					eager.add(tool.name);
 				}
 			}
@@ -879,6 +919,10 @@ const MCP_USAGE = [
 	"Usage: /mcp [status | reconnect [server|all] | enable [server|all] | disable [server|all]]",
 	"Omit the target to apply an action to all configured servers.",
 ].join("\n");
+
+function toolModeLabel(entry: Pick<ServerEntry, "toolMode" | "eagerTools">): string {
+	return entry.eagerTools.length > 0 ? `${entry.toolMode} + ${entry.eagerTools.length} eager` : entry.toolMode;
+}
 
 function splitCommandArgs(args: string): string[] {
 	return args

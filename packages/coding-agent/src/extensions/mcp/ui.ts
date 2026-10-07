@@ -32,6 +32,8 @@ export interface McpServerView {
 	status: McpDisplayStatus;
 	transport: "http" | "stdio" | "unknown";
 	toolMode: ToolMode;
+	/** Tools a lazy server lists in `eagerTools`; absent or 0 means none. */
+	eagerToolCount?: number;
 	injectInstructions: boolean;
 	toolCount: number;
 	loadedToolCount: number;
@@ -135,6 +137,10 @@ function normalizeServers(servers: readonly McpServerView[]): McpServerView[] {
 					? server.transport
 					: "unknown",
 			toolMode: server.toolMode === "eager" ? "eager" : "lazy",
+			eagerToolCount:
+				server.toolMode !== "eager" && Number.isFinite(server.eagerToolCount)
+					? Math.max(0, Math.floor(server.eagerToolCount ?? 0))
+					: 0,
 			injectInstructions: server.injectInstructions === true,
 			toolCount,
 			loadedToolCount,
@@ -172,6 +178,11 @@ function statusPresentation(status: McpDisplayStatus): {
 		case "idle":
 			return { glyph: "·", label: "idle", color: "dim" };
 	}
+}
+
+function toolModeLabel(server: McpServerView): string {
+	const eager = server.eagerToolCount ?? 0;
+	return eager > 0 ? `${server.toolMode} + ${eager} eager` : server.toolMode;
 }
 
 function selectTheme(theme: Theme) {
@@ -334,7 +345,7 @@ class McpManagerView implements Component, Focusable {
 			return {
 				value: server.name,
 				label: `${status.glyph} ${server.name} · ${status.label}`,
-				description: `${server.toolCount} tools · ${server.loadedToolCount} loaded · ${server.toolMode}`,
+				description: `${server.toolCount} tools · ${server.loadedToolCount} loaded · ${toolModeLabel(server)}`,
 			};
 		});
 		this.list = new SelectList(
@@ -427,7 +438,7 @@ class McpManagerView implements Component, Focusable {
 			line(this.theme, "status", this.theme.fg(status.color, `${status.glyph} ${status.label}`)),
 			line(this.theme, "enabled", server.enabled ? "yes" : "no"),
 			line(this.theme, "transport", server.transport),
-			line(this.theme, "tool mode", server.toolMode),
+			line(this.theme, "tool mode", toolModeLabel(server)),
 			line(this.theme, "instructions", server.injectInstructions ? "yes" : "no"),
 			line(this.theme, "identity", safeLine(server.identity, MAX_IDENTITY, "unknown")),
 			line(this.theme, "protocol", safeLine(server.protocolVersion, MAX_PROTOCOL, "unknown")),

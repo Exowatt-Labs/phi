@@ -42,15 +42,17 @@ Top-level defaults apply to every server and can be overridden per entry:
   model (default `true`). An eager server's instructions are in the system
   prompt; a lazy server's arrive in the `mcp_find_tools` result that first loads
   one of its tools and join the system prompt from the next turn, so unused
-  servers add nothing to the prompt prefix.
+  servers add nothing to the prompt prefix. A lazy server with `eagerTools`
+  has tools in the list from the start, so its instructions are in the system
+  prompt from the first turn.
 
 A server entry uses `type: "http"` with `url` and optional `headers` and
 `auth`, or `type: "stdio"` with `command`, optional `args`, `env`, and `cwd`.
 `type` can be inferred from `url` or `command`. `disabled`, per-server mode and
-instruction settings, `timeoutMs` (default 15,000), and `callTimeoutMs`
-(default 120,000) are also supported. `timeoutMs` remains the ordinary MCP
-network request bound; it does not control how long phi waits for human OAuth
-consent. `servers` is accepted as an alias for `mcpServers`.
+instruction settings, `eagerTools` (see below), `timeoutMs` (default 15,000),
+and `callTimeoutMs` (default 120,000) are also supported. `timeoutMs` remains
+the ordinary MCP network request bound; it does not control how long phi waits
+for human OAuth consent. `servers` is accepted as an alias for `mcpServers`.
 
 String values may be literal or `$NAME` / `${NAME}` environment references;
 `$$` is a literal dollar sign. References resolve when the session starts.
@@ -448,7 +450,8 @@ MCP startup is progressive and nonblocking:
 3. Server handshakes and catalog refreshes continue in the background.
 
 A slow, offline, or broken server does not hold up the editor or fail the
-session. The first prompt waits at most 3 seconds for uncached eager-server instructions
+session. The first prompt waits at most 3 seconds for uncached instructions from
+eager servers and lazy servers with `eagerTools`
 (`PHI_MCP_INSTRUCTIONS_WAIT_MS` overrides this in milliseconds; `0` skips the
 wait). Connections keep running past that deadline; instructions from servers
 that connect later are included from the next turn onward. Session switches
@@ -523,6 +526,29 @@ executes it in the same batch; unselected lazy tools remain withheld and are
 not activated by arbitrary names. `eager` puts all tools from that server in
 the initial tool list.
 
+A lazy server can also name the few tools that should be in the initial tool
+list with `eagerTools`, an array of MCP tool names as the server reports them
+(not the `mcp_<server>_` names). Listed tools behave as eager; the rest stay
+behind `mcp_find_tools`. This suits a large server whose workflow always starts
+with the same handful of tools:
+
+```json
+"copper": {
+  "type": "http",
+  "url": "http://127.0.0.1:<port>/mcp",
+  "toolMode": "lazy",
+  "eagerTools": ["jev_run", "jev_observe", "jev_extract", "jev_step"]
+}
+```
+
+`eagerTools` is per server only and applies only in lazy mode; on an eager
+server it is ignored with a startup warning. A name that the server's live
+catalog does not contain is reported once per session as a warning and
+otherwise ignored. Because the preloaded tools can be called without the
+finder, the server's injected instructions are in the system prompt from the
+first turn rather than arriving with the first finder result, and they name the
+preloaded tools so the model knows the rest are behind the finder.
+
 The finder is available before live handshakes finish. It searches a cached or
 already-fetched catalog immediately; for a server still connecting, a
 server-specific search may wait for that server's catalog or report it as
@@ -538,7 +564,7 @@ operations surface, not a second configuration editor:
 - The main list shows the safe config path, connected/total and tool totals,
   then one compact row per configured server. Each row includes a status glyph
   **and** its plain-text state, total and loaded tool counts, and `lazy` or
-  `eager` mode.
+  `eager` mode (`lazy + N eager` when the entry lists `eagerTools`).
 - Enter opens a server detail/action view. The detail projection contains only
   enablement, runtime state, transport kind, tool mode, instructions yes/no,
   identity and protocol when known, tool totals, and a sanitized issue. It

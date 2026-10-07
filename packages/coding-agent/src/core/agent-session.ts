@@ -71,7 +71,9 @@ import {
 	compactionLines,
 	effectiveContextWindow,
 	estimateContextTokens,
+	estimateSystemPromptTokens,
 	estimateTokens,
+	estimateToolDefinitionTokens,
 	generateBranchSummary,
 	mergePinned,
 	prepareCompaction,
@@ -595,6 +597,8 @@ export class AgentSession {
 	private _baseSystemPrompt = "";
 	private _baseSystemPromptOptions!: BuildSystemPromptOptions;
 	private _systemPromptOverride?: string;
+	/** System prompt of the last provider request, with the base it was derived from. */
+	private _lastSentSystemPrompt: { base: string; sent: string } | undefined;
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
@@ -1097,6 +1101,7 @@ export class AgentSession {
 				prepared = await this._compactBeforeNextAssistantResponse(prepared);
 			}
 			prepared = this._restorePendingProviderMessages(this._consumeNewContext() ?? prepared);
+			this._lastSentSystemPrompt = { base: this._baseSystemPrompt, sent: prepared.systemPrompt };
 			const model = this.model;
 			this._providerRequestPrefix = model
 				? {
@@ -4903,23 +4908,17 @@ export class AgentSession {
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return undefined;
 
-		// Same char/4 heuristic used by estimateTokens, for raw strings.
-		const estStr = (s: string | undefined): number => Math.ceil((s?.length ?? 0) / 4);
-		const safeJson = (v: unknown): string => {
-			try {
-				return JSON.stringify(v) ?? "";
-			} catch {
-				return "";
-			}
-		};
-
-		const systemPromptTokens = estStr(this.systemPrompt);
+		// Measure the prompt the provider receives. Between runs, agent state can hold only the base
+		// prompt (tool changes rebuild it, and before_agent_start appends are re-applied per prompt), so
+		// carry the last sent prompt's extension additions over onto the current base.
+		const last = this._lastSentSystemPrompt;
+		const systemPromptTokens =
+			last && this._systemPromptOverride === undefined && this.systemPrompt === this._baseSystemPrompt
+				? estimateSystemPromptTokens(this._baseSystemPrompt + last.sent.slice(last.base.length))
+				: estimateSystemPromptTokens(this.systemPrompt);
 
 		const toolList = this.agent.state.tools ?? [];
-		let toolsTokens = 0;
-		for (const t of toolList) {
-			toolsTokens += estStr(t.name) + estStr(t.description) + estStr(safeJson(t.parameters));
-		}
+		const toolsTokens = estimateToolDefinitionTokens(toolList);
 
 		const byRole: Record<string, { tokens: number; count?: number }> = {};
 		let messagesTokens = 0;
