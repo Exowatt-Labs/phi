@@ -38,8 +38,11 @@ The shape follows Claude Code's `mcpServers` block. A minimal configuration is:
 Top-level defaults apply to every server and can be overridden per entry:
 
 - `toolMode`: `"lazy"` (default) or `"eager"`.
-- `injectInstructions`: whether `initialize` instructions from a server are
-  added to the system prompt (default `true`).
+- `injectInstructions`: whether a server's `initialize` instructions reach the
+  model (default `true`). An eager server's instructions are in the system
+  prompt; a lazy server's arrive in the `mcp_find_tools` result that first loads
+  one of its tools and join the system prompt from the next turn, so unused
+  servers add nothing to the prompt prefix.
 
 A server entry uses `type: "http"` with `url` and optional `headers` and
 `auth`, or `type: "stdio"` with `command`, optional `args`, `env`, and `cwd`.
@@ -445,7 +448,7 @@ MCP startup is progressive and nonblocking:
 3. Server handshakes and catalog refreshes continue in the background.
 
 A slow, offline, or broken server does not hold up the editor or fail the
-session. The first prompt waits at most 3 seconds for uncached server instructions
+session. The first prompt waits at most 3 seconds for uncached eager-server instructions
 (`PHI_MCP_INSTRUCTIONS_WAIT_MS` overrides this in milliseconds; `0` skips the
 wait). Connections keep running past that deadline; instructions from servers
 that connect later are included from the next turn onward. Session switches
