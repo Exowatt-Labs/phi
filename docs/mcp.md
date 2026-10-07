@@ -41,7 +41,8 @@ Top-level defaults apply to every server and can be overridden per entry:
 - `injectInstructions`: whether a server's `initialize` instructions reach the
   model (default `true`). An eager server's instructions are in the system
   prompt; a lazy server's arrive in the `mcp_find_tools` result that first loads
-  one of its tools, so unused servers add nothing to the prompt prefix.
+  one of its tools and join the system prompt from the next turn, so unused
+  servers add nothing to the prompt prefix.
 
 A server entry uses `type: "http"` with `url` and optional `headers` and
 `auth`, or `type: "stdio"` with `command`, optional `args`, `env`, and `cwd`.

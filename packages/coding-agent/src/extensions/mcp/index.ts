@@ -452,8 +452,15 @@ export class McpManager implements McpFinderRuntime {
 	buildInstructionsBlock(): string | undefined {
 		const sections: string[] = [];
 		for (const state of this.states.values()) {
-			// Lazy servers' instructions are delivered by the finder on first load.
-			if (!state.entry.injectInstructions || state.entry.toolMode === "lazy") continue;
+			// A lazy server's instructions first arrive with the finder result that
+			// loads one of its tools, then join the system prompt from the next turn
+			// so pruning or compaction of that result cannot lose them.
+			if (!state.entry.injectInstructions) continue;
+			if (
+				state.entry.toolMode === "lazy" &&
+				!state.catalog.some((tool) => this.isToolLoaded(state.serverName, tool.name))
+			)
+				continue;
 			const instructions = state.identity?.instructions?.trim();
 			if (!instructions) continue;
 			sections.push(`### ${state.serverName}\n\n${instructions}`);

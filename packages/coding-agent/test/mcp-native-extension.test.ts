@@ -464,6 +464,13 @@ describe("native MCP extension", () => {
 		expect(first.content[0]).toMatchObject({ text: expect.stringContaining("Read the lazy MCP contract.") });
 		const again = await finder.execute("find", { query: "ping" } as never, undefined, undefined, context);
 		expect(again.content[0]).toMatchObject({ text: expect.not.stringContaining("Read the lazy MCP contract.") });
+		const nextTurn = await invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "next",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		expect((nextTurn[0] as { systemPrompt: string }).systemPrompt).toContain("Read the lazy MCP contract.");
 	});
 
 	it("skips the instruction wait entirely when configured to zero", async () => {
