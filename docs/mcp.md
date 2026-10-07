@@ -412,7 +412,13 @@ MCP startup is progressive and nonblocking:
 3. Server handshakes and catalog refreshes continue in the background.
 
 A slow, offline, or broken server does not hold up the editor or fail the
-session. While connections settle, the footer shows live connected/total and
+session. The first prompt waits at most 3 seconds for uncached server instructions
+(`PHI_MCP_INSTRUCTIONS_WAIT_MS` overrides this in milliseconds; `0` skips the
+wait). Connections keep running past that deadline; instructions from servers
+that connect later are included from the next turn onward. Session switches
+abort old connections and close their clients in the background, so OAuth
+recovery or a slow stdio shutdown cannot hold up the switch. While connections
+settle, the footer shows live connected/total and
 unavailable counts. When all servers finish, phi posts a checkmarked ready
 notification or a warning summary and leaves the final status visible. Other
 servers and normal phi tools continue to work. `/mcp` is the authoritative

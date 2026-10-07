@@ -30,6 +30,8 @@ type Reporter = (ctx: ExtensionContext, message: string, level: "info" | "warnin
 
 const MCP_STATUS_KEY = "mcp";
 const MCP_LOADED_TOOL_ENTRY = "mcp_tool_loaded";
+const DEFAULT_INSTRUCTIONS_WAIT_MS = 3_000;
+const MAX_TIMER_MS = 2_147_483_647;
 
 type PersistedLoadedTool = {
 	serverName: string;
@@ -315,7 +317,7 @@ export class McpManager implements McpFinderRuntime {
 			// Every connection starts in parallel. The explicit rejection handler is
 			// important: background failures must not become unhandled rejections.
 			void state.ensureConnection().catch((error: unknown) => {
-				if (this.isLive(this.epoch)) this.noteFailure(state, error);
+				if (this.isCurrentState(state)) this.noteFailure(state, error);
 			});
 		}
 	}
@@ -327,16 +329,20 @@ export class McpManager implements McpFinderRuntime {
 		const states = [...this.states.values()];
 		this.states.clear();
 		this.registered.clear();
-		const waits = states.map(async (state) => {
+		for (const state of states) {
 			state.status = "closed";
 			state.operation++;
 			state.controller?.abort();
-			await state.connectPromise?.catch(() => undefined);
-			await state.client?.close().catch(() => undefined);
-			state.client = undefined;
-			state.connectPromise = undefined;
-		});
-		await Promise.all(waits);
+			// Closing stdio children can take seconds, and OAuth recovery may not
+			// settle on abort. Neither may hold up a session switch. The connection
+			// continuation closes a client even if it arrives after this stop.
+			void (async () => {
+				await state.connectPromise?.catch(() => undefined);
+				await state.client?.close().catch(() => undefined);
+				state.client = undefined;
+				state.connectPromise = undefined;
+			})().catch(() => undefined);
+		}
 		const cache = this.cache;
 		if (cache) await cache.flush().catch(() => undefined);
 		this.cache = undefined;
@@ -411,7 +417,23 @@ export class McpManager implements McpFinderRuntime {
 			// wait when no cached/live identity exists at all.
 			.filter((state) => state.entry.injectInstructions && !state.identity)
 			.map((state) => state.ensureConnection().catch(() => undefined));
-		await Promise.all(waits);
+		if (waits.length === 0) return;
+		const configured = process.env.PHI_MCP_INSTRUCTIONS_WAIT_MS;
+		const parsed = configured === undefined || configured.trim() === "" ? NaN : Number(configured);
+		const deadlineMs =
+			Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= MAX_TIMER_MS ? parsed : DEFAULT_INSTRUCTIONS_WAIT_MS;
+		if (deadlineMs === 0) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			await Promise.race([
+				Promise.all(waits),
+				new Promise<void>((resolve) => {
+					timer = setTimeout(resolve, deadlineMs);
+				}),
+			]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
 	}
 
 	buildInstructionsBlock(): string | undefined {

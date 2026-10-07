@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Slow MCP servers no longer block the first prompt beyond a 3-second instruction window or hold up RPC session switches while OAuth recovery and client shutdown continue in the background. `PHI_MCP_INSTRUCTIONS_WAIT_MS` overrides the window (0 skips); late server instructions join subsequent turns.
 - Pruning and the adaptive keep-recent tail now honor a model's `compaction.softCeilingTokens` under context-aware compaction. On a 500k-ceiling model, tool-result pruning waited for 150k instead of 250k and compaction kept a 30k recent tail instead of 50k, because both read only the global ceiling.
 - Claude (Anthropic) login: press `c` to copy the login link, then paste the code the browser shows. The copied link uses the paste-the-code redirect, pasted input ignores wrap whitespace (no more `Redirect URI http://localhost:53692/ callback is not supported`), and a busy callback port falls back to pasting instead of failing.
 
