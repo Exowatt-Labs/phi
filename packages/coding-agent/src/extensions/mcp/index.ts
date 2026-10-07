@@ -11,7 +11,7 @@ import {
 } from "./config.ts";
 import { elicitForm } from "./elicitation.ts";
 import { writeEnablement } from "./enablement.ts";
-import { FINDER_TOOL_NAME, registerToolFinder } from "./finder.ts";
+import { FINDER_TOOL_NAME, finderToolDefinition, registerToolFinder } from "./finder.ts";
 import { errorMessage } from "./json.ts";
 import { createMcpOAuthHostIntegration } from "./oauth/command-host.ts";
 import type { McpOAuthHostIntegration } from "./oauth/host.ts";
@@ -608,7 +608,10 @@ export class McpManager implements McpFinderRuntime {
 				this.emit();
 				return;
 			}
-			if (this.finderRegistered && this.states.size > 0) registerToolFinder(pi, this);
+			const definitions: ToolDefinition<any, any, any>[] = [];
+			// The finder's description lists the unloaded inventory, so it is refreshed
+			// with the catalogue, in the same batch.
+			if (this.finderRegistered && this.states.size > 0) definitions.push(finderToolDefinition(pi, this));
 			const usedNames = new Set(
 				pi
 					.getAllTools()
@@ -616,7 +619,6 @@ export class McpManager implements McpFinderRuntime {
 					.filter((name) => !this.owned.has(name)),
 			);
 			usedNames.add(FINDER_TOOL_NAME);
-			const definitions: ToolDefinition[] = [];
 			for (const state of this.states.values()) {
 				const tools = buildServerTools(state, state.catalog, usedNames, this.names, definitions);
 				this.registered.set(state, tools);

@@ -83,7 +83,7 @@ export function buildServerTools(
 	catalog: readonly McpToolInfo[],
 	usedNames: Set<string>,
 	nameRegistry: ToolNameRegistry,
-	definitions: ToolDefinition[],
+	definitions: ToolDefinition<any, any, any>[],
 ): RegisteredTool[] {
 	const tools: RegisteredTool[] = [];
 	for (const tool of catalog) {

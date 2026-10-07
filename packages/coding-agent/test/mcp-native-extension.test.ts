@@ -390,13 +390,17 @@ describe("native MCP extension", () => {
 		runtime.refreshTools = () => {
 			refreshes++;
 		};
+		const reconcile = vi.spyOn(McpManager.prototype as unknown as { reconcile: () => void }, "reconcile");
 		const extension = await load(runtime);
 		await invoke(extension, "session_start", { type: "session_start" });
-		await vi.waitFor(() => expect(extension.tools.size).toBeGreaterThanOrEqual(150));
+		await vi.waitFor(() => expect(extension.tools.size).toBe(151));
 		// Each refresh rebuilds every tool wrapper and the system prompt. Per-tool
-		// registration made this 150 refreshes per reconcile (quadratic in tools), which
-		// blocked the event loop for seconds on large catalogues.
-		expect(refreshes).toBeLessThanOrEqual(10);
+		// registration made this one refresh per tool per reconcile (quadratic in tools),
+		// which blocked the event loop for seconds on large catalogues. Now each reconcile
+		// refreshes at most once (catalogue and finder in one batch), plus the finder's own
+		// registration when the session starts.
+		expect(reconcile.mock.calls.length).toBeGreaterThanOrEqual(3);
+		expect(refreshes).toBeLessThanOrEqual(reconcile.mock.calls.length + 1);
 	});
 
 	it("bounds first-prompt instruction wait and includes a late server on the next turn", async () => {

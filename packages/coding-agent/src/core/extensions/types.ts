@@ -1384,6 +1384,10 @@ export interface ExtensionAPI {
 	 * tool. Use it for bulk registration such as an MCP server catalogue: each refresh
 	 * rebuilds every tool wrapper and the system prompt, so registering N tools one at a
 	 * time costs O(N^2).
+	 *
+	 * Entries are not inferred from this call the way `registerTool()` infers one
+	 * definition: build each with `defineTool()` so its `execute` parameters, result
+	 * details and render state keep their own schema-derived types.
 	 */
 	registerTools(tools: readonly ToolDefinition<any, any, any>[]): void;
 

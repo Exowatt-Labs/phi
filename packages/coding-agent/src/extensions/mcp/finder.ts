@@ -1,5 +1,5 @@
 import { Type } from "typebox";
-import type { ExtensionAPI } from "../../core/extensions/types.ts";
+import { defineTool, type ExtensionAPI, type ToolDefinition } from "../../core/extensions/types.ts";
 import type { FinderCatalogEntry, McpFinderRuntime } from "./runtime.ts";
 
 export const FINDER_TOOL_NAME = "mcp_find_tools";
@@ -14,7 +14,12 @@ interface Scored {
 }
 
 export function registerToolFinder(pi: ExtensionAPI, runtime: McpFinderRuntime): void {
-	pi.registerTool({
+	pi.registerTool(finderToolDefinition(pi, runtime));
+}
+
+/** The finder's definition, for registering it in the same batch as a catalogue. */
+export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime): ToolDefinition<any, any, any> {
+	return defineTool({
 		name: FINDER_TOOL_NAME,
 		label: "Find MCP Tools",
 		description: [
