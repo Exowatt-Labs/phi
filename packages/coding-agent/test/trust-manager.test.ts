@@ -50,6 +50,9 @@ describe("ProjectTrustStore", () => {
 			rmSync(join(tempDir, ".pi", "settings.json"), { force: true });
 
 			mkdirSync(join(cwd, ".pi"), { recursive: true });
+			writeFileSync(join(cwd, ".pi", "mcp.json"), "{}");
+			expect(hasTrustRequiringProjectResources(cwd)).toBe(true);
+			rmSync(join(cwd, ".pi", "mcp.json"));
 			writeFileSync(join(cwd, ".pi", "settings.json"), "{}");
 			expect(hasTrustRequiringProjectResources(cwd)).toBe(true);
 

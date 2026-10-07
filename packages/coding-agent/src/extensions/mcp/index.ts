@@ -100,6 +100,7 @@ export class McpManager implements McpFinderRuntime {
 	private currentAgentDir = "";
 	private currentConfigPresent = false;
 	private currentDefaults: BridgeConfig["defaults"] | undefined;
+	private projectOverrides = new Set<string>();
 	private readonly loadedTools = new Set<string>();
 	private enablementChange: Promise<void> = Promise.resolve();
 
@@ -235,6 +236,11 @@ export class McpManager implements McpFinderRuntime {
 			if (!this.currentAgentDir || !this.currentConfigPath) throw new Error("MCP configuration is not loaded.");
 			const context = this.reportContext;
 			if (!context) throw new Error("MCP session is not active.");
+			if (this.projectOverrides.has(manifest.name)) {
+				throw new Error(
+					`MCP server "${manifest.name}" is selected by the project .pi/mcp.json; edit that file instead.`,
+				);
+			}
 			await writeEnablement(
 				this.currentAgentDir,
 				this.currentConfigPath,
@@ -242,7 +248,10 @@ export class McpManager implements McpFinderRuntime {
 				manifest.fingerprint,
 				enabled,
 			);
-			const config = await loadBridgeConfig(this.currentAgentDir);
+			const config = await loadBridgeConfig(this.currentAgentDir, {
+				cwd: context.cwd,
+				trusted: context.isProjectTrusted(),
+			});
 			await this.beginSession(config, context);
 			const updated = this.findManifest(manifest.name);
 			if (enabled && (!updated?.enabled || updated.error)) {
@@ -274,6 +283,7 @@ export class McpManager implements McpFinderRuntime {
 		this.currentConfigPresent = config.present;
 		this.oauthHost = createMcpOAuthHostIntegration();
 		this.currentDefaults = config.defaults;
+		this.projectOverrides = new Set(config.projectOverrides);
 		this.manifest = config.manifest;
 		this.emit();
 		this.closing = false;
@@ -739,7 +749,7 @@ export default function mcpExtension(pi: ExtensionAPI): void {
 		firstAgentStartEpoch = -1;
 		let config: BridgeConfig;
 		try {
-			config = await loadBridgeConfig(agentDir);
+			config = await loadBridgeConfig(agentDir, { cwd: ctx.cwd, trusted: ctx.isProjectTrusted() });
 		} catch (error) {
 			report(ctx, `mcp: ${errorMessage(error)}`, "error");
 			await manager.stop();

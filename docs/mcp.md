@@ -58,6 +58,39 @@ not commit, publish, or paste it. Prefer environment references. The phi hub
 refuses `mcp.json`; share wiring only as an `mcp.json.example` with environment
 references instead.
 
+### Project enablement
+
+A trusted project can choose which **already configured** global servers to use
+without copying endpoints or credentials. In the directory where phi starts,
+create `.pi/mcp.json` containing only boolean enablement decisions:
+
+```json
+{
+  "mcpServers": {
+    "feads": true,
+    "fetch": true,
+    "grafana": false
+  }
+}
+```
+
+Listed names override both the global `disabled` flag and the machine's
+`mcp-enablement-v1.json` sidecar; omitted names retain their global effective
+state. `true` can enable a globally disabled server, but **cannot** create a
+server not present in the global config. Unknown names, non-boolean values,
+extra top-level keys, and malformed JSON reject the *whole* project overlay
+with a warning; global enablement remains intact. Project files are ignored
+when the project is not trusted. This file contains no transport or secret
+configuration, so it is safe to commit with a project when the chosen server
+names are not sensitive.
+
+The overlay is read at session start and on `/reload`. The interactive `/mcp`
+manager shows effective state, but refuses Enable/Disable for names fixed by
+the project overlay: edit `.pi/mcp.json` instead. `phi mcp status`, `enable`,
+and `disable` remain machine-global control commands and do not read or write
+project files. This keeps host control independent of the current shell's
+working directory.
+
 ### Web access: fetch and Brave Search
 
 The standard web-access pair is documented here as the single source of truth.
