@@ -1,4 +1,5 @@
 import type { InlineExtension } from "../core/extensions/types.ts";
+import agentMailExtension from "./agent-mail/index.ts";
 import contextBudgetExtension from "./context-budget/index.ts";
 import feadsAgentExtension from "./feads-agent/index.ts";
 import hubExtension from "./hub/index.ts";
@@ -18,6 +19,7 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "mcp", factory: mcpExtension, hidden: true },
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
+	{ name: "agent-mail", factory: agentMailExtension, hidden: true },
 	{ name: "stall-guard", factory: stallGuardExtension, hidden: true },
 	{ name: "context-budget", factory: contextBudgetExtension, hidden: true },
 	// Before superview-feed: handlers for one event run in registration order, so the emitter

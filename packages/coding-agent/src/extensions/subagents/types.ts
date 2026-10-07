@@ -13,6 +13,28 @@ export type SubagentMode = "single" | "parallel" | "chain";
 /** customType of the message that delivers background subagent results. */
 export const SUBAGENT_RESULTS_MESSAGE_TYPE = "subagent-results";
 
+/** A question/blocker delivered from a child without ending its run. */
+export const SUBAGENT_MESSAGE_TYPE = "subagent_message";
+
+export type SubagentMessageKind = "progress" | "question" | "blocker";
+
+export interface SubagentReport {
+	kind: SubagentMessageKind;
+	message: string;
+	at: number;
+}
+
+export interface SubagentPendingQuestion extends SubagentReport {
+	kind: "question" | "blocker";
+	toolCallId: string;
+	timeoutSeconds: number;
+}
+
+export interface SubagentMessageDetails extends SubagentPendingQuestion {
+	name: string;
+	runId: string;
+}
+
 /** Custom message reminding the model, after a compaction, that background runs are still in flight. */
 export const SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE = "subagent-compaction-note";
 
@@ -138,6 +160,14 @@ export interface SubagentRunSnapshot {
 	inFlightText?: string;
 	/** Set when the run was terminated by the watchdog, its budget, or a kill action. */
 	killedBy?: "watchdog" | "budget" | "kill-action";
+	/** Most recent child-to-parent report, including non-interrupting progress. */
+	lastReport?: SubagentReport;
+	/** Question currently awaiting an answer on the stdin control channel. */
+	pendingQuestion?: SubagentPendingQuestion;
+	/** Whether a child turn is in flight or the child is waiting for a new one/EOF. */
+	turnState?: "mid-turn" | "idle-awaiting-close";
+	/** Last successful parent control-channel write. */
+	lastParentMessageAt?: number;
 
 	usage: SubagentUsageTotals;
 	/** One-line description of what the agent is doing right now (last tool call / phase). */

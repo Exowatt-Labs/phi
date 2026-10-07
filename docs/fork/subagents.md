@@ -3,7 +3,8 @@
 phi ships a built-in `subagents` extension (`packages/coding-agent/src/extensions/subagents/`,
 wired like the hub extension with one line in `src/extensions/index.ts`). It makes subagents a
 first-class, high-visibility feature: you always know whether subagents are running, what each
-one is doing, on which model, and what it has consumed.
+one is doing, on which model, and what it has consumed. To redirect a running child or hear
+from it, see [Agent messaging](agent-messaging.md).
 
 Upstream pi only offers subagents as a copy-paste example extension
 (`examples/extensions/subagent/`), and our swarm skills (`/use-luna`, `/kimi-agents`) fell back

@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Message, Usage } from "@earendil-works/pi-ai";
+import { SUBAGENT_CONTROL_ENV } from "../../core/subagent-control.ts";
 import { describeToolCall, subagentDiagnostics, truncateText } from "./format.ts";
 import {
 	type ChildIsolationConfig,
@@ -27,7 +28,13 @@ import {
 	scopeUnitName,
 	wrapInvocation,
 } from "./isolation.ts";
-import type { SubagentRecoveryMetadata, SubagentRunSnapshot, SubagentTimelineItem } from "./types.ts";
+import type {
+	SubagentPendingQuestion,
+	SubagentRecoveryMetadata,
+	SubagentReport,
+	SubagentRunSnapshot,
+	SubagentTimelineItem,
+} from "./types.ts";
 import {
 	budgetKillMessage,
 	evaluateWatchdog,
@@ -44,12 +51,26 @@ const MAX_STDERR_TAIL_CHARS = 2000;
 // Two small sysfs reads per tick; fast enough to catch a worker OOM-kill while
 // the child itself is still alive (the scope is collected the moment it empties).
 const CGROUP_SAMPLE_INTERVAL_MS = 2_000;
+// Tiny custom watchdog intervals must not SIGTERM a just-spawned process
+// before its JS entry point can install a handler or emit its first event.
+const MIN_PROCESS_STARTUP_MS = 250;
 const NO_ISOLATION: ChildIsolationConfig = { enabled: false };
 const MAX_IN_FLIGHT_TEXT_BYTES = 4 * 1024;
 const MAX_RECOVERY_TRANSITIONS = 32;
 const MAX_MODEL_METADATA_CHARS = 160;
 const SAFE_MODEL_METADATA = /^[A-Za-z0-9@][A-Za-z0-9@._:+/-]*$/;
 export const DEFAULT_SHUTDOWN_GRACE_MS = 20_000;
+export const PARENT_MESSAGE_GRACE_MS = 2_000;
+
+export type SubagentControlCommand =
+	| { type: "steer" | "follow_up"; message: string }
+	| { type: "reply"; toolCallId: string; text: string }
+	| { type: "abort" };
+
+export interface SubagentRunControl {
+	/** True if the JSONL command was accepted by the pipe (not an acknowledgement from the child model). */
+	send: (command: SubagentControlCommand) => boolean;
+}
 
 export interface RunProcessOptions {
 	defaultCwd: string;
@@ -66,6 +87,12 @@ export interface RunProcessOptions {
 	onChange: () => void;
 	/** Accumulates the child's raw assistant usage for parent-session accounting. */
 	groupUsage: Usage;
+	/** A background parent can respond to a waiting child; blocking mode cannot. */
+	parentListening?: boolean;
+	/** The writable handle is live only between spawn and process close. */
+	onControlReady?: (control: SubagentRunControl) => void;
+	/** Fired when a child calls message_parent, including non-interrupting progress. */
+	onChildMessage?: (run: SubagentRunSnapshot, report: SubagentReport) => void;
 	env?: Record<string, string>;
 	/** Generic hook invoked before spawn; returned values are merged into env. */
 	onSpawn?: (
@@ -225,6 +252,7 @@ function isSemanticEvent(event: Record<string, unknown>): boolean {
 	return [
 		"agent_start",
 		"agent_end",
+		"agent_settled",
 		"turn_start",
 		"turn_end",
 		"message_start",
@@ -259,17 +287,25 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
 	if (options.modelArg) args.push("--model", options.modelArg);
-	if (options.tools && options.tools.length > 0) args.push("--tools", options.tools.join(","));
+	if (options.tools && options.tools.length > 0) {
+		// Named agents may restrict tools, but every controlled child still needs
+		// its own message_parent channel to report progress or ask a question.
+		args.push("--tools", [...new Set([...options.tools, "message_parent"])].join(","));
+	}
 
 	let tmpPromptDir: string | null = null;
 
 	run.status = "running";
 	run.startedAt = Date.now();
 	run.activity = "starting";
+	run.turnState = "mid-turn";
 	onChange();
 
 	// Tool timeline items by child toolCallId, so completion events can flag errors.
 	const pendingToolItems = new Map<string, Extract<SubagentTimelineItem, { kind: "tool" }>>();
+	const pendingQuestions = new Map<string, SubagentPendingQuestion>();
+	let onSettled: (() => void) | undefined;
+	let onTurnStart: (() => void) | undefined;
 	let unknownToolActive = false;
 	let inFlightText = "";
 	let wasAborted = false;
@@ -305,9 +341,22 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			onChange();
 		}
 		switch (event.type) {
+			case "agent_start":
+				run.turnState = "mid-turn";
+				onTurnStart?.();
+				onChange();
+				return;
+			case "agent_settled":
+				run.turnState = "idle-awaiting-close";
+				onChange();
+				onSettled?.();
+				return;
 			case "tool_execution_start": {
 				const toolName = (event.toolName as string) || "tool";
-				const toolArgs = (event.args ?? {}) as Record<string, unknown>;
+				const toolArgs =
+					event.args && typeof event.args === "object" && !Array.isArray(event.args)
+						? (event.args as Record<string, unknown>)
+						: {};
 				const detail = describeToolCall(toolName, toolArgs);
 				const item: Extract<SubagentTimelineItem, { kind: "tool" }> = { kind: "tool", name: toolName, detail };
 				pushTimeline(run, item);
@@ -315,6 +364,37 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				else unknownToolActive = true;
 				run.usage.toolCalls++;
 				run.activity = detail;
+				if (toolName === "message_parent" && typeof event.toolCallId === "string") {
+					const message = toolArgs.message;
+					const kind = toolArgs.kind ?? "question";
+					if (
+						typeof message === "string" &&
+						message.trim() &&
+						(kind === "progress" || kind === "question" || kind === "blocker")
+					) {
+						const report: SubagentReport = { kind, message: message.slice(0, 8192), at: Date.now() };
+						run.lastReport = report;
+						if (kind !== "progress") {
+							const timeoutSeconds =
+								typeof toolArgs.timeoutSeconds === "number" && Number.isFinite(toolArgs.timeoutSeconds)
+									? Math.min(1800, Math.max(1, toolArgs.timeoutSeconds))
+									: 600;
+							const pending: SubagentPendingQuestion = {
+								...report,
+								kind,
+								toolCallId: event.toolCallId,
+								timeoutSeconds,
+							};
+							pendingQuestions.set(pending.toolCallId, pending);
+							run.pendingQuestion = pending;
+						}
+						try {
+							options.onChildMessage?.(run, report);
+						} catch {
+							// Parent session may be shutting down; still track the child's state.
+						}
+					}
+				}
 				onChange();
 				return;
 			}
@@ -323,8 +403,11 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 					const item = pendingToolItems.get(event.toolCallId);
 					if (item) item.isError = true;
 				}
-				if (typeof event.toolCallId === "string") pendingToolItems.delete(event.toolCallId);
-				else unknownToolActive = false;
+				if (typeof event.toolCallId === "string") {
+					pendingToolItems.delete(event.toolCallId);
+					pendingQuestions.delete(event.toolCallId);
+					run.pendingQuestion = [...pendingQuestions.values()].at(-1);
+				} else unknownToolActive = false;
 				if (unknownToolActive && typeof event.toolCallId === "string" && !pendingToolItems.has(event.toolCallId)) {
 					unknownToolActive = false;
 				}
@@ -411,6 +494,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 		const spawnEnv: Record<string, string> = { ...process.env, ...options.env } as Record<string, string>;
 		const contributedEnv = await options.onSpawn?.(spawnEnv);
 		if (contributedEnv) Object.assign(spawnEnv, contributedEnv);
+		spawnEnv[SUBAGENT_CONTROL_ENV] = "stdin";
+		spawnEnv.PI_SUBAGENT_PARENT_LISTENING = options.parentListening ? "1" : "0";
 
 		// Cgroup isolation: the child gets its own systemd scope with a memory
 		// ceiling and CPU quota so a fan-out inside it can never OOM the parent's
@@ -436,7 +521,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			const proc = spawn(invocation.command, invocation.args, {
 				cwd: options.run.cwd ?? options.defaultCwd,
 				shell: false,
-				stdio: ["ignore", "pipe", "pipe"],
+				stdio: ["pipe", "pipe", "pipe"],
 				env: spawnEnv,
 			});
 			run.pid = proc.pid;
@@ -444,6 +529,51 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			let buffer = "";
 			let closed = false;
 			let shuttingDown = false;
+			let closeTimer: ReturnType<typeof setTimeout> | undefined;
+			const clearCloseTimer = () => {
+				if (closeTimer) clearTimeout(closeTimer);
+				closeTimer = undefined;
+			};
+			const closeIfSettled = () => {
+				clearCloseTimer();
+				if (closed || run.turnState !== "idle-awaiting-close" || run.pendingQuestion) return;
+				const remaining = PARENT_MESSAGE_GRACE_MS - (Date.now() - (run.lastParentMessageAt ?? 0));
+				if (remaining > 0) {
+					closeTimer = setTimeout(closeIfSettled, remaining);
+					return;
+				}
+				if (!proc.stdin.destroyed && !proc.stdin.writableEnded) proc.stdin.end();
+			};
+			onSettled = closeIfSettled;
+			onTurnStart = clearCloseTimer;
+			// EPIPE/ERR_STREAM_DESTROYED after a quick child exit is expected, not
+			// an unhandled stream error or a failure of an otherwise finished run.
+			proc.stdin.on("error", () => {});
+			options.onControlReady?.({
+				send(command) {
+					if (
+						closed ||
+						proc.exitCode !== null ||
+						proc.signalCode !== null ||
+						proc.stdin.destroyed ||
+						proc.stdin.writableEnded
+					) {
+						return false;
+					}
+					try {
+						proc.stdin.write(`${JSON.stringify(command)}\n`);
+						run.lastParentMessageAt = Date.now();
+						if (command.type === "steer" || command.type === "follow_up") {
+							if (run.turnState === "idle-awaiting-close") run.turnState = "mid-turn";
+							clearCloseTimer();
+						}
+						onChange();
+						return true;
+					} catch {
+						return false;
+					}
+				},
+			});
 			let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
 			const shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
 
@@ -508,6 +638,12 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				watchdogTimer = setInterval(() => {
 					if (run.status !== "running" || run.killedBy || wasAborted) return;
 					const now = Date.now();
+					if (
+						options.maxRuntimeMs === undefined &&
+						run.firstParsedEventAt === undefined &&
+						now - spawnedAt < MIN_PROCESS_STARTUP_MS
+					)
+						return;
 					const verdict = evaluateWatchdog(
 						config,
 						{
@@ -516,6 +652,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 							lastEventAt: run.lastEventAt,
 							firstParsedEventAt: run.firstParsedEventAt,
 							inTool: pendingToolItems.size > 0 || unknownToolActive,
+							waitingForParent: pendingQuestions.size > 0,
 							alreadyStalled: run.stalled === true,
 							maxRuntimeMs: options.maxRuntimeMs,
 							explicitMaxRuntimeMs: options.maxRuntimeMs !== undefined,
@@ -595,6 +732,9 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 			proc.on("close", (code, signal) => {
 				closed = true;
+				clearCloseTimer();
+				onSettled = undefined;
+				onTurnStart = undefined;
 				exitSignal = signal;
 				if (shutdownTimer !== undefined) clearTimeout(shutdownTimer);
 				if (watchdogTimer !== undefined) clearInterval(watchdogTimer);

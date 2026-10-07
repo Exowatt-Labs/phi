@@ -32,7 +32,9 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core
 import { parseModelPattern } from "../../core/model-resolver.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
+import { isSubagentControlEnabled } from "../../core/subagent-control.ts";
 import { type AgentConfig, discoverAgents } from "./agents.ts";
+import { registerChildMessageTool } from "./child-tools.ts";
 import { SubagentDashboard } from "./dashboard.ts";
 import {
 	aggregateUsage,
@@ -56,7 +58,7 @@ import {
 	renderSubagentCall,
 	renderSubagentResult,
 } from "./render.ts";
-import { executeRun, mapWithConcurrencyLimit, newUsage, runOutputForModel } from "./runner.ts";
+import { executeRun, mapWithConcurrencyLimit, newUsage, runOutputForModel, type SubagentRunControl } from "./runner.ts";
 import {
 	type AgentScope,
 	isRunActive,
@@ -64,10 +66,13 @@ import {
 	newUsageTotals,
 	SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE,
 	SUBAGENT_LOST_MESSAGE_TYPE,
+	SUBAGENT_MESSAGE_TYPE,
 	SUBAGENT_RESULTS_MESSAGE_TYPE,
 	SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
 	type SubagentLostMessageDetails,
+	type SubagentMessageDetails,
 	type SubagentMode,
+	type SubagentReport,
 	type SubagentResultsMessageDetails,
 	type SubagentRunSnapshot,
 	type SubagentStallNoteDetails,
@@ -144,13 +149,19 @@ const SubagentParams = Type.Object({
 		}),
 	),
 	action: Type.Optional(
-		StringEnum(["run", "status", "kill"] as const, {
+		StringEnum(["run", "status", "kill", "message"] as const, {
 			description:
-				'Manage running subagents instead of launching: "status" returns the live board (names, liveness, usage); "kill" terminates one run (requires "target"). Default: "run".',
+				'Manage subagents: "status" shows liveness and reports; "message" redirects a running child or answers its question; "kill" terminates one run. Default: "run".',
 		}),
 	),
 	target: Type.Optional(
-		Type.String({ description: 'For action:"kill" — the run to terminate, by name, handle, or runId.' }),
+		Type.String({ description: 'For action:"kill" or "message" — the run, by name, handle, or runId.' }),
+	),
+	message: Type.Optional(Type.String({ description: 'For action:"message" — text to send to the running child.' })),
+	mode: Type.Optional(
+		StringEnum(["steer", "follow_up"] as const, {
+			description: "Message delivery: steer after the current tool call (default), or follow_up after its turn.",
+		}),
 	),
 });
 
@@ -220,6 +231,13 @@ export function buildStatusText(runs: SubagentRunSnapshot[], now: number = Date.
 			`${run.usage.turns} turns · ${run.usage.toolCalls} tools`,
 			subagentDiagnostics(run),
 			run.activity ? `now: ${truncateText(run.activity, 80)}` : undefined,
+			run.lastReport
+				? `last report: ${run.lastReport.kind} (${formatDuration(now - run.lastReport.at)} ago) ${truncateText(run.lastReport.message.replace(/\s+/g, " "), 200)}`
+				: undefined,
+			run.pendingQuestion
+				? `pending question (${formatDuration(now - run.pendingQuestion.at)}): ${truncateText(run.pendingQuestion.message.replace(/\s+/g, " "), 200)}`
+				: undefined,
+			isRunActive(run) ? (run.turnState ?? "mid-turn") : undefined,
 			run.killedBy ? `killedBy: ${run.killedBy}` : undefined,
 		];
 		return bits.filter(Boolean).join(" · ");
@@ -334,35 +352,46 @@ interface GroupExecutionOptions {
 	/** Per-child cgroup isolation, resolved once per launch (see isolation.ts). */
 	isolation: ChildIsolationConfig;
 	onStall: (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }) => void;
+	parentListening: boolean;
+	onControlReady: (run: SubagentRunSnapshot, control: SubagentRunControl) => void;
+	onRunFinished: (run: SubagentRunSnapshot) => void;
+	onChildMessage: (run: SubagentRunSnapshot, report: SubagentReport) => void;
 }
 
 /** Run a whole group (chain/parallel/single) to completion, mutating the runs. Returns the text for the model. */
 async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 	const { mode, prepared, runs, onChange, groupUsage } = options;
 	const runStep = async (step: PreparedRun) => {
-		await executeRun({
-			defaultCwd: options.defaultCwd,
-			run: step.run,
-			modelArg: step.modelArg,
-			tools: step.tools,
-			systemPrompt: step.systemPrompt,
-			signal: options.signalFor(step.run),
-			watchdog: options.watchdog,
-			isolation: options.isolation,
-			maxRuntimeMs: step.maxRuntimeMs,
-			onStall: options.onStall,
-			onChange,
-			groupUsage,
-			env: {
-				PI_SUBAGENT_ID: step.run.runId ?? step.run.id,
-				PI_SUBAGENT_NAME: step.run.name,
-				PI_SUBAGENT_HANDLE: step.run.handle ?? step.run.name,
-				PI_SUBAGENT_PARENT_SESSION: options.parentSessionId ?? "",
-				PI_SUBAGENT_GROUP: options.groupId,
-				...step.env,
-			},
-			onSpawn: () => options.onSpawn(step.run),
-		});
+		try {
+			await executeRun({
+				defaultCwd: options.defaultCwd,
+				run: step.run,
+				modelArg: step.modelArg,
+				tools: step.tools,
+				systemPrompt: step.systemPrompt,
+				signal: options.signalFor(step.run),
+				watchdog: options.watchdog,
+				isolation: options.isolation,
+				maxRuntimeMs: step.maxRuntimeMs,
+				onStall: options.onStall,
+				onChange,
+				groupUsage,
+				parentListening: options.parentListening,
+				onControlReady: (control) => options.onControlReady(step.run, control),
+				onChildMessage: options.onChildMessage,
+				env: {
+					PI_SUBAGENT_ID: step.run.runId ?? step.run.id,
+					PI_SUBAGENT_NAME: step.run.name,
+					PI_SUBAGENT_HANDLE: step.run.handle ?? step.run.name,
+					PI_SUBAGENT_PARENT_SESSION: options.parentSessionId ?? "",
+					PI_SUBAGENT_GROUP: options.groupId,
+					...step.env,
+				},
+				onSpawn: () => options.onSpawn(step.run),
+			});
+		} finally {
+			options.onRunFinished(step.run);
+		}
 	};
 
 	if (mode === "chain") {
@@ -491,6 +520,31 @@ export function findOrphanedBackgroundRuns(entries: SessionEntry[]): SubagentLos
 	return { runIds, names };
 }
 
+export function deliverChildMessage(
+	pi: Pick<ExtensionAPI, "sendMessage">,
+	run: SubagentRunSnapshot,
+	report: SubagentReport,
+	parentListening: boolean,
+): void {
+	// Progress is available via status and the dashboard, not another model turn.
+	// A blocking parent's tool call cannot answer a question until it finishes.
+	if (report.kind === "progress" || !parentListening) return;
+	const question = run.pendingQuestion;
+	if (!question) return;
+	const reply = JSON.stringify({ action: "message", target: run.handle ?? run.name, message: "..." });
+	const minutes = question.timeoutSeconds / 60;
+	const wait = Number.isInteger(minutes) ? String(minutes) : minutes.toFixed(1);
+	pi.sendMessage<SubagentMessageDetails>(
+		{
+			customType: SUBAGENT_MESSAGE_TYPE,
+			content: `[subagent ${run.name} asks] ${report.message}\nAnswer with subagent ${reply}. It is waiting (times out in ${wait} min).`,
+			display: true,
+			details: { ...question, name: run.name, runId: run.runId ?? run.id },
+		},
+		{ deliverAs: "steer", triggerTurn: true },
+	);
+}
+
 export default function subagentsExtension(pi: ExtensionAPI): void {
 	// A subagent is already an isolated child process. Letting it register this
 	// tool again permits unbounded recursive spawning: each descendant also
@@ -498,6 +552,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	// browser prompts until the machine is exhausted. The runner sets
 	// PI_SUBAGENT_ID on every child, so omit the entire extension surface there.
 	if (isNestedSubagent()) {
+		if (isSubagentControlEnabled()) registerChildMessageTool(pi);
 		// Children run in their own systemd scope (isolation.ts), so the parent's
 		// cgroup no longer takes them down when it dies. Watch the parent instead:
 		// a subagent with nobody to deliver to must not keep running and spending.
@@ -510,6 +565,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	// Kill handles for every launched run (background or blocking), so the
 	// /subagents viewer can abort an individual agent and shutdown kills all.
 	const killRegistry = new Map<SubagentRunSnapshot, AbortController>();
+	const controlRegistry = new Map<SubagentRunSnapshot, SubagentRunControl>();
 
 	const currentRuns = () => {
 		const active = dashboard.activeRuns();
@@ -574,6 +630,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", () => {
 		for (const controller of killRegistry.values()) controller.abort();
 		killRegistry.clear();
+		controlRegistry.clear();
 		dashboard.dispose();
 		publisher?.dispose();
 		publisher = undefined;
@@ -612,20 +669,22 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			"Progress, per-agent token/cost/context usage and a step timeline are shown live and preserved in the result.",
 			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged and killed only if it stays idle; the default run budget kills only idle children; an explicit timeoutSeconds is a hard cap; a killed run's partial output is returned.",
 			"On Linux each child runs in its own memory- and CPU-capped cgroup; a child whose process group hits its memory ceiling reports that in its result. Tasks that run tests or builds should still pin explicit worker caps (jest --maxWorkers=4, vitest --maxWorkers=4, pytest -n 4, make -j4) rather than the repo's bare `npm test`.",
-			'Manage in-flight runs with action:"status" (live board) and action:"kill" + target (terminate one run) — never hunt subagent PIDs with ps/kill.',
+			'Manage in-flight runs with action:"status" (live board), action:"message" + target + message, and action:"kill" + target — never hunt subagent PIDs with ps/kill.',
 		].join(" "),
 		promptSnippet: "Delegate independent tasks to parallel subagents with isolated context",
 		promptGuidelines: [
 			"Use subagent with a tasks array to parallelize independent chunks of work, or a single task to isolate large exploration from this context. Give each task a short name and a self-contained prompt; results come back as each agent's final answer.",
 			"Do not use subagent for small edits or questions you can handle directly — the child process has none of this conversation's context.",
-			'If a background launch receipt is old and results have not arrived, check liveness with {"action":"status"} — a wedged run is auto-killed by the watchdog, or kill it yourself with {"action":"kill","target":"<name>"} and relaunch it. Set timeoutSeconds per task when a run may legitimately exceed the default 120-minute budget.',
+			"Running subagents can be messaged: subagent {action:'message', target, message} lands after the child's current tool call. Use it to redirect, add context, ask for status, or answer its questions.",
+			"Never kill a subagent just because it is slow or quiet. First check {action:'status'} (last report, idle time), then message it. Kill only when the watchdog flags it wedged, it ignores messages for a long time, or its work is no longer needed.",
+			"When a subagent asks you a question ([subagent <name> asks]), answer promptly with action:'message' — it is waiting.",
 		],
 		parameters: SubagentParams,
 
 		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
 
-			// Management verbs: inspect or terminate running subagents without
+			// Management verbs: inspect, message, or terminate running subagents without
 			// launching anything. Session-scoped and PID-free by design — models
 			// must never resort to ps/kill for a run this extension owns.
 			const action = params.action ?? "run";
@@ -641,23 +700,64 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					details: managementDetails(),
 				};
 			}
-			if (action === "kill") {
+			if (action === "kill" || action === "message") {
 				const targetKey = params.target?.trim().toLowerCase();
 				if (!targetKey) {
 					return {
-						content: [{ type: "text", text: 'action:"kill" requires "target": the run name, handle, or runId.' }],
+						content: [
+							{ type: "text", text: `action:"${action}" requires "target": the run name, handle, or runId.` },
+						],
 						details: managementDetails(),
 					};
 				}
-				const active = currentRuns().filter(isRunActive);
-				const match = active.find((run) =>
+				const active = dashboard.activeRuns().filter(isRunActive);
+				const matches = active.filter((run) =>
 					[run.name, run.handle, run.runId, run.id].some((key) => key?.toLowerCase() === targetKey),
 				);
-				if (!match) {
-					const names = active.map((run) => run.name).join(", ") || "none";
+				const names =
+					active.map((run) => `${run.name} (${run.handle ?? run.runId ?? run.id})`).join(", ") || "none";
+				if (matches.length !== 1) {
+					const text =
+						matches.length > 1
+							? `Ambiguous subagent "${params.target}". Live runs: ${names}. Use a handle or runId.`
+							: `Subagent "${params.target}" is not running. Live runs: ${names}. Launch a new run if its work is still needed.`;
+					return { content: [{ type: "text", text }], details: managementDetails() };
+				}
+				const match = matches[0];
+				if (action === "message") {
+					const message = params.message?.trim();
+					if (!message)
+						return {
+							content: [{ type: "text", text: 'action:"message" requires a nonempty "message".' }],
+							details: managementDetails(),
+						};
+					const control = controlRegistry.get(match);
+					if (!control)
+						return {
+							content: [
+								{
+									type: "text",
+									text: `Subagent "${match.name}" is not running yet or is already exiting. Live runs: ${names}. Launch a new run if needed.`,
+								},
+							],
+							details: managementDetails(),
+						};
+					const wrapped = `[message from your parent agent] ${message}`;
+					const question = match.pendingQuestion;
+					const wasIdle = match.turnState === "idle-awaiting-close";
+					const sent = question
+						? control.send({ type: "reply", toolCallId: question.toolCallId, text: wrapped })
+						: control.send({ type: params.mode ?? "steer", message: wrapped });
+					let text: string;
+					if (!sent)
+						text = `Subagent "${match.name}" is no longer running (channel closed). Live runs: ${names}. Launch a new run if needed.`;
+					else if (question) text = `answered ${match.name}'s question`;
+					else if (wasIdle) text = `delivered to ${match.name} (starts a new turn — it was idle)`;
+					else if (params.mode === "follow_up") text = `delivered to ${match.name} (lands after its current turn)`;
+					else text = `delivered to ${match.name} (lands after its current tool call)`;
 					return {
-						content: [{ type: "text", text: `No active subagent matches "${params.target}". Active: ${names}.` }],
-						details: managementDetails(),
+						content: [{ type: "text", text }],
+						details: managementDetails(sent ? [structuredClone(match)] : []),
 					};
 				}
 				const controller = killRegistry.get(match);
@@ -824,7 +924,16 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				return background || !signal ? own : AbortSignal.any([signal, own]);
 			};
 			const releaseKillHandles = () => {
-				for (const step of prepared) killRegistry.delete(step.run);
+				for (const step of prepared) {
+					killRegistry.delete(step.run);
+					controlRegistry.delete(step.run);
+				}
+			};
+			const onControlReady = (run: SubagentRunSnapshot, control: SubagentRunControl) => {
+				controlRegistry.set(run, control);
+			};
+			const onChildMessage = (run: SubagentRunSnapshot, report: SubagentReport) => {
+				deliverChildMessage(pi, run, report, background);
 			};
 
 			dashboard.register(toolCallId, mode, runs);
@@ -843,6 +952,10 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							defaultCwd: ctx.cwd,
 							parentSessionId: ctx.sessionManager.getSessionId(),
 							groupId: toolCallId,
+							parentListening: background,
+							onControlReady,
+							onRunFinished: (run) => controlRegistry.delete(run),
+							onChildMessage,
 							watchdog,
 							isolation,
 							onStall,
@@ -940,6 +1053,10 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					defaultCwd: ctx.cwd,
 					parentSessionId: ctx.sessionManager.getSessionId(),
 					groupId: toolCallId,
+					parentListening: background,
+					onControlReady,
+					onRunFinished: (run) => controlRegistry.delete(run),
+					onChildMessage,
 					watchdog,
 					isolation,
 					onStall,
@@ -1013,6 +1130,17 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				? message.content
 				: "background subagents lost to a phi restart";
 		return new Text(theme.fg("warning", truncateText(text, 200)), 0, 0);
+	});
+
+	pi.registerMessageRenderer<SubagentMessageDetails>(SUBAGENT_MESSAGE_TYPE, (message, _options, theme) => {
+		const details = message.details;
+		const prefix = details ? `${details.name} asks (${details.kind})` : "subagent asks";
+		return new Text(
+			theme.fg("warning", `? ${prefix}: `) +
+				theme.fg("text", truncateText((details?.message ?? String(message.content)).replace(/\s+/g, " "), 180)),
+			0,
+			0,
+		);
 	});
 
 	// Background results arrive as a custom message; render them like a settled

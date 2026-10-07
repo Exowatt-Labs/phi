@@ -111,6 +111,8 @@ export interface WatchdogState {
 	firstParsedEventAt?: number;
 	/** Whether at least one tool execution is outstanding (started, not ended). */
 	inTool: boolean;
+	/** A message_parent question is waiting on its own bounded reply timeout, not wedged. */
+	waitingForParent?: boolean;
 	/** Whether the run is already flagged stalled (soft fires once per silence). */
 	alreadyStalled: boolean;
 	/** Wall-clock budget override for this run; undefined uses config, 0 disables. */
@@ -167,7 +169,7 @@ export function evaluateWatchdog(config: SubagentWatchdogConfig, state: Watchdog
 			explicit: true,
 		};
 	}
-	if (!config.enabled) return { kind: "ok" };
+	if (!config.enabled || state.waitingForParent) return { kind: "ok" };
 
 	if (budgetExceeded && idleMs !== undefined) {
 		const softMs = state.inTool ? config.toolSoftMs : config.streamSoftMs;
