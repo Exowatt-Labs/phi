@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { defineTool, type ExtensionAPI, type ToolDefinition } from "../../core/extensions/types.ts";
+import { effectiveToolMode } from "./config.ts";
 import type { FinderCatalogEntry, McpFinderRuntime } from "./runtime.ts";
 
 export const FINDER_TOOL_NAME = "mcp_find_tools";
@@ -108,7 +109,8 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 /**
  * A lazy server's instructions stay out of the system prompt, so they arrive
  * with the first tools loaded from it instead. The result stays in history, so
- * later loads from the same server do not repeat them.
+ * later loads from the same server do not repeat them. A lazy server with
+ * `eagerTools` already has its instructions in the system prompt.
  */
 function firstLoadInstructions(
 	runtime: McpFinderRuntime,
@@ -120,7 +122,12 @@ function firstLoadInstructions(
 		if (!server?.entry.injectInstructions) continue;
 		const body = server.identity?.instructions?.trim();
 		if (!body) continue;
-		if (server.catalog.some((tool) => server.isToolLoaded(tool.name))) continue;
+		if (
+			server.catalog.some(
+				(tool) => server.isToolLoaded(tool.name) || effectiveToolMode(server.entry, tool.name) === "eager",
+			)
+		)
+			continue;
 		out.push({ serverName, text: body });
 	}
 	return out;

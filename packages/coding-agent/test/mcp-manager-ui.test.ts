@@ -129,6 +129,19 @@ describe("MCP manager TUI", () => {
 		await closeManager(harness);
 	});
 
+	it("labels a lazy server's eagerTools count in the list and detail views", async () => {
+		const harness = await openManager([
+			baseServer({ name: "copper", eagerToolCount: 4 }),
+			baseServer({ name: "plain", toolMode: "eager", eagerToolCount: 3 }),
+		]);
+		const rendered = screen(harness.component, 120);
+		expect(rendered).toContain("lazy + 4 eager");
+		expect(rendered).not.toContain("eager + 3 eager");
+		input(harness.component, "\r");
+		expect(screen(harness.component, 120)).toContain("tool mode: lazy + 4 eager");
+		await closeManager(harness);
+	});
+
 	it("opens server detail, invokes actions, and reports async failures", async () => {
 		const reconnect = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
 		const harness = await openManager([baseServer()]);

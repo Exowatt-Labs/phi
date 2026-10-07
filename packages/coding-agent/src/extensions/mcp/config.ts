@@ -11,7 +11,8 @@
  * top level and overridden per server: `toolMode` decides whether a server's
  * tools are active from the first turn or discovered on demand, and
  * `injectInstructions` decides whether its `initialize` instructions reach the
- * system prompt.
+ * system prompt. A server in lazy mode may also list `eagerTools`: the MCP tool
+ * names that are active from the first turn while the rest stay discoverable.
  *
  * A third, `auth`, is per server and only meaningful for HTTP: it tunes or turns
  * off the OAuth login the transport performs when a server answers 401. It needs
@@ -131,7 +132,14 @@ export interface ServerEntry {
 	/** Stable hash of the redacted transport shape; never includes resolved credentials. */
 	fingerprint: string;
 	toolMode: ToolMode;
+	/** MCP tool names active from the first turn in lazy mode; always empty in eager mode. */
+	eagerTools: readonly string[];
 	injectInstructions: boolean;
+}
+
+/** The mode one tool actually gets: eager for an eager server or a tool on its `eagerTools` list. */
+export function effectiveToolMode(entry: Pick<ServerEntry, "toolMode" | "eagerTools">, mcpName: string): ToolMode {
+	return entry.toolMode === "eager" || entry.eagerTools.includes(mcpName) ? "eager" : "lazy";
 }
 
 export type ManifestTransport = "http" | "stdio" | "unknown";
@@ -148,6 +156,7 @@ export interface ServerManifestEntry {
 	/** Safe auth projection used by status surfaces, including for disabled entries. */
 	authMode: ManifestAuthMode;
 	toolMode: ToolMode;
+	eagerTools: readonly string[];
 	injectInstructions: boolean;
 	/** Present only when the entry parsed successfully and is enabled. */
 	entry?: ServerEntry;
@@ -238,6 +247,7 @@ export async function loadBridgeConfig(
 		const fingerprint = serverConfigFingerprint(name, record ?? {});
 		const rawDisabled = record?.disabled === true;
 		const toolMode = parseToolMode(record ?? {}, `Server "${name}"`, defaults.toolMode, warnings);
+		const eagerTools = parseEagerTools(record ?? {}, `Server "${name}"`, toolMode, warnings);
 		const injectInstructions = readBoolean(record, "injectInstructions") ?? defaults.injectInstructions;
 		const transport = record ? manifestTransport(record) : "unknown";
 		const authMode = manifestAuthMode(record, transport);
@@ -259,6 +269,7 @@ export async function loadBridgeConfig(
 					transport,
 					authMode,
 					toolMode,
+					eagerTools,
 					injectInstructions,
 				});
 				continue;
@@ -273,6 +284,7 @@ export async function loadBridgeConfig(
 				transport,
 				authMode,
 				toolMode,
+				eagerTools,
 				injectInstructions,
 				error,
 			});
@@ -288,6 +300,7 @@ export async function loadBridgeConfig(
 				transport,
 				authMode,
 				toolMode,
+				eagerTools,
 				injectInstructions,
 			});
 			continue;
@@ -299,6 +312,7 @@ export async function loadBridgeConfig(
 				config: parseServer(name, record, warnings),
 				fingerprint,
 				toolMode,
+				eagerTools,
 				injectInstructions,
 			};
 			entries.push(entry);
@@ -310,6 +324,7 @@ export async function loadBridgeConfig(
 				transport,
 				authMode,
 				toolMode,
+				eagerTools,
 				injectInstructions,
 				entry,
 			});
@@ -324,6 +339,7 @@ export async function loadBridgeConfig(
 				transport,
 				authMode,
 				toolMode,
+				eagerTools,
 				injectInstructions,
 				error: sanitized,
 				missingEnv: collectMissingEnv(record),
@@ -425,6 +441,33 @@ function parseToolMode(
 
 function isToolMode(value: string): value is ToolMode {
 	return (TOOL_MODES as readonly string[]).includes(value);
+}
+
+/**
+ * `eagerTools` refines lazy mode only: an eager server already loads every tool,
+ * so a list there is ignored with a warning rather than silently meaning nothing.
+ * Non-string items are dropped the same way an unknown `toolMode` falls back.
+ */
+function parseEagerTools(
+	record: Record<string, unknown>,
+	where: string,
+	toolMode: ToolMode,
+	warnings: string[],
+): readonly string[] {
+	const value = record.eagerTools;
+	if (value === undefined) return [];
+	const list = asArray(value);
+	if (!list) {
+		warnings.push(`${where} "eagerTools" is not an array of tool names; ignoring it.`);
+		return [];
+	}
+	const names = list.filter((item): item is string => typeof item === "string" && item.length > 0);
+	if (names.length !== list.length) warnings.push(`${where} "eagerTools" has non-string entries; ignoring them.`);
+	if (toolMode === "eager" && names.length > 0) {
+		warnings.push(`${where} "eagerTools" only applies when "toolMode" is "lazy"; ignoring it.`);
+		return [];
+	}
+	return [...new Set(names)];
 }
 
 /** `mcp.json` holds bearer tokens, so flag it if anyone but the owner can read it. */

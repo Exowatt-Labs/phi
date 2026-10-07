@@ -829,4 +829,91 @@ describe("native MCP extension", () => {
 		expect(notify).toHaveBeenLastCalledWith("MCP enabled 1 server.", "info");
 		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
 	});
+
+	it("parses eagerTools for lazy servers and warns when it cannot apply", async () => {
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				mcpServers: {
+					listed: { type: "http", url: "http://a.test/mcp", eagerTools: ["run", "run", "observe"] },
+					eager: { type: "http", url: "http://b.test/mcp", toolMode: "eager", eagerTools: ["run"] },
+					malformed: { type: "http", url: "http://c.test/mcp", eagerTools: "run" },
+					mixed: { type: "http", url: "http://d.test/mcp", eagerTools: ["run", 7] },
+				},
+			}),
+			"utf8",
+		);
+		const config = await loadBridgeConfig(agentDir);
+		const byName = new Map(config.servers.map((entry) => [entry.name, entry]));
+		expect(byName.get("listed")).toMatchObject({ toolMode: "lazy", eagerTools: ["run", "observe"] });
+		expect(byName.get("eager")).toMatchObject({ toolMode: "eager", eagerTools: [] });
+		expect(byName.get("malformed")).toMatchObject({ toolMode: "lazy", eagerTools: [] });
+		expect(byName.get("mixed")).toMatchObject({ toolMode: "lazy", eagerTools: ["run"] });
+		expect(config.manifest.find((entry) => entry.name === "listed")?.eagerTools).toEqual(["run", "observe"]);
+		expect(config.warnings).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining('Server "eager" "eagerTools" only applies when "toolMode" is "lazy"'),
+				expect.stringContaining('Server "malformed" "eagerTools" is not an array'),
+				expect.stringContaining('Server "mixed" "eagerTools" has non-string entries'),
+			]),
+		);
+		// toolMode/eagerTools are presentation of the catalogue, not transport identity.
+		expect(byName.get("listed")?.fingerprint).toBe(
+			serverConfigFingerprint("listed", { type: "http", url: "http://a.test/mcp" }),
+		);
+	});
+
+	it("activates only the eagerTools of a lazy server from the first turn", async () => {
+		writeConfig({ type: "http", url: "http://mcp.test/mcp", eagerTools: ["ping", "missing"] });
+		installFakeServer({
+			instructions: "Use ping first.",
+			tools: [
+				{ name: "ping", description: "ping the test server", inputSchema: { type: "object" } },
+				{ name: "pong", description: "answer a ping", inputSchema: { type: "object" } },
+			],
+		});
+		const extension = await load();
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(extensionActiveTools).toContain("mcp_demo_ping"));
+		expect(extensionActiveTools).toContain(FINDER_TOOL_NAME);
+		expect(extensionActiveTools).not.toContain("mcp_demo_pong");
+
+		const inactiveContext = { systemPrompt: "", messages: [], tools: [] };
+		const ping = definition(extension, "mcp_demo_ping");
+		const pong = definition(extension, "mcp_demo_pong");
+		if (typeof ping.autoActivateOnCall !== "function" || typeof pong.autoActivateOnCall !== "function")
+			throw new Error("MCP tools lack an eligibility predicate");
+		expect(ping.autoActivateOnCall(inactiveContext)).toBe(true);
+		expect(pong.autoActivateOnCall(inactiveContext)).toBe(false);
+
+		await vi.waitFor(() =>
+			expect(notify).toHaveBeenCalledWith('mcp: demo "eagerTools" names unknown tool(s): missing', "warning"),
+		);
+		expect(notify.mock.calls.filter(([message]) => String(message).includes('"eagerTools"'))).toHaveLength(1);
+
+		const beforeStart = await invoke(extension, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "first",
+			systemPrompt: "BASE",
+			systemPromptOptions: {},
+		});
+		const prompt = (beforeStart[0] as { systemPrompt: string }).systemPrompt;
+		expect(prompt).toContain("Already in your tool list: `mcp_demo_ping`.");
+		expect(prompt).toContain(FINDER_TOOL_NAME);
+
+		// Calling an eager-listed tool must not persist a redundant finder load.
+		await ping.execute("call", {} as never, undefined, undefined, context);
+		expect(persistedEntries).toEqual([]);
+
+		const command = extension.commands.get("mcp");
+		if (!command) throw new Error("MCP command was not registered");
+		await command.handler("status", context);
+		expect(notify.mock.lastCall?.[0]).toContain("2 tools — lazy + 2 eager, 1/2 loaded");
+
+		const finder = definition(extension, FINDER_TOOL_NAME);
+		const found = await finder.execute("find", { query: "pong" } as never, undefined, undefined, context);
+		expect(extensionActiveTools).toEqual(expect.arrayContaining(["mcp_demo_ping", "mcp_demo_pong"]));
+		// The instructions are already in the system prompt; the finder must not repeat them.
+		expect(JSON.stringify(found.content)).not.toContain("Use ping first.");
+	});
 });
