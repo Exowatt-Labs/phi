@@ -266,6 +266,18 @@ function createExtensionAPI(
 			runtime.refreshTools();
 		},
 
+		registerTools(tools: readonly ToolDefinition[]): void {
+			runtime.assertActive();
+			if (tools.length === 0) return;
+			for (const tool of tools) {
+				extension.tools.set(tool.name, {
+					definition: tool,
+					sourceInfo: extension.sourceInfo,
+				});
+			}
+			runtime.refreshTools();
+		},
+
 		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
 			runtime.assertActive();
 			extension.commands.set(name, {

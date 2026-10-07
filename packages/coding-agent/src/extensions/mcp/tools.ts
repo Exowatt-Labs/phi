@@ -2,7 +2,7 @@
 
 import { createHash } from "node:crypto";
 import { Type } from "typebox";
-import type { ExtensionAPI } from "../../core/extensions/types.ts";
+import type { ToolDefinition } from "../../core/extensions/types.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "../../core/tools/truncate.ts";
 import { errorMessage } from "./json.ts";
 import type { McpCallResult, McpToolInfo } from "./protocol.ts";
@@ -72,12 +72,18 @@ export function describeTool(serverName: string, tool: McpToolInfo): string {
 	return `[${serverName}] ${tool.description ?? `MCP tool "${tool.name}".`}`;
 }
 
-export function registerServerTools(
-	pi: ExtensionAPI,
+/**
+ * Project a server catalogue onto pi tool definitions. The caller registers every
+ * server's definitions with one `registerTools` call: a registration refreshes the
+ * whole tool registry, so per-tool registration of a large catalogue is quadratic
+ * and blocks the event loop for seconds.
+ */
+export function buildServerTools(
 	host: McpServerRuntime,
 	catalog: readonly McpToolInfo[],
 	usedNames: Set<string>,
 	nameRegistry: ToolNameRegistry,
+	definitions: ToolDefinition<any, any, any>[],
 ): RegisteredTool[] {
 	const tools: RegisteredTool[] = [];
 	for (const tool of catalog) {
@@ -91,13 +97,13 @@ export function registerServerTools(
 			description: describeTool(host.serverName, tool),
 		};
 		tools.push(registered);
-		registerOne(pi, host, tool, registered);
+		definitions.push(toolDefinition(host, tool, registered));
 	}
 	return tools;
 }
 
-function registerOne(pi: ExtensionAPI, host: McpServerRuntime, tool: McpToolInfo, registered: RegisteredTool): void {
-	pi.registerTool({
+function toolDefinition(host: McpServerRuntime, tool: McpToolInfo, registered: RegisteredTool): ToolDefinition {
+	return {
 		name: registered.name,
 		label: tool.title ?? `${host.serverName}: ${tool.name}`,
 		description: registered.description,
@@ -138,7 +144,7 @@ function registerOne(pi: ExtensionAPI, host: McpServerRuntime, tool: McpToolInfo
 				},
 			};
 		},
-	});
+	};
 }
 
 function isCatalogInvalidatingError(error: unknown): boolean {

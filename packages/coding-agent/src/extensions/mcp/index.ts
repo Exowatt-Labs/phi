@@ -1,5 +1,5 @@
 import { getAgentDir } from "../../config.ts";
-import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../../core/extensions/types.ts";
 import { type CachedCatalog, CatalogCache } from "./cache.ts";
 import { connectServer, type McpClient } from "./client.ts";
 import {
@@ -11,7 +11,7 @@ import {
 } from "./config.ts";
 import { elicitForm } from "./elicitation.ts";
 import { writeEnablement } from "./enablement.ts";
-import { FINDER_TOOL_NAME, registerToolFinder } from "./finder.ts";
+import { FINDER_TOOL_NAME, finderToolDefinition, registerToolFinder } from "./finder.ts";
 import { errorMessage } from "./json.ts";
 import { createMcpOAuthHostIntegration } from "./oauth/command-host.ts";
 import type { McpOAuthHostIntegration } from "./oauth/host.ts";
@@ -23,7 +23,7 @@ import {
 	type ServerConnectionStatus,
 	safeMcpError,
 } from "./runtime.ts";
-import { type RegisteredTool, registerServerTools, ToolNameRegistry } from "./tools.ts";
+import { buildServerTools, type RegisteredTool, ToolNameRegistry } from "./tools.ts";
 import { type McpDisplayStatus, type McpManagerController, type McpServerView, showMcpManager } from "./ui.ts";
 
 type Reporter = (ctx: ExtensionContext, message: string, level: "info" | "warning" | "error") => void;
@@ -608,7 +608,10 @@ export class McpManager implements McpFinderRuntime {
 				this.emit();
 				return;
 			}
-			if (this.finderRegistered && this.states.size > 0) registerToolFinder(pi, this);
+			const definitions: ToolDefinition<any, any, any>[] = [];
+			// The finder's description lists the unloaded inventory, so it is refreshed
+			// with the catalogue, in the same batch.
+			if (this.finderRegistered && this.states.size > 0) definitions.push(finderToolDefinition(pi, this));
 			const usedNames = new Set(
 				pi
 					.getAllTools()
@@ -617,10 +620,12 @@ export class McpManager implements McpFinderRuntime {
 			);
 			usedNames.add(FINDER_TOOL_NAME);
 			for (const state of this.states.values()) {
-				const tools = registerServerTools(pi, state, state.catalog, usedNames, this.names);
+				const tools = buildServerTools(state, state.catalog, usedNames, this.names, definitions);
 				this.registered.set(state, tools);
 				for (const tool of tools) this.owned.add(tool.name);
 			}
+			// One registry refresh for the whole catalogue; see buildServerTools.
+			pi.registerTools(definitions);
 			this.applyToolModes();
 			this.updateConnectionStatus();
 			this.emit();

@@ -109,8 +109,7 @@ function writeConfig(entry: Record<string, unknown> = { type: "http", url: "http
 	writeFileSync(configPath, JSON.stringify({ mcpServers: { demo: entry } }), "utf8");
 }
 
-async function load(): Promise<Loaded> {
-	const runtime = createExtensionRuntime();
+async function load(runtime = createExtensionRuntime()): Promise<Loaded> {
 	const extension = await loadExtensionFromFactory(
 		mcpExtension,
 		process.cwd(),
@@ -237,6 +236,9 @@ describe("native MCP extension", () => {
 		let active: string[] = [];
 		const pi = {
 			registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+			registerTools: (defs: readonly ToolDefinition[]) => {
+				for (const tool of defs) tools.set(tool.name, tool);
+			},
 			getActiveTools: () => active,
 			setActiveTools: (names: string[]) => {
 				active = [...names];
@@ -275,6 +277,9 @@ describe("native MCP extension", () => {
 		let active: string[] = [];
 		const pi = {
 			registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+			registerTools: (defs: readonly ToolDefinition[]) => {
+				for (const tool of defs) tools.set(tool.name, tool);
+			},
 			getActiveTools: () => active,
 			setActiveTools: (names: string[]) => {
 				active = [...names];
@@ -360,6 +365,42 @@ describe("native MCP extension", () => {
 		expect(extension.tools.has(FINDER_TOOL_NAME)).toBe(true);
 		expect(extension.tools.has("mcp_demo_ping")).toBe(false);
 		release();
+	});
+
+	it("registers a multi-server catalogue with one registry refresh per reconcile, not one per tool", async () => {
+		writeFileSync(
+			configPath,
+			JSON.stringify({
+				mcpServers: Object.fromEntries(
+					["alpha", "beta", "gamma"].map((name) => [name, { type: "http", url: `http://${name}.test/mcp` }]),
+				),
+			}),
+			"utf8",
+		);
+		installFakeServer({
+			gate: Promise.resolve(),
+			tools: Array.from({ length: 50 }, (_, index) => ({
+				name: `tool_${index}`,
+				description: "bulk catalogue tool",
+				inputSchema: { type: "object", properties: {}, required: [] },
+			})),
+		});
+		const runtime = createExtensionRuntime();
+		let refreshes = 0;
+		runtime.refreshTools = () => {
+			refreshes++;
+		};
+		const reconcile = vi.spyOn(McpManager.prototype as unknown as { reconcile: () => void }, "reconcile");
+		const extension = await load(runtime);
+		await invoke(extension, "session_start", { type: "session_start" });
+		await vi.waitFor(() => expect(extension.tools.size).toBe(151));
+		// Each refresh rebuilds every tool wrapper and the system prompt. Per-tool
+		// registration made this one refresh per tool per reconcile (quadratic in tools),
+		// which blocked the event loop for seconds on large catalogues. Now each reconcile
+		// refreshes at most once (catalogue and finder in one batch), plus the finder's own
+		// registration when the session starts.
+		expect(reconcile.mock.calls.length).toBeGreaterThanOrEqual(3);
+		expect(refreshes).toBeLessThanOrEqual(reconcile.mock.calls.length + 1);
 	});
 
 	it("bounds first-prompt instruction wait and includes a late server on the next turn", async () => {
