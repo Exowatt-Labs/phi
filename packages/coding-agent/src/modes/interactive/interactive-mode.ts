@@ -8,7 +8,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AuthEvent, AuthPrompt, ThinkingLevel } from "@earendil-works/pi-ai";
+import {
+	type AuthEvent,
+	type AuthPrompt,
+	getOpenAIResponsesFastServiceTier,
+	type ThinkingLevel,
+} from "@earendil-works/pi-ai";
 import type { AssistantMessage, ImageContent, Message, Model } from "@earendil-works/pi-ai/compat";
 import type {
 	AutocompleteItem,
@@ -3889,6 +3894,11 @@ export class InteractiveMode {
 			return `${theme.bold("Fast mode ON")} ${theme.fg("dim", `— ${modelName}: Anthropic fast mode, up to 2.5× output speed at ${multiplier}× price (${price})`)}`;
 		}
 		if (kind === "openai") {
+			const wireTier = model ? getOpenAIResponsesFastServiceTier(model) : undefined;
+			if (wireTier && model) {
+				const price = `$${(model.cost.input * wireTier.costMultiplier).toFixed(0)}/$${(model.cost.output * wireTier.costMultiplier).toFixed(0)} per MTok in/out`;
+				return `${theme.bold("Fast mode ON")} ${theme.fg("dim", `— ${modelName}: ${wireTier.tier} processing tier at ${wireTier.costMultiplier}× price (${price})`)}`;
+			}
 			return `${theme.bold("Fast mode ON")} ${theme.fg("dim", `— ${modelName}: fast (priority) processing tier at ~2× price`)}`;
 		}
 		return `${theme.bold("Fast mode ON")} ${theme.fg("warning", `— ${modelName} has no fast tier; requests run at standard speed until you switch to Claude Opus 5.5 / 5 / 4.8 on Anthropic (or an OpenAI model)`)}`;

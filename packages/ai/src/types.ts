@@ -713,6 +713,24 @@ export interface OpenAIResponsesCompat {
 	supportsExplicitPromptCacheMode?: boolean;
 	/** Whether the model accepts OpenAI GPT-5.6+ explicit prompt cache breakpoints on input content. Default: follows supportsExplicitPromptCacheMode. */
 	supportsExplicitPromptCacheBreakpoints?: boolean;
+	/**
+	 * Wire `service_tier` sent when the session asks for the `fast` tier, and read back as fast.
+	 * Default: `"ultrafast"` for GPT-6 Astra on Amazon Bedrock (Mantle or bedrock-runtime
+	 * `/openai/v1`); otherwise unset, so `fast` goes out as `"fast"` (OpenAI's own spelling).
+	 */
+	fastServiceTier?: string;
+	/**
+	 * Multiplier applied to every cost rate when a response is served at `fastServiceTier`.
+	 * Default: 6 for Bedrock GPT-6 Astra UltraFast; 2 otherwise.
+	 */
+	fastServiceTierCostMultiplier?: number;
+	/**
+	 * Recursively sort the keys of tool JSON schemas before sending. Amazon Bedrock renders tool
+	 * schemas in the order sent until the conversation contains a tool call and canonically after,
+	 * which changes the prompt prefix and misses the cache on turn 2. Sorted keys are stable in
+	 * both renderings. Default: true for Amazon Bedrock `/openai/v1` endpoints, false otherwise.
+	 */
+	sortToolSchemaKeys?: boolean;
 }
 
 /** Compatibility settings for Anthropic Messages-compatible APIs. */

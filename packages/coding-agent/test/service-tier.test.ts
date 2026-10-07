@@ -68,4 +68,24 @@ describe("service tier discovery", () => {
 			getSupportedServiceTiers(model("openai-codex-responses", "openai-codex", "gpt-6.1-astra-2026-09-30")),
 		).toEqual(["default"]);
 	});
+	it("advertises Fast (sent as ultrafast) for GPT-6 Astra on Amazon Bedrock's OpenAI endpoints", () => {
+		for (const [baseUrl, id] of [
+			["https://bedrock-mantle.us-east-1.api.aws/openai/v1", "openai.gpt-6-astra"],
+			["https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1", "us.openai.gpt-6-astra"],
+		] as const) {
+			const bedrock = model("openai-responses", "bedrock-astra", id);
+			bedrock.baseUrl = baseUrl;
+			expect(getSupportedServiceTiers(bedrock)).toEqual(["default", "fast"]);
+		}
+		const sol = model("openai-responses", "bedrock-astra", "openai.gpt-6.1-sol");
+		sol.baseUrl = "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
+		expect(getSupportedServiceTiers(sol)).toEqual(["default"]);
+		const elsewhere = model("openai-responses", "proxy", "openai.gpt-6-astra");
+		expect(getSupportedServiceTiers(elsewhere)).toEqual(["default"]);
+	});
+	it("honors an explicit OpenAI Responses fast wire tier", () => {
+		const custom = model("openai-responses", "proxy", "anything");
+		custom.compat = { fastServiceTier: "ultrafast", fastServiceTierCostMultiplier: 6 };
+		expect(getSupportedServiceTiers(custom)).toEqual(["default", "fast"]);
+	});
 });

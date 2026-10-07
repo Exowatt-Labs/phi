@@ -22,6 +22,7 @@ import type {
 	Model,
 	ModelCostRates,
 	ModelThinkingLevel,
+	OpenAIResponsesCompat,
 	ProviderHeaders,
 	ProviderStreams,
 	SimpleStreamOptions,
@@ -709,6 +710,36 @@ export function supportsFastMode<TApi extends Api>(model: Model<TApi>): boolean 
 	if (compat?.supportsFastMode !== undefined) return compat.supportsFastMode;
 	if (model.provider !== "anthropic") return false;
 	return /^claude-opus-(?:5-5|5|4-8)(?:-\d{8})?$/.test(model.id);
+}
+
+const BEDROCK_OPENAI_BASE_URL =
+	/^https:\/\/bedrock-(?:mantle|runtime)\.[a-z0-9-]+\.(?:api\.aws|amazonaws\.com)(?:\/|$)/i;
+const BEDROCK_ULTRAFAST_MODEL = /(?:^|\.)gpt-6-astra(?:$|[-:])/;
+
+/** Whether a model is served by Amazon Bedrock's OpenAI-compatible endpoint (Mantle or bedrock-runtime `/openai/v1`). */
+export function isBedrockOpenAIEndpoint<TApi extends Api>(model: Pick<Model<TApi>, "baseUrl">): boolean {
+	return BEDROCK_OPENAI_BASE_URL.test(model.baseUrl ?? "");
+}
+
+/**
+ * The OpenAI Responses `service_tier` phi sends for the session's `fast` tier, with its price
+ * multiplier, or undefined when the model uses OpenAI's own `fast` spelling at 2×. Explicit
+ * `compat.fastServiceTier` wins; otherwise GPT-6 Astra on Amazon Bedrock maps `fast` to
+ * `ultrafast` (about 4× faster, billed at 6× every rate). Bedrock only accepts the tier on the
+ * Responses API; Converse rejects it.
+ */
+export function getOpenAIResponsesFastServiceTier<TApi extends Api>(
+	model: Model<TApi>,
+): { tier: string; costMultiplier: number } | undefined {
+	if (model.api !== "openai-responses") return undefined;
+	const compat = model.compat as OpenAIResponsesCompat | undefined;
+	if (compat?.fastServiceTier) {
+		return { tier: compat.fastServiceTier, costMultiplier: compat.fastServiceTierCostMultiplier ?? 2 };
+	}
+	if (isBedrockOpenAIEndpoint(model) && BEDROCK_ULTRAFAST_MODEL.test(model.id)) {
+		return { tier: "ultrafast", costMultiplier: compat?.fastServiceTierCostMultiplier ?? 6 };
+	}
+	return undefined;
 }
 
 export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {

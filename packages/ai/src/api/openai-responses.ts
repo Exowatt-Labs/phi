@@ -5,7 +5,7 @@ import type {
 	ResponseInputContent,
 	ResponseInputItem,
 } from "openai/resources/responses/responses.js";
-import { clampThinkingLevel } from "../models.ts";
+import { clampThinkingLevel, getOpenAIResponsesFastServiceTier, isBedrockOpenAIEndpoint } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -162,6 +162,9 @@ function getCompat(model: Model<"openai-responses">): Required<OpenAIResponsesCo
 		supportsExplicitPromptCacheMode: model.compat?.supportsExplicitPromptCacheMode ?? false,
 		supportsExplicitPromptCacheBreakpoints:
 			model.compat?.supportsExplicitPromptCacheBreakpoints ?? model.compat?.supportsExplicitPromptCacheMode ?? false,
+		fastServiceTier: model.compat?.fastServiceTier ?? "",
+		fastServiceTierCostMultiplier: model.compat?.fastServiceTierCostMultiplier ?? 2,
+		sortToolSchemaKeys: model.compat?.sortToolSchemaKeys ?? isBedrockOpenAIEndpoint(model),
 	};
 }
 
@@ -332,6 +335,8 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 
 					await processResponsesStream(openaiStream, output, stream, model, {
 						serviceTier: normalizeServiceTier(options?.serviceTier),
+						resolveServiceTier: (responseTier, requestTier) =>
+							resolveServiceTier(model, responseTier, requestTier),
 						grammarToolInputProperties,
 						applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
 						responseHeaders: response.headers,
@@ -523,7 +528,9 @@ function buildParams(
 
 	// GitHub Copilot has no processing-tier concept and 400s on the param.
 	if (options?.serviceTier !== undefined && model.provider !== "github-copilot") {
-		params.service_tier = normalizeServiceTier(options.serviceTier);
+		params.service_tier = normalizeServiceTier(
+			toWireServiceTier(model, options.serviceTier) as ResponseCreateParamsStreaming["service_tier"],
+		);
 	}
 
 	if (toolPlacement.immediate.length > 0) {
@@ -531,6 +538,11 @@ function buildParams(
 			supportsStrictMode: compat.supportsStrictMode,
 			supportsOpenAIGrammarTools: compat.supportsOpenAIGrammarTools,
 		});
+		if (compat.sortToolSchemaKeys) {
+			params.tools = params.tools.map((tool) =>
+				tool.type === "function" && tool.parameters ? { ...tool, parameters: sortJsonKeys(tool.parameters) } : tool,
+			);
+		}
 	}
 
 	if (options?.toolChoice !== undefined) {
@@ -565,15 +577,46 @@ function normalizeServiceTier(
 	return serviceTier as ResponseCreateParamsStreaming["service_tier"] | undefined;
 }
 
+/** The session's `fast` tier becomes the model's own fast wire tier (Bedrock Astra: `ultrafast`). */
+function toWireServiceTier(
+	model: Model<"openai-responses">,
+	serviceTier: ResponseCreateParamsStreaming["service_tier"] | ServiceTier,
+): ResponseCreateParamsStreaming["service_tier"] | ServiceTier | string {
+	if (serviceTier !== "fast") return serviceTier;
+	return getOpenAIResponsesFastServiceTier(model)?.tier ?? serviceTier;
+}
+
+/** Read the model's fast wire tier back as `fast`, so speed and pricing follow the tier actually served. */
+function resolveServiceTier(
+	model: Model<"openai-responses">,
+	responseTier: ResponseCreateParamsStreaming["service_tier"] | ServiceTier | undefined,
+	requestTier: ResponseCreateParamsStreaming["service_tier"] | ServiceTier | undefined,
+): ResponseCreateParamsStreaming["service_tier"] | ServiceTier | undefined {
+	const tier = responseTier ?? requestTier;
+	const fastTier = getOpenAIResponsesFastServiceTier(model)?.tier;
+	return fastTier !== undefined && (tier as string | undefined) === fastTier ? "fast" : tier;
+}
+
+/** Recursively sort object keys (arrays keep their order) so a JSON schema serializes the same way every time. */
+function sortJsonKeys<T>(value: T): T {
+	if (Array.isArray(value)) return value.map((item) => sortJsonKeys(item)) as T;
+	if (value === null || typeof value !== "object") return value;
+	const sorted: Record<string, unknown> = {};
+	for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+		sorted[key] = sortJsonKeys((value as Record<string, unknown>)[key]);
+	}
+	return sorted as T;
+}
+
 function getServiceTierCostMultiplier(
-	model: Pick<Model<"openai-responses">, "id">,
+	model: Model<"openai-responses">,
 	serviceTier: ResponseCreateParamsStreaming["service_tier"] | ServiceTier | undefined,
 ): number {
 	switch (serviceTier) {
 		case "flex":
 			return 0.5;
 		case "fast":
-			return 2;
+			return getOpenAIResponsesFastServiceTier(model)?.costMultiplier ?? 2;
 		case "priority":
 			return model.id === "gpt-5.5" ? 2.5 : 2;
 		default:
@@ -584,7 +627,7 @@ function getServiceTierCostMultiplier(
 function applyServiceTierPricing(
 	usage: Usage,
 	serviceTier: ResponseCreateParamsStreaming["service_tier"] | ServiceTier | undefined,
-	model: Pick<Model<"openai-responses">, "id">,
+	model: Model<"openai-responses">,
 ) {
 	const multiplier = getServiceTierCostMultiplier(model, serviceTier);
 	if (multiplier === 1) return;

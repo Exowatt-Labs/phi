@@ -533,4 +533,149 @@ describe("openai-responses provider defaults", () => {
 		expect(result.usage.cost.output).toBe(model.cost.output * multiplier * tokenScale);
 		expect(result.usage.cost.total).toBe((model.cost.input + model.cost.output) * multiplier * tokenScale);
 	});
+
+	describe("Amazon Bedrock GPT-6 Astra", () => {
+		const bedrockAstra = (): Model<"openai-responses"> => ({
+			id: "openai.gpt-6-astra",
+			name: "GPT-6 Astra (Bedrock)",
+			api: "openai-responses",
+			provider: "bedrock-astra",
+			baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 11, output: 55, cacheRead: 1.1, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 128_000,
+		});
+
+		function completedSse(serviceTier: string | undefined, tokens: number): string {
+			return `data: ${JSON.stringify({
+				type: "response.completed",
+				response: {
+					status: "completed",
+					...(serviceTier ? { service_tier: serviceTier } : {}),
+					usage: {
+						input_tokens: tokens,
+						output_tokens: tokens,
+						total_tokens: tokens * 2,
+						input_tokens_details: { cached_tokens: 0 },
+					},
+				},
+			})}\n\n`;
+		}
+
+		it("sends fast as service_tier ultrafast and bills the served tier at 6x", async () => {
+			let capturedPayload: unknown;
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(completedSse("ultrafast", 1_000_000), {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+			);
+			const model = bedrockAstra();
+			const result = await streamOpenAIResponses(
+				model,
+				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+				{
+					apiKey: "test-key",
+					serviceTier: "fast",
+					onPayload: (payload) => {
+						capturedPayload = payload;
+					},
+				},
+			).result();
+
+			expect(capturedPayload).toMatchObject({ service_tier: "ultrafast" });
+			expect(result.speed).toBe("fast");
+			expect(result.usage.cost.input).toBeCloseTo(model.cost.input * 6);
+			expect(result.usage.cost.output).toBeCloseTo(model.cost.output * 6);
+		});
+
+		it("reports standard speed and price when Bedrock serves the default tier", async () => {
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(completedSse("default", 1_000_000), {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+			);
+			const model = bedrockAstra();
+			const result = await streamOpenAIResponses(
+				model,
+				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+				{ apiKey: "test-key", serviceTier: "fast" },
+			).result();
+
+			expect(result.speed).toBe("standard");
+			expect(result.usage.cost.input).toBeCloseTo(model.cost.input);
+		});
+
+		it("sorts tool schema keys recursively so the cached prefix is stable", async () => {
+			let capturedPayload: { tools?: Array<{ parameters?: unknown }> } | undefined;
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
+			);
+			const stream = streamOpenAIResponses(
+				bedrockAstra(),
+				{
+					messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+					tools: [
+						{
+							name: "edit",
+							description: "Edit a file",
+							parameters: Type.Object({
+								path: Type.String({ description: "Path" }),
+								edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() })),
+							}),
+						},
+					],
+				},
+				{
+					apiKey: "test-key",
+					onPayload: (payload) => {
+						capturedPayload = payload as typeof capturedPayload;
+					},
+				},
+			);
+			for await (const event of stream) {
+				if (event.type === "done" || event.type === "error") break;
+			}
+
+			const parameters = capturedPayload?.tools?.[0]?.parameters as Record<string, any>;
+			expect(Object.keys(parameters)).toEqual([...Object.keys(parameters)].sort());
+			expect(Object.keys(parameters.properties)).toEqual(["edits", "path"]);
+			expect(Object.keys(parameters.properties.edits.items.properties)).toEqual(["newText", "oldText"]);
+			expect(parameters.required).toEqual(["path", "edits"]);
+		});
+
+		it("leaves tool schema key order alone for OpenAI itself", async () => {
+			let capturedPayload: { tools?: Array<{ parameters?: unknown }> } | undefined;
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
+			);
+			const stream = streamOpenAIResponses(
+				getModel("openai", "gpt-5.4"),
+				{
+					messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
+					tools: [
+						{
+							name: "edit",
+							description: "Edit a file",
+							parameters: Type.Object({ path: Type.String(), edits: Type.String() }),
+						},
+					],
+				},
+				{
+					apiKey: "test-key",
+					onPayload: (payload) => {
+						capturedPayload = payload as typeof capturedPayload;
+					},
+				},
+			);
+			for await (const event of stream) {
+				if (event.type === "done" || event.type === "error") break;
+			}
+			const parameters = capturedPayload?.tools?.[0]?.parameters as Record<string, any>;
+			expect(Object.keys(parameters.properties)).toEqual(["path", "edits"]);
+		});
+	});
 });

@@ -477,6 +477,9 @@ For providers with partial OpenAI compatibility, use the `compat` field.
 | `supportsLongCacheRetention` | Whether the provider accepts long cache retention when cache retention is `long`: `prompt_cache_retention: "24h"` for OpenAI prompt caching, or `cache_control.ttl: "1h"` when `cacheControlFormat` is `anthropic`. Default: `true`. |
 | `supportsExplicitPromptCacheMode` | For `openai-responses`, send GPT-5.6 explicit prompt-cache options. Cached requests use `mode: "explicit"` with a 30-minute TTL; `cacheRetention: "none"` sends explicit mode without a key or TTL to suppress writes. Default: `false`. |
 | `supportsExplicitPromptCacheBreakpoints` | For `openai-responses`, add an explicit cache breakpoint to the last cacheable block in the contiguous system/developer instruction prefix. Dynamic user and tool history is never marked. Default: follows `supportsExplicitPromptCacheMode`. |
+| `fastServiceTier` | For `openai-responses`, the wire `service_tier` sent when the session's tier is `fast` (`/fast`, `--service-tier fast`), read back as fast. Default: `"ultrafast"` for GPT-6 Astra on Amazon Bedrock `/openai/v1` endpoints, otherwise `fast` is sent as-is. |
+| `fastServiceTierCostMultiplier` | For `openai-responses`, multiplier on every cost rate when a response is served at the fast tier. Default: `6` for Bedrock GPT-6 Astra UltraFast, otherwise `2`. |
+| `sortToolSchemaKeys` | For `openai-responses`, recursively sort tool JSON-schema keys so the cached prompt prefix is identical before and after the first tool call. Default: `true` for Amazon Bedrock `/openai/v1` endpoints, otherwise `false`. |
 | `openRouterRouting` | OpenRouter provider routing preferences. This object is sent as-is in the `provider` field of the [OpenRouter API request](https://openrouter.ai/docs/guides/routing/provider-selection). |
 | `vercelGatewayRouting` | Vercel AI Gateway routing config for provider selection (`only`, `order`) |
 

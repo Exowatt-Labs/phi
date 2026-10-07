@@ -217,12 +217,14 @@ export class McpManager implements McpFinderRuntime {
 		return entries;
 	}
 
+	/**
+	 * Server names only. This text lands in the finder's tool description, which is part of the
+	 * cached prompt prefix: live tool counts or connection states change mid-run ("113 tools" →
+	 * "116") and would invalidate the prompt cache on every provider.
+	 */
 	describeInventory(): string {
-		const parts = [...this.states.values()].map((state) => {
-			const count = state.catalog.length;
-			return count > 0 ? `${state.serverName} (${count} tools)` : `${state.serverName} (${state.status})`;
-		});
-		return parts.length > 0 ? parts.join(", ") : "nothing";
+		const names = [...this.states.values()].map((state) => state.serverName);
+		return names.length > 0 ? names.join(", ") : "nothing";
 	}
 
 	async reconnect(serverName: string): Promise<void> {

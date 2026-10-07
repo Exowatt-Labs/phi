@@ -126,6 +126,9 @@ const OpenAIResponsesCompatSchema = Type.Object({
 	supportsToolSearch: Type.Optional(Type.Boolean()),
 	supportsExplicitPromptCacheMode: Type.Optional(Type.Boolean()),
 	supportsExplicitPromptCacheBreakpoints: Type.Optional(Type.Boolean()),
+	fastServiceTier: Type.Optional(Type.String({ minLength: 1 })),
+	fastServiceTierCostMultiplier: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+	sortToolSchemaKeys: Type.Optional(Type.Boolean()),
 });
 
 const AnthropicMessagesCompatSchema = Type.Object({
