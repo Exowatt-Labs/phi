@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { asRecord, safeJsonParse } from "./json.ts";
 import type { McpServerIdentity, McpToolInfo } from "./protocol.ts";
 
@@ -10,6 +11,7 @@ export const CATALOG_CACHE_FILE_NAME = "mcp-catalog-v1.json";
 /** A catalogue is useful across restarts, but never trusted indefinitely. */
 export const DEFAULT_CATALOG_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const CATALOG_CACHE_TTL_MS = DEFAULT_CATALOG_CACHE_TTL_MS;
+const STALE_TEMP_AGE_MS = 60 * 60 * 1000;
 
 export interface CachedCatalog {
 	serverName: string;
@@ -56,15 +58,20 @@ export async function loadCatalogCache(
 export class CatalogCache {
 	private readonly entries: Map<string, CachedCatalog>;
 	private readonly agentDir: string;
+	private readonly ttlMs: number;
 	private writeChain: Promise<void> = Promise.resolve();
+	private pendingWrite: Promise<void> | undefined;
 
-	private constructor(agentDir: string, entries: Map<string, CachedCatalog>) {
+	private constructor(agentDir: string, entries: Map<string, CachedCatalog>, ttlMs: number) {
 		this.agentDir = agentDir;
 		this.entries = entries;
+		this.ttlMs = ttlMs;
 	}
 
 	static async open(agentDir: string, now = Date.now(), ttlMs = DEFAULT_CATALOG_CACHE_TTL_MS): Promise<CatalogCache> {
-		return new CatalogCache(agentDir, await loadCatalogCache(agentDir, now, ttlMs));
+		const entries = await loadCatalogCache(agentDir, now, ttlMs);
+		await cleanupStaleTemps(join(agentDir, "cache"), now);
+		return new CatalogCache(agentDir, entries, ttlMs);
 	}
 
 	get(serverName: string, fingerprint: string): CachedCatalog | undefined {
@@ -73,27 +80,47 @@ export class CatalogCache {
 	}
 
 	async put(entry: CachedCatalog): Promise<void> {
+		const current = this.entries.get(entry.serverName);
+		if (
+			current?.fingerprint === entry.fingerprint &&
+			isDeepStrictEqual(current.identity, entry.identity) &&
+			isDeepStrictEqual(current.tools, entry.tools) &&
+			entry.timestamp - current.timestamp < this.ttlMs / 2
+		)
+			return;
 		this.entries.set(entry.serverName, cloneCatalog(entry));
-		await this.persist();
+		await this.schedulePersist();
 	}
 
 	async remove(serverName: string): Promise<void> {
-		this.entries.delete(serverName);
-		await this.persist();
+		if (!this.entries.delete(serverName)) return;
+		await this.schedulePersist();
 	}
 
-	/** Wait for an already queued atomic write before a session directory is removed. */
+	/** Wait for the scheduled write and any already queued atomic write. */
 	async flush(): Promise<void> {
+		await this.pendingWrite;
 		await this.writeChain;
+	}
+
+	private schedulePersist(): Promise<void> {
+		if (this.pendingWrite) return this.pendingWrite;
+		// Let all connections completing in this event-loop turn share one snapshot.
+		const pending = new Promise<void>((resolve) => setTimeout(resolve, 0)).then(() => {
+			this.pendingWrite = undefined;
+			return this.persist();
+		});
+		this.pendingWrite = pending;
+		return pending;
 	}
 
 	/** Best effort: cache failure must never turn a working MCP connection into an error. */
 	private async persist(): Promise<void> {
 		const document: CacheDocument = {
 			version: CATALOG_CACHE_VERSION,
-			servers: [...this.entries.values()].map(cloneCatalog).sort((a, b) => a.serverName.localeCompare(b.serverName)),
+			servers: [...this.entries.values()].sort((a, b) => a.serverName.localeCompare(b.serverName)),
 		};
-		const serialized = `${JSON.stringify(document, null, 2)}\n`;
+		const serialized = `${JSON.stringify(document)}\n`;
 		const cachePath = catalogCachePath(this.agentDir);
 		const cacheDir = join(this.agentDir, "cache");
 		const tempPath = `${cachePath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -117,6 +144,26 @@ export class CatalogCache {
 		const next = this.writeChain.then(write, write);
 		this.writeChain = next.catch(() => undefined);
 		await next;
+	}
+}
+
+async function cleanupStaleTemps(cacheDir: string, now: number): Promise<void> {
+	try {
+		const files = await readdir(cacheDir);
+		await Promise.all(
+			files
+				.filter((name) => /^mcp-catalog-v1\.json\.tmp-\d+-[0-9a-f]+(?:\.failed)?$/.test(name))
+				.map(async (name) => {
+					try {
+						const path = join(cacheDir, name);
+						if (now - (await stat(path)).mtimeMs > STALE_TEMP_AGE_MS) await unlink(path);
+					} catch {
+						// Concurrent writers or permissions must not block cache reads.
+					}
+				}),
+		);
+	} catch {
+		// The cache directory may not exist yet.
 	}
 }
 
