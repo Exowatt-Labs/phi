@@ -1379,6 +1379,14 @@ export interface ExtensionAPI {
 		tool: ToolDefinition<TParams, TDetails, TState>,
 	): void;
 
+	/**
+	 * Register several tools at once, with one tool-registry refresh instead of one per
+	 * tool. Use it for bulk registration such as an MCP server catalogue: each refresh
+	 * rebuilds every tool wrapper and the system prompt, so registering N tools one at a
+	 * time costs O(N^2).
+	 */
+	registerTools(tools: readonly ToolDefinition<any, any, any>[]): void;
+
 	// =========================================================================
 	// Command, Shortcut, Flag Registration
 	// =========================================================================

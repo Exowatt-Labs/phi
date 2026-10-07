@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- MCP catalogue registration no longer blocks the event loop. Each server connection re-registered every bridged tool one at a time, and every registration rebuilt the whole tool registry and system prompt; with about 1,400 tools that stalled RPC replies for 1.5-3 seconds per startup on an idle machine and far longer under load, long enough for hosts such as P3 Code to time out `set_model`. A whole reconcile now costs one refresh.
 - Slow MCP servers no longer block the first prompt beyond a 3-second instruction window or hold up RPC session switches while OAuth recovery and client shutdown continue in the background. `PHI_MCP_INSTRUCTIONS_WAIT_MS` overrides the window (0 skips); late server instructions join subsequent turns.
 - MCP catalog caching now skips unchanged server entries, coalesces concurrent updates into one compact atomic write, refreshes entries before their 24-hour TTL expires, and removes stale orphaned temp files on startup.
 - Pruning and the adaptive keep-recent tail now honor a model's `compaction.softCeilingTokens` under context-aware compaction. On a 500k-ceiling model, tool-result pruning waited for 150k instead of 250k and compaction kept a 30k recent tail instead of 50k, because both read only the global ceiling.
@@ -11,6 +12,7 @@
 
 ### Added
 
+- `pi.registerTools(definitions)` registers several extension tools with a single tool-registry refresh.
 - Added two-way messaging for built-in subagents (`subagent {"action":"message"}` and child `message_parent`) and local cross-thread `agent_list`/`agent_message`, with bounded waits, delivery receipts, and an opt-in JSONL child control channel. Sessions with remote-pi's `agent_send` do not join agent mail; `agentMail.enabled: false` disables it. See [Agent messaging](../../docs/fork/agent-messaging.md).
 - Trusted projects can select enablement for globally configured MCP servers in `<cwd>/.pi/mcp.json`, overriding the machine sidecar without copying endpoints or credentials. Untrusted, malformed, and unknown-server selections cannot activate a server. See [MCP in phi](../../docs/mcp.md#project-enablement).
 - `PI_CONTEXT_BUDGET=on` enables context-aware compaction outside TUI mode, so embedding hosts such as P3 Code can opt in over RPC without `PI_TUI_MODE`'s terminal-only tool descriptions. `PI_COMPACTION_SOFT_CEILING_TOKENS` sets the host default for `compaction.softCeilingTokens`; models.json and settings.json values still win. See [Context budget and checkpoints](../../docs/fork/context-budget.md#environment-flags).

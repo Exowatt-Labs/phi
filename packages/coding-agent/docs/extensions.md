@@ -1389,6 +1389,10 @@ Register a custom tool callable by the LLM. See [Custom Tools](#custom-tools) fo
 
 Use `pi.setActiveTools()` to enable or disable tools (including dynamically added tools) at runtime.
 
+### pi.registerTools(definitions)
+
+Register several tools at once. Each registration refreshes the whole tool registry and rebuilds the system prompt, so registering a large catalogue one `registerTool()` call at a time is quadratic in the tool count and can block the event loop for seconds. `registerTools()` stores every definition and refreshes once; the tools are then visible exactly as if each had been registered separately.
+
 Use `promptSnippet` to opt a custom tool into a one-line entry in `Available tools`, and `promptGuidelines` to append tool-specific bullets to the default `Guidelines` section when the tool is active.
 
 **Important:** `promptGuidelines` bullets are appended flat to the `Guidelines` section with no tool name prefix. Each guideline must name the tool it refers to — avoid "Use this tool when..." because the LLM cannot tell which tool "this" means. Write "Use my_tool when..." instead.
