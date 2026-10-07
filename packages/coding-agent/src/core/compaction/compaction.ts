@@ -207,9 +207,13 @@ export interface CompactionSettingsWithLines extends CompactionSettings {
 }
 
 /** Recent-tail budget: explicit setting, else 10% of the effective window (min 20k). */
-export function resolveKeepRecentTokens(settings: CompactionSettings, contextWindow: number): number {
+export function resolveKeepRecentTokens(
+	settings: CompactionSettings,
+	contextWindow: number,
+	model?: Model<any>,
+): number {
 	if (settings.keepRecentTokens !== undefined) return settings.keepRecentTokens;
-	const effective = effectiveContextWindow(contextWindow, settings);
+	const effective = effectiveContextWindow(contextWindow, settings, model);
 	return Math.max(DEFAULT_KEEP_RECENT_TOKENS, Math.floor(effective * KEEP_RECENT_WINDOW_FRACTION));
 }
 
@@ -909,6 +913,7 @@ export function prepareCompaction(
 	pathEntries: SessionEntry[],
 	settings: CompactionSettings,
 	contextWindow = 0,
+	model?: Model<any>,
 ): CompactionPreparation | undefined {
 	for (let i = pathEntries.length - 1; i >= 0; i--) {
 		if (pathEntries[i].type === "context_window") {
@@ -986,7 +991,7 @@ export function prepareCompaction(
 		pathEntries,
 		boundaryStart,
 		boundaryEnd,
-		resolveKeepRecentTokens(settings, contextWindow),
+		resolveKeepRecentTokens(settings, contextWindow, model),
 	);
 
 	// Get UUID of first kept entry
@@ -1094,9 +1099,10 @@ export function preparePruning(
 	settings: CompactionSettings,
 	contextWindow: number,
 	currentContextTokens?: number,
+	model?: Model<any>,
 ): PrunePreparation | undefined {
 	if (!settings.enabled || pathEntries.length === 0) return undefined;
-	const effectiveWindow = effectiveContextWindow(contextWindow, settings);
+	const effectiveWindow = effectiveContextWindow(contextWindow, settings, model);
 	const tokens = currentContextTokens ?? estimateContextTokens(buildSessionContext(pathEntries).messages).tokens;
 	if (tokens <= PRUNE_TRIGGER_FRACTION * effectiveWindow) return undefined;
 
@@ -1123,7 +1129,7 @@ export function preparePruning(
 		}
 	}
 
-	const keepRecent = resolveKeepRecentTokens(settings, contextWindow);
+	const keepRecent = resolveKeepRecentTokens(settings, contextWindow, model);
 	const cutPoint = findCutPoint(pathEntries, boundaryStart, pathEntries.length, keepRecent);
 	const watermarkIdx = cutPoint.firstKeptEntryIndex;
 	if (watermarkIdx <= prevWatermarkIdx) return undefined;
