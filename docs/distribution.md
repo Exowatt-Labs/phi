@@ -24,7 +24,7 @@ Nothing is ever published to public npm, GitHub Releases, or any external host.
 are skipped):
 
 1. **Build** — a GitHub-hosted runner cross-compiles single-binary builds with bun for
-   `darwin-arm64`, `darwin-x64`, and `linux-x64`.
+   `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`.
 2. **Archive candidate** — the internal `[self-hosted, app-deploy]` runner pool uploads the
    tarballs, `phi-install.sh`, and `versions.json` with release metadata. The feed archives them
    under an immutable release URL and does **not** update flat `/downloads` current/LKG aliases.
@@ -113,12 +113,13 @@ phi:
   repo: Exowatt-Labs/phi
   workflow: .github/workflows/release-binaries.yml
   trigger: push to main (skips docs/** and **.md) | workflow_dispatch
-  platforms: [darwin-arm64, darwin-x64, linux-x64]
+  platforms: [darwin-arm64, darwin-x64, linux-x64, linux-arm64]
   candidate_archive: "https://forca.apps.exowatt.com/archive/phi/<version>+<sha12>.r<run-id>.<attempt>/downloads/"
   lkg_artifacts:
     - https://forca.apps.exowatt.com/downloads/phi-darwin-arm64.tar.gz
     - https://forca.apps.exowatt.com/downloads/phi-darwin-x64.tar.gz
     - https://forca.apps.exowatt.com/downloads/phi-linux-x64.tar.gz
+    - https://forca.apps.exowatt.com/downloads/phi-linux-arm64.tar.gz
     - https://forca.apps.exowatt.com/downloads/phi-install.sh
     - https://forca.apps.exowatt.com/downloads/versions.json
   install_and_update: "curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh"

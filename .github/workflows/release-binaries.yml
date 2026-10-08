@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build binaries (darwin arm64/x64, linux x64)
+    name: Build binaries (darwin arm64/x64, linux arm64/x64)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -75,10 +75,10 @@ jobs:
         # cross-platform clipboard install runs against a separately installed
         # tree.
         #
-        # windows-* and linux-arm64 are deliberately skipped for v1: nobody on
-        # the team runs phi on them, and each adds cross-compile + archive time.
-        # Add them back to this list (and to phi-install.sh's platform table)
-        # when someone actually needs them.
+        # linux-arm64 covers the AWS Graviton devboxes. windows-* is still
+        # deliberately skipped: nobody on the team runs phi there, and each adds
+        # cross-compile + archive time. Add it to this list (and to
+        # phi-install.sh's platform table) when someone actually needs it.
         run: |
           set -euo pipefail
           ./scripts/build-binaries.sh --offline-model-data \
@@ -87,6 +87,8 @@ jobs:
             --platform darwin-x64 --out "${GITHUB_WORKSPACE}/binaries/darwin-x64"
           ./scripts/build-binaries.sh --skip-install --skip-deps --skip-build \
             --platform linux-x64 --out "${GITHUB_WORKSPACE}/binaries/linux-x64"
+          ./scripts/build-binaries.sh --skip-install --skip-deps --skip-build \
+            --platform linux-arm64 --out "${GITHUB_WORKSPACE}/binaries/linux-arm64"
 
       - name: Stage candidate upload payload
         # Candidate archives are immutable and release-scoped. The feed's
@@ -95,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p upload
-          for platform in darwin-arm64 darwin-x64 linux-x64; do
+          for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
             cp "binaries/${platform}/phi-${platform}.tar.gz" upload/
           done
           cp scripts/phi-install.sh upload/
@@ -115,7 +117,7 @@ jobs:
             fs.writeFileSync("upload/phi-version.json", JSON.stringify(latest, null, 2) + "\n");
             fs.writeFileSync("upload/versions.json", JSON.stringify({ schemaVersion: 1, channel: "main", latest }, null, 2) + "\n");
           ' "$version" "$release_id" "$GITHUB_SHA" "$published_at"
-          for platform in darwin-arm64 darwin-x64 linux-x64; do
+          for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64; do
             tar -xzf "upload/phi-${platform}.tar.gz" -C "binaries/${platform}"
             cp upload/phi-version.json "binaries/${platform}/phi/"
             tar -czf "upload/phi-${platform}.tar.gz" -C "binaries/${platform}" phi
@@ -172,6 +174,7 @@ jobs:
             upload/phi-darwin-arm64.tar.gz \
             upload/phi-darwin-x64.tar.gz \
             upload/phi-linux-x64.tar.gz \
+            upload/phi-linux-arm64.tar.gz \
             upload/phi-install.sh \
             upload/versions.json
 
@@ -207,7 +210,7 @@ jobs:
             echo 'curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh'
             echo '```'
             echo ""
-            for filename in phi-darwin-arm64.tar.gz phi-darwin-x64.tar.gz phi-linux-x64.tar.gz phi-install.sh versions.json; do
+            for filename in phi-darwin-arm64.tar.gz phi-darwin-x64.tar.gz phi-linux-x64.tar.gz phi-linux-arm64.tar.gz phi-install.sh versions.json; do
               echo "- $archive_base/$filename"
             done
           } >> "$GITHUB_STEP_SUMMARY"

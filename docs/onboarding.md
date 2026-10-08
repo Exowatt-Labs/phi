@@ -80,7 +80,7 @@ On the Exowatt network:
 curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
 ```
 
-No sudo, idempotent, atomic. macOS arm64/x64 and Linux x64. It puts the binary
+No sudo, idempotent, atomic. macOS arm64/x64 and Linux arm64/x64. It puts the binary
 in `~/.local/share/phi/` and symlinks `phi` (and `pi`) into `~/.local/bin`.
 Check with `phi --version`.
 

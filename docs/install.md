@@ -9,9 +9,9 @@ curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
 You must be on the Exowatt network — `forca.apps.exowatt.com` is internal-only DNS. No sudo is
 involved at any point.
 
-Supported platforms: **macOS arm64**, **macOS x64**, **Linux x64**. Anything else (Windows,
-Linux arm64) exits with a clear message; ask in `#apps-help` and we will add it to the release
-matrix.
+Supported platforms: **macOS arm64**, **macOS x64**, **Linux x64**, **Linux arm64** (e.g. the
+Graviton devboxes). Anything else (Windows) exits with a clear message; ask in `#apps-help` and
+we will add it to the release matrix.
 
 ## What it installs
 

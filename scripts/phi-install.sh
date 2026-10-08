@@ -49,7 +49,7 @@ detect_platform() {
 
 	# Only the platforms the release workflow actually publishes.
 	case "$os_slug-$arch_slug" in
-	darwin-arm64 | darwin-x64 | linux-x64) ;;
+	darwin-arm64 | darwin-x64 | linux-x64 | linux-arm64) ;;
 	*)
 		die "no published phi build for $os_slug-$arch_slug — ask in #apps-help to have it added to the release matrix"
 		;;
