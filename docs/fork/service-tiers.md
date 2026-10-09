@@ -276,7 +276,9 @@ An explicit `ultrafast` is sent verbatim to any OpenAI-style model; phi bills it
 the model's fast tier is known to be `ultrafast`, otherwise at standard rates (no invented
 multiplier).
 
-**GPT-6 Sol on Bedrock has no fast tier.** Verified 2026-10-09 against `bedrock-mantle`
+**GPT-6.1 Sol on Bedrock serves UltraFast** like Astra: `fast` / `ultrafast` send `service_tier: "ultrafast"` and are billed at 6×.
+
+**GPT-6 Sol (not 6.1) on Bedrock has no fast tier.** Verified 2026-10-09 against `bedrock-mantle`
 us-east-1 `/openai/v1/responses` with `openai.gpt-6-sol`: `service_tier: "ultrafast"` and
 `"priority"` both answer `400 validation_error … is not supported for 'service_tier' on this
 model`; `auto` / `default` succeed and are served at `default`. Bedrock Runtime's
@@ -286,7 +288,7 @@ spelling `fast` on every model, so on a Bedrock `/openai/v1` model without a kno
 `/fast on` is refused and a `fast` tier from `--service-tier` or settings fails the request
 locally with "Fast mode is not supported for Amazon Bedrock model …" rather than sending an
 invalid tier or silently running at standard speed. Use `--service-tier default` for Sol, or
-GPT-6 Astra for UltraFast.
+GPT-6 Astra or GPT-6.1 Sol for UltraFast.
 
 Any other Responses endpoint with a renamed fast tier can opt in with
 `compat.fastServiceTier` / `compat.fastServiceTierCostMultiplier`; `compat.sortToolSchemaKeys`

@@ -704,6 +704,38 @@ describe("openai-responses provider defaults", () => {
 			expect(result.usage.cost.input).toBeCloseTo(model.cost.input * 6);
 			expect(result.usage.cost.output).toBeCloseTo(model.cost.output * 6);
 		});
+
+		it("maps fast to ultrafast and bills GPT-6.1 Sol at 6x like Astra", async () => {
+			let capturedPayload: unknown;
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(completedSse("ultrafast", 1_000_000), {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+			);
+			const model: Model<"openai-responses"> = {
+				...bedrockAstra(),
+				id: "openai.gpt-6.1-sol",
+				name: "GPT-6.1 Sol (Bedrock)",
+				cost: { input: 2.2, output: 11, cacheRead: 0.11, cacheWrite: 0 },
+			};
+			const result = await streamOpenAIResponses(
+				model,
+				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+				{
+					apiKey: "test-key",
+					serviceTier: "fast",
+					onPayload: (payload) => {
+						capturedPayload = payload;
+					},
+				},
+			).result();
+
+			expect(capturedPayload).toMatchObject({ service_tier: "ultrafast" });
+			expect(result.speed).toBe("fast");
+			expect(result.usage.cost.input).toBeCloseTo(model.cost.input * 6);
+			expect(result.usage.cost.output).toBeCloseTo(model.cost.output * 6);
+		});
 	});
 
 	describe("Amazon Bedrock GPT-6 Sol (no fast tier)", () => {

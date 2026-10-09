@@ -714,7 +714,7 @@ export function supportsFastMode<TApi extends Api>(model: Model<TApi>): boolean 
 
 const BEDROCK_OPENAI_BASE_URL =
 	/^https:\/\/bedrock-(?:mantle|runtime)\.[a-z0-9-]+\.(?:api\.aws|amazonaws\.com)(?:\/|$)/i;
-const BEDROCK_ULTRAFAST_MODEL = /(?:^|\.)gpt-6-astra(?:$|[-:])/;
+const BEDROCK_ULTRAFAST_MODEL = /(?:^|\.)gpt-6(?:-astra|\.1-sol)(?:$|[-:])/;
 
 /** Whether a model is served by Amazon Bedrock's OpenAI-compatible endpoint (Mantle or bedrock-runtime `/openai/v1`). */
 export function isBedrockOpenAIEndpoint<TApi extends Api>(model: Pick<Model<TApi>, "baseUrl">): boolean {
@@ -724,7 +724,7 @@ export function isBedrockOpenAIEndpoint<TApi extends Api>(model: Pick<Model<TApi
 /**
  * The OpenAI Responses `service_tier` phi sends for the session's `fast` tier, with its price
  * multiplier, or undefined when the model uses OpenAI's own `fast` spelling at 2×. Explicit
- * `compat.fastServiceTier` wins; otherwise GPT-6 Astra on Amazon Bedrock maps `fast` to
+ * `compat.fastServiceTier` wins; otherwise GPT-6 Astra and GPT-6.1 Sol on Amazon Bedrock map `fast` to
  * `ultrafast` (about 4× faster, billed at 6× every rate). Bedrock only accepts the tier on the
  * Responses API; Converse rejects it.
  */
@@ -757,7 +757,7 @@ export function getUnsupportedFastServiceTierError<TApi extends Api>(
 	}
 	return (
 		`Fast mode is not supported for Amazon Bedrock model ${model.id}: Bedrock has no "fast" service tier. ` +
-		`Use --service-tier default (or /fast off); UltraFast is available on openai.gpt-6-astra (--service-tier ultrafast).`
+		`Use --service-tier default (or /fast off); UltraFast is available on openai.gpt-6-astra and openai.gpt-6.1-sol (--service-tier ultrafast).`
 	);
 }
 

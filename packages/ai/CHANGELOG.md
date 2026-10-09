@@ -4,6 +4,7 @@
 
 ### Added
 
+- GPT-6.1 Sol on Amazon Bedrock now gets the UltraFast tier like GPT-6 Astra: `fast` maps to `service_tier: "ultrafast"` and UltraFast responses are billed at 6x in local cost accounting.
 - Added the explicit `ultrafast` `ServiceTier`, sent verbatim as `service_tier: "ultrafast"` on OpenAI-style APIs (Amazon Bedrock UltraFast). Served `ultrafast` reports `AssistantMessage.speed: "fast"`; it is billed at the model's fast multiplier only where `getOpenAIResponsesFastServiceTier()` resolves to `ultrafast` (GPT-6 Astra on Bedrock, 6×), otherwise at standard rates.
 
 - Added optional per-model `compaction.softCeilingTokens` metadata for host context-budget policies.
