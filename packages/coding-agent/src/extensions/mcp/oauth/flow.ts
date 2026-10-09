@@ -72,7 +72,16 @@ export async function requestTokens(
 		}
 	}
 
-	const response = await oauthFetch(endpoint, { method: "POST", headers, body: body.toString() }, options);
+	if (options.signal?.aborted) throw new OAuthError("request_cancelled");
+	// A rotating refresh token or authorization code is consumed on receipt. Once
+	// the POST starts, a session restart must not abort the response carrying its
+	// replacement: let the caller persist it and release the lock, bounded only
+	// by the request's own timeout. Discovery and browser consent stay cancellable.
+	const response = await oauthFetch(
+		endpoint,
+		{ method: "POST", headers, body: body.toString() },
+		{ timeoutMs: options.timeoutMs },
+	);
 	const text = await response.text().catch(() => "");
 	if (!response.ok) throw new OAuthError("token_rejected", response.status);
 	return parseTokens(text);
