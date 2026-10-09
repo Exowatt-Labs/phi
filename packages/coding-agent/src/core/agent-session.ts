@@ -26,7 +26,7 @@ import type {
 	PrepareNextTurnContext,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
-import { contentText } from "@earendil-works/pi-ai";
+import { contentText, getOpenAIResponsesFastServiceTier, isBedrockOpenAIEndpoint } from "@earendil-works/pi-ai";
 import type {
 	AssistantMessage,
 	AuthResult,
@@ -338,7 +338,7 @@ export interface ServiceTierRef {
 /** Session entry recording a `/fast`-style tier change so `/resume` restores it. */
 const SERVICE_TIER_ENTRY_TYPE = "service_tier";
 
-const SERVICE_TIERS: ReadonlySet<string> = new Set<ServiceTier>(["default", "flex", "fast"]);
+const SERVICE_TIERS: ReadonlySet<string> = new Set<ServiceTier>(["default", "flex", "fast", "ultrafast"]);
 
 function readServiceTierEntry(data: unknown): ServiceTier | undefined {
 	const tier = (data as { tier?: unknown } | undefined)?.tier;
@@ -358,11 +358,14 @@ const OPENAI_TIERED_APIS: ReadonlySet<string> = new Set([
 /**
  * "anthropic" for Claude Opus models the Claude API serves in fast mode,
  * "openai" for OpenAI-style APIs that take `service_tier` (GitHub Copilot
- * rejects it), undefined when a fast tier would be ignored or refused.
+ * rejects it), undefined when a fast tier would be ignored or refused. Amazon
+ * Bedrock's OpenAI endpoints have no `fast` tier of their own, so only models
+ * with a known fast wire tier there (GPT-6 Astra: `ultrafast`) qualify.
  */
 export function getFastTierKind(model: Model<any> | undefined): FastTierKind | undefined {
 	if (!model) return undefined;
 	if (model.api === "anthropic-messages") return supportsFastMode(model) ? "anthropic" : undefined;
+	if (isBedrockOpenAIEndpoint(model) && !getOpenAIResponsesFastServiceTier(model)) return undefined;
 	if (OPENAI_TIERED_APIS.has(model.api) && model.provider !== "github-copilot") return "openai";
 	return undefined;
 }
@@ -2503,9 +2506,9 @@ export class AgentSession {
 		}
 	}
 
-	/** Whether the session asks for the fast tier (Anthropic fast mode / OpenAI fast processing). */
+	/** Whether the session asks for a fast tier (Anthropic fast mode / OpenAI fast processing / explicit ultrafast). */
 	get fastMode(): boolean {
-		return this.serviceTier === "fast";
+		return this.serviceTier === "fast" || this.serviceTier === "ultrafast";
 	}
 
 	/** Turn fast mode on or off for this session. Off pins "default" so a `serviceTier: fast` setting is also overridden. */

@@ -151,7 +151,7 @@ describe("parseArgs", () => {
 			expect(result.thinking).toBe("high");
 		});
 
-		test.each(["fast", "default", "flex"] as const)("parses --service-tier %s", (tier) => {
+		test.each(["fast", "default", "flex", "ultrafast"] as const)("parses --service-tier %s", (tier) => {
 			const result = parseArgs(["--service-tier", tier]);
 			expect(result.serviceTier).toBe(tier);
 			expect(result.diagnostics).toEqual([]);
@@ -161,7 +161,7 @@ describe("parseArgs", () => {
 			const result = parseArgs(["--service-tier", "priority"]);
 			expect(result.serviceTier).toBeUndefined();
 			expect(result.diagnostics).toEqual([
-				{ type: "error", message: 'Invalid service tier "priority". Valid values: fast, default, flex' },
+				{ type: "error", message: 'Invalid service tier "priority". Valid values: fast, default, flex, ultrafast' },
 			]);
 		});
 

@@ -1,7 +1,8 @@
 # Service tiers (fast mode)
 
 OpenAI and Anthropic both sell the same model at a faster processing speed for a per-token
-premium. phi exposes that as one **service tier** (`fast` / `default` / `flex`) with one toggle,
+premium. phi exposes that as one **service tier** (`fast` / `default` / `flex`, plus the explicit
+Bedrock `ultrafast`) with one toggle,
 `/fast`, and this page is the contract: what the tiers cost, the ways to select one, which wins,
 and how phi accounts for the bill.
 
@@ -15,6 +16,7 @@ and how phi accounts for the bill.
 - **Bedrock UltraFast** applies to GPT-6 Astra called directly on Amazon Bedrock's OpenAI
   Responses endpoint (Mantle or bedrock-runtime `/openai/v1`): `fast` goes out as
   `service_tier: "ultrafast"` — see [GPT-6 Astra UltraFast on Bedrock](#gpt-6-astra-ultrafast-on-bedrock).
+  Other Bedrock models (GPT-6 Sol included) refuse `fast` locally: Bedrock has no `fast` tier.
 - Everything else (`kimi`, Google, Copilot, …) has no such concept and ignores the setting.
 
 ## `/fast` — toggle it for this session
@@ -39,6 +41,8 @@ The footer says what will actually happen:
 | `claude-opus-5-5 • ↯ fast • high` | fast mode requested and the model supports it |
 | `claude-opus-5-5 • ↯ fast (standard) • high` | requested, but the **last response was served at standard speed** (rate limit, capacity, org policy) |
 | `claude-sonnet-5 • fast (n/a) • high` | requested, but this model has no fast tier — requests run at standard speed until you switch to one that does |
+| `openai.gpt-6-sol • fast (unsupported) • high` | requested on an Amazon Bedrock model with no fast tier — phi refuses the request with an actionable error instead of sending an invalid tier |
+| `openai.gpt-6-astra • ↯ ultrafast • high` | explicit `ultrafast` on a model known to serve it; elsewhere it shows plainly as `ultrafast` and the provider decides |
 | `luna • default • max` | off |
 
 Turning fast mode on while a turn is streaming takes effect from the next request; the running
@@ -53,6 +57,7 @@ rate (2× on Anthropic), once per conversation.
 | `fast` | Up to **2.5× faster** and more consistent latency, at a per-token premium | Interactive work where you are watching the cursor; latency-sensitive user-facing calls |
 | `default` | Standard pricing and performance | Everything else — this is phi's default |
 | `flex` | ~50% cheaper, with longer and more variable queueing | Bulk, batch-shaped, or unattended work where nobody is waiting |
+| `ultrafast` | Amazon Bedrock UltraFast, sent verbatim as `service_tier: "ultrafast"` (never remapped or downgraded) | GPT-6 Astra on Bedrock (same request as Astra's `/fast`); other models answer with the provider's own error |
 
 !!! info "Fast mode was called Priority processing until 2026-07-30"
     OpenAI renamed it and made it faster for `gpt-5.6-sol` at the same time. `service_tier: "fast"`
@@ -103,6 +108,7 @@ Bedrock Mantle with a 1M-token context window; Fast mode is only for the separat
 ```sh
 phi --service-tier fast     # this run only
 phi --service-tier flex
+phi --service-tier ultrafast --model bedrock-mantle/openai.gpt-6-astra
 ```
 
 Or persist it: **`/settings` → Service tier** writes `serviceTier` to `~/.pi/agent/settings.json`.
@@ -258,12 +264,29 @@ phi treats UltraFast as Astra's `fast` tier, not a separate model. For an `opena
 model whose `baseUrl` is `https://bedrock-mantle.<region>.api.aws/...` or
 `https://bedrock-runtime.<region>.amazonaws.com/...` and whose id contains `gpt-6-astra`:
 
-- `/fast`, `--service-tier fast`, or `serviceTier: "fast"` sends `service_tier: "ultrafast"`.
+- `/fast`, `--service-tier fast`, or `serviceTier: "fast"` sends `service_tier: "ultrafast"`;
+  `--service-tier ultrafast` / `serviceTier: "ultrafast"` sends the same request explicitly.
 - A response that reports `ultrafast` reads back as `↯ fast` and is billed at 6×; one that
   reports `default` reads back as `↯ fast (standard)` at standard price.
 - Tool JSON-schema keys are sorted before sending. Bedrock renders tool schemas in the order
   sent until the conversation contains a tool call, then canonically, which otherwise moves the
   cached prefix on turn 2 (≈$1.80 per miss at UltraFast prices).
+
+An explicit `ultrafast` is sent verbatim to any OpenAI-style model; phi bills it at 6× only where
+the model's fast tier is known to be `ultrafast`, otherwise at standard rates (no invented
+multiplier).
+
+**GPT-6 Sol on Bedrock has no fast tier.** Verified 2026-10-09 against `bedrock-mantle`
+us-east-1 `/openai/v1/responses` with `openai.gpt-6-sol`: `service_tier: "ultrafast"` and
+`"priority"` both answer `400 validation_error … is not supported for 'service_tier' on this
+model`; `auto` / `default` succeed and are served at `default`. Bedrock Runtime's
+`us.openai.gpt-6-sol` and `global.openai.gpt-6-sol` inference profiles reject `ultrafast` the
+same way, so no alternate endpoint serves Sol UltraFast. Bedrock also rejects the
+spelling `fast` on every model, so on a Bedrock `/openai/v1` model without a known fast tier,
+`/fast on` is refused and a `fast` tier from `--service-tier` or settings fails the request
+locally with "Fast mode is not supported for Amazon Bedrock model …" rather than sending an
+invalid tier or silently running at standard speed. Use `--service-tier default` for Sol, or
+GPT-6 Astra for UltraFast.
 
 Any other Responses endpoint with a renamed fast tier can opt in with
 `compat.fastServiceTier` / `compat.fastServiceTierCostMultiplier`; `compat.sortToolSchemaKeys`
@@ -305,7 +328,7 @@ explicit mode caches only the system prompt, not the conversation.
 | Session-scoped tier (`serviceTier`, `setFastMode`, `fastTierKind`, `lastResponseSpeed`, persisted `service_tier` custom entry) | `packages/coding-agent/src/core/agent-session.ts`, seeded from `--service-tier` in `core/sdk.ts` |
 | CLI flag, settings, footer, cost accounting | `packages/coding-agent/src/{cli/args.ts,core/settings-manager.ts,core/sdk.ts,modes/interactive/components/footer.ts}` |
 | OpenAI wire serialization + tier-aware pricing | `packages/ai/src/api/openai-{completions,responses}.ts`, `SimpleStreamOptions.serviceTier` in `packages/ai/src/types.ts` |
-| Bedrock UltraFast: wire tier, 6× pricing, tool-schema key sorting | `getOpenAIResponsesFastServiceTier()` / `isBedrockOpenAIEndpoint()` in `packages/ai/src/models.ts`; `toWireServiceTier` / `sortJsonKeys` in `packages/ai/src/api/openai-responses.ts`; advertised in `packages/coding-agent/src/core/service-tier.ts` |
+| Bedrock UltraFast: wire tier, 6× pricing, tool-schema key sorting, unsupported-`fast` refusal | `getOpenAIResponsesFastServiceTier()` / `isBedrockOpenAIEndpoint()` / `getUnsupportedFastServiceTierError()` in `packages/ai/src/models.ts`; `toWireServiceTier` / `sortJsonKeys` in `packages/ai/src/api/openai-responses.ts`; advertised in `packages/coding-agent/src/core/service-tier.ts` |
 | Anthropic fast mode: `speed` param, beta header, `usage.speed`, fallback + cooldown, 2× pricing | `packages/ai/src/api/anthropic-messages.ts`; model gate `supportsFastMode()` in `packages/ai/src/models.ts`; `compat.supportsFastMode` / `compat.fastModeCostMultiplier` in `packages/ai/src/types.ts` |
 | `*-fast` gateway aliases | `litellm/config.yaml` in [proxmox-management](https://github.com/Exowatt-Labs/proxmox-management); runbook: [LLM gateway](https://proxmox-management.docs.exowatt.com/services/infrastructure/llm-gateway/) |
 | Managed model catalog written into `~/.pi/agent/models.json` | `src/shared/phi-agent-gateway.ts` in [forca](https://github.com/Exowatt-Labs/forca) (Settings → Agents → phi) |

@@ -438,6 +438,14 @@ describe("SettingsManager", () => {
 			expect(JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8")).serviceTier).toBe("fast");
 		});
 
+		it("persists an explicit ultrafast tier", async () => {
+			const manager = SettingsManager.create(projectDir, agentDir);
+			manager.setServiceTier("ultrafast");
+			await manager.flush();
+
+			expect(SettingsManager.create(projectDir, agentDir).getServiceTier()).toBe("ultrafast");
+		});
+
 		it("falls back to default for unsupported values", () => {
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ serviceTier: "priority" }));
 			expect(SettingsManager.create(projectDir, agentDir).getServiceTier()).toBe("default");

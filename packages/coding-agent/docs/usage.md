@@ -187,7 +187,7 @@ cat README.md | pi -p "Summarize this text"
 | `--model <pattern>` | Model pattern or ID; supports `provider/id` and optional `:<thinking>` |
 | `--api-key <key>` | API key, overriding environment variables |
 | `--thinking <level>` | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| `--service-tier <tier>` | OpenAI processing tier: `fast`, `default`, or `flex` |
+| `--service-tier <tier>` | OpenAI processing tier: `fast`, `default`, `flex`, or `ultrafast` (sent verbatim; Amazon Bedrock UltraFast) |
 | `--models <patterns>` | Comma-separated patterns for Ctrl+P cycling |
 | `--list-models [search]` | List available models |
 

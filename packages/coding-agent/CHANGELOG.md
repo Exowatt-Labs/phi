@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- `/fast` on an Amazon Bedrock model without a fast tier (e.g. `bedrock-mantle/openai.gpt-6-sol`) no longer sends the invalid `service_tier: "fast"`: `/fast on` is refused with an actionable message, the footer shows `fast (unsupported)`, and a `fast` tier from `--service-tier` or settings fails the request locally with the same explanation. See [Service tiers](../../docs/fork/service-tiers.md#gpt-6-astra-ultrafast-on-bedrock).
+
 - MCP OAuth token exchanges now survive session cancellation once their POST starts, so rotating refresh tokens and one-shot authorization codes are not consumed by the server while their replacements are lost locally. Exchanges keep their network timeout and persist tokens before releasing the refresh/login lock; restarted connections adopt the renewed credential without another browser login.
 - `getContextBreakdown()` no longer underestimates the fixed per-request overhead by roughly half. It measured the base system prompt with a flat chars/4 heuristic, missing `before_agent_start` additions such as MCP server instructions, and counted tool parameters at the same ratio; it now measures the system prompt last sent to the provider at ~3.5 chars/token and each tool's compact JSON definition at ~2.3 chars/token. `estimateContextTokens` uses the same calibrated ratios when no reported usage is available.
 - `phi -p "prompt"` (or a positional `@file`) no longer hangs when stdin is a pipe or socket that stays open without data, as in agent shells, CI runners, and `ssh` without `-n`. With a prompt on the command line, phi waits at most 3 seconds for the first stdin byte, then continues without stdin and notes it on stderr; data that starts arriving is still read to EOF, and stdin-only prompts still wait indefinitely.
@@ -15,6 +17,8 @@
 - Claude (Anthropic) login: press `c` to copy the login link, then paste the code the browser shows. The copied link uses the paste-the-code redirect, pasted input ignores wrap whitespace (no more `Redirect URI http://localhost:53692/ callback is not supported`), and a busy callback port falls back to pasting instead of failing.
 
 ### Added
+
+- Added the explicit `ultrafast` service tier to `--service-tier`, the `serviceTier` setting, `/settings`, session restore, and RPC `set_service_tier` (advertised for GPT-6 Astra on Bedrock). It is sent verbatim, never remapped or downgraded; the footer shows `↯ ultrafast` where the model is known to serve it, and `/fast off` clears it.
 
 - Added per-server `eagerTools` to `mcp.json`: a lazy MCP server can list the tool names that are in the tool list from the first turn while the rest stay behind `mcp_find_tools`. Such a server's instructions are in the system prompt from the first turn and name the preloaded tools; `/mcp` shows the mode as `lazy + N eager`, and names missing from the live catalog are reported once per session.
 - `pi.registerTools(definitions)` registers several extension tools with a single tool-registry refresh.

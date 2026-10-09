@@ -72,7 +72,7 @@ describe("AgentSession fast mode (/fast)", () => {
 
 	async function createHarness(options: {
 		settings?: Partial<Settings>;
-		serviceTier?: "default" | "flex" | "fast";
+		serviceTier?: "default" | "flex" | "fast" | "ultrafast";
 		sessionManager?: SessionManager;
 		model?: Model<Api>;
 		responseSpeed?: InferenceSpeed;
@@ -185,6 +185,33 @@ describe("AgentSession fast mode (/fast)", () => {
 			expect(await h.request()).toBe("fast");
 			h.session.setFastMode(false);
 			expect(await h.request()).toBeUndefined();
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("--service-tier ultrafast is sent verbatim, counts as fast mode, and /fast off clears it", async () => {
+		const h = await createHarness({ serviceTier: "ultrafast" });
+		try {
+			expect(h.session.fastMode).toBe(true);
+			expect(await h.request()).toBe("ultrafast");
+			h.session.setFastMode(false);
+			expect(await h.request()).toBeUndefined();
+		} finally {
+			h.dispose();
+		}
+	});
+
+	it("restores an explicit ultrafast tier on resume", async () => {
+		const h = await createHarness({});
+		try {
+			h.session.setServiceTier("ultrafast");
+			const resumed = await createHarness({ sessionManager: h.sessionManager });
+			try {
+				expect(resumed.session.serviceTier).toBe("ultrafast");
+			} finally {
+				resumed.dispose();
+			}
 		} finally {
 			h.dispose();
 		}
@@ -305,5 +332,15 @@ describe("getFastTierKind", () => {
 		).toBeUndefined();
 		expect(getFastTierKind(model("google-generative-ai", "google", "gemini-3-pro"))).toBeUndefined();
 		expect(getFastTierKind(undefined)).toBeUndefined();
+	});
+
+	it("excludes Amazon Bedrock OpenAI endpoints unless the model has a known fast tier", () => {
+		const bedrock = (api: Api, id: string) => ({
+			...model(api, "bedrock-mantle", id),
+			baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+		});
+		expect(getFastTierKind(bedrock("openai-responses", "openai.gpt-6-sol"))).toBeUndefined();
+		expect(getFastTierKind(bedrock("openai-completions", "openai.gpt-6-sol"))).toBeUndefined();
+		expect(getFastTierKind(bedrock("openai-responses", "openai.gpt-6-astra"))).toBe("openai");
 	});
 });

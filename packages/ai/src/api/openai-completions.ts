@@ -11,7 +11,7 @@ import type {
 	ChatCompletionSystemMessageParam,
 	ChatCompletionToolMessageParam,
 } from "openai/resources/chat/completions.js";
-import { calculateCost, clampThinkingLevel } from "../models.ts";
+import { calculateCost, clampThinkingLevel, getUnsupportedFastServiceTierError } from "../models.ts";
 import type {
 	AssistantMessage,
 	CacheRetention,
@@ -760,6 +760,8 @@ function buildParams(
 		params.store = false;
 	}
 
+	const unsupportedServiceTier = getUnsupportedFastServiceTierError(model, options?.serviceTier);
+	if (unsupportedServiceTier) throw new Error(unsupportedServiceTier);
 	// GitHub Copilot has no processing-tier concept and 400s on the param.
 	if (options?.serviceTier !== undefined && model.provider !== "github-copilot") {
 		(params as unknown as { service_tier?: ServiceTier }).service_tier = options.serviceTier;

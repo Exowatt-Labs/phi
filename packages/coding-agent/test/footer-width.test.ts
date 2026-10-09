@@ -18,9 +18,11 @@ function createSession(options: {
 	sessionName: string;
 	modelId?: string;
 	provider?: string;
+	api?: string;
+	baseUrl?: string;
 	reasoning?: boolean;
 	thinkingLevel?: string;
-	serviceTier?: "default" | "flex" | "fast";
+	serviceTier?: "default" | "flex" | "fast" | "ultrafast";
 	fastTierKind?: "anthropic" | "openai";
 	lastResponseSpeed?: "fast" | "standard";
 	usage?: AssistantUsage;
@@ -70,6 +72,8 @@ function createSession(options: {
 			model: {
 				id: options.modelId ?? "test-model",
 				provider: options.provider ?? "test",
+				api: options.api,
+				baseUrl: options.baseUrl,
 				contextWindow: 200_000,
 				reasoning: options.reasoning ?? false,
 			},
@@ -251,6 +255,36 @@ describe("FooterComponent width handling", () => {
 		const footer = new FooterComponent(session, createFooterData(1));
 
 		expect(stripAnsi(footer.render(120)[1])).toContain("claude-sonnet-5 • fast (n/a)");
+	});
+
+	it("marks fast mode as unsupported on an Amazon Bedrock model without a fast tier", () => {
+		const session = createSession({
+			sessionName: "",
+			modelId: "openai.gpt-6-sol",
+			api: "openai-responses",
+			baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+			serviceTier: "fast",
+		});
+		const footer = new FooterComponent(session, createFooterData(1));
+
+		expect(stripAnsi(footer.render(120)[1])).toContain("openai.gpt-6-sol • fast (unsupported)");
+	});
+
+	it("shows explicit ultrafast as fast only where the model is known to serve it", () => {
+		const bedrock = { api: "openai-responses", baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1" };
+		const astra = createSession({
+			sessionName: "",
+			modelId: "openai.gpt-6-astra",
+			...bedrock,
+			serviceTier: "ultrafast",
+		});
+		expect(stripAnsi(new FooterComponent(astra, createFooterData(1)).render(120)[1])).toContain(
+			"openai.gpt-6-astra • ↯ ultrafast",
+		);
+		const sol = createSession({ sessionName: "", modelId: "openai.gpt-6-sol", ...bedrock, serviceTier: "ultrafast" });
+		const solLine = stripAnsi(new FooterComponent(sol, createFooterData(1)).render(120)[1]);
+		expect(solLine).toContain("openai.gpt-6-sol • ultrafast");
+		expect(solLine).not.toContain("↯");
 	});
 
 	it("marks Kimi Coding costs as subscription estimates", () => {

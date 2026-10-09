@@ -654,8 +654,9 @@ export async function processResponsesStream<TApi extends Api>(
 				? options.resolveServiceTier(response?.service_tier, options.serviceTier)
 				: (response?.service_tier ?? options.serviceTier);
 			options.applyServiceTierPricing(output.usage, serviceTier);
-			if (options.serviceTier === "fast" || serviceTier === "fast" || serviceTier === "priority") {
-				output.speed = serviceTier === "fast" || serviceTier === "priority" ? "fast" : "standard";
+			const servedFast = serviceTier === "fast" || serviceTier === "priority" || serviceTier === "ultrafast";
+			if (options.serviceTier === "fast" || options.serviceTier === "ultrafast" || servedFast) {
+				output.speed = servedFast ? "fast" : "standard";
 			}
 		}
 		// Map status to stop reason

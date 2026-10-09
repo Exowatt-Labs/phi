@@ -316,7 +316,7 @@ export interface ImagesOptions {
 export type ProviderImagesOptions = ImagesOptions & Record<string, unknown>;
 
 // Unified options with reasoning passed to streamSimple() and completeSimple()
-export type ServiceTier = "default" | "flex" | "fast";
+export type ServiceTier = "default" | "flex" | "fast" | "ultrafast";
 
 /**
  * Inference speed a provider reports for a response. Anthropic fast mode reports
@@ -331,7 +331,10 @@ export interface SimpleStreamOptions extends StreamOptions {
 	 * Processing tier. "fast" maps to OpenAI's fast (priority) tier and, on
 	 * first-party Claude Opus models that support it, to Anthropic fast mode
 	 * (`speed: "fast"`, 2.5x output speed at a per-token premium). "flex" is
-	 * OpenAI-only. Providers and models without tiers ignore this option.
+	 * OpenAI-only. "ultrafast" is sent verbatim as `service_tier: "ultrafast"` on
+	 * OpenAI-style APIs (Amazon Bedrock's UltraFast tier); the provider decides
+	 * whether the model accepts it. Providers and models without tiers ignore
+	 * this option.
 	 */
 	serviceTier?: ServiceTier;
 	/** Custom token budgets for thinking levels (token-based providers only) */

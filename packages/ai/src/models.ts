@@ -742,6 +742,25 @@ export function getOpenAIResponsesFastServiceTier<TApi extends Api>(
 	return undefined;
 }
 
+/**
+ * Error for a `fast` request to an Amazon Bedrock OpenAI endpoint that has no known fast wire
+ * tier for the model, or undefined when the request is fine. Bedrock has no `fast` spelling
+ * (it accepts auto, default, flex, priority, ultrafast) and per-model availability varies, so
+ * phi refuses locally instead of sending an invalid tier or silently running at standard speed.
+ */
+export function getUnsupportedFastServiceTierError<TApi extends Api>(
+	model: Model<TApi>,
+	serviceTier: string | undefined,
+): string | undefined {
+	if (serviceTier !== "fast" || !isBedrockOpenAIEndpoint(model) || getOpenAIResponsesFastServiceTier(model)) {
+		return undefined;
+	}
+	return (
+		`Fast mode is not supported for Amazon Bedrock model ${model.id}: Bedrock has no "fast" service tier. ` +
+		`Use --service-tier default (or /fast off); UltraFast is available on openai.gpt-6-astra (--service-tier ultrafast).`
+	);
+}
+
 export function getSupportedThinkingLevels<TApi extends Api>(model: Model<TApi>): ModelThinkingLevel[] {
 	if (!model.reasoning) return ["off"];
 

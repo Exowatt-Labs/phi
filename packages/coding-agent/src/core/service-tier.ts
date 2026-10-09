@@ -17,7 +17,10 @@ export function getSupportedServiceTiers(model: Model<Api> | undefined): readonl
 	if (model.provider === "openai-codex" && model.api === "openai-codex-responses") {
 		return CODEX_FAST_MODELS.test(model.id) ? ["default", "fast"] : ["default"];
 	}
-	// GPT-6 Astra on Amazon Bedrock: `fast` is sent as `service_tier: "ultrafast"`.
-	if (getOpenAIResponsesFastServiceTier(model)) return ["default", "fast"];
+	// GPT-6 Astra on Amazon Bedrock: `fast` is sent as `service_tier: "ultrafast"`, and the
+	// explicit `ultrafast` tier is the same request.
+	const fastTier = getOpenAIResponsesFastServiceTier(model)?.tier;
+	if (fastTier === "ultrafast") return ["default", "fast", "ultrafast"];
+	if (fastTier) return ["default", "fast"];
 	return ["default"];
 }

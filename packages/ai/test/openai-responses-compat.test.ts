@@ -677,5 +677,139 @@ describe("openai-responses provider defaults", () => {
 			const parameters = capturedPayload?.tools?.[0]?.parameters as Record<string, any>;
 			expect(Object.keys(parameters.properties)).toEqual(["path", "edits"]);
 		});
+
+		it("sends an explicit ultrafast tier verbatim and bills it like Astra's fast tier", async () => {
+			let capturedPayload: unknown;
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(completedSse("ultrafast", 1_000_000), {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+			);
+			const model = bedrockAstra();
+			const result = await streamOpenAIResponses(
+				model,
+				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+				{
+					apiKey: "test-key",
+					serviceTier: "ultrafast",
+					onPayload: (payload) => {
+						capturedPayload = payload;
+					},
+				},
+			).result();
+
+			expect(capturedPayload).toMatchObject({ service_tier: "ultrafast" });
+			expect(result.speed).toBe("fast");
+			expect(result.usage.cost.input).toBeCloseTo(model.cost.input * 6);
+			expect(result.usage.cost.output).toBeCloseTo(model.cost.output * 6);
+		});
+	});
+
+	describe("Amazon Bedrock GPT-6 Sol (no fast tier)", () => {
+		const bedrockSol = (): Model<"openai-responses"> => ({
+			id: "openai.gpt-6-sol",
+			name: "GPT-6 Sol (Bedrock)",
+			api: "openai-responses",
+			provider: "bedrock-mantle",
+			baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 128_000,
+		});
+
+		async function run(serviceTier: "fast" | "ultrafast" | "flex" | undefined) {
+			let capturedPayload: { service_tier?: string } | undefined;
+			const fetchSpy = vi
+				.spyOn(globalThis, "fetch")
+				.mockResolvedValue(
+					new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
+				);
+			const result = await streamOpenAIResponses(
+				bedrockSol(),
+				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+				{
+					apiKey: "test-key",
+					serviceTier,
+					onPayload: (payload) => {
+						capturedPayload = payload as typeof capturedPayload;
+					},
+				},
+			).result();
+			return { result, capturedPayload, fetchSpy };
+		}
+
+		it("refuses fast locally with an actionable error instead of sending service_tier fast", async () => {
+			const { result, capturedPayload, fetchSpy } = await run("fast");
+			expect(fetchSpy).not.toHaveBeenCalled();
+			expect(capturedPayload).toBeUndefined();
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("Fast mode is not supported for Amazon Bedrock model openai.gpt-6-sol");
+			expect(result.errorMessage).toContain("--service-tier default");
+		});
+
+		it("passes an explicit ultrafast through to the provider unchanged", async () => {
+			const { capturedPayload, fetchSpy } = await run("ultrafast");
+			expect(fetchSpy).toHaveBeenCalled();
+			expect(capturedPayload?.service_tier).toBe("ultrafast");
+		});
+
+		it("keeps flex and an omitted tier as they were", async () => {
+			expect((await run("flex")).capturedPayload?.service_tier).toBe("flex");
+			const omitted = await run(undefined);
+			expect(omitted.capturedPayload).toBeDefined();
+			expect(omitted.capturedPayload && "service_tier" in omitted.capturedPayload).toBe(false);
+		});
+
+		it("does not bill an unconfigured model's ultrafast response at an invented multiplier", async () => {
+			vi.spyOn(globalThis, "fetch").mockResolvedValue(
+				new Response(
+					`data: ${JSON.stringify({
+						type: "response.completed",
+						response: {
+							status: "completed",
+							service_tier: "ultrafast",
+							usage: {
+								input_tokens: 1_000_000,
+								output_tokens: 1_000_000,
+								total_tokens: 2_000_000,
+								input_tokens_details: { cached_tokens: 0 },
+							},
+						},
+					})}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+			);
+			const model = bedrockSol();
+			const result = await streamOpenAIResponses(
+				model,
+				{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+				{ apiKey: "test-key", serviceTier: "ultrafast" },
+			).result();
+			expect(result.speed).toBe("fast");
+			expect(result.usage.cost.input).toBeCloseTo(model.cost.input);
+			expect(result.usage.cost.output).toBeCloseTo(model.cost.output);
+		});
+	});
+
+	it("still sends fast as-is to OpenAI itself", async () => {
+		let capturedPayload: { service_tier?: string } | undefined;
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
+		);
+		await streamOpenAIResponses(
+			getModel("openai", "gpt-5.4"),
+			{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+			{
+				apiKey: "test-key",
+				serviceTier: "fast",
+				onPayload: (payload) => {
+					capturedPayload = payload as typeof capturedPayload;
+				},
+			},
+		).result();
+		expect(capturedPayload?.service_tier).toBe("fast");
 	});
 });

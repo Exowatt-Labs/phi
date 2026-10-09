@@ -1,10 +1,11 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, getUnsupportedFastServiceTierError } from "@earendil-works/pi-ai";
 import { type Component, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../../core/agent-session.ts";
 import { areExperimentalFeaturesEnabled } from "../../../core/experimental.ts";
 import type { ReadonlyFooterDataProvider } from "../../../core/footer-data-provider.ts";
 import { isAutoRouted } from "../../../core/routing.ts";
+import { getSupportedServiceTiers } from "../../../core/service-tier.ts";
 import { addUsageToTotals, createUsageTotals } from "../../../core/usage-totals.ts";
 import { theme } from "../theme/theme.ts";
 
@@ -189,13 +190,22 @@ export class FooterComponent implements Component {
 		// Processing tier as the session will request it (`/fast`, --service-tier,
 		// setting). `↯ fast` = fast mode requested and available on this model;
 		// `(standard)` = the last response was downgraded (fast-mode limit or
-		// capacity); `(n/a)` = this model has no fast tier, so requests run standard.
+		// capacity); `(n/a)` = this model has no fast tier, so requests run standard;
+		// `(unsupported)` = Amazon Bedrock has no fast tier for this model and phi
+		// refuses the request. Explicit `ultrafast` is sent as-is: `↯` only where the
+		// model is known to serve it.
 		const serviceTier = this.session.serviceTier;
 		let tierLabel: string = serviceTier;
 		if (serviceTier === "fast") {
-			if (!this.session.fastTierKind) tierLabel = "fast (n/a)";
-			else if (this.session.lastResponseSpeed === "standard") tierLabel = "↯ fast (standard)";
+			if (!this.session.fastTierKind) {
+				tierLabel =
+					state.model && getUnsupportedFastServiceTierError(state.model, "fast")
+						? "fast (unsupported)"
+						: "fast (n/a)";
+			} else if (this.session.lastResponseSpeed === "standard") tierLabel = "↯ fast (standard)";
 			else tierLabel = "↯ fast";
+		} else if (serviceTier === "ultrafast" && getSupportedServiceTiers(state.model).includes("ultrafast")) {
+			tierLabel = this.session.lastResponseSpeed === "standard" ? "↯ ultrafast (standard)" : "↯ ultrafast";
 		}
 		const autoModelPrefix = "auto → ";
 		const servedModel = isAutoModel ? lastRouting?.servedModel : undefined;

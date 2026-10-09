@@ -12,6 +12,7 @@ import {
 	type AuthEvent,
 	type AuthPrompt,
 	getOpenAIResponsesFastServiceTier,
+	getUnsupportedFastServiceTierError,
 	type ThinkingLevel,
 } from "@earendil-works/pi-ai";
 import type { AssistantMessage, ImageContent, Message, Model } from "@earendil-works/pi-ai/compat";
@@ -3858,6 +3859,11 @@ export class InteractiveMode {
 				this.showWarning("Usage: /fast [on|off|status]");
 				return;
 		}
+		const unsupported = next && this.session.model && getUnsupportedFastServiceTierError(this.session.model, "fast");
+		if (unsupported) {
+			this.showWarning(unsupported);
+			return;
+		}
 		if (next !== current) {
 			this.session.setFastMode(next);
 		}
@@ -3885,6 +3891,14 @@ export class InteractiveMode {
 		const modelName = model ? `${model.provider}/${model.id}` : "no model";
 		if (!enabled) {
 			return `${theme.bold("Fast mode OFF")} ${theme.fg("dim", `— ${modelName} at standard speed and price`)}`;
+		}
+		if (this.session.serviceTier === "ultrafast") {
+			const wireTier = model ? getOpenAIResponsesFastServiceTier(model) : undefined;
+			const price =
+				wireTier?.tier === "ultrafast" && model
+					? ` at ${wireTier.costMultiplier}× price ($${(model.cost.input * wireTier.costMultiplier).toFixed(0)}/$${(model.cost.output * wireTier.costMultiplier).toFixed(0)} per MTok in/out)`
+					: "; the provider decides whether this model accepts it";
+			return `${theme.bold("Fast mode ON")} ${theme.fg("dim", `— ${modelName}: explicit ultrafast processing tier${price}`)}`;
 		}
 		const kind = this.session.fastTierKind;
 		if (kind === "anthropic" && model) {

@@ -947,7 +947,7 @@ export class SettingsManager {
 
 	getServiceTier(): ServiceTier {
 		const tier = this.settings.serviceTier;
-		return tier === "fast" || tier === "flex" ? tier : "default";
+		return tier === "fast" || tier === "flex" || tier === "ultrafast" ? tier : "default";
 	}
 
 	getServiceTierForModel(modelId: string | undefined): ServiceTier {

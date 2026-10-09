@@ -297,7 +297,7 @@ Response contains an array of full [Model](#model) objects, each with extra `thi
 
 `thinkingLevels` is the resolved list of levels the model actually supports — use it directly for a model picker. Deriving it from the raw `thinkingLevelMap` requires reimplementing its asymmetric semantics (an absent key means *supported* for `off`…`high` but *unsupported* for `xhigh`/`max`, an explicit `null` means unsupported), and a host that does not reimplement it offers levels the provider rejects. A non-reasoning model reports `["off"]`.
 
-`serviceTiers` lists documented model support. Eligible first-party Anthropic Opus and Codex models advertise `["default", "fast"]`; other models advertise `["default"]`. The provider still controls account and workspace access to Fast mode.
+`serviceTiers` lists documented model support. Eligible first-party Anthropic Opus and Codex models advertise `["default", "fast"]`; GPT-6 Astra on Amazon Bedrock's OpenAI endpoint advertises `["default", "fast", "ultrafast"]`; other models advertise `["default"]`. The provider still controls account and workspace access to Fast mode.
 
 #### set_service_tier
 

@@ -112,7 +112,7 @@ describe("openai-completions empty tools handling", () => {
 		expect(params.max_completion_tokens).toBe(model.maxTokens);
 	});
 
-	it.each(["fast", "default", "flex"] as const)("serializes the %s service tier", async (serviceTier) => {
+	it.each(["fast", "default", "flex", "ultrafast"] as const)("serializes the %s service tier", async (serviceTier) => {
 		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
 		const model = { ...baseModel, api: "openai-completions" } as const;
 
@@ -145,6 +145,28 @@ describe("openai-completions empty tools handling", () => {
 		).result();
 
 		expect("service_tier" in (mockState.lastParams as object)).toBe(false);
+	});
+
+	it("refuses fast on an Amazon Bedrock OpenAI endpoint without a fast tier instead of sending it", async () => {
+		const { compat: _compat, ...baseModel } = getModel("openai", "gpt-4o-mini")!;
+		const model = {
+			...baseModel,
+			id: "openai.gpt-6-sol",
+			api: "openai-completions",
+			provider: "bedrock-mantle",
+			baseUrl: "https://bedrock-mantle.us-east-1.api.aws/openai/v1",
+		} as const;
+		mockState.lastParams = undefined;
+
+		const result = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+			{ apiKey: "test", serviceTier: "fast" },
+		).result();
+
+		expect(mockState.lastParams).toBeUndefined();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("Fast mode is not supported for Amazon Bedrock model openai.gpt-6-sol");
 	});
 
 	it("uses the actual returned tier for local cost accounting", async () => {

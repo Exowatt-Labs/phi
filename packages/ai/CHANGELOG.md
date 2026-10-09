@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added the explicit `ultrafast` `ServiceTier`, sent verbatim as `service_tier: "ultrafast"` on OpenAI-style APIs (Amazon Bedrock UltraFast). Served `ultrafast` reports `AssistantMessage.speed: "fast"`; it is billed at the model's fast multiplier only where `getOpenAIResponsesFastServiceTier()` resolves to `ultrafast` (GPT-6 Astra on Bedrock, 6×), otherwise at standard rates.
+
 - Added optional per-model `compaction.softCeilingTokens` metadata for host context-budget policies.
 - Added `AssistantMessage.routing` (`RoutingInfo`): for the Exowatt gateway's `auto` model group, the openai-completions API captures the served model group, upstream model, call id, gateway-reported cost and optional Jev tier/intent/confidence from response headers.
 - Added typed `AssistantMessage.authRequired` recovery metadata for terminal OAuth failures, including the provider, reason, safe login instructions, and whether the stale credential was invalidated.
@@ -19,6 +21,8 @@
 - Changed `openai-completions` to omit `reasoning_effort` when thinking is off, instead of sending `thinkingLevelMap.off` unconditionally. That value is provider-specific vocabulary (`"none"`, in every catalog model that sets it), and a gateway model group re-mapped onto an upstream which does not share it answers `400 invalid_request_error: Invalid effort level` — a hard failure where omitting the field merely leaves the upstream at its own default effort. The twelve catalog models that spell their own off value out (`cerebras/qwen-3.8-27b`, `fireworks` GLM-5p2 ×2, `groq` Qwen3.6/3.8-27b, five `huggingface` models, two `opencode-go` models) keep sending it: the generator now emits the new `compat.sendReasoningEffortOff: true` for every `openai-completions` model with a string `thinkingLevelMap.off`, so the change is scoped to models whose off vocabulary is unknown — including custom and gateway entries. Set the flag by hand on a custom model that needs an explicit "do not think" value.
 
 ### Fixed
+
+- Fixed `serviceTier: "fast"` on Amazon Bedrock `/openai/v1` models without a known fast tier (e.g. `openai.gpt-6-sol`) sending the invalid `service_tier: "fast"`. OpenAI Responses and Chat Completions now fail the request locally with an actionable error naming `--service-tier default` and GPT-6 Astra UltraFast; `getUnsupportedFastServiceTierError()` is exported for hosts.
 
 - Updated Anthropic OAuth request user-agent compatibility to Claude CLI 2.1.280 so current Opus models no longer reject requests with `claude_code_version_too_old`.
 - Fixed Codex `streamSimple()` dropping `serviceTier`, so session Fast mode and `--service-tier fast` now reach HTTP and WebSocket requests as `service_tier: "priority"`, the wire name accepted by the ChatGPT Codex endpoint. Fast responses apply premium cost estimates and report `AssistantMessage.speed`; explicit provider downgrades to `default` retain standard speed and pricing.

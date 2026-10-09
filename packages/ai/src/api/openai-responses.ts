@@ -5,7 +5,12 @@ import type {
 	ResponseInputContent,
 	ResponseInputItem,
 } from "openai/resources/responses/responses.js";
-import { clampThinkingLevel, getOpenAIResponsesFastServiceTier, isBedrockOpenAIEndpoint } from "../models.ts";
+import {
+	clampThinkingLevel,
+	getOpenAIResponsesFastServiceTier,
+	getUnsupportedFastServiceTierError,
+	isBedrockOpenAIEndpoint,
+} from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -577,11 +582,18 @@ function normalizeServiceTier(
 	return serviceTier as ResponseCreateParamsStreaming["service_tier"] | undefined;
 }
 
-/** The session's `fast` tier becomes the model's own fast wire tier (Bedrock Astra: `ultrafast`). */
+/**
+ * The session's `fast` tier becomes the model's own fast wire tier (Bedrock Astra: `ultrafast`).
+ * Every other tier, explicit `ultrafast` included, is sent verbatim. Amazon Bedrock has no `fast`
+ * spelling, so `fast` on a Bedrock model without a known fast tier fails locally with an
+ * actionable error instead of an invalid `service_tier` or a silent standard-speed request.
+ */
 function toWireServiceTier(
 	model: Model<"openai-responses">,
 	serviceTier: ResponseCreateParamsStreaming["service_tier"] | ServiceTier,
 ): ResponseCreateParamsStreaming["service_tier"] | ServiceTier | string {
+	const unsupported = getUnsupportedFastServiceTierError(model, serviceTier ?? undefined);
+	if (unsupported) throw new Error(unsupported);
 	if (serviceTier !== "fast") return serviceTier;
 	return getOpenAIResponsesFastServiceTier(model)?.tier ?? serviceTier;
 }

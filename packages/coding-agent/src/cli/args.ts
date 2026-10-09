@@ -59,7 +59,7 @@ export interface Args {
 }
 
 const VALID_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-const VALID_SERVICE_TIERS = ["fast", "default", "flex"] as const;
+const VALID_SERVICE_TIERS = ["fast", "default", "flex", "ultrafast"] as const;
 
 export function isValidThinkingLevel(level: string): level is ThinkingLevel {
 	return VALID_THINKING_LEVELS.includes(level as ThinkingLevel);
@@ -294,8 +294,9 @@ ${chalk.bold("Options:")}
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names to disable
                                  Applies to built-in, extension, and custom tools
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
-  --service-tier <tier>          Processing tier: fast, default, or flex. fast = OpenAI fast tier or
-                                 Anthropic fast mode (Claude Opus 5.5/5/4.8); flex is OpenAI-only
+  --service-tier <tier>          Processing tier: fast, default, flex, or ultrafast. fast = OpenAI fast tier or
+                                 Anthropic fast mode (Claude Opus 5.5/5/4.8); flex is OpenAI-only;
+                                 ultrafast is sent as-is (Amazon Bedrock UltraFast, e.g. GPT-6 Astra)
   --extension, -e <path>         Load an extension file (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery (explicit -e paths still work)
   --skill <path>                 Load a skill file or directory (can be used multiple times)

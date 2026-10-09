@@ -603,9 +603,9 @@ export class SettingsSelectorComponent extends Container {
 				id: "service-tier",
 				label: "Service tier",
 				description:
-					"Default processing tier for new sessions; Fast (OpenAI fast tier / Anthropic fast mode) costs ~2x, Flex may wait longer. /fast toggles one session",
+					"Default processing tier for new sessions; Fast (OpenAI fast tier / Anthropic fast mode) costs ~2x, Flex may wait longer, UltraFast is Bedrock-only (GPT-6 Astra, 6x). /fast toggles one session",
 				currentValue: config.serviceTier,
-				values: ["default", "fast", "flex"],
+				values: ["default", "fast", "flex", "ultrafast"],
 			},
 			{
 				id: "thinking",
