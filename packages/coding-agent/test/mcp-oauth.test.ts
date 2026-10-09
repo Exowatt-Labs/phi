@@ -111,6 +111,8 @@ interface FakeOptions {
 	 * my refresh was in flight" deterministic instead of a race against a timer.
 	 */
 	onRefreshRequest?: () => Promise<void>;
+	/** Hold the response after consuming the grant, as a rotating server can. */
+	onTokenResponse?: (grant: string) => Promise<void>;
 	/** Authorization-server-controlled text used only by redaction tests. */
 	errorMarker?: string;
 	expiresIn?: number;
@@ -133,6 +135,8 @@ interface Fake {
 	/** "METHOD /path" for every request the server saw, in order. */
 	requests: string[];
 	grants: string[];
+	/** The refresh credentials actually submitted, so reuse is observable. */
+	refreshTokens: Array<string | null>;
 	authorizeUrls: string[];
 	/** The `resource` parameter each token request carried, in order. */
 	resourceParams: Array<string | null>;
@@ -152,6 +156,7 @@ interface Fake {
 async function startFake(options: FakeOptions = {}): Promise<Fake> {
 	const requests: string[] = [];
 	const grants: string[] = [];
+	const refreshTokens: Array<string | null> = [];
 	const authorizeUrls: string[] = [];
 	const resourceParams: Array<string | null> = [];
 	const browserErrors: string[] = [];
@@ -235,6 +240,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 			grants.push(grant);
 			resourceParams.push(form.get("resource"));
 			if (grant === "refresh_token") {
+				refreshTokens.push(form.get("refresh_token"));
 				if (options.onRefreshRequest) await options.onRefreshRequest();
 				if (options.refreshRejected || form.get("refresh_token") !== refreshToken) {
 					json(response, 400, {
@@ -245,6 +251,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 				}
 				accessToken = `refreshed-${++issued}`;
 				if (options.rotateRefresh) refreshToken = `rotated-${issued}`;
+				await options.onTokenResponse?.(grant);
 				json(response, 200, {
 					access_token: accessToken,
 					token_type: "Bearer",
@@ -265,8 +272,10 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 					});
 					return;
 				}
+				challenges.delete(form.get("code") ?? "");
 				accessToken = `granted-${++issued}`;
 				refreshToken = `refresh-${issued}`;
+				await options.onTokenResponse?.(grant);
 				json(response, 200, {
 					access_token: accessToken,
 					token_type: "Bearer",
@@ -318,6 +327,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 		origin,
 		requests,
 		grants,
+		refreshTokens,
 		authorizeUrls,
 		resourceParams,
 		get registrations() {
@@ -367,6 +377,14 @@ function readBody(request: IncomingMessage): Promise<string> {
 		});
 		request.on("end", () => resolve(text));
 	});
+}
+
+function barrier(): { promise: Promise<void>; resolve: () => void } {
+	let resolve = (): void => undefined;
+	const promise = new Promise<void>((done) => {
+		resolve = done;
+	});
+	return { promise, resolve };
 }
 
 function base64Url(bytes: Buffer): string {
@@ -792,6 +810,163 @@ describe("MCP native OAuth", () => {
 		expect(() => statSync(credentialPaths(authDir, serverKey(fake.url)).lock)).toThrow();
 
 		for (const transport of transports) await transport.close();
+	});
+
+	it("persists a rotating refresh after cancellation so a restarted connection adopts it", async () => {
+		// FastMCP rotates before answering. Cancelling the old session in that
+		// window must not lose the only refresh token the server still accepts.
+		const rotated = barrier();
+		const respond = barrier();
+		const fake = await startFake({
+			accessToken: "stale-access",
+			refreshToken: "seeded-refresh",
+			rotateRefresh: true,
+			onTokenResponse: async () => {
+				rotated.resolve();
+				await respond.promise;
+			},
+		});
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "seeded-refresh", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const first = authorizerFor(fake);
+		const restartedStore = storeFor(fake.url);
+		const reads = vi.spyOn(restartedStore, "readTokens");
+		const restarted = authorizerFor(fake, { store: restartedStore });
+		const oldTransport = createHttpTransport({ url: fake.url, authorizer: first.authorizer });
+		const newTransport = createHttpTransport({ url: fake.url, authorizer: restarted.authorizer });
+		const controller = new AbortController();
+		const oldRequest = oldTransport
+			.request("initialize", {}, { ...REQUEST_OPTIONS, signal: controller.signal })
+			.catch((error: unknown) => error);
+		let newRequest: Promise<unknown> | undefined;
+		try {
+			await rotated.promise;
+			controller.abort();
+			newRequest = newTransport.request(
+				"initialize",
+				{},
+				{ ...REQUEST_OPTIONS, signal: new AbortController().signal },
+			);
+			// Read the expired credential and enter the refresh lock while the old
+			// response is still held, rather than merely finding fresh tokens later.
+			await expect.poll(() => reads.mock.calls.length).toBeGreaterThanOrEqual(3);
+			respond.resolve();
+
+			await expect(oldRequest).resolves.toMatchObject({ message: "The MCP OAuth request was cancelled." });
+			await expect(newRequest).resolves.toMatchObject({ serverInfo: { name: "fake-oauth-mcp" } });
+			await expect(restartedStore.readTokens()).resolves.toMatchObject({
+				access_token: "refreshed-1",
+				refresh_token: "rotated-1",
+			});
+			await expect(restarted.authorizer.authorization(REQUEST_OPTIONS)).resolves.toBe("Bearer refreshed-1");
+			expect(fake.refreshTokens).toEqual(["seeded-refresh"]);
+			expect(fake.grants).toEqual(["refresh_token"]);
+			expect(first.openBrowser).not.toHaveBeenCalled();
+			expect(restarted.openBrowser).not.toHaveBeenCalled();
+			const events = await readOAuthEvents({ env: process.env });
+			expect(events).toContainEqual(expect.objectContaining({ event: "refresh.ok", rotated: true }));
+			expect(events).toContainEqual(expect.objectContaining({ event: "token.adopted", detail: "peer-refresh" }));
+			expect(events.some((event) => event.event === "login.start" || event.event === "refresh.failed")).toBe(false);
+			expect(() => statSync(restartedStore.paths.lock)).toThrow();
+		} finally {
+			respond.resolve();
+			await Promise.allSettled([oldRequest, newRequest]);
+			await oldTransport.close();
+			await newTransport.close();
+		}
+	});
+
+	it("persists an authorization-code exchange after cancellation once the server consumed the code", async () => {
+		const consumed = barrier();
+		const respond = barrier();
+		const fake = await startFake({
+			onTokenResponse: async () => {
+				consumed.resolve();
+				await respond.promise;
+			},
+		});
+		const first = authorizerFor(fake);
+		const transport = createHttpTransport({ url: fake.url, authorizer: first.authorizer });
+		const controller = new AbortController();
+		const request = transport
+			.request("initialize", {}, { ...REQUEST_OPTIONS, signal: controller.signal })
+			.catch((error: unknown) => error);
+		try {
+			await consumed.promise;
+			controller.abort();
+			respond.resolve();
+			await expect(request).resolves.toMatchObject({ message: "The MCP OAuth request was cancelled." });
+
+			await expect(storeFor(fake.url).readTokens()).resolves.toMatchObject({
+				access_token: "granted-1",
+				refresh_token: "refresh-1",
+			});
+			const restarted = authorizerFor(fake);
+			await expect(restarted.authorizer.authorization(REQUEST_OPTIONS)).resolves.toBe("Bearer granted-1");
+			expect(restarted.openBrowser).not.toHaveBeenCalled();
+			expect(first.openBrowser).toHaveBeenCalledTimes(1);
+			expect(fake.grants).toEqual(["authorization_code"]);
+			expect(() => statSync(storeFor(fake.url).paths.lock)).toThrow();
+		} finally {
+			respond.resolve();
+			await request;
+			await transport.close();
+		}
+	});
+
+	it("does not submit a token grant when the caller was already cancelled", async () => {
+		const fake = await startFake({ refreshToken: "seeded-refresh" });
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			requestTokens(
+				{ token_endpoint: `${fake.origin}/token` },
+				{ client_id: "seeded-client" },
+				new URLSearchParams({ grant_type: "refresh_token", refresh_token: "seeded-refresh" }),
+				{ ...REQUEST_OPTIONS, signal: controller.signal },
+			),
+		).rejects.toMatchObject({ code: "request_cancelled" });
+		expect(fake.requests).toEqual([]);
+	});
+
+	it("still times out a cancelled refresh and releases its lock when the response never arrives", async () => {
+		const rotated = barrier();
+		const respond = barrier();
+		const fake = await startFake({
+			refreshToken: "seeded-refresh",
+			rotateRefresh: true,
+			onTokenResponse: async () => {
+				rotated.resolve();
+				await respond.promise;
+			},
+		});
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "seeded-refresh", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const controller = new AbortController();
+		const request = authorizer.authorization({ timeoutMs: 1_000, signal: controller.signal });
+		try {
+			await rotated.promise;
+			controller.abort();
+			await request;
+
+			const events = await readOAuthEvents({ env: process.env });
+			expect(events).toContainEqual(
+				expect.objectContaining({ event: "refresh.failed", errorCode: "request_timeout" }),
+			);
+			expect(openBrowser).not.toHaveBeenCalled();
+			expect(() => statSync(storeFor(fake.url).paths.lock)).toThrow();
+		} finally {
+			respond.resolve();
+			await request;
+		}
 	});
 
 	it("adopts a peer's newer tokens instead of deleting them when its own refresh is refused", async () => {
