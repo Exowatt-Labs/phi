@@ -272,6 +272,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 					});
 					return;
 				}
+				challenges.delete(form.get("code") ?? "");
 				accessToken = `granted-${++issued}`;
 				refreshToken = `refresh-${issued}`;
 				await options.onTokenResponse?.(grant);
@@ -897,7 +898,7 @@ describe("MCP native OAuth", () => {
 			await consumed.promise;
 			controller.abort();
 			respond.resolve();
-			await request;
+			await expect(request).resolves.toMatchObject({ message: "The MCP OAuth request was cancelled." });
 
 			await expect(storeFor(fake.url).readTokens()).resolves.toMatchObject({
 				access_token: "granted-1",
@@ -913,6 +914,58 @@ describe("MCP native OAuth", () => {
 			respond.resolve();
 			await request;
 			await transport.close();
+		}
+	});
+
+	it("does not submit a token grant when the caller was already cancelled", async () => {
+		const fake = await startFake({ refreshToken: "seeded-refresh" });
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			requestTokens(
+				{ token_endpoint: `${fake.origin}/token` },
+				{ client_id: "seeded-client" },
+				new URLSearchParams({ grant_type: "refresh_token", refresh_token: "seeded-refresh" }),
+				{ ...REQUEST_OPTIONS, signal: controller.signal },
+			),
+		).rejects.toMatchObject({ code: "request_cancelled" });
+		expect(fake.requests).toEqual([]);
+	});
+
+	it("still times out a cancelled refresh and releases its lock when the response never arrives", async () => {
+		const rotated = barrier();
+		const respond = barrier();
+		const fake = await startFake({
+			refreshToken: "seeded-refresh",
+			rotateRefresh: true,
+			onTokenResponse: async () => {
+				rotated.resolve();
+				await respond.promise;
+			},
+		});
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "seeded-refresh", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake);
+		const controller = new AbortController();
+		const request = authorizer.authorization({ timeoutMs: 1_000, signal: controller.signal });
+		try {
+			await rotated.promise;
+			controller.abort();
+			await request;
+
+			const events = await readOAuthEvents({ env: process.env });
+			expect(events).toContainEqual(
+				expect.objectContaining({ event: "refresh.failed", errorCode: "request_timeout" }),
+			);
+			expect(openBrowser).not.toHaveBeenCalled();
+			expect(() => statSync(storeFor(fake.url).paths.lock)).toThrow();
+		} finally {
+			respond.resolve();
+			await request;
 		}
 	});
 
