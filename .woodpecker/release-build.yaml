@@ -1,0 +1,30 @@
+# Roadrunner release BUILD (no upload) for every push to main + manual runs: the CI-side half
+# of .github/workflows/release-binaries.yml — the same bun 1.3.14 cross-compile of
+# darwin-arm64, darwin-x64, linux-x64 and linux-arm64 (npm 11.16.0 pin, offline model data),
+# then sha256 of each tarball and a linux-x64 `phi --version` smoke. It publishes NOTHING:
+# the Forca-feed candidate upload stays on GitHub Actions (release-binaries.yml) and LKG
+# promotion stays manual (promote-lkg.yml). Mirrors that workflow's paths-ignore.
+# `$$` escapes `$` for Woodpecker. Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: push
+    branch: main
+    path:
+      exclude: ["**/*.md", "*.md", "docs/**"]
+  - event: manual
+    branch: main
+steps:
+  - name: release-build
+    image: bash
+    environment:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - >-
+        ci-dagger v0.7.1 npm --src=. --repo="$${CI_REPO_NAME,,}" --node=22
+        --dep-include='packages/*/package.json,packages/storage/*/package.json,packages/coding-agent/examples/extensions/*/package.json'
+        --npm-registry=https://npm.dev.exowatt.com/
+        --run='npm install -g npm@11.16.0 --ignore-scripts >/dev/null && npm install -g bun@1.3.14 >/dev/null && npm run hydrate:model-data && ./scripts/build-binaries.sh --offline-model-data --platform darwin-arm64 --out /tmp/binaries/darwin-arm64 && for p in darwin-x64 linux-x64 linux-arm64; do ./scripts/build-binaries.sh --skip-install --skip-deps --skip-build --platform "$$p" --out "/tmp/binaries/$$p"; done && sha256sum /tmp/binaries/*/phi-*.tar.gz && tar -xzf /tmp/binaries/linux-x64/phi-linux-x64.tar.gz -C /tmp && /tmp/phi/phi --version'
+        --dep-cache=registry.dev.exowatt.com/cache
+        --dep-cache-password=file:///etc/woodpecker/zot-ci-cache --test-workers=2
