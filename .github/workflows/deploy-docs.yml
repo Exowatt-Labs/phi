@@ -1,13 +1,8 @@
-name: Deploy Docs
+name: Emergency docs publish (GitHub Actions)
 
+# Roadrunner publishes these docs (.woodpecker/docs.yaml) on every push to main that
+# touches them. This workflow is the manual emergency path only.
 on:
-  push:
-    branches: [main]
-    paths:
-      - docs/**
-      - mkdocs.yml
-      - docs-requirements.txt
-      - .github/workflows/deploy-docs.yml
   workflow_dispatch:
 
 jobs:

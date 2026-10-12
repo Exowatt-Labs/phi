@@ -1,0 +1,28 @@
+# Roadrunner docs publish: builds docs/ with exowatt-mkdocs and publishes
+# https://phi.docs.exowatt.com when the docs change (push to main) or on a manual run.
+# GitHub Actions keeps only the manual "Emergency docs publish" (.github/workflows/deploy-docs.yml).
+# Credential: Woodpecker org secret docs_deploy_key (push/manual events only).
+# Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: manual
+    branch: main
+  - event: push
+    branch: main
+    path:
+      include: ["docs/**", "mkdocs.yml", "mkdocs.yaml", "docs-requirements.txt", ".woodpecker/docs.yaml"]
+steps:
+  - name: docs
+    image: bash
+    environment:
+      DOCS_DEPLOY_KEY:
+        from_secret: docs_deploy_key
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - '[ "$$CI_COMMIT_BRANCH" = "main" ] || { echo "refusing: not main"; exit 1; }'
+      - >-
+        ci-dagger v0.6.2 deploy-docs --src=. --repo="$$CI_REPO" --sha="$$CI_COMMIT_SHA"
+        --ssh-key=env://DOCS_DEPLOY_KEY
+        --site=phi
