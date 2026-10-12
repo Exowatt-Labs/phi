@@ -170,3 +170,7 @@ Attribution:
 ## User Override
 
 If the user's instructions conflict with any rule in this document, ask for explicit confirmation before overriding. Only then execute their instructions.
+
+## CI/CD
+
+This repo runs its CI and publishes its docs (https://phi.docs.exowatt.com) on **Roadrunner** (Exowatt's Woodpecker + Dagger CI, `.woodpecker/`); GitHub Actions keeps only the manual "Emergency docs publish" workflow, and any app deploy or release stays where it is. Check builds with `gh rr status`, `gh rr watch`, `gh rr logs`, `gh rr rerun` (install: `gh extension install Exowatt-Labs/gh-roadrunner && gh alias set rr roadrunner --clobber`) — `gh run` only sees GitHub Actions. Console: https://cicd.apps.exowatt.com.

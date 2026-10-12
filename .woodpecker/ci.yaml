@@ -1,0 +1,35 @@
+# Roadrunner CI (Woodpecker + Dagger, https://cicd.apps.exowatt.com): mirrors .github/workflows/ci.yml (Node 22: npm ci, build, check, ./test.sh with the same system packages).
+# Runs on the lab's Dagger engines through the shared Exowatt-Labs/ci-dagger module (pinned
+# v0.6.2); the pull-request result is the non-required `ci/woodpecker/pr/ci` check.
+# `$$` escapes `$` for Woodpecker. Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: pull_request
+  - event: [push, manual]
+    branch: main
+steps:
+  - name: build-check-test
+    image: bash
+    environment:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - >-
+        ci-dagger v0.6.2 npm --src=. --repo="$${CI_REPO_NAME,,}" --node=22
+        --apt=libcairo2-dev,libpango1.0-dev,libjpeg-dev,libgif-dev,librsvg2-dev,fd-find,ripgrep,python3,make,g++
+        --dep-include='packages/*/package.json,packages/storage/*/package.json,packages/coding-agent/examples/extensions/*/package.json'
+        --npm-registry=https://npm.dev.exowatt.com/ --scripts=build,check
+        --run='ln -sf "$$(command -v fdfind)" /usr/local/bin/fd && ./test.sh'
+        --dep-cache=registry.dev.exowatt.com/cache
+        --dep-cache-password=file:///etc/woodpecker/zot-ci-cache --test-workers=2
+  - name: docs-build
+    image: bash
+    when:
+      - event: pull_request
+    environment:
+      OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://192.168.56.43:4318/v1/logs
+      OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: http/protobuf
+    commands:
+      - >-
+        ci-dagger v0.6.2 deploy-docs --src=. --repo="$$CI_REPO" --sha="$$CI_COMMIT_SHA" --site=phi --dry-run
