@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup><TargetFramework>net48</TargetFramework><OutputType>WinExe</OutputType><AssemblyName>PhiSetup</AssemblyName><LangVersion>8.0</LangVersion><PlatformTarget>x64</PlatformTarget><ApplicationManifest>../UI/app.manifest</ApplicationManifest><DefineConstants>$(DefineConstants);GUI_DISPATCH</DefineConstants><ApplicationIcon Condition="'$(PhiIconPath)' != ''">$(PhiIconPath)</ApplicationIcon></PropertyGroup>
+ <ItemGroup><Compile Include="../Core/ProcessArguments.cs" Link="ProcessArguments.cs" /><Reference Include="System.Windows.Forms" /></ItemGroup>
+</Project>

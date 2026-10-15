@@ -63,7 +63,8 @@ describe("AgentSession mid-run compaction", () => {
 	beforeEach(async () => {
 		tempDir = join(tmpdir(), `pi-midrun-compaction-${Date.now()}`);
 		mkdirSync(tempDir, { recursive: true });
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		// These thresholds describe a fixed 300k window, independent of catalog changes.
+		const model = { ...getModel("anthropic", "claude-sonnet-4-5")!, contextWindow: 300_000 };
 		const agent = new Agent({ streamFn: streamSimple, initialState: { model, systemPrompt: "Test", tools: [] } });
 		settingsManager = SettingsManager.create(tempDir, tempDir);
 		const authStorage = AuthStorage.create(join(tempDir, "auth.json"));
