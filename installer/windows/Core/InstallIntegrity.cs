@@ -45,6 +45,14 @@ namespace Exowatt.Phi.Setup
                         throw new SetupException("An installed Phi file failed its checksum. Repair Phi.");
             }
         }
+        public static void VerifyPackage(string folder, string packageFolder)
+        {
+            Verify(folder);
+            var expected = File.ReadAllText(Path.Combine(packageFolder, "install-manifest.json"));
+            var installed = File.ReadAllText(Path.Combine(folder, "install-manifest.json"));
+            if (!string.Equals(expected, installed, StringComparison.Ordinal))
+                throw new SetupException("The installed version belongs to a different package. Repair is required.");
+        }
         private static bool AnyBadSegment(this string[] segments)
         {
             foreach (var segment in segments) if (segment == "." || segment == "..") return true;

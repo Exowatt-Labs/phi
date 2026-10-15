@@ -13,6 +13,10 @@ namespace Exowatt.Phi.Setup
         {
             try
             {
+                if (args.Length == 2 && args[0] == "--matches-package")
+                {
+                    InstallIntegrity.VerifyPackage(args[1], AppDomain.CurrentDomain.BaseDirectory); return 0;
+                }
                 if (args.Length == 2 && (args[0] == "--validate-payload" || args[0] == "--detect-installed"))
                 {
                     InstallIntegrity.Verify(args[1]);

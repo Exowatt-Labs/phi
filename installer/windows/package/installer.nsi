@@ -16,7 +16,7 @@ Name "Phi for Windows"
 OutFile "${OUTPUT_FILE}"
 InstallDir "$PROGRAMFILES64\Exowatt\Phi"
 RequestExecutionLevel admin
-SetCompressor lzma
+SetCompressor zlib
 SetDatablockOptimize on
 VIProductVersion "${SETUP_VERSION}.0"
 VIAddVersionKey "ProductName" "Phi for Windows"
@@ -98,7 +98,7 @@ Section "Phi"
   IfFileExists "$INSTDIR\versions\${SETUP_VERSION}\*.*" 0 stage_new
   ClearErrors
   StrCpy $0 -1
-  ExecWait '"$StageFolder\app\PhiSetup.exe" --validate-payload "$INSTDIR\versions\${SETUP_VERSION}"' $0
+  ExecWait '"$StageFolder\app\PhiSetup.exe" --matches-package "$INSTDIR\versions\${SETUP_VERSION}"' $0
   ${If} $0 == 0
     Goto verify_installed
   ${EndIf}

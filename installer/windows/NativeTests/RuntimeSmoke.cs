@@ -68,6 +68,10 @@ internal static class RuntimeSmoke
                     checks["request_count"] = server.RequestCount;
                     checks["server_error_type"] = server.ErrorType;
                     checks["read_seen_at_exit"] = server.ReadSeen;
+                    checks["bash_seen_at_exit"] = server.BashSeen;
+                    checks["find_seen_at_exit"] = server.FindSeen;
+                    checks["grep_seen_at_exit"] = server.GrepSeen;
+                    File.WriteAllText(Path.Combine(root, "synthetic-last-tool-result.txt"), server.LastToolResult ?? "none");
                 }
                 checks["file_read"] = server.ReadSeen;
                 checks["git_bash"] = server.BashSeen;
@@ -101,7 +105,7 @@ internal static class RuntimeSmoke
         private TcpClient active;
         public volatile bool ReadSeen, BashSeen, FindSeen, GrepSeen, AuthSeen;
         public volatile int RequestCount;
-        public volatile string ErrorType;
+        public volatile string ErrorType, LastToolResult;
         public string Origin { get; }
         public FauxGateway(string file, string marker)
         {
@@ -156,13 +160,19 @@ internal static class RuntimeSmoke
                 if ((string)message["role"] != "tool") continue;
                 var id = (string)message["tool_call_id"];
                 var content = message["content"]?.ToString() ?? "";
+                LastToolResult = (id ?? "unknown") + ": " + content.Substring(0, Math.Min(content.Length, 4096));
                 if (id == "setup-read" && content.Contains(marker)) ReadSeen = true;
                 if (id == "setup-bash" && content.Contains("PHI_BASH_OK")) BashSeen = true;
                 if (id == "setup-find" && content.Contains("read-check.txt")) FindSeen = true;
                 if (id == "setup-grep" && content.Contains(marker)) GrepSeen = true;
             }
             JObject delta; string finish;
-            if (!ReadSeen)
+            if (RequestCount > 8)
+            {
+                delta = new JObject { ["role"] = "assistant", ["content"] = "Synthetic tool validation failed." };
+                finish = "stop";
+            }
+            else if (!ReadSeen)
             {
                 delta = Tool("setup-read", "read", new JObject { ["path"] = file }); finish = "tool_calls";
             }

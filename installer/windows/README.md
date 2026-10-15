@@ -25,7 +25,10 @@ tools/build-candidate.py requires a clean committed tree, --dotnet, --cache, --r
 --runtime-sha256, --runtime-commit, and the explicit --allow-unsigned-candidate flag.
 The runtime commit must be an ancestor of the installer source commit. Cached Git bytes,
 its vendor Authenticode signer, native runtime bytes and installed file manifests are pinned.
-Generated artifacts are ignored.
+Generated artifacts are ignored. Fetch the exact prerequisites with
+`python3 installer/windows/tools/fetch-prerequisites.py --cache <folder>`.
+The Windows installer candidate workflow runs portable checks for PRs; manual dispatch builds
+an unsigned artifact with its report and MDM scripts. It never publishes or promotes an LKG.
 
 Release gates: complete approved runtime/third-party notices; trusted Windows signing of
 shipped product binaries and the uninstaller; full install/repair/upgrade/uninstall and
@@ -35,7 +38,7 @@ The unsigned candidate builder cannot produce an approved rollout artifact.
 The connection page and Windows credentials/process foundation passed nine synthetic native
 user/SYSTEM checks on WS-PPRASHANTH. A source-built Windows Phi binary passed version, branded
 help, managed-catalog and sanctioned environment-credential checks in the non-elevated user
-session. No real key was used. Portable installer tests currently cover 29 cases.
+session. No real key was used. Portable installer tests currently cover 32 cases.
 Those results alone do not establish full installer or live gateway success.
 
 See mdm/README.md and the official credential contract:
