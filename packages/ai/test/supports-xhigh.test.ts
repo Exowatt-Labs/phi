@@ -102,7 +102,8 @@ describe("getSupportedThinkingLevels", () => {
 	});
 
 	it("includes only high/max plus off for DeepSeek V4 Flash on opencode-go", () => {
-		const model = getModel("opencode-go", "deepseek-v4-flash");
+		// Go may retire a catalog entry; custom models still need this effort mapping.
+		const model = { ...getModel("deepseek", "deepseek-v4-flash"), provider: "opencode-go" };
 		expect(model).toBeDefined();
 		expect(getSupportedThinkingLevels(model!)).toEqual(["off", "high", "max"]);
 	});

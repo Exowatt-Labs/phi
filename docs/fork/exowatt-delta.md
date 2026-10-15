@@ -8,6 +8,7 @@ should be offered upstream instead of growing private divergence.
 
 | Change | Commit / PR | Why |
 |---|---|---|
+| Refreshed-catalog build compatibility: OpenCode Go registers the Google API already emitted by its generator; provider tests use available Sonnet entries and an explicit retired-model effort fixture | this repo | A fresh model-data hydration otherwise fails both package compilation and root type checks, blocking the native Windows build. |
 | Scoped RPC model discovery and service-tier controls (`get_available_models`, `scope: "all"`, `serviceTiers`, `set_service_tier`) plus Codex Fast forwarding in `streamSimple()` | this repo | P3 and other hosts now see the configured Phi shortlist instead of every authenticated catalog model. Supported Claude and Codex models advertise Fast capability; a host can change it per session without changing global settings. Codex Fast reaches both transports, and speed/cost reflect the served tier. |
 | Removed all upstream GitHub Actions workflows | `2976043` | Upstream CI (release, publish, skill round-trip matrix) isn't applicable to the private fork; it ran red and consumed runners. Exowatt adds back only what we need (docs deploy). |
 | Added Exowatt docs site (`mkdocs.yml`, `docs/`, `Taskfile.yml`, `docs-requirements.txt`, deploy workflow) | this repo | House-standard docs + proposals home at [phi.docs.exowatt.com](https://phi.docs.exowatt.com). |
