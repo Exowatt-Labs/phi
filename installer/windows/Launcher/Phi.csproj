@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+ <PropertyGroup><TargetFramework>net48</TargetFramework><OutputType>Exe</OutputType><AssemblyName>phi</AssemblyName><LangVersion>8.0</LangVersion><Nullable>disable</Nullable><PlatformTarget>x64</PlatformTarget><ApplicationManifest>../UI/app.manifest</ApplicationManifest><ApplicationIcon Condition="'$(PhiIconPath)' != ''">$(PhiIconPath)</ApplicationIcon></PropertyGroup>
+ <ItemGroup><ProjectReference Include="../Windows/Phi.Setup.Windows.csproj" /></ItemGroup>
+</Project>
