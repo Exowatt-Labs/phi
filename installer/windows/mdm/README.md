@@ -8,8 +8,13 @@ Tool. Install in System context; no user must be signed in.
 - Requirements: Windows 11 build 22621+, AMD64/x64. ARM64 is not supported by this package.
 - Return codes: 0 success; 3010 soft reboot; 1633 unsupported platform; 1603 failure.
   Never map failures to success. Setup never automatically restarts Windows.
-- Detection: run Detect-Phi.ps1 in 64-bit PowerShell. It verifies installed machine files.
-  A user key is not a device-detection condition.
+- Detection: use the generated package's Detect-Phi.ps1 in 64-bit PowerShell. The builder
+  pins its minimum setup version, so an older install cannot suppress an MDM upgrade.
+  At the same setup version, the installed package's source commit must also match;
+  a rebuild therefore triggers repair. A newer valid installation satisfies detection.
+  The source template deliberately fails
+  until rendered by the builder. Installed files are verified; a user key is not a
+  device-detection condition.
 
 The runtime is native Windows. Git for Windows is bundled as a signed prerequisite and is
 installed only when machine Git Bash is absent. Existing machine Git is preserved. WSL and
