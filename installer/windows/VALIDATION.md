@@ -60,6 +60,18 @@ Root `npm run check` and isolated `./test.sh` passed. A CI-only concurrency fixt
 race was fixed by waiting for streaming instead of assuming a 10 ms startup.
 GitHub and Roadrunner statuses must be checked for the latest PR commit.
 
+## MDM upgrade detection
+
+On the installed 0.2.1 package, the rendered detector accepted an older minimum and
+its exact version/package, rejected a newer required version and a different source
+commit at the same version, and rejected the unrendered template. Exit codes were
+0, 0, 1, 1 and 1. This prevents an old installation or same-version rebuild from
+suppressing an MDM upgrade/repair. Higher valid setup versions are retained.
+
+Repeat read-only on an installed Windows test seat with 64-bit PowerShell:
+`NativeTests/Test-MdmDetection.ps1 -Template mdm/Detect-Phi.ps1 -Evidence <new-folder>`.
+Use the rendered detector included in each generated MDM bundle for deployment.
+
 ## Repeating the user fixture
 
 `Phi.NativeTests.exe --runtime <app-folder> <new-evidence-folder>` tests the native

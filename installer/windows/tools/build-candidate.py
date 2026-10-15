@@ -123,8 +123,14 @@ def main():
     run(['makensis','-V3','-DAPP_SOURCE='+str(app),'-DOUTPUT_FILE='+str(exe),
          '-DSETUP_VERSION='+args.version,root/'package/installer.nsi'],log=out/'nsis-build.log')
     shutil.copytree(root/'mdm',out/'mdm')
+    detection=out/'mdm/Detect-Phi.ps1'
+    template=detection.read_text()
+    if template.count('__PHI_MINIMUM_VERSION__')!=1:raise ValueError('MDM version marker differs')
+    if template.count('__PHI_PACKAGE_COMMIT__')!=1:raise ValueError('MDM package marker differs')
+    detection.write_text(template.replace('__PHI_MINIMUM_VERSION__',args.version).replace('__PHI_PACKAGE_COMMIT__',commit))
     report={'setupVersion':args.version,'sourceCommit':commit,'file':str(exe),
             'sha256':sha(exe),'bytes':exe.stat().st_size,'deployable':False,
+            'mdmDetectionSha256':sha(detection),
             'channel':'unsigned-validation-candidate','nativeTestsZip':str(native_zip),
             'nativeTestsSha256':sha(native_zip),
             'remainingGates':['complete notices','native lifecycle validation',
