@@ -23,6 +23,8 @@ internal static class NativeTests
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length == 4 && args[0] == "--connection")
+            return ConnectionSmoke.Run(args[1], args[2], args[3]);
         if (args.Length == 3 && args[0] == "--runtime")
             return RuntimeSmoke.Run(args[1], args[2]);
         if (args.Length > 0 && args[0] == "--echo")

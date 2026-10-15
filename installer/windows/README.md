@@ -35,11 +35,13 @@ shipped product binaries and the uninstaller; full install/repair/upgrade/uninst
 credential-flow validation; required repository checks; and an actual MDM pilot.
 The unsigned candidate builder cannot produce an approved rollout artifact.
 
-The connection page and Windows credentials/process foundation passed nine synthetic native
-user/SYSTEM checks on WS-PPRASHANTH. A source-built Windows Phi binary passed version, branded
-help, managed-catalog and sanctioned environment-credential checks in the non-elevated user
-session. No real key was used. Portable installer tests currently cover 32 cases.
-Those results alone do not establish full installer or live gateway success.
+Observed Windows checks include silent SYSTEM installation with the missing Git Bash
+prerequisite, repeat install, corruption detection/repair, upgrade, uninstall and reinstall.
+User configuration and a synthetic credential survived that cycle, then were cleaned up.
+The native runtime completed read/bash/find/grep against a loopback faux provider. All nine
+user/SYSTEM foundation checks and 32 portable installer tests passed.
+See [VALIDATION.md](VALIDATION.md) for exact package hashes, scope and remaining rollout work.
+No real key was used; an actual MDM pilot and live gateway check are still required.
 
 See mdm/README.md and the official credential contract:
 https://phi.docs.exowatt.com/auth-token/. Never read an existing credential file directly;
