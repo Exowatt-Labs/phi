@@ -17,9 +17,17 @@ always has one.
 In interactive sessions (TUI and RPC) the `subagent` tool **does not block the parent
 agent**. It validates and spawns the children, returns a launch receipt immediately, and the
 main thread is free: you can keep talking to the parent model, run other tools, even launch
-more subagent groups while the first is running. When a group settles, its results are
-delivered as a `subagent-results` message (a follow-up turn is triggered automatically), and
-the parent model picks the work back up from there.
+more subagent groups while the first is running. Results are delivered as `subagent-results`
+messages (each triggers a follow-up turn automatically), and the parent model picks the work
+back up from there:
+
+- **Parallel groups (`tasks`) deliver per run.** A run that finishes (done, failed, or killed)
+  while siblings are still running is delivered immediately, marked
+  `<name>: k of n finished; still running: …`. The closing message, sent when the last run
+  settles, carries only the results not delivered yet plus a one-line group summary naming the
+  earlier ones — a full result is never delivered twice. One straggler can no longer withhold
+  the rest of the group.
+- Single and chain launches deliver once, when they settle (a chain's steps feed each other).
 
 - Pass `background: false` on the tool call to get the old blocking behavior.
 - Non-interactive modes (`--mode json`, `-p`/print) always block — the process would exit
@@ -131,19 +139,41 @@ Two layers apply:
    intentionally discards them. The guard arms only where phi can install a raw response-byte
    or WebSocket-frame hook; SDK-only Google GenAI/Vertex, native Bedrock, and custom APIs
    without such a hook remain unguarded rather than treating decoded items as keepalives.
-2. **Subagent watchdog (the runner).** A soft stall is a TUI/footer notice only. A stream-side
-   hard kill is allowed at `max(15 minutes, 3 × streamIdleTimeoutMs)`; when the stream idle
-   guard is disabled, this path is soft-only. Tool-side thresholds remain
-   tool-aware so a quiet build is not judged like a quiet model stream.
+2. **Subagent watchdog (the runner).** A soft stall is a TUI/footer notice (plus one parent
+   wake-up for background runs, see below). A stream-side hard kill is allowed at
+   `max(15 minutes, 3 × streamIdleTimeoutMs)`; when the stream idle guard is disabled, this
+   path is soft-only. Tool-side thresholds remain tool-aware so a quiet build is not judged
+   like a quiet model stream.
 
-Soft-stall, recovered, and over-budget notices never enter the parent model's context. A kill
-result does trigger a parent turn. The runner sends `SIGTERM`, waits 20 seconds for the child
-to flush, then sends `SIGKILL`; the failure report includes the killed turn's partial output.
+Event traffic is not progress. Every bash output chunk is a `tool_execution_update` event, so
+a command that prints forever looks alive to the idle-based checks above: a `createdb` with no
+TTY and no password re-printed `Password: ` for 17 hours (156 MB of log) inside a subagent that
+the watchdog never touched. Two wall clocks now bound that case regardless of traffic:
+
+- **Per-tool-call ceiling** (`subagents.toolMaxMinutes`, default **90**): when one tool
+  execution has been outstanding that long, the child is killed with a `tool-runaway` verdict
+  naming the tool call and its duration. It is floored at `toolStallHardMinutes`;
+  `message_parent` waits are exempt (they have their own timeout).
+- **Absolute run ceiling** (`subagents.maxHardRunMinutes`, default **360**): a run without an
+  explicit `timeoutSeconds` is killed at this age even while producing. It is floored at
+  `maxRunMinutes`. An explicit `timeoutSeconds` replaces it (`0` = deliberately uncapped).
+
+**Waking the parent (bounded).** For a background run, a soft stall, the first over-budget
+flag, and any kill (stall, budget, tool runaway, absolute ceiling) each send one short
+`subagent-stall-note` into the parent session as a follow-up that triggers a turn, so an idle
+parent is woken instead of nobody noticing. Each condition fires at most once per run; the note
+is ephemeral (dropped from context after the parent's next reply) and names the run, the
+condition, elapsed time, last activity, and the `status` / `message` / `kill` actions.
+Recovered flags and repeat stalls stay TUI-only, and a blocking parent (still inside the tool
+call) is never woken. The runner sends `SIGTERM`, waits 20 seconds for the child to flush, then
+sends `SIGKILL`; the failure report includes the killed turn's partial output and is delivered
+as a result message.
 
 The default **120-minute run budget** kills only an idle child. A producing child that runs over
-budget is flagged and checked again every 15 minutes. An explicit per-task `timeoutSeconds` is
-still a hard cap; `0` disables that cap. `subagents.watchdogEnabled: false` disables every
-watchdog kill, including budget kills.
+budget is flagged and checked again every 15 minutes, up to the absolute ceiling. An explicit
+per-task `timeoutSeconds` is still a hard cap; `0` disables that cap. `subagents.watchdogEnabled:
+false` disables every watchdog kill, including budget kills and both ceilings (an explicit
+`timeoutSeconds` still applies).
 
 `settings.json` knobs (all optional, minutes):
 
@@ -156,12 +186,12 @@ watchdog kill, including budget kills.
     "stallHardMinutes": 15,     // stream hard floor; see 3× stream-idle rule above
     "toolStallSoftMinutes": 20, // silent while a tool execution is outstanding
     "toolStallHardMinutes": 60,
-    "maxRunMinutes": 120        // default budget; 0 disables
+    "toolMaxMinutes": 90,       // one tool call, wall clock, even while printing; 0 disables
+    "maxRunMinutes": 120,       // default soft budget; 0 disables
+    "maxHardRunMinutes": 360    // absolute cap without timeoutSeconds; 0 disables
   }
 }
 ```
-
-A watchdog kill unblocks group delivery: finished lanes no longer wait on a wedged sibling.
 
 ## Child isolation: memory and CPU ceilings per subagent (Linux)
 

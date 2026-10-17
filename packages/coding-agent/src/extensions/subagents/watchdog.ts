@@ -8,6 +8,13 @@
  *
  * The default wall-clock budget is a soft cost signal. It only kills a child
  * that is also idle; an explicit per-task timeout remains a hard cap.
+ *
+ * Event traffic is not proof of progress, though: a tool that streams output
+ * forever (a `createdb` re-printing "Password:" with no TTY) emits a
+ * `tool_execution_update` per chunk and so never looks idle. Two wall clocks
+ * bound that case regardless of traffic: a per-tool-call ceiling
+ * (`toolMaxMs`) and, for runs without an explicit timeout, an absolute run
+ * ceiling (`maxHardRuntimeMs`).
  */
 
 import { DEFAULT_STREAM_IDLE_TIMEOUT_MS } from "@earendil-works/pi-ai";
@@ -18,6 +25,10 @@ export const MIN_STREAM_HARD_MS = 15 * 60_000;
 export const MIN_SPAWN_GRACE_MS = 10 * 60_000;
 /** Default interval for re-checking a child that is over its soft budget. */
 export const DEFAULT_BUDGET_RECHECK_MS = 15 * 60_000;
+/** Default wall-clock ceiling for one outstanding tool execution. */
+export const DEFAULT_TOOL_MAX_MS = 90 * 60_000;
+/** Default absolute run ceiling for runs without an explicit timeoutSeconds. */
+export const DEFAULT_MAX_HARD_RUNTIME_MS = 360 * 60_000;
 
 /** Resolved watchdog thresholds, all in milliseconds. */
 export interface SubagentWatchdogConfig {
@@ -33,6 +44,16 @@ export interface SubagentWatchdogConfig {
 	toolHardMs: number;
 	/** Default wall-clock budget for the whole run. 0 disables the budget. */
 	maxRuntimeMs: number;
+	/**
+	 * Kill when one tool execution has been outstanding this long, even if it is
+	 * still streaming updates. Undefined or 0 disables.
+	 */
+	toolMaxMs?: number;
+	/**
+	 * Absolute wall-clock cap for runs without an explicit timeoutSeconds; kills
+	 * even a producing child. Undefined or 0 disables.
+	 */
+	maxHardRuntimeMs?: number;
 	/** How often the runner evaluates the watchdog. */
 	checkIntervalMs: number;
 	/** How often an over-budget, still-producing run is re-evaluated. */
@@ -49,6 +70,8 @@ export const DEFAULT_WATCHDOG_CONFIG: SubagentWatchdogConfig = {
 	toolSoftMs: 20 * 60_000,
 	toolHardMs: 60 * 60_000,
 	maxRuntimeMs: 120 * 60_000,
+	toolMaxMs: DEFAULT_TOOL_MAX_MS,
+	maxHardRuntimeMs: DEFAULT_MAX_HARD_RUNTIME_MS,
 	checkIntervalMs: 5_000,
 	budgetRecheckMs: DEFAULT_BUDGET_RECHECK_MS,
 	spawnGraceMs: Math.max(MIN_STREAM_HARD_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS * 3, MIN_SPAWN_GRACE_MS),
@@ -63,6 +86,8 @@ export interface SubagentsWatchdogSettings {
 	toolStallSoftMinutes?: number;
 	toolStallHardMinutes?: number;
 	maxRunMinutes?: number;
+	toolMaxMinutes?: number;
+	maxHardRunMinutes?: number;
 }
 
 function minutesToMs(minutes: number | undefined, fallbackMs: number): number {
@@ -87,13 +112,21 @@ export function resolveWatchdogConfig(
 	const guardMs = Number.isFinite(streamIdleTimeoutMs) ? streamIdleTimeoutMs : DEFAULT_STREAM_IDLE_TIMEOUT_MS;
 	const streamHardMs =
 		guardMs <= 0 ? 0 : Math.max(streamSoftMs, MIN_STREAM_HARD_MS, configuredStreamHardMs, guardMs * 3);
+	const toolHardMs = Math.max(toolSoftMs, minutesToMs(settings?.toolStallHardMinutes, defaults.toolHardMs));
+	const maxRuntimeMs = minutesToMs(settings?.maxRunMinutes, defaults.maxRuntimeMs);
+	// The wall-clock ceilings never undercut the idle-based thresholds they back
+	// up: raising toolStallHardMinutes or maxRunMinutes raises them too. 0 disables.
+	const toolMaxMs = minutesToMs(settings?.toolMaxMinutes, DEFAULT_TOOL_MAX_MS);
+	const maxHardRuntimeMs = minutesToMs(settings?.maxHardRunMinutes, DEFAULT_MAX_HARD_RUNTIME_MS);
 	return {
 		enabled: settings?.watchdogEnabled ?? defaults.enabled,
 		streamSoftMs,
 		streamHardMs,
 		toolSoftMs,
-		toolHardMs: Math.max(toolSoftMs, minutesToMs(settings?.toolStallHardMinutes, defaults.toolHardMs)),
-		maxRuntimeMs: minutesToMs(settings?.maxRunMinutes, defaults.maxRuntimeMs),
+		toolHardMs,
+		maxRuntimeMs,
+		toolMaxMs: toolMaxMs > 0 ? Math.max(toolMaxMs, toolHardMs) : 0,
+		maxHardRuntimeMs: maxHardRuntimeMs > 0 ? Math.max(maxHardRuntimeMs, maxRuntimeMs) : 0,
 		checkIntervalMs: defaults.checkIntervalMs,
 		budgetRecheckMs: defaults.budgetRecheckMs,
 		spawnGraceMs: Math.max(streamHardMs, MIN_SPAWN_GRACE_MS),
@@ -111,6 +144,11 @@ export interface WatchdogState {
 	firstParsedEventAt?: number;
 	/** Whether at least one tool execution is outstanding (started, not ended). */
 	inTool: boolean;
+	/**
+	 * Start time of the longest-outstanding tool execution, if any. Judged by
+	 * wall clock only: tool_execution_update traffic does not reset it.
+	 */
+	oldestToolStartedAt?: number;
 	/** A message_parent question is waiting on its own bounded reply timeout, not wedged. */
 	waitingForParent?: boolean;
 	/** Whether the run is already flagged stalled (soft fires once per silence). */
@@ -137,7 +175,32 @@ export type WatchdogVerdict =
 			inTool: boolean;
 			explicit: boolean;
 	  }
-	| { kind: "over-budget"; elapsedMs: number; budgetMs: number };
+	| { kind: "over-budget"; elapsedMs: number; budgetMs: number }
+	| {
+			kind: "tool-runaway";
+			/** How long the oldest outstanding tool execution has been running. */
+			toolMs: number;
+			toolMaxMs: number;
+			elapsedMs: number;
+			/** `name: detail` of that tool call; filled in by the runner. */
+			tool?: string;
+	  }
+	| { kind: "hard-cap-kill"; elapsedMs: number; capMs: number; inTool: boolean };
+
+/** Verdicts that terminate the child. */
+export type WatchdogKillVerdict = Extract<
+	WatchdogVerdict,
+	{ kind: "stall-kill" | "budget-kill" | "tool-runaway" | "hard-cap-kill" }
+>;
+
+export function isKillVerdict(verdict: { kind: string }): verdict is WatchdogKillVerdict {
+	return (
+		verdict.kind === "stall-kill" ||
+		verdict.kind === "budget-kill" ||
+		verdict.kind === "tool-runaway" ||
+		verdict.kind === "hard-cap-kill"
+	);
+}
 
 function idleForState(config: SubagentWatchdogConfig, state: WatchdogState, now: number): number | undefined {
 	if (state.firstParsedEventAt === undefined && state.lastEventAt === undefined) {
@@ -169,7 +232,23 @@ export function evaluateWatchdog(config: SubagentWatchdogConfig, state: Watchdog
 			explicit: true,
 		};
 	}
-	if (!config.enabled || state.waitingForParent) return { kind: "ok" };
+	if (!config.enabled) return { kind: "ok" };
+
+	// Absolute ceiling for runs without an explicit timeout: producing or not.
+	// An explicit timeoutSeconds (including 0) replaces it.
+	const hardCapMs = config.maxHardRuntimeMs ?? 0;
+	if (!explicit && hardCapMs > 0 && elapsedMs >= hardCapMs) {
+		return { kind: "hard-cap-kill", elapsedMs, capMs: hardCapMs, inTool: state.inTool };
+	}
+	if (state.waitingForParent) return { kind: "ok" };
+
+	// Per-tool-call wall clock. Update events prove the tool is printing, not
+	// that it will ever finish, so they do not reset this.
+	const toolMaxMs = config.toolMaxMs ?? 0;
+	if (toolMaxMs > 0 && state.oldestToolStartedAt !== undefined) {
+		const toolMs = now - state.oldestToolStartedAt;
+		if (toolMs >= toolMaxMs) return { kind: "tool-runaway", toolMs, toolMaxMs, elapsedMs };
+	}
 
 	if (budgetExceeded && idleMs !== undefined) {
 		const softMs = state.inTool ? config.toolSoftMs : config.streamSoftMs;
@@ -214,6 +293,25 @@ export function stallKillMessage(idleMs: number, inTool: boolean, lastActivity: 
 		`Killed by the subagent stall watchdog: no parsed child events for ${formatIdleMinutes(idleMs)} ${where}. ` +
 		"The process was wedged (dead model stream or hung tool), not doing useful work. " +
 		"File edits stay in the working tree, and re-launching the same task fresh is safe."
+	);
+}
+
+/** The failure text a per-tool-call runaway kill leaves on the run. */
+export function toolRunawayKillMessage(tool: string | undefined, toolMs: number, toolMaxMs: number): string {
+	return (
+		`Killed by the subagent runaway-tool guard: the tool call "${tool ?? "unknown tool"}" had been running for ${formatIdleMinutes(toolMs)} ` +
+		`(limit ${formatIdleMinutes(toolMaxMs)}, subagents.toolMaxMinutes) without finishing. Output it kept streaming does not count as progress ` +
+		"(for example a command re-prompting for a password with no TTY). " +
+		"File edits stay in the working tree; re-launch with a command that cannot block on input, or raise subagents.toolMaxMinutes for genuinely long tools."
+	);
+}
+
+/** The failure text the absolute run ceiling leaves on the run. */
+export function hardCapKillMessage(elapsedMs: number, capMs: number): string {
+	return (
+		`Killed at the ${formatIdleMinutes(capMs)} absolute run ceiling (subagents.maxHardRunMinutes; ran ${formatIdleMinutes(elapsedMs)}), ` +
+		"which applies even while a child is producing when no explicit timeoutSeconds is set. " +
+		"File edits stay in the working tree. Pass a per-task timeoutSeconds for work that legitimately needs longer."
 	);
 }
 

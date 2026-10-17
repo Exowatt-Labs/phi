@@ -6,10 +6,13 @@ import {
 	budgetKillMessage,
 	DEFAULT_WATCHDOG_CONFIG,
 	evaluateWatchdog,
+	hardCapKillMessage,
 	MIN_SPAWN_GRACE_MS,
 	resolveWatchdogConfig,
 	type SubagentWatchdogConfig,
 	stallKillMessage,
+	toolRunawayKillMessage,
+	type WatchdogVerdict,
 } from "../src/extensions/subagents/watchdog.ts";
 
 function makeRun(overrides: Partial<SubagentRunSnapshot> = {}): SubagentRunSnapshot {
@@ -70,6 +73,24 @@ describe("resolveWatchdogConfig", () => {
 		const config = resolveWatchdogConfig({}, 0);
 		expect(config.streamHardMs).toBe(0);
 		expect(config.spawnGraceMs).toBe(MIN_SPAWN_GRACE_MS);
+	});
+
+	it("defaults the per-tool ceiling to 90m and the absolute run ceiling to 360m", () => {
+		const config = resolveWatchdogConfig({});
+		expect(config.toolMaxMs).toBe(90 * 60_000);
+		expect(config.maxHardRuntimeMs).toBe(360 * 60_000);
+	});
+
+	it("converts toolMaxMinutes/maxHardRunMinutes, floors them at the idle thresholds, and lets 0 disable", () => {
+		expect(resolveWatchdogConfig({ toolMaxMinutes: 30, maxHardRunMinutes: 200 })).toMatchObject({
+			toolMaxMs: 60 * 60_000, // floored at toolStallHardMinutes (60)
+			maxHardRuntimeMs: 200 * 60_000,
+		});
+		expect(resolveWatchdogConfig({ maxRunMinutes: 500 }).maxHardRuntimeMs).toBe(500 * 60_000);
+		expect(resolveWatchdogConfig({ toolMaxMinutes: 0, maxHardRunMinutes: 0 })).toMatchObject({
+			toolMaxMs: 0,
+			maxHardRuntimeMs: 0,
+		});
 	});
 
 	it("supports disabling the watchdog and the default budget", () => {
@@ -186,6 +207,36 @@ describe("evaluateWatchdog policy", () => {
 		});
 	});
 
+	it("kills a tool call outstanding past toolMaxMs even while its update events keep arriving", () => {
+		const config = { ...tinyConfig, toolSoftMs: 10_000, toolHardMs: 20_000, toolMaxMs: 500 };
+		const streaming = { ...base, inTool: true, lastEventAt: 999, oldestToolStartedAt: 400 };
+		expect(evaluateWatchdog(config, streaming, 899)).toEqual({ kind: "ok" });
+		expect(evaluateWatchdog(config, streaming, 900)).toEqual({
+			kind: "tool-runaway",
+			toolMs: 500,
+			toolMaxMs: 500,
+			elapsedMs: 900,
+		});
+		expect(evaluateWatchdog({ ...config, toolMaxMs: 0 }, streaming, 5_000)).toEqual({ kind: "ok" });
+		expect(evaluateWatchdog({ ...config, enabled: false }, streaming, 5_000)).toEqual({ kind: "ok" });
+	});
+
+	it("kills a producing run at the absolute ceiling unless an explicit timeout replaces it", () => {
+		const config = { ...tinyConfig, maxRuntimeMs: 100, maxHardRuntimeMs: 1_000 };
+		const producing = { ...base, lastEventAt: 1_499 };
+		expect(evaluateWatchdog(config, producing, 1_500)).toEqual({
+			kind: "hard-cap-kill",
+			elapsedMs: 1_500,
+			capMs: 1_000,
+			inTool: false,
+		});
+		// Explicit timeoutSeconds (here 0 = deliberately uncapped) wins over the default ceiling.
+		expect(evaluateWatchdog(config, { ...producing, maxRuntimeMs: 0, explicitMaxRuntimeMs: true }, 1_500)).toEqual({
+			kind: "ok",
+		});
+		expect(evaluateWatchdog({ ...config, maxHardRuntimeMs: 0 }, producing, 1_500).kind).toBe("over-budget");
+	});
+
 	it("allows only a soft stream flag when the stream guard is off", () => {
 		expect(evaluateWatchdog({ ...tinyConfig, streamHardMs: 0 }, { ...base, lastEventAt: 700 }, 1_000)).toEqual({
 			kind: "soft-stall",
@@ -199,6 +250,14 @@ describe("watchdog messages", () => {
 	it("mentions parsed events, safe relaunch, and file edits", () => {
 		expect(stallKillMessage(16 * 60_000, false, undefined)).toMatch(/no parsed child events for 16m/);
 		expect(stallKillMessage(60_000, false, undefined)).toMatch(/File edits stay in the working tree/);
+	});
+
+	it("names the runaway tool, its duration, and that edits stay in the tree", () => {
+		const text = toolRunawayKillMessage("bash: $ createdb -h localhost dbname", 92 * 60_000, 90 * 60_000);
+		expect(text).toMatch(/"bash: \$ createdb -h localhost dbname" had been running for 92m/);
+		expect(text).toMatch(/limit 90m, subagents\.toolMaxMinutes/);
+		expect(text).toMatch(/File edits stay in the working tree/);
+		expect(hardCapKillMessage(361 * 60_000, 360 * 60_000)).toMatch(/360m absolute run ceiling.*ran 361m/);
 	});
 
 	it("names over-budget-and-idle and explicit timeout kills", () => {
@@ -310,6 +369,80 @@ describe("executeRun semantic liveness and shutdown", () => {
 		expect(runOutputForModel(run)).toMatch(/In-flight partial output \(turn was killed\)/);
 		expect(runOutputForModel(run)).toMatch(/partial output from a killed turn/);
 	}, 10_000);
+
+	it("kills a tool call that streams tool_execution_update past toolMaxMs", async () => {
+		const run = makeRun();
+		const verdicts: string[] = [];
+		await executeRun({
+			defaultCwd: process.cwd(),
+			run,
+			onChange: () => {},
+			onStall: (_run, verdict) => verdicts.push(verdict.kind),
+			groupUsage: newUsage(),
+			// The incident: createdb with no TTY and no password re-prints "Password: " forever.
+			invocation: nodeInvocation(
+				"const emit=(v)=>process.stdout.write(JSON.stringify(v)+'\\n');" +
+					"emit({type:'tool_execution_start',toolCallId:'t1',toolName:'bash',args:{command:'createdb -h localhost dbname'}});" +
+					"setInterval(()=>emit({type:'tool_execution_update',toolCallId:'t1',toolName:'bash',partialResult:{content:[{type:'text',text:'Password: '}]}}),10);",
+			),
+			watchdog: {
+				enabled: true,
+				streamSoftMs: 50,
+				streamHardMs: 100,
+				// Idle-based tool thresholds never trip: updates arrive every 10ms.
+				toolSoftMs: 60_000,
+				toolHardMs: 120_000,
+				toolMaxMs: 400,
+				maxRuntimeMs: 0,
+				checkIntervalMs: 10,
+				spawnGraceMs: 0,
+			},
+			shutdownGraceMs: 1_000,
+		});
+		expect(run.status).toBe("failed");
+		expect(run.killedBy).toBe("watchdog");
+		expect(verdicts).toEqual(["tool-runaway"]);
+		expect(run.errorMessage).toMatch(/runaway-tool guard: the tool call "bash: \$ createdb -h localhost dbname"/);
+		expect(run.errorMessage).toMatch(/File edits stay in the working tree/);
+		// Liveness was fresh right up to the kill: the old idle-only logic could never fire.
+		expect((run.endedAt ?? 0) - (run.lastEventAt ?? 0)).toBeLessThan(1_000);
+		expect((run.endedAt ?? 0) - (run.startedAt ?? 0)).toBeGreaterThanOrEqual(400);
+	}, 5_000);
+
+	it("kills a producing run without timeoutSeconds at the absolute ceiling", async () => {
+		const run = makeRun();
+		const verdicts: WatchdogVerdict["kind"][] = [];
+		await executeRun({
+			defaultCwd: process.cwd(),
+			run,
+			onChange: () => {},
+			onStall: (_run, verdict) => {
+				if (verdict.kind !== "recovered") verdicts.push(verdict.kind);
+			},
+			groupUsage: newUsage(),
+			invocation: nodeInvocation(
+				"setInterval(()=>process.stdout.write(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',delta:'.'}})+'\\n'),10);",
+			),
+			watchdog: {
+				enabled: true,
+				streamSoftMs: 60_000,
+				streamHardMs: 120_000,
+				toolSoftMs: 60_000,
+				toolHardMs: 120_000,
+				maxRuntimeMs: 100,
+				maxHardRuntimeMs: 400,
+				checkIntervalMs: 10,
+				budgetRecheckMs: 60_000,
+				spawnGraceMs: 0,
+			},
+			shutdownGraceMs: 1_000,
+		});
+		expect(verdicts).toEqual(["over-budget", "hard-cap-kill"]);
+		expect(run.killedBy).toBe("budget");
+		expect(run.status).toBe("failed");
+		expect(run.errorMessage).toMatch(/absolute run ceiling \(subagents\.maxHardRunMinutes/);
+		expect((run.endedAt ?? 0) - (run.startedAt ?? 0)).toBeGreaterThanOrEqual(400);
+	}, 5_000);
 
 	it("leaves an event-producing child alone when it exits before any fuse", async () => {
 		const run = makeRun();

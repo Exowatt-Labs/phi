@@ -39,8 +39,10 @@ import {
 	budgetKillMessage,
 	evaluateWatchdog,
 	formatIdleMinutes,
+	hardCapKillMessage,
 	type SubagentWatchdogConfig,
 	stallKillMessage,
+	toolRunawayKillMessage,
 	type WatchdogVerdict,
 } from "./watchdog.ts";
 
@@ -303,10 +305,31 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 	// Tool timeline items by child toolCallId, so completion events can flag errors.
 	const pendingToolItems = new Map<string, Extract<SubagentTimelineItem, { kind: "tool" }>>();
+	// Wall-clock start of each outstanding tool execution, for the per-tool
+	// runaway ceiling. message_parent is excluded: its wait has its own timeout.
+	const toolStartedAt = new Map<string, number>();
 	const pendingQuestions = new Map<string, SubagentPendingQuestion>();
 	let onSettled: (() => void) | undefined;
 	let onTurnStart: (() => void) | undefined;
 	let unknownToolActive = false;
+	let unknownToolStartedAt: number | undefined;
+	let unknownToolLabel: string | undefined;
+	const oldestOutstandingTool = (): { startedAt: number; label: string | undefined } | undefined => {
+		let oldest: { startedAt: number; label: string | undefined } | undefined;
+		for (const [toolCallId, startedAt] of toolStartedAt) {
+			if (oldest && oldest.startedAt <= startedAt) continue;
+			const item = pendingToolItems.get(toolCallId);
+			oldest = { startedAt, label: item ? `${item.name}: ${item.detail}` : undefined };
+		}
+		if (
+			unknownToolActive &&
+			unknownToolStartedAt !== undefined &&
+			(!oldest || unknownToolStartedAt < oldest.startedAt)
+		) {
+			oldest = { startedAt: unknownToolStartedAt, label: unknownToolLabel };
+		}
+		return oldest;
+	};
 	let inFlightText = "";
 	let wasAborted = false;
 
@@ -319,6 +342,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 		run.firstParsedEventAt ??= now;
 		if (event.type === "message_start" || event.type === "message_update" || event.type === "message_end") {
 			unknownToolActive = false;
+			unknownToolStartedAt = undefined;
 		}
 		if (run.stalled && !run.killedBy) {
 			run.stalled = false;
@@ -360,8 +384,15 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				const detail = describeToolCall(toolName, toolArgs);
 				const item: Extract<SubagentTimelineItem, { kind: "tool" }> = { kind: "tool", name: toolName, detail };
 				pushTimeline(run, item);
-				if (typeof event.toolCallId === "string") pendingToolItems.set(event.toolCallId, item);
-				else unknownToolActive = true;
+				const startedAt = Date.now();
+				if (typeof event.toolCallId === "string") {
+					pendingToolItems.set(event.toolCallId, item);
+					if (toolName !== "message_parent") toolStartedAt.set(event.toolCallId, startedAt);
+				} else {
+					unknownToolActive = true;
+					unknownToolStartedAt ??= startedAt;
+					unknownToolLabel = `${toolName}: ${detail}`;
+				}
 				run.usage.toolCalls++;
 				run.activity = detail;
 				if (toolName === "message_parent" && typeof event.toolCallId === "string") {
@@ -405,12 +436,14 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				}
 				if (typeof event.toolCallId === "string") {
 					pendingToolItems.delete(event.toolCallId);
+					toolStartedAt.delete(event.toolCallId);
 					pendingQuestions.delete(event.toolCallId);
 					run.pendingQuestion = [...pendingQuestions.values()].at(-1);
 				} else unknownToolActive = false;
 				if (unknownToolActive && typeof event.toolCallId === "string" && !pendingToolItems.has(event.toolCallId)) {
 					unknownToolActive = false;
 				}
+				if (!unknownToolActive) unknownToolStartedAt = undefined;
 				onChange();
 				return;
 			}
@@ -644,7 +677,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 						now - spawnedAt < MIN_PROCESS_STARTUP_MS
 					)
 						return;
-					const verdict = evaluateWatchdog(
+					const oldestTool = oldestOutstandingTool();
+					const evaluated = evaluateWatchdog(
 						config,
 						{
 							startedAt: run.startedAt ?? now,
@@ -652,6 +686,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 							lastEventAt: run.lastEventAt,
 							firstParsedEventAt: run.firstParsedEventAt,
 							inTool: pendingToolItems.size > 0 || unknownToolActive,
+							oldestToolStartedAt: oldestTool?.startedAt,
 							waitingForParent: pendingQuestions.size > 0,
 							alreadyStalled: run.stalled === true,
 							maxRuntimeMs: options.maxRuntimeMs,
@@ -661,6 +696,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 						},
 						now,
 					);
+					const verdict: WatchdogVerdict =
+						evaluated.kind === "tool-runaway" ? { ...evaluated, tool: oldestTool?.label } : evaluated;
 					if (verdict.kind === "ok") return;
 					if (verdict.kind === "soft-stall") {
 						run.stalled = true;
@@ -687,6 +724,16 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 							verdict.inTool,
 							lastTool && lastTool.kind === "tool" ? `${lastTool.name}: ${lastTool.detail}` : run.activity,
 						);
+						run.activity = "killed: stalled";
+					} else if (verdict.kind === "tool-runaway") {
+						run.killedBy = "watchdog";
+						run.errorMessage = toolRunawayKillMessage(verdict.tool, verdict.toolMs, verdict.toolMaxMs);
+						run.activity = `killed: tool ran ${formatIdleMinutes(verdict.toolMs)}`;
+					} else if (verdict.kind === "hard-cap-kill") {
+						run.killedBy = "budget";
+						run.budgetLastCheckedAt = now;
+						run.errorMessage = hardCapKillMessage(verdict.elapsedMs, verdict.capMs);
+						run.activity = "killed: absolute run ceiling";
 					} else {
 						run.killedBy = "budget";
 						run.budgetLastCheckedAt = now;
@@ -697,8 +744,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 							verdict.inTool,
 							verdict.explicit,
 						);
+						run.activity = verdict.explicit ? "killed: timeoutSeconds cap" : "killed: over budget and idle";
 					}
-					run.activity = run.killedBy === "watchdog" ? "killed: stalled" : "killed: over budget and idle";
 					options.onStall?.(run, verdict);
 					onChange();
 					killProcEscalating();

@@ -39,15 +39,18 @@ export interface SubagentMessageDetails extends SubagentPendingQuestion {
 export const SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE = "subagent-compaction-note";
 
 /**
- * Custom message persisting a watchdog kill note. Soft-stall, recovery, and
- * over-budget notices stay in the TUI and are not sent into model context.
+ * Custom message carrying a watchdog note into the parent session. For a
+ * background run it wakes the parent (followUp + triggerTurn) at most once per
+ * run per condition: soft stall, over budget, killed. Recovery notices stay in
+ * the TUI and never enter model context.
  */
 export const SUBAGENT_STALL_NOTE_MESSAGE_TYPE = "subagent-stall-note";
 
 /** Details persisted on stall-note messages. */
 export interface SubagentStallNoteDetails {
 	name: string;
-	verdict: "stall-kill" | "budget-kill";
+	verdict: "soft-stall" | "over-budget" | "stall-kill" | "budget-kill" | "tool-runaway" | "hard-cap-kill";
+	runId?: string;
 }
 
 /**
@@ -194,7 +197,13 @@ export interface SubagentToolDetails {
 /** Details persisted on the background results message. */
 export interface SubagentResultsMessageDetails {
 	mode: SubagentMode;
+	/** Runs whose results this message carries (never one already delivered). */
 	runs: SubagentRunSnapshot[];
+	/**
+	 * Set on per-run deliveries from a background parallel group while siblings
+	 * are still running, and on the closing message of such a group.
+	 */
+	group?: { size: number; finished: number; stillRunning: string[]; deliveredEarlier?: string[] };
 }
 
 /** Details persisted on the lost-subagents recovery message. */

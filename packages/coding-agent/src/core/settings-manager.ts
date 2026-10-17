@@ -65,6 +65,17 @@ export interface SubagentsSettings {
 	/** Default wall-clock budget per subagent run, minutes. Soft: only idle children are killed; 0 disables. Default: 120. */
 	maxRunMinutes?: number;
 	/**
+	 * Wall-clock ceiling for a single tool call inside a subagent, minutes. The child is killed when one tool
+	 * execution has been outstanding this long even if it keeps streaming output. Floored at toolStallHardMinutes;
+	 * 0 disables. Default: 90.
+	 */
+	toolMaxMinutes?: number;
+	/**
+	 * Absolute wall-clock ceiling for a subagent run without an explicit timeoutSeconds, minutes. Kills even a
+	 * producing child; floored at maxRunMinutes; 0 disables. Default: 360.
+	 */
+	maxHardRunMinutes?: number;
+	/**
 	 * Run each child in its own `systemd-run --user --scope` cgroup (Linux only) so a
 	 * runaway fan-out inside a subagent cannot OOM the parent's pane. "auto" (default)
 	 * uses it whenever the host can; "off" always spawns children directly.

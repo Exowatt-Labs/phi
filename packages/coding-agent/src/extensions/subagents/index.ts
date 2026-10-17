@@ -10,8 +10,10 @@
  *
  * In interactive sessions the tool runs in the background by default: it
  * returns a launch receipt immediately so the main thread stays usable, and
- * the results arrive later as a `subagent-results` message that triggers a
- * follow-up turn. Non-interactive modes (json/print) block as before.
+ * the results arrive later as `subagent-results` messages that trigger a
+ * follow-up turn — per run for a parallel group (a finished run is never held
+ * back by a slow sibling), once for single and chain launches. Non-interactive
+ * modes (json/print) block as before.
  *
  * Background runs live and die with this process. At session start the
  * extension reconciles the transcript: a launch receipt whose results never
@@ -79,7 +81,13 @@ import {
 	type SubagentToolDetails,
 } from "./types.ts";
 import { SubagentViewer } from "./viewer.ts";
-import { resolveWatchdogConfig, type SubagentWatchdogConfig, type WatchdogVerdict } from "./watchdog.ts";
+import {
+	formatIdleMinutes,
+	isKillVerdict,
+	resolveWatchdogConfig,
+	type SubagentWatchdogConfig,
+	type WatchdogVerdict,
+} from "./watchdog.ts";
 
 const MAX_PARALLEL_TASKS = 24;
 const DEFAULT_CONCURRENCY = 6;
@@ -99,7 +107,7 @@ const TaskItem = Type.Object({
 		Type.Number({
 			minimum: 0,
 			description:
-				"Explicit hard wall-clock cap for this subagent in seconds (0 disables). The default subagents.maxRunMinutes budget is soft and only kills an idle child.",
+				"Explicit hard wall-clock cap for this subagent in seconds (0 disables). Without it, the default subagents.maxRunMinutes budget is soft (only kills an idle child) and subagents.maxHardRunMinutes (default 360) is an absolute cap.",
 		}),
 	),
 });
@@ -145,7 +153,8 @@ const SubagentParams = Type.Object({
 	timeoutSeconds: Type.Optional(
 		Type.Number({
 			minimum: 0,
-			description: "Explicit hard wall-clock cap in seconds (0 disables; default budget is soft at 120 minutes).",
+			description:
+				"Explicit hard wall-clock cap in seconds (0 disables; without it the budget is soft at 120 minutes with a 360-minute absolute cap).",
 		}),
 	),
 	action: Type.Optional(
@@ -198,20 +207,103 @@ export function stallNoteText(name: string, verdict: WatchdogVerdict | { kind: "
 		case "stall-kill":
 			return (
 				`[subagent watchdog] "${name}" was auto-killed after ${Math.round(verdict.idleMs / 60_000)}m of total silence — ` +
-				"it was wedged, not working. Its failure report arrives with the group results; re-launching the task fresh is safe."
+				"it was wedged, not working. Its failure report comes back with its result; re-launching the task fresh is safe."
 			);
 		case "over-budget":
 			return (
-				`[subagent watchdog] "${name}" is over its ${Math.round(verdict.budgetMs / 60_000)}m soft run budget but is still producing; it will only be killed if it becomes idle. ` +
-				"This notice is shown in the TUI only."
+				`[subagent watchdog] "${name}" is over its ${Math.round(verdict.budgetMs / 60_000)}m soft run budget but is still producing; ` +
+				"the soft budget only kills it if it becomes idle (the per-tool and absolute ceilings still apply)."
 			);
 		case "budget-kill":
 			return verdict.explicit
-				? `[subagent watchdog] "${name}" hit its explicit timeoutSeconds hard cap; its failure report arrives with the group results.`
-				: `[subagent watchdog] "${name}" was auto-killed because it was over budget and idle; its failure report arrives with the group results.`;
+				? `[subagent watchdog] "${name}" hit its explicit timeoutSeconds hard cap; its failure report comes back with its result.`
+				: `[subagent watchdog] "${name}" was auto-killed because it was over budget and idle; its failure report comes back with its result.`;
+		case "tool-runaway":
+			return (
+				`[subagent watchdog] "${name}" was auto-killed: one tool call ran ${formatIdleMinutes(verdict.toolMs)} without finishing` +
+				`${verdict.tool ? ` (${truncateText(verdict.tool, 80)})` : ""}. Its failure report comes back with its result.`
+			);
+		case "hard-cap-kill":
+			return `[subagent watchdog] "${name}" was auto-killed at the ${formatIdleMinutes(verdict.capMs)} absolute run ceiling; its failure report comes back with its result.`;
 		default:
 			return undefined;
 	}
+}
+
+/** A parent wake-up is sent at most once per run for each of these conditions. */
+export type ParentWakeCondition = "soft-stall" | "over-budget" | "killed";
+
+export function parentWakeCondition(verdict: WatchdogVerdict | { kind: "recovered" }): ParentWakeCondition | undefined {
+	if (verdict.kind === "soft-stall" || verdict.kind === "over-budget") return verdict.kind;
+	return isKillVerdict(verdict) ? "killed" : undefined;
+}
+
+function stallNoteVerdict(
+	verdict: WatchdogVerdict | { kind: "recovered" },
+): SubagentStallNoteDetails["verdict"] | undefined {
+	return verdict.kind === "ok" || verdict.kind === "recovered" ? undefined : verdict.kind;
+}
+
+/** The most recent concrete thing the run did (the activity line is overwritten by watchdog states). */
+function lastActivityText(run: SubagentRunSnapshot): string {
+	const last = run.timeline.at(-1);
+	if (last?.kind === "tool") return `${last.name}: ${last.detail}`;
+	if (last?.kind === "text") return `said "${last.text.replace(/\s+/g, " ")}"`;
+	return run.activity ?? "unknown";
+}
+
+/**
+ * One concise, turn-triggering note for the parent model when a background
+ * run soft-stalls, goes over its soft budget, or is killed. Undefined for
+ * verdicts that never wake the parent. Exported for tests.
+ */
+export function parentWakeText(
+	run: SubagentRunSnapshot,
+	verdict: WatchdogVerdict | { kind: "recovered" },
+	now: number = Date.now(),
+): string | undefined {
+	let what: string;
+	let live = true;
+	switch (verdict.kind) {
+		case "soft-stall":
+			what =
+				`looks stalled: no parsed child events for ${formatIdleMinutes(verdict.idleMs)} ` +
+				`${verdict.inTool ? "while a tool execution is outstanding" : "while awaiting model output"}; it is auto-killed if the silence continues`;
+			break;
+		case "over-budget":
+			what = `is over its ${formatIdleMinutes(verdict.budgetMs)} soft run budget and still producing`;
+			break;
+		case "stall-kill":
+			what = `was killed by the stall watchdog after ${formatIdleMinutes(verdict.idleMs)} of silence`;
+			live = false;
+			break;
+		case "tool-runaway":
+			what =
+				`was killed: the tool call ${verdict.tool ? `"${truncateText(verdict.tool, 120)}" ` : ""}ran ` +
+				`${formatIdleMinutes(verdict.toolMs)} without finishing (limit ${formatIdleMinutes(verdict.toolMaxMs)}, subagents.toolMaxMinutes)`;
+			live = false;
+			break;
+		case "hard-cap-kill":
+			what = `was killed at the ${formatIdleMinutes(verdict.capMs)} absolute run ceiling (subagents.maxHardRunMinutes)`;
+			live = false;
+			break;
+		case "budget-kill":
+			what = verdict.explicit
+				? `was killed at its explicit timeoutSeconds cap of ${formatIdleMinutes(verdict.budgetMs)}`
+				: `was killed: over its ${formatIdleMinutes(verdict.budgetMs)} budget and idle for ${formatIdleMinutes(verdict.idleMs)}`;
+			live = false;
+			break;
+		default:
+			return undefined;
+	}
+	const target = run.handle ?? run.name;
+	const elapsed = run.startedAt !== undefined ? formatDuration(now - run.startedAt) : "unknown";
+	const lastEvent = run.lastEventAt !== undefined ? `, last event ${formatDuration(now - run.lastEventAt)} ago` : "";
+	const facts = `Elapsed ${elapsed}${lastEvent}; last activity: ${truncateText(lastActivityText(run), 160)}.`;
+	const actions = live
+		? `It is still running. Options: subagent {"action":"status"} for the board; {"action":"message","target":"${target}","message":"..."} to redirect it; {"action":"kill","target":"${target}"} if its work is no longer worth waiting for.`
+		: `File edits stay in the working tree; its failure report with partial output follows as a result message. Re-launch the task if its work is still needed; subagent {"action":"status"} shows the rest of the board.`;
+	return `[subagent watchdog] "${run.name}" ${what}. ${facts} ${actions}`;
 }
 
 /** Plain-text live board for action:"status" (goes to the model, not the TUI). Exported for tests. */
@@ -356,6 +448,8 @@ interface GroupExecutionOptions {
 	onControlReady: (run: SubagentRunSnapshot, control: SubagentRunControl) => void;
 	onRunFinished: (run: SubagentRunSnapshot) => void;
 	onChildMessage: (run: SubagentRunSnapshot, report: SubagentReport) => void;
+	/** Parallel runs whose results already reached the parent; the group text omits them. */
+	delivered?: ReadonlySet<SubagentRunSnapshot>;
 }
 
 /** Run a whole group (chain/parallel/single) to completion, mutating the runs. Returns the text for the model. */
@@ -415,14 +509,7 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 
 	if (mode === "parallel") {
 		await mapWithConcurrencyLimit(prepared, options.concurrency, runStep);
-		const succeeded = runs.filter((run) => !isRunFailed(run)).length;
-		const sections = runs.map((run) => {
-			const status = isRunFailed(run)
-				? `failed${run.stopReason && run.stopReason !== "stop" ? ` (${run.stopReason})` : ""}`
-				: "completed";
-			return `### [${run.name}] ${status}\n\n${capTaskOutput(runOutputForModel(run))}`;
-		});
-		return `Parallel: ${succeeded}/${runs.length} succeeded\n\n${sections.join("\n\n---\n\n")}`;
+		return parallelGroupText(runs, options.delivered);
 	}
 
 	const single = prepared[0];
@@ -431,6 +518,55 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 		return `Subagent ${single.run.status}: ${runOutputForModel(single.run)}`;
 	}
 	return runOutputForModel(single.run);
+}
+
+function runStatusLabel(run: SubagentRunSnapshot): string {
+	return isRunFailed(run)
+		? `failed${run.stopReason && run.stopReason !== "stop" ? ` (${run.stopReason})` : ""}`
+		: "completed";
+}
+
+function runSectionText(run: SubagentRunSnapshot): string {
+	return `### [${run.name}] ${runStatusLabel(run)}\n\n${capTaskOutput(runOutputForModel(run))}`;
+}
+
+/**
+ * Model-facing text for a settled parallel group. Runs in `delivered` already
+ * reached the parent as their own result messages; they are listed by name
+ * and status only, never repeated. Exported for tests.
+ */
+export function parallelGroupText(
+	runs: SubagentRunSnapshot[],
+	delivered: ReadonlySet<SubagentRunSnapshot> = new Set(),
+): string {
+	const succeeded = runs.filter((run) => !isRunFailed(run)).length;
+	const earlier = runs.filter((run) => delivered.has(run));
+	const sections = runs.filter((run) => !delivered.has(run)).map(runSectionText);
+	let summary = `Parallel: ${succeeded}/${runs.length} succeeded`;
+	if (earlier.length > 0) {
+		summary +=
+			` (all ${runs.length} finished). Already delivered as each finished, not repeated here: ` +
+			`${earlier.map((run) => `${run.name} (${runStatusLabel(run)})`).join(", ")}.`;
+	}
+	return sections.length > 0 ? `${summary}\n\n${sections.join("\n\n---\n\n")}` : summary;
+}
+
+/**
+ * Model-facing text for one run of a background parallel group that finished
+ * while siblings are still running. Same shape as the group delivery, marked
+ * with progress. Exported for tests.
+ */
+export function finishedRunResultText(
+	run: SubagentRunSnapshot,
+	finished: number,
+	size: number,
+	stillRunning: string[],
+): string {
+	const summary = formatUsageSummary(aggregateUsage([run]));
+	const header =
+		`[subagent results — parallel, ${run.name}: ${finished} of ${size} finished; still running: ${stillRunning.join(", ")}` +
+		`${summary ? ` · ${summary}` : ""}]`;
+	return `${header}\n\n${runSectionText(run)}\n\nThe other results arrive as their runs finish.`;
 }
 
 function capTaskOutput(output: string): string {
@@ -566,6 +702,9 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	// /subagents viewer can abort an individual agent and shutdown kills all.
 	const killRegistry = new Map<SubagentRunSnapshot, AbortController>();
 	const controlRegistry = new Map<SubagentRunSnapshot, SubagentRunControl>();
+	// Bumped on session_shutdown. Background runs aborted by a shutdown must not
+	// send per-run results or watchdog wake-ups into whatever session comes next.
+	let sessionGeneration = 0;
 
 	const currentRuns = () => {
 		const active = dashboard.activeRuns();
@@ -628,6 +767,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_shutdown", () => {
+		sessionGeneration++;
 		for (const controller of killRegistry.values()) controller.abort();
 		killRegistry.clear();
 		controlRegistry.clear();
@@ -667,7 +807,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			'Each task can use a named agent definition ("agent"), a direct model reference ("model": "provider/modelId[:thinkingLevel]"), or neither to inherit the session model.',
 			"Give every task a short descriptive name so the live dashboard is readable.",
 			"Progress, per-agent token/cost/context usage and a step timeline are shown live and preserved in the result.",
-			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged and killed only if it stays idle; the default run budget kills only idle children; an explicit timeoutSeconds is a hard cap; a killed run's partial output is returned.",
+			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged and killed only if it stays idle; the default run budget kills only idle children; a single tool call running past subagents.toolMaxMinutes (90) is killed even if it keeps printing; runs without timeoutSeconds have an absolute subagents.maxHardRunMinutes (360) cap; an explicit timeoutSeconds is a hard cap; a killed run's partial output is returned.",
+			"A background run that stalls, goes over budget, or is killed wakes you once with a short watchdog note; each run of a background parallel group delivers its result as soon as it finishes.",
 			"On Linux each child runs in its own memory- and CPU-capped cgroup; a child whose process group hits its memory ceiling reports that in its result. Tasks that run tests or builds should still pin explicit worker caps (jest --maxWorkers=4, vitest --maxWorkers=4, pytest -n 4, make -j4) rather than the repo's bare `npm test`.",
 			'Manage in-flight runs with action:"status" (live board), action:"message" + target + message, and action:"kill" + target — never hunt subagent PIDs with ps/kill.',
 		].join(" "),
@@ -776,7 +917,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					content: [
 						{
 							type: "text",
-							text: `Killed subagent "${match.name}". Its (aborted) report will arrive with the group results; re-launch the task if its work is still needed.`,
+							text: `Killed subagent "${match.name}". Its (aborted) report follows as a result message; re-launch the task if its work is still needed.`,
 						},
 					],
 					details: managementDetails([structuredClone(match)]),
@@ -850,36 +991,75 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				const timeoutSeconds = items[i]?.timeoutSeconds;
 				if (timeoutSeconds !== undefined) prepared[i].maxRuntimeMs = timeoutSeconds * 1000;
 			}
+
+			// Backgrounding needs a session loop that outlives this tool call (TUI
+			// and RPC). In json/print mode the process would exit before the
+			// children finish, so those always block.
+			const canBackground = ctx.hasUI;
+			const background = canBackground && (params.background ?? true);
+			const launchGeneration = sessionGeneration;
+
+			const parentNotified = new Map<SubagentRunSnapshot, Set<ParentWakeCondition>>();
 			const onStall = (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }): void => {
 				if (verdict.kind === "ok") return;
 				const content = stallNoteText(run.name, verdict);
-				if (!content) return;
 				const statusKey = `subagents:${run.name}`;
-				if (verdict.kind === "soft-stall" || verdict.kind === "recovered" || verdict.kind === "over-budget") {
-					// These are operator notices only; never inject liveness noise into
-					// the parent model's context.
-					if (ctx.hasUI) ctx.ui.setStatus(statusKey, content);
-					if (ctx.hasUI && verdict.kind === "recovered") {
-						setTimeout(() => ctx.ui.setStatus(statusKey, undefined), 10_000).unref?.();
+				const killed = isKillVerdict(verdict);
+				if (ctx.hasUI && content) {
+					ctx.ui.setStatus(statusKey, content);
+					const clearAfterMs = verdict.kind === "recovered" ? 10_000 : killed ? 30_000 : undefined;
+					if (clearAfterMs !== undefined) {
+						setTimeout(() => ctx.ui.setStatus(statusKey, undefined), clearAfterMs).unref?.();
+					}
+				}
+				const noteVerdict = stallNoteVerdict(verdict);
+				if (!noteVerdict) return;
+
+				// Liveness used to stay out of the parent model's context entirely, so a
+				// background run spinning on a hung tool went unnoticed for hours once the
+				// parent's turn had ended. The rule now: a background run wakes the parent
+				// (followUp + triggerTurn) at most once per condition — soft stall, over
+				// budget, killed — with one short, ephemeral note. Recovery and repeat
+				// flags stay in the TUI. A blocking parent is still inside this tool call
+				// and gets the outcome in its result, so it is never woken.
+				const condition = parentWakeCondition(verdict);
+				if (background && condition) {
+					if (launchGeneration !== sessionGeneration) return;
+					const seen = parentNotified.get(run) ?? new Set<ParentWakeCondition>();
+					parentNotified.set(run, seen);
+					if (seen.has(condition)) return;
+					const wake = parentWakeText(run, verdict);
+					if (!wake) return;
+					seen.add(condition);
+					try {
+						pi.sendMessage<SubagentStallNoteDetails>(
+							{
+								customType: SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
+								content: wake,
+								display: true,
+								ephemeral: true,
+								details: { name: run.name, verdict: noteVerdict, runId: run.runId ?? run.id },
+							},
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+					} catch {
+						// Session tearing down; the flag/kill still happened.
 					}
 					return;
 				}
+				if (!killed || !content) return;
 				try {
-					// Persist only kill notes. The result itself is delivered separately
-					// as a follow-up turn; no steer message is sent here.
+					// Blocking mode: persist the kill note only; the failure report comes
+					// back in this tool call's result.
 					pi.sendMessage<SubagentStallNoteDetails>({
 						customType: SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
 						content,
 						display: true,
 						ephemeral: true,
-						details: { name: run.name, verdict: verdict.kind },
+						details: { name: run.name, verdict: noteVerdict },
 					});
 				} catch {
-					// Session tearing down; the kill/flag still happened.
-				}
-				if (ctx.hasUI) {
-					ctx.ui.setStatus(statusKey, content);
-					setTimeout(() => ctx.ui.setStatus(statusKey, undefined), 30_000).unref?.();
+					// Session tearing down; the kill still happened.
 				}
 			};
 
@@ -904,12 +1084,6 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 
 			const groupUsage = newUsage();
 			const concurrency = params.concurrency ?? DEFAULT_CONCURRENCY;
-
-			// Backgrounding needs a session loop that outlives this tool call (TUI
-			// and RPC). In json/print mode the process would exit before the
-			// children finish, so those always block.
-			const canBackground = ctx.hasUI;
-			const background = canBackground && (params.background ?? true);
 
 			// Per-run kill handles: the /subagents viewer can abort one agent
 			// without touching the rest; blocking mode also honors the turn signal.
@@ -940,7 +1114,35 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 
 			if (background) {
 				// Fire-and-forget: the group keeps running after this tool returns.
-				// Results come back as a subagent-results message (follow-up turn).
+				// Results come back as subagent-results messages (follow-up turns). In
+				// a parallel group each run is delivered the moment it finishes while
+				// siblings are still running, so one straggler never withholds the
+				// rest; the closing message carries only what was not delivered yet.
+				const deliveredEarly = new Set<SubagentRunSnapshot>();
+				const deliverFinishedRun = (run: SubagentRunSnapshot): void => {
+					if (mode !== "parallel" || runs.length < 2 || launchGeneration !== sessionGeneration) return;
+					const stillRunning = runs.filter((other) => other !== run && isRunActive(other)).map((r) => r.name);
+					if (stillRunning.length === 0) return; // the closing group message carries it
+					const finished = runs.length - stillRunning.length;
+					try {
+						pi.sendMessage<SubagentResultsMessageDetails>(
+							{
+								customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
+								content: finishedRunResultText(run, finished, runs.length, stillRunning),
+								display: true,
+								details: {
+									mode,
+									runs: [structuredClone(run)],
+									group: { size: runs.length, finished, stillRunning },
+								},
+							},
+							{ deliverAs: "followUp", triggerTurn: true },
+						);
+						deliveredEarly.add(run);
+					} catch {
+						// Session tearing down; the closing message still includes this run.
+					}
+				};
 				void (async () => {
 					let text: string;
 					try {
@@ -954,7 +1156,11 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							groupId: toolCallId,
 							parentListening: background,
 							onControlReady,
-							onRunFinished: (run) => controlRegistry.delete(run),
+							onRunFinished: (run) => {
+								controlRegistry.delete(run);
+								deliverFinishedRun(run);
+							},
+							delivered: deliveredEarly,
 							onChildMessage,
 							watchdog,
 							isolation,
@@ -980,13 +1186,22 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					}
 					const summary = formatUsageSummary(aggregateUsage(runs));
 					const header = `[subagent results — ${mode}, ${runs.length} agent${runs.length === 1 ? "" : "s"}${summary ? ` · ${summary}` : ""}]`;
+					const deliveredEarlier = runs.filter((run) => deliveredEarly.has(run)).map((run) => run.name);
+					const details: SubagentResultsMessageDetails =
+						deliveredEarlier.length === 0
+							? { mode, runs }
+							: {
+									mode,
+									runs: runs.filter((run) => !deliveredEarly.has(run)),
+									group: { size: runs.length, finished: runs.length, stillRunning: [], deliveredEarlier },
+								};
 					try {
 						pi.sendMessage<SubagentResultsMessageDetails>(
 							{
 								customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
 								content: `${header}\n\n${text}`,
 								display: true,
-								details: { mode, runs },
+								details,
 							},
 							{ deliverAs: "followUp", triggerTurn: true },
 						);
@@ -1006,7 +1221,9 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							type: "text",
 							text: [
 								`Launched ${runs.length} subagent${runs.length === 1 ? "" : "s"} in the background (${mode} mode): ${names}.`,
-								"Their results will be delivered automatically as a follow-up message when they finish — do not poll or wait for them.",
+								mode === "parallel" && runs.length > 1
+									? "Each result is delivered automatically as a follow-up message the moment that subagent finishes — do not poll or wait for them."
+									: "Their results will be delivered automatically as a follow-up message when they finish — do not poll or wait for them.",
 								"Continue with other work or end your turn; the user can keep interacting and watch progress with /subagents.",
 							].join(" "),
 						},
