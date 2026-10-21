@@ -463,6 +463,15 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 }
 
 /**
+ * Import an extension module from disk the way path extensions are imported
+ * (jiti with the bundled virtual modules or aliases), without registering it.
+ * Built-in extensions use this to load file-based code shipped next to phi.
+ */
+export async function importExtensionFactory(extensionPath: string): Promise<ExtensionFactory | undefined> {
+	return loadExtensionModule(extensionPath);
+}
+
+/**
  * Create an Extension object with empty collections.
  */
 function createExtension(extensionPath: string, resolvedPath: string): Extension {

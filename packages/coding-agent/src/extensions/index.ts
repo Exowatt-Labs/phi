@@ -7,6 +7,7 @@ import llamaExtension from "./llama/index.ts";
 import loopExtension from "./loop/index.ts";
 import mcpExtension from "./mcp/index.ts";
 import memoryExtension from "./memory/index.ts";
+import phiRouterAutoExtension from "./phi-router-auto.ts";
 import stallGuardExtension from "./stall-guard/index.ts";
 import subagentsExtension from "./subagents/index.ts";
 import superviewFeedExtension from "./superview-feed.ts";
@@ -29,4 +30,5 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "loop", factory: loopExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },
+	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true },
 ];
