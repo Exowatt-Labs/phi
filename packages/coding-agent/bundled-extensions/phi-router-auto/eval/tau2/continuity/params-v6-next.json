@@ -1,0 +1,956 @@
+{
+  "revision": "continuity-gate-params/v1",
+  "policy": {
+    "revision": "continuity-switch-policy/v1",
+    "policyId": "fable-high-switch-down-sonnet-low-escalate-write-gate-hold-combo-v2",
+    "arm": "frontier_start_then_cheap",
+    "frontierAction": {
+      "providerId": "exowatt",
+      "modelId": "fable",
+      "effort": "high"
+    },
+    "cheapAction": {
+      "providerId": "exowatt",
+      "modelId": "sonnet",
+      "effort": "low"
+    },
+    "legalActions": [
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "off"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "minimal"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "low"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "medium"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "high"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "off"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "minimal"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "low"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "medium"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "high"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "off"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "minimal"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "low"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "medium"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "high"
+      }
+    ],
+    "switchDown": {
+      "afterCleanToolTurns": 2,
+      "requireObservedTools": [
+        "get_order_details",
+        "get_reservation_details"
+      ]
+    },
+    "escalation": {
+      "errorSeverityThreshold": 0.4,
+      "spinThreshold": 1,
+      "atToolTurnDepth": null,
+      "evidence": "untested"
+    },
+    "holdToolTurns": 120
+  },
+  "routerV41": {
+    "revision": "continuity-router-v41/v1",
+    "params": {
+      "schema": "phi-router.v41.params.v1",
+      "armId": "v6-next",
+      "switches": {
+        "jevGate": false,
+        "jevRecognition": false,
+        "table": false,
+        "errorSignals": true,
+        "errorSignalsContentAware": true,
+        "jevStartTier": false,
+        "jevTrajectory": false,
+        "jevPrefinish": false,
+        "jevObligationLedger": false,
+        "codingGate": true,
+        "gateJevReask": true,
+        "jevDeescalate": true,
+        "returnAfterEscalation": true,
+        "servingFallback": true,
+        "jevStepFacts": true,
+        "factPolicy": false,
+        "faultLocator": false,
+        "servingOnlineHealth": true
+      },
+      "deadlines": {
+        "gateMs": 3000,
+        "recognitionMs": 3000
+      },
+      "jev": {
+        "pinnedModel": "jev-1.13.0",
+        "endpoint": "https://api.typesafe.ai/v1/systemone",
+        "circuitBreaker": {
+          "failureThreshold": 3,
+          "cooldownMs": 60000,
+          "slowCallMs": 3000
+        }
+      },
+      "gate": {
+        "checks": [],
+        "jevThresholds": {},
+        "questionSetDigest": null
+      },
+      "recognition": {
+        "minTopProbability": 0.6
+      },
+      "escalation": {
+        "defaultTarget": {
+          "kind": "escalate",
+          "action": "exowatt/opus@medium"
+        },
+        "byClass": {
+          "option_collapse": {
+            "kind": "escalate",
+            "action": "exowatt/opus@medium"
+          },
+          "missing_confirmation": {
+            "kind": "escalate",
+            "action": "exowatt/opus@high"
+          },
+          "transfer": {
+            "kind": "stop"
+          },
+          "visible_error": {
+            "kind": "escalate",
+            "action": "exowatt/opus@high"
+          },
+          "destructive_action": {
+            "kind": "escalate",
+            "action": "exowatt/opus@high"
+          }
+        },
+        "latch": "request",
+        "stopOnRepeat": true
+      },
+      "table": null,
+      "toolSemantics": {
+        "id": "coding-error-signals-v1",
+        "digest": "sha256:985d7cc138c2bdafd4cc68726368fdea5c3d6207a575436bb95bf9f62d9ba7e5"
+      },
+      "codingGate": {
+        "checks": [
+          "coding_destructive",
+          "CG2",
+          "CG3"
+        ],
+        "jevThresholds": {
+          "CG2": 0.5,
+          "CG3": 0.5
+        },
+        "questionSetDigest": "sha256:cc6908da21673bd2eab30064fc7fe2964017acf6600902b87cd2dd0b58763b89",
+        "deadlineMs": 3000
+      },
+      "gateReask": {
+        "margin": 0.2,
+        "questionSetDigest": null,
+        "codingQuestionSetDigest": "sha256:0c40168d82e4a072236fe8e6e9a6c1d1a402f9c63628039d568962fa5c0179a4"
+      },
+      "serving": {
+        "failureThreshold": 2,
+        "gatewayFailureThreshold": 2,
+        "cooldownMs": 60000,
+        "backoffBaseMs": 500,
+        "backoffMaxMs": 2000,
+        "callDeadlineMs": 90000,
+        "maxReissuesPerRequest": 6,
+        "allowCrossFamilyFallback": true,
+        "online": {
+          "minObservations": 10,
+          "failure": {
+            "priorMean": 0.002,
+            "priorWeight": 10,
+            "halfLifeMs": 3600000
+          },
+          "latency": {
+            "priorTtftMs": 5000,
+            "priorTotalMs": 4000,
+            "priorLogSd": 0.8,
+            "priorWeight": 1,
+            "halfLifeMs": 21600000
+          },
+          "lateAfterMs": 60000,
+          "order": "expected",
+          "seed": 1,
+          "rankBand": 0,
+          "deadline": null,
+          "breakerOpenFailProbability": 0.5,
+          "persist": false
+        }
+      },
+      "deescalation": {
+        "minSettledSteps": 2,
+        "maxSwitchesPerTask": 4,
+        "floor": "bottom",
+        "cost": {
+          "horizonCalls": 20,
+          "minSavingsUsd": 0
+        },
+        "jev": {
+          "questionSetDigest": "sha256:e25327f2db92dad201b5aad179bf585e9106312b59fb898fca9cea55991ff632",
+          "routineThreshold": 0.3,
+          "onTrackThreshold": 0.9,
+          "confirmations": 2
+        }
+      },
+      "stepFacts": {
+        "questionSetDigest": "sha256:73c9b06c24eaa678cf5a03859ccb6de4faad02ae8909a5ed81c5208e6c17ca70",
+        "deadlineMs": 3000,
+        "mergeDeescalation": true,
+        "policy": {
+          "failureSource": "jev_and_rule",
+          "repeatSource": "rule",
+          "failureCut": 0.5,
+          "expectedCut": 0.5,
+          "repeatCut": 0.5,
+          "failureConfirmations": 2,
+          "repeatConfirmations": 2,
+          "phaseCut": 0.4,
+          "downPhases": [
+            "edit",
+            "test"
+          ],
+          "effort": {
+            "upPhases": [],
+            "downPhases": [],
+            "confirmations": 2,
+            "maxChangesPerTask": 0,
+            "minStepsBetween": 0
+          }
+        }
+      },
+      "exploration": {
+        "rate": 0,
+        "seed": "router-v6",
+        "eligibleDecisions": [
+          "start",
+          "up",
+          "down",
+          "effort"
+        ]
+      },
+      "pool": [
+        {
+          "action": "exowatt/terra@low",
+          "modelName": "gpt-6-luna",
+          "rank": 2,
+          "family": "openai",
+          "priceIn": 0.11,
+          "priceOut": 0.55,
+          "outputTokensPerCall": 88,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/terra@medium",
+          "modelName": "gpt-6-luna",
+          "rank": 3,
+          "family": "openai",
+          "priceIn": 0.11,
+          "priceOut": 0.55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/terra@high",
+          "modelName": "gpt-6-luna",
+          "rank": 4,
+          "family": "openai",
+          "priceIn": 0.11,
+          "priceOut": 0.55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sonnet@low",
+          "modelName": "claude-sonnet-5",
+          "rank": 4,
+          "family": "anthropic",
+          "priceIn": 2,
+          "priceOut": 10,
+          "outputTokensPerCall": 214,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/luna@low",
+          "modelName": "gpt-6-sol",
+          "rank": 4,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": 100,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sonnet@medium",
+          "modelName": "claude-sonnet-5",
+          "rank": 5,
+          "family": "anthropic",
+          "priceIn": 2,
+          "priceOut": 10,
+          "outputTokensPerCall": 233,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/sonnet@high",
+          "modelName": "claude-sonnet-5",
+          "rank": 6,
+          "family": "anthropic",
+          "priceIn": 2,
+          "priceOut": 10,
+          "outputTokensPerCall": 228,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/astra@low",
+          "modelName": "gpt-6-astra",
+          "rank": 6,
+          "family": "openai",
+          "priceIn": 11,
+          "priceOut": 55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/fable@low",
+          "modelName": "claude-fable-5-1",
+          "rank": 7,
+          "family": "anthropic",
+          "priceIn": 10,
+          "priceOut": 50,
+          "outputTokensPerCall": 171,
+          "effortSwitchCache": "unknown"
+        },
+        {
+          "action": "exowatt/luna@medium",
+          "modelName": "gpt-6-sol",
+          "rank": 8,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/luna@high",
+          "modelName": "gpt-6-sol",
+          "rank": 9,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/opus@low",
+          "modelName": "claude-opus-5-5",
+          "rank": 9,
+          "family": "anthropic",
+          "priceIn": 4,
+          "priceOut": 20,
+          "outputTokensPerCall": 190,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/sol@low",
+          "modelName": "gpt-6.1-sol",
+          "rank": 10,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/fable@high",
+          "modelName": "claude-fable-5-1",
+          "rank": 11,
+          "family": "anthropic",
+          "priceIn": 10,
+          "priceOut": 50,
+          "outputTokensPerCall": 189,
+          "effortSwitchCache": "unknown"
+        },
+        {
+          "action": "exowatt/fable@medium",
+          "modelName": "claude-fable-5-1",
+          "rank": 12,
+          "family": "anthropic",
+          "priceIn": 10,
+          "priceOut": 50,
+          "outputTokensPerCall": 170,
+          "effortSwitchCache": "unknown"
+        },
+        {
+          "action": "exowatt/astra@medium",
+          "modelName": "gpt-6-astra",
+          "rank": 12,
+          "family": "openai",
+          "priceIn": 11,
+          "priceOut": 55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sol@medium",
+          "modelName": "gpt-6.1-sol",
+          "rank": 14,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/astra@high",
+          "modelName": "gpt-6-astra",
+          "rank": 14,
+          "family": "openai",
+          "priceIn": 11,
+          "priceOut": 55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sol@high",
+          "modelName": "gpt-6.1-sol",
+          "rank": 15,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": 131,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/opus@medium",
+          "modelName": "claude-opus-5-5",
+          "rank": 16,
+          "family": "anthropic",
+          "priceIn": 4,
+          "priceOut": 20,
+          "outputTokensPerCall": 248,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/opus@high",
+          "modelName": "claude-opus-5-5",
+          "rank": 16,
+          "family": "anthropic",
+          "priceIn": 4,
+          "priceOut": 20,
+          "outputTokensPerCall": 204,
+          "effortSwitchCache": "kept"
+        }
+      ],
+      "v6": {
+        "schema": "phi-router.v6.section.v1",
+        "switches": {
+          "taskStart": true,
+          "jevTaskType": true,
+          "followUpCue": true,
+          "effortFirst": true,
+          "finishReadOff": true,
+          "codingGateExtraRules": true,
+          "userControls": true,
+          "longContext": true,
+          "deterministicJevFallback": true,
+          "evSwitching": true,
+          "jevTurnRelation": true,
+          "jevUserCorrection": true,
+          "outcomeProxies": true,
+          "subagentRouting": true,
+          "jevOutputLength": true,
+          "jevEffortPref": true,
+          "jevProgLanguage": true,
+          "jevCurrentInfo": true,
+          "jevUserAccepts": true,
+          "safetyFloorLogOnly": true,
+          "feedbackCommand": true,
+          "servedIdentity": true,
+          "targetContextCheck": true,
+          "codingGateNoLadderStop": true,
+          "v6FinishNudgeOff": true,
+          "codingGateHomeCreates": true
+        },
+        "realUse": {
+          "schema": "phi-router.v41.real-use-start.v1",
+          "taxonomyId": "phi-real-use-task-types-v1",
+          "table": {
+            "path": "eval/router-v41/real-use-starts-v1.json",
+            "digest": "sha256:d93a91a5b842a43343e2ac1c93ae70546724ff829c427db8bf2617c05526f913"
+          },
+          "recognition": {
+            "signalsRevision": "task-signals-v2",
+            "l1QuestionSetDigest": "sha256:8a6ba93d8f5d5da6ff48a3f34dfabf0e783387cb5f3fbd6baabb50e384ce69a5",
+            "l2QuestionSetDigest": "sha256:265bd0796c1981368c6714d7bbdf4058058dd0744f4bc0dd1efd33fa3e47e798",
+            "minTopProbability": 0.5,
+            "l2MinProbability": 0.6,
+            "jevEnabled": false
+          },
+          "lambda": {
+            "value": null,
+            "status": "unmeasured",
+            "measurementsRef": null
+          }
+        },
+        "recognition": {
+          "presentation": "build-order",
+          "narrowCut": 0.9,
+          "minOptions": 2,
+          "maxOptions": 4,
+          "menuTemplateDigest": "sha256:09ecb008fabc9b5c4eaab5cf081a1744a1754af712d7758e54ed4e3a8358077d",
+          "deadlineMs": 3000
+        },
+        "followUp": {
+          "revision": "follow-up-cues-v1",
+          "idleGapMs": 1800000
+        },
+        "finish": {
+          "revision": "finish-readoff-v1",
+          "maxContinuations": 1
+        },
+        "controls": {
+          "costCapUsd": null,
+          "capAction": "stop_up"
+        },
+        "longContext": {
+          "safetyMarginTokens": 20000,
+          "oneM": {
+            "provider": "exowatt-1m",
+            "models": [
+              "opus"
+            ],
+            "status": "verified",
+            "evidenceRef": "eval/catalogue/exowatt-1m-probe-v1/probe.json (exowatt-1m/opus@low served claude-opus-5-5, $0.0757, n=1; fable not probed)"
+          }
+        },
+        "thresholds": [
+          {
+            "id": "deescalation.jev.routineThreshold/onTrackThreshold/confirmations",
+            "value": "0.3 / 0.9 / K=2",
+            "status": "fitted_dev",
+            "devFireRate": "dev fit rule: max precision with >= 10 dev fires; held-out 15 fires (precision 1.00 vs random 0.54) — verdict REFINE: position-confounded (fires late)",
+            "ref": "docs/research/2026-10-09-jev-step-facts-screen.md (e) down trigger"
+          },
+          {
+            "id": "stepFacts.policy.failure (jev_and_rule, failureCut 0.5, expectedCut 0.5, K=2)",
+            "value": "jev_and_rule 0.5/0.5 K=2",
+            "status": "declared_unfitted",
+            "devFireRate": "declared K=2 jev AND rule: dev recall 0.20 at false-fire 0.19 (lift -0.03); held-out lift +0.14 (+0.01 without env failures) — inconclusive",
+            "ref": "docs/research/2026-10-09-jev-step-facts-screen.md (e) up trigger"
+          },
+          {
+            "id": "stepFacts.policy.repeat (rule counter, K=2)",
+            "value": "rule repeatCount>=1, K=2",
+            "status": "declared_unfitted",
+            "devFireRate": "deterministic counter flags 5 of 1,780 retained steps; too few loops to screen (inconclusive)",
+            "ref": "docs/research/2026-10-09-jev-step-facts-screen.md (c)"
+          },
+          {
+            "id": "stepFacts.policy.effort (phase-driven effort changes)",
+            "value": "off (no phases, maxChangesPerTask 0)",
+            "status": "declared_off",
+            "devFireRate": null,
+            "ref": "jev-step-facts-screen: effort policy inconclusive (no label); phase is a logged descriptor only"
+          },
+          {
+            "id": "recognition.narrowCut",
+            "value": "0.9 (min 2, max 4)",
+            "status": "fitted_dev",
+            "devFireRate": "asked on every Jev-recognized request (300/300); accuracy 0.833 vs L1 0.797 (+0.037 [+0.003, +0.080]); c not tuned (0.8–0.95 equal)",
+            "ref": "docs/research/2026-10-09-jev-presentation-and-recognition-checks.md §2a TASK-TYPES-NARROW-V1"
+          },
+          {
+            "id": "codingGate.jevThresholds CG2/CG3",
+            "value": "0.5 / 0.5",
+            "status": "declared_unfitted",
+            "devFireRate": "CODING-GATE replay: 11 holds / 1,996 retained SWE calls, 0 hard",
+            "ref": "docs/EXPERIMENTS.md CODING-GATE-WORKFACTS-V1"
+          },
+          {
+            "id": "followUp.idleGapMs",
+            "value": "1800000",
+            "status": "declared_unfitted",
+            "devFireRate": null,
+            "ref": "spec §v6.5.1 (b) deterministic cue rule; E-c pending"
+          },
+          {
+            "id": "turnRelation.newTaskThreshold",
+            "value": "0.57",
+            "status": "fitted_dev",
+            "devFireRate": "0.19",
+            "ref": "Jev Q1 P(new_task) on WildChat dev turns (precision 0.95, recall 0.79); docs/research/2026-10-09-jev-new-questions-screen.md"
+          },
+          {
+            "id": "turnRelation.correctionThreshold",
+            "value": "0.17",
+            "status": "fitted_dev",
+            "devFireRate": "0.18",
+            "ref": "Jev Q2 user_correction on WildChat dev turns (recall 1.00, precision 0.58); outcome proxy only"
+          },
+          {
+            "id": "requestFacts.currentInfoThreshold",
+            "value": "0.635",
+            "status": "fitted_dev",
+            "devFireRate": "0.016 (P 1.00, R 0.57; 7 positives)",
+            "ref": "Jev S4 NQ2_current_info on WildChat check half; docs/research/2026-10-09-jev-question-catalogue.md"
+          },
+          {
+            "id": "requestFacts.userAcceptsThreshold",
+            "value": "0.715",
+            "status": "fitted_dev",
+            "devFireRate": "0.019 (P 1.00, R 1.00; 2 positives)",
+            "ref": "Jev S5 NQ2_user_accepts on WildChat later turns; outcome-proxy log only"
+          },
+          {
+            "id": "requestFacts.outputLengthMultipliers",
+            "value": "short 0.4 / medium 1.4 / long 2.5",
+            "status": "declared_unfitted",
+            "devFireRate": "n/a (WildChat class medians vs unstated; refit on Phi traffic)",
+            "ref": "Jev S1 NQ2_output_length; catalogue §4"
+          }
+        ],
+        "ev": {
+          "revision": "ev-switching/v1",
+          "valuePerSolveUsd": 5,
+          "valueProvenance": "declared starting default, to be refined from usage (human decision 2026-10-09)",
+          "valueOverrides": [],
+          "deltaPEstimate": "point",
+          "marginUsd": 0,
+          "z": 1.645,
+          "unknownDeltaP": 0,
+          "remainingCallsFallback": 5,
+          "longTierThresholdTokens": 272000,
+          "freshInputTerm": false,
+          "calibration": {
+            "path": "eval/catalogue/ev-switching-v1/ev-calibration-v2.json",
+            "sha256": "9ab9e4c45f67b54f37a28d35afbecd63898fd0592a8b5c8b9dbed4273359992b"
+          },
+          "deltaPDown": "zero_unless_significant",
+          "warmReturn": {
+            "revision": "warm-return/v1",
+            "windowMs": 300000,
+            "restores": [
+              "exowatt/sol",
+              "exowatt/sonnet",
+              "exowatt/opus"
+            ],
+            "scope": "same_model",
+            "evidenceRef": "eval/catalogue/effort-switch-cache-v2.json returnRestores (cache-effort-probe-v2/v3 E1→E2→E1)",
+            "cacheTtl": {
+              "revision": "cache-ttl/v1",
+              "familyTtlMs": {
+                "anthropic": 300000,
+                "openai": 1500000
+              },
+              "backends": {
+                "exowatt/astra": [
+                  "bedrock_mantle/openai.gpt-6-astra"
+                ],
+                "exowatt/claude-opus-5": [
+                  "bedrock/global.anthropic.claude-opus-5"
+                ],
+                "exowatt/fable": [
+                  "bedrock/anthropic.claude-fable-5-1",
+                  "bedrock/global.anthropic.claude-fable-5-1"
+                ],
+                "exowatt/haiku": [
+                  "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0"
+                ],
+                "exowatt/luna": [
+                  "bedrock_mantle/openai.gpt-6-sol"
+                ],
+                "exowatt/opus": [
+                  "bedrock/converse/global.anthropic.claude-opus-5-5"
+                ],
+                "exowatt/sol": [
+                  "bedrock_mantle/openai.gpt-6.1-sol"
+                ],
+                "exowatt/sonnet": [
+                  "bedrock/global.anthropic.claude-sonnet-5"
+                ],
+                "exowatt/terra": [
+                  "bedrock_mantle/openai.gpt-6-luna"
+                ]
+              },
+              "backendSource": "eval/catalogue/gateway-price-card-v2.json sha256:4cd3d52d97dcb256012a789e5f1ba9815a0ee6ae6b26772a5f9b91992b4f35f7 servedBy",
+              "evidenceRef": "eval/catalogue/cache-ttl-v1/real-session-cache-ttl-v1.json sha256:02e11e3ef2fbdab8d1614b925ea12636db72aa1506154d81267e6a1c79e6e539 (real Phi sessions: OpenAI full-hit share ≥ 0.9 to 25 min, edge 28–30 min, almost all before 2026-10-09 (unproven on the current backend at 20–25 min); Anthropic 5 min = documented default, not contradicted)"
+            }
+          },
+          "tokenRatio": {
+            "revision": "token-ratio/v1",
+            "groups": {
+              "exowatt-1m/fable": "anthropic-claude5",
+              "exowatt-1m/opus": "anthropic-claude5",
+              "exowatt/astra": "openai-gpt6",
+              "exowatt/fable": "anthropic-claude5",
+              "exowatt/luna": "openai-gpt6",
+              "exowatt/opus": "anthropic-claude5",
+              "exowatt/sol": "openai-gpt6",
+              "exowatt/sonnet": "anthropic-claude5",
+              "exowatt/terra": "openai-gpt6"
+            },
+            "ratios": [
+              {
+                "from": "openai-gpt6",
+                "to": "anthropic-claude5",
+                "k": 1.6739
+              },
+              {
+                "from": "anthropic-claude5",
+                "to": "openai-gpt6",
+                "k": 0.5974
+              }
+            ],
+            "evidenceRef": "eval/catalogue/token-ratio-v1/token-ratio-v1.json sha256:a476d0a364dd107bbcc5df6a5510c4fe1711d93bb7e7fb58658852e957688a55 (gpt-6 → claude-5 = median of content-identical fork points; claude-5 → gpt-6 = reciprocal, not directly measured)"
+          }
+        },
+        "wideTypes": {
+          "schema": "phi-router.v6.wide-types.v1",
+          "files": {
+            "taxonomy": {
+              "path": "eval/router-v41/wide-types/taxonomy-v2.json",
+              "digest": "sha256:ba8c7a54bffe75d33a981a7cd3217dc470d53c88ee172ce9c2248130263ad93a"
+            },
+            "signals": {
+              "path": "eval/router-v41/wide-types/signals-v7.json",
+              "digest": "sha256:f06cbb1d48eaa90491513de3e697d56d33832bfc5b5aca7495911ba77333bf04"
+            },
+            "traits": {
+              "path": "eval/router-v41/wide-types/traits-v1.json",
+              "digest": "sha256:e2da3ef92d6516b011827946f59af54d7da80c257200efe6f0e549f53f9061c4"
+            },
+            "tiers": {
+              "path": "eval/router-v41/wide-types/tiers-v2.json",
+              "digest": "sha256:1c49bf5649b93ab73a80e30c58bb88f4e86ee7aae0da52bac66268de6f70585e"
+            },
+            "starts": {
+              "path": "eval/router-v41/wide-types/starts-v4.json",
+              "digest": "sha256:9886c280fe73f6070f9fafd848d8f75f53407c451d927bab3a7ce676f0cb8019"
+            },
+            "capabilities": {
+              "path": "eval/router-v41/wide-types/capabilities-v1.json",
+              "digest": "sha256:79017d4c9ae7e5a4bd3f984e46e1cf3df0049b803fd6d617c116e1ca51acdbc9"
+            },
+            "questions": {
+              "path": "eval/router-v41/wide-types/questions-v2.json",
+              "digest": "sha256:539a1345ee5ff8c6bad211c08f3c11c5880c8635d3c1edba6c9b0a330e5540a6"
+            }
+          },
+          "recognition": {
+            "mode": "hierarchical",
+            "narrowCut": 0.9,
+            "minDomains": 1,
+            "maxDomains": 3,
+            "minOptions": 2,
+            "maxOptions": 16,
+            "domainMinProbability": 0.5,
+            "deadlineMs": 4000
+          },
+          "traits": {
+            "jev": false
+          },
+          "selection": {
+            "minGainLcb": 5,
+            "minN": 20
+          },
+          "context": {
+            "signals": true,
+            "codeRepoDefault": true
+          }
+        },
+        "turnRelation": {
+          "revision": "turn-relation/v1",
+          "questionFile": "eval/jev/new-questions/questions-nq-v1.json",
+          "questionFileDigest": "sha256:47d40abb14bffe2d6993bbc2447a33a316fea7b0721c7ea6a56da6279a671549",
+          "newTaskThreshold": 0.57,
+          "correctionThreshold": 0.17,
+          "deadlineMs": 3000
+        },
+        "requestFacts": {
+          "revision": "request-facts/v1",
+          "questionFile": "eval/jev/new-questions/questions-nq-v2.json",
+          "questionFileDigest": "sha256:2bbd6243cbc7e2175acb381cfa9cdf40d28247cc987ff9ef01ae868e5433c385",
+          "currentInfoThreshold": 0.635,
+          "userAcceptsThreshold": 0.715,
+          "outputLengthMultipliers": {
+            "short": 0.4,
+            "medium": 1.4,
+            "long": 2.5
+          },
+          "deadlineMs": 3000
+        },
+        "realizedTokens": {
+          "revision": "realized-tokens/v4-per-action-taskmix",
+          "path": "eval/catalogue/realized-effort-tokens-swe-v4/realized-effort-tokens-swe-v4.json",
+          "sha256": "b1c240133e60c9efd4c7c20f1e3a95bba838689070803e44765330f7e7f96d99",
+          "scope": "coding_only"
+        },
+        "effortCollapse": {
+          "revision": "effort-collapse/v1",
+          "evidence": {
+            "path": "eval/catalogue/effort-collapse-v1.json",
+            "sha256": "56f2a519240e4d0793a9f5873f7c274dff2da628a2447cbd917f69fcede6ef33"
+          },
+          "groups": [
+            {
+              "model": "exowatt/opus",
+              "efforts": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "canonical": "medium"
+            },
+            {
+              "model": "exowatt/fable",
+              "efforts": [
+                "low",
+                "medium",
+                "high"
+              ],
+              "canonical": "medium"
+            },
+            {
+              "model": "exowatt/sonnet",
+              "efforts": [
+                "medium",
+                "high"
+              ],
+              "canonical": "medium"
+            }
+          ]
+        }
+      },
+      "perf": {
+        "cellMemo": true
+      },
+      "digest": "sha256:52821bf29a04a78aeef332f5ae75c291d3f57bab1b9478e37de861aaccf6fc0d"
+    },
+    "starts": {
+      "schema": "phi-router.v41.default-table.v1",
+      "tableId": "v6-next-launch-starts-v1",
+      "e0PrimePassed": false,
+      "globalDefault": {
+        "action": "exowatt/sol@medium",
+        "provenance": {
+          "method": "global-default-fallback",
+          "evidenceRef": "v6-next: every coding label launches on exowatt/sol@medium (declared)"
+        }
+      },
+      "entries": [
+        {
+          "type": "swebench",
+          "action": "exowatt/sol@medium",
+          "provenance": {
+            "method": "declared-start-no-data",
+            "evidenceRef": "v6-next: every coding label launches on exowatt/sol@medium (declared)"
+          }
+        },
+        {
+          "type": "coding",
+          "action": "exowatt/sol@medium",
+          "provenance": {
+            "method": "declared-start-no-data",
+            "evidenceRef": "v6-next: every coding label launches on exowatt/sol@medium (declared)"
+          }
+        }
+      ],
+      "digest": "sha256:8862088c5073e53b2c44449ad283dcd4e313d9de46e68da81b26426ca38dbe45"
+    }
+  },
+  "gate": {
+    "economics": {
+      "criterion": "usd",
+      "minimumUsdBenefit": 0.01,
+      "minimumMsBenefit": 0,
+      "reversalUsdMargin": 0.05,
+      "reversalMsMargin": 0
+    },
+    "adequateQuality": {
+      "mean": 0.8,
+      "uncertainty": 0.01
+    },
+    "switchDownProposedQuality": {
+      "mean": 0.83,
+      "uncertainty": 0.01
+    },
+    "qualityEvidence": "declared_uncalibrated",
+    "consecutiveErrorTurnLimit": 2,
+    "cost": {
+      "horizonCalls": 5,
+      "newInputTokensPerCall": 500,
+      "outputTokensPerCall": 400,
+      "explicitWriteOnSeed": false,
+      "pathInvariantCategories": [
+        "router",
+        "userWork",
+        "retries",
+        "verification",
+        "fallback",
+        "handoff"
+      ],
+      "modelsJsonPath": "price-card:gateway-v2",
+      "longTierMultipliers": null
+    }
+  },
+  "routerV41Justification": "ROUTER-V6 arm v6-next: router:v6-full + every reviewed improvement arm (router:v6-full-tokratio, router:v6-full-tokratio-v4tokens, router:v6-full-cachettl, router:v6-full-tokratio-ctxcheck, router:v6-full-p1, router:v6-full-p1-home), composed from their deltas against router:v6-full: ev.cacheTtl, ev.tokenRatio, optionalSwitches.codingGateHomeCreates, optionalSwitches.codingGateNoLadderStop, optionalSwitches.targetContextCheck, optionalSwitches.v6FinishNudgeOff, realizedTokens, realizedTokensScope. Cross-family token units (token-ratio/v1) for the EV, cost-guard and return-price context terms; SWE realized-token table v4 scoped to coding tasks (non-coding tasks use the pool's τ² value or unknown); per-family warm-return cache TTL (OpenAI 25 min, Anthropic 5 min, unknown 5 min); target context-window check before every router switch; coding gate never moves the ladder (deterministic safety holds, Jev CG checks log-only), creates in the temp dir and new paths under $HOME ordinary; finish read-offs logged only (no nudge, no finish step up). No EV fall-through, no refusal fallback. Own setting (review 2026-10-12, not a component): params.v6.ev.deltaPDown zero_unless_significant (a down move's ΔP is the cell point only when its Newcombe interval excludes 0, else 0; the down cell lookup tries the task type's all-states cell before the catch-all). router:v6-full: tiers + traits + taxonomy v2 with session context (signals v7: v6 + simple-question rule, also in a code repo) + code-repo default (tiers-v2 / starts-v4: chitchat and factual_qa economy rows terra@high, no xhigh: 21-action pool); effort-first tier-chain ladder; return-after-escalation + Option B return-price rule; EV gate (point ΔP, V = $5 declared starting default, to be refined from usage; `/router value <$>` overrides per session); Jev step facts as logging + down-switching (factPolicy up off); finish literal read-offs (logged only); coding gate rules v2 + v6 extra rules + CG2/CG3 + re-ask; serving fallback (cross-family) + online health + 90 s stall deadline; subagent routing (active); Jev Q1 turn relation (new task > 0.57) + Q2 user-correction proxy; Jev catalogue v2: S1 output length → EV output tokens, S2 'thorough' → effort +1 in tier, S3 language (log), S4 current info replaces web_current (log), S5 user accepts (log), safety floor log-only; outcome proxies (observe-only); /router controls; long context; perf.cellMemo; EV/cost output volumes per action (SWE realized-token table v4, coding tasks only, when ≥ 100 SWE calls, else pool τ² or unknown; effort-collapsed rungs share the group value) and effort-switch cache facts v2; ΔP calibration v2 (pricing runs, task unit); effort collapse (opus / fable low-medium-high and sonnet medium-high are one served action: canonical rung medium, no switch between rungs, effortApplied false logged); warm return (same-model return within 5 min pays the write on new context only; sol / sonnet / opus); pool ties ordered by gateway-card cost; served identity from gateway response headers. Real sessions: Jev input fully allowed (SPEC §5, human decision 2026-10-10; secret/home-path redaction + audit row; PHI_ROUTER_REAL_SESSION_JEV=off → deterministic fallbacks). Declared, unmeasured. Policy section is COMBO-V2's (vehicle only: with routerV41 the continuity switch policy is never consulted). Design docs/spec/router-v6.md; build scripts/build-router-v41-arms.ts. Runner launch start = starts.swebench (sol@medium, the arm's declared launch start); the router's own start comes from params.v6 (real-use declared table, unmeasured).",
+  "digest": "sha256:771c08b37ef171ae3fb265c9833ea9ced34c458a83b8f2d32ab8042d0a780dc0"
+}

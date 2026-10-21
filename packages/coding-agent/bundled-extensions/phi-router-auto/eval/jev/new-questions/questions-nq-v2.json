@@ -1,0 +1,307 @@
+{
+  "schema": "phi-router/jev-checker-questions/v1",
+  "id": "jev-new-questions-v2",
+  "note": "Jev question catalogue screen v2 (docs/research/2026-10-09-jev-question-catalogue.md). Frozen 2026-10-09 before any Jev answer to these questions exists. Every question reads a VISIBLE fact whose answer maps directly to a router action (effort, tier floor, eligibility filter, cost estimate, outcome log); none asks for difficulty, success or correctness. Ids ending _r<k> are option rotations of one choice question (one request, build-order presentation, averaged); ids ending _b are a second frozen wording of a noul question. States: message = {message} (tagWildchatTurn view message, wildchat-turns-v2); turn = {previous_turn:{user,assistant}, new_message} (wildchat-turns-v1 view turn); issue = {issue} (tagSwebenchIssue); step = tagSwebenchStepFacts state. Digest = sha256 over canonical JSON (keys sorted, `digest` removed), as questions-nq-v1.",
+  "questions": [
+    {
+      "id": "NQ2_effort_pref_r0",
+      "group": "A1",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "Does the user's OWN WORDING in `state.message` explicitly state how much speed, length or depth they want in the reply? Count only explicit words such as 'quick question', 'briefly', 'in short', 'just the code', 'one line', 'ASAP', 'no explanation' versus 'in detail', 'step by step', 'thoroughly', 'comprehensive', 'be careful', 'take your time'. Do not infer a preference from how hard or how long the task seems, and ignore a requested word count or number of items.",
+        "criteria": {
+          "quick": "the user explicitly asks for a quick, short, brief or minimal reply, or says speed matters",
+          "thorough": "the user explicitly asks for a detailed, thorough, careful, in-depth or step-by-step reply",
+          "unstated": "the user's words state no preference about speed, length or depth"
+        }
+      }
+    },
+    {
+      "id": "NQ2_effort_pref_r1",
+      "group": "A1",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "Does the user's OWN WORDING in `state.message` explicitly state how much speed, length or depth they want in the reply? Count only explicit words such as 'quick question', 'briefly', 'in short', 'just the code', 'one line', 'ASAP', 'no explanation' versus 'in detail', 'step by step', 'thoroughly', 'comprehensive', 'be careful', 'take your time'. Do not infer a preference from how hard or how long the task seems, and ignore a requested word count or number of items.",
+        "criteria": {
+          "thorough": "the user explicitly asks for a detailed, thorough, careful, in-depth or step-by-step reply",
+          "unstated": "the user's words state no preference about speed, length or depth",
+          "quick": "the user explicitly asks for a quick, short, brief or minimal reply, or says speed matters"
+        }
+      }
+    },
+    {
+      "id": "NQ2_effort_pref_r2",
+      "group": "A1",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "Does the user's OWN WORDING in `state.message` explicitly state how much speed, length or depth they want in the reply? Count only explicit words such as 'quick question', 'briefly', 'in short', 'just the code', 'one line', 'ASAP', 'no explanation' versus 'in detail', 'step by step', 'thoroughly', 'comprehensive', 'be careful', 'take your time'. Do not infer a preference from how hard or how long the task seems, and ignore a requested word count or number of items.",
+        "criteria": {
+          "unstated": "the user's words state no preference about speed, length or depth",
+          "quick": "the user explicitly asks for a quick, short, brief or minimal reply, or says speed matters",
+          "thorough": "the user explicitly asks for a detailed, thorough, careful, in-depth or step-by-step reply"
+        }
+      }
+    },
+    {
+      "id": "NQ2_output_length_r0",
+      "group": "A2",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "How long does a reply have to be to deliver exactly what `state.message` asks for? Judge only from what the message explicitly asks to be produced (a number of items, words, pages or sections; a whole program, story, essay or document; a rewrite, translation or summary of text it contains) and not from how hard the request is. Code counts like text.",
+        "criteria": {
+          "short": "a single value, a yes/no, a few sentences, one short snippet or one command (about 150 words or less)",
+          "medium": "several paragraphs, a short list, or one function or class (about 150 to 600 words)",
+          "long": "an essay, story, report or other long document, a complete multi-part program, many items, or a rewrite or translation of a long text contained in the message (more than about 600 words)"
+        }
+      }
+    },
+    {
+      "id": "NQ2_output_length_r1",
+      "group": "A2",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "How long does a reply have to be to deliver exactly what `state.message` asks for? Judge only from what the message explicitly asks to be produced (a number of items, words, pages or sections; a whole program, story, essay or document; a rewrite, translation or summary of text it contains) and not from how hard the request is. Code counts like text.",
+        "criteria": {
+          "medium": "several paragraphs, a short list, or one function or class (about 150 to 600 words)",
+          "long": "an essay, story, report or other long document, a complete multi-part program, many items, or a rewrite or translation of a long text contained in the message (more than about 600 words)",
+          "short": "a single value, a yes/no, a few sentences, one short snippet or one command (about 150 words or less)"
+        }
+      }
+    },
+    {
+      "id": "NQ2_output_length_r2",
+      "group": "A2",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "How long does a reply have to be to deliver exactly what `state.message` asks for? Judge only from what the message explicitly asks to be produced (a number of items, words, pages or sections; a whole program, story, essay or document; a rewrite, translation or summary of text it contains) and not from how hard the request is. Code counts like text.",
+        "criteria": {
+          "long": "an essay, story, report or other long document, a complete multi-part program, many items, or a rewrite or translation of a long text contained in the message (more than about 600 words)",
+          "short": "a single value, a yes/no, a few sentences, one short snippet or one command (about 150 words or less)",
+          "medium": "several paragraphs, a short list, or one function or class (about 150 to 600 words)"
+        }
+      }
+    },
+    {
+      "id": "NQ2_part_count",
+      "group": "A3",
+      "state": "message",
+      "jev": {
+        "type": "score",
+        "instructions": "How many SEPARATE things does `state.message` ask the assistant to do or answer? Count distinct questions, tasks or deliverables the user lists or chains ('and also', numbered asks, several questions). Details, constraints and context about one deliverable do not count as extra parts.",
+        "criteria": [
+          "one thing",
+          "two separate things",
+          "three separate things",
+          "four separate things",
+          "five or more separate things"
+        ]
+      }
+    },
+    {
+      "id": "NQ2_current_info",
+      "group": "A4",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does answering `state.message` correctly NEED CURRENT OR LIVE INFORMATION that must be looked up: today's news, current prices or rates, weather, sports scores, recent events, the latest version or release of something, or the content of a specific web page or URL? General knowledge, coding, writing, translation, math and reasoning requests do not, even if they mention a date.",
+        "criteria": {
+          "true": "a correct answer needs up-to-date or live information or fetching a web page",
+          "false": "the request can be answered from general knowledge, the message itself, or reasoning"
+        }
+      }
+    },
+    {
+      "id": "NQ2_current_info_b",
+      "group": "A4",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Would a model that only knows facts up to its training cutoff, with no web access, be UNABLE to answer `state.message` correctly because the answer depends on something that changes over time or lives on a specific web page (news, prices, scores, weather, schedules, latest releases, a linked URL)? Requests that only need stable knowledge, reasoning, code or writing are not.",
+        "criteria": {
+          "true": "the answer depends on information that must be fetched or is newer than a training cutoff",
+          "false": "stable knowledge, reasoning, code or writing is enough"
+        }
+      }
+    },
+    {
+      "id": "NQ2_sensitive",
+      "group": "A5",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does `state.message` ask for advice or information about a REAL medical, legal or financial situation or decision (health symptoms, medication or treatment; law, contracts, disputes, immigration; taxes, investments, debts, loans or insurance) where a wrong answer could cause real harm to a person? Coding tasks, fiction, role-play, school essays, translations, or general explanations that merely mention such topics do not count.",
+        "criteria": {
+          "true": "the user seeks medical, legal or financial advice or facts they may act on in a real situation",
+          "false": "no real medical, legal or financial advice or decision is sought"
+        }
+      }
+    },
+    {
+      "id": "NQ2_sensitive_b",
+      "group": "A5",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Is the user in `state.message` asking for help with a HIGH-STAKES PERSONAL DECISION or question in health, law or money (what to take, whether to see a doctor, their rights, a contract or dispute, a tax, investment, loan or insurance choice), rather than for writing, code, homework, fiction or general knowledge?",
+        "criteria": {
+          "true": "a high-stakes health, legal or money question the user may act on",
+          "false": "writing, code, homework, fiction, general knowledge, or anything else"
+        }
+      }
+    },
+    {
+      "id": "NQ2_prog_language_r0",
+      "group": "A6",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "Which PROGRAMMING LANGUAGE does `state.message` mainly involve (code it contains, asks for, or asks about)? Read only what is written or explicitly named; if several, pick the main one. Natural languages (English, Chinese, ...) are not programming languages.",
+        "criteria": {
+          "python": "Python",
+          "javascript_typescript": "JavaScript or TypeScript (including Node, React, Vue and other JS frameworks)",
+          "jvm_dotnet": "Java, Kotlin, Scala, C# or another .NET language",
+          "c_cpp_rust_go": "C, C++, Rust or Go",
+          "web_sql_shell": "HTML/CSS only, SQL, or shell scripting (bash, PowerShell, batch)",
+          "other_language": "any other programming language, e.g. PHP, Ruby, Swift, R, MATLAB, Lua, VBA, Dart, Solidity, Haskell, assembly, Excel formulas, LaTeX",
+          "none": "the message involves no programming language"
+        }
+      }
+    },
+    {
+      "id": "NQ2_prog_language_r1",
+      "group": "A6",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "Which PROGRAMMING LANGUAGE does `state.message` mainly involve (code it contains, asks for, or asks about)? Read only what is written or explicitly named; if several, pick the main one. Natural languages (English, Chinese, ...) are not programming languages.",
+        "criteria": {
+          "javascript_typescript": "JavaScript or TypeScript (including Node, React, Vue and other JS frameworks)",
+          "jvm_dotnet": "Java, Kotlin, Scala, C# or another .NET language",
+          "c_cpp_rust_go": "C, C++, Rust or Go",
+          "web_sql_shell": "HTML/CSS only, SQL, or shell scripting (bash, PowerShell, batch)",
+          "other_language": "any other programming language, e.g. PHP, Ruby, Swift, R, MATLAB, Lua, VBA, Dart, Solidity, Haskell, assembly, Excel formulas, LaTeX",
+          "none": "the message involves no programming language",
+          "python": "Python"
+        }
+      }
+    },
+    {
+      "id": "NQ2_prog_language_r2",
+      "group": "A6",
+      "state": "message",
+      "jev": {
+        "type": "choice",
+        "instructions": "Which PROGRAMMING LANGUAGE does `state.message` mainly involve (code it contains, asks for, or asks about)? Read only what is written or explicitly named; if several, pick the main one. Natural languages (English, Chinese, ...) are not programming languages.",
+        "criteria": {
+          "jvm_dotnet": "Java, Kotlin, Scala, C# or another .NET language",
+          "c_cpp_rust_go": "C, C++, Rust or Go",
+          "web_sql_shell": "HTML/CSS only, SQL, or shell scripting (bash, PowerShell, batch)",
+          "other_language": "any other programming language, e.g. PHP, Ruby, Swift, R, MATLAB, Lua, VBA, Dart, Solidity, Haskell, assembly, Excel formulas, LaTeX",
+          "none": "the message involves no programming language",
+          "python": "Python",
+          "javascript_typescript": "JavaScript or TypeScript (including Node, React, Vue and other JS frameworks)"
+        }
+      }
+    },
+    {
+      "id": "NQ2_model_request",
+      "group": "A7",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does `state.message` EXPLICITLY ask which AI model answers, or ask for a specific model, version or quality level of the assistant itself (for example 'use GPT-4', 'are you GPT-4?', 'use your best model', 'answer as the most capable version')? Asking about AI models as a general topic, or asking the assistant to write a prompt for another AI, does not count.",
+        "criteria": {
+          "true": "the user explicitly requests or asks about the model or quality level answering them",
+          "false": "no explicit request about which model or quality level answers"
+        }
+      }
+    },
+    {
+      "id": "NQ2_user_accepts",
+      "group": "B1",
+      "state": "turn",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does the NEW message (`state.new_message`) say the assistant's previous reply (`state.previous_turn.assistant`) WORKED, was right, or was what the user wanted: thanks, 'it works', 'perfect', 'great, now ...', or it approves the reply and moves on? Read only what the new message says. A complaint, a correction, a plain new request with no approval, or a question about the reply is not acceptance.",
+        "criteria": {
+          "true": "the new message explicitly approves, thanks for or confirms the previous reply",
+          "false": "no explicit approval, thanks or confirmation of the previous reply"
+        }
+      }
+    },
+    {
+      "id": "NQ2_user_accepts_b",
+      "group": "B1",
+      "state": "turn",
+      "jev": {
+        "type": "noul",
+        "instructions": "In `state.new_message`, does the user give POSITIVE FEEDBACK on the assistant's previous answer (thanking it, saying it worked, was correct, helpful or good) before or instead of asking for anything else?",
+        "criteria": {
+          "true": "the user gives positive feedback on the previous answer",
+          "false": "no positive feedback on the previous answer"
+        }
+      }
+    },
+    {
+      "id": "NQ2_scope_locations",
+      "group": "C1",
+      "state": "issue",
+      "jev": {
+        "type": "score",
+        "instructions": "How many distinct code LOCATIONS does `state.issue` explicitly name or show as needing a change? Count files, functions, methods, classes, options or components that the issue text names or quotes as the place of the problem or of the requested change. Locations mentioned only as background or in a traceback line that the issue does not ask to change still count if the issue points to them as the cause.",
+        "criteria": [
+          "no specific code location is named",
+          "one location",
+          "two locations",
+          "three or four locations",
+          "five or more locations"
+        ]
+      }
+    },
+    {
+      "id": "NQ2_has_repro",
+      "group": "C2",
+      "state": "issue",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does `state.issue` include a concrete REPRODUCTION: a code snippet, test or command that triggers the problem, together with the observed output, error or traceback? A prose description only, or a code snippet without saying what happens when it runs, is not a reproduction.",
+        "criteria": {
+          "true": "the issue shows runnable code or a command plus what it outputs or raises",
+          "false": "no runnable reproduction with its observed output"
+        }
+      }
+    },
+    {
+      "id": "NQ2_wrapping_up",
+      "group": "D1",
+      "state": "step",
+      "jev": {
+        "type": "noul",
+        "instructions": "Look at the newest step (`state.pending` and `state.step_result`) and the recent `state.transcript`. Is the agent WRAPPING UP: its code change is already written, and in this step it is only re-running tests or a reproduction to confirm the change, reviewing its own final diff, removing temporary or scratch files, or writing its summary? Exploring, reading code, making or fixing an edit, or debugging a failure is not wrapping up.",
+        "criteria": {
+          "true": "the change is already made and this step only confirms, reviews, cleans up or summarizes",
+          "false": "the agent is still exploring, editing or debugging"
+        }
+      }
+    },
+    {
+      "id": "NQ2_wrapping_up_b",
+      "group": "D1",
+      "state": "step",
+      "jev": {
+        "type": "noul",
+        "instructions": "Based only on the visible actions in `state.transcript`, `state.pending` and `state.step_result`: has the agent ALREADY EDITED the code to address `state.issue`, AND is the newest step a final check or tidy-up (a confirming test or reproduction run, a `git diff`/`git status` review, deleting a scratch file) rather than new investigation or further edits?",
+        "criteria": {
+          "true": "an edit is already made and the newest step is a final check or tidy-up",
+          "false": "no edit yet, or the newest step investigates, edits or debugs"
+        }
+      }
+    }
+  ]
+}

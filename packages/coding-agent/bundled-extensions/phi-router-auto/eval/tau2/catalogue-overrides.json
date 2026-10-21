@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "kind": "provider-refusals/v1",
+  "note": "Observed provider refusals that ~/.pi/agent/models.json does not declare. Actions stay in the action table (digest stable); eligibility is false.",
+  "evidenceRoot": "~/.local/state/phi-router/private-evidence",
+  "refusals": [
+    {
+      "action": {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "off"
+      },
+      "status": "unsupported_by_provider",
+      "errorText": "400 \"thinking.type.disabled\" is not supported for this model. Use \"thinking.type.adaptive\" and \"output_config.effort\" to control thinking behavior.",
+      "observedAt": "2026-10-05T14:11:01Z",
+      "evidence": [
+        {
+          "path": "t05-retail-smoke-v1/5/exowatt-fable@off/cell-result.json",
+          "sha256": "9050082b192fd420fe95201a1bd19b7a1ef228d362b737a3647730c5ae8e08b0"
+        },
+        {
+          "path": "t05-retail-smoke-v1/7/exowatt-fable@off/cell-result.json",
+          "sha256": "736a77d7881f6c57c26547da97a402086879220ef946dbec41b32d33f280eeba"
+        },
+        {
+          "path": "t05-retail-smoke-v1/8/exowatt-fable@off/cell-result.json",
+          "sha256": "b4ae06a1847245a723314d96f7ca0c12325b937de94273dfe0aa973d4ef6e829"
+        }
+      ]
+    },
+    {
+      "action": {
+        "providerId": "exowatt",
+        "modelId": "terra",
+        "effort": "minimal"
+      },
+      "status": "unsupported_by_provider",
+      "errorText": "OpenAI API error (500): {\"message\":\"litellm.APIConnectionError: Bedrock_mantleException - {\\\"error\\\":{\\\"code\\\":\\\"unsupported_value\\\",\\\"message\\\":\\\"Unsupported value: 'minimal' is not supported with the 'openai.gpt-6-luna' model. Supported values are: 'none', 'low', 'medium', 'high', 'xhigh', and 'max'.\\\",\\\"param\\\":\\\"reasoning.effort\\\",\\\"type\\\":\\\"invalid_request_error\\\"}}\",\"type\":null,\"param\":null,\"code\":\"500\"}",
+      "observedAt": "2026-10-07",
+      "evidence": [
+        {
+          "path": "catalogue-widen-probe-20261007/probe-terra-luna-sol-off.json",
+          "sha256": "8da7993046d736637c62c36cfd29ee2dd127c66e3709f54d51547af8813c7fc5"
+        }
+      ]
+    },
+    {
+      "action": {
+        "providerId": "exowatt",
+        "modelId": "luna",
+        "effort": "minimal"
+      },
+      "status": "unsupported_by_provider",
+      "errorText": "OpenAI API error (500): {\"message\":\"litellm.APIConnectionError: Bedrock_mantleException - {\\\"error\\\":{\\\"code\\\":\\\"unsupported_value\\\",\\\"message\\\":\\\"Unsupported value: 'minimal' is not supported with the 'openai.gpt-6-sol' model. Supported values are: 'none', 'low', 'medium', 'high', 'xhigh', and 'max'.\\\",\\\"param\\\":\\\"reasoning.effort\\\",\\\"type\\\":\\\"invalid_request_error\\\"}}\",\"type\":null,\"param\":null,\"code\":\"500\"}",
+      "observedAt": "2026-10-07",
+      "evidence": [
+        {
+          "path": "catalogue-widen-probe-20261007/probe-terra-luna-sol-off.json",
+          "sha256": "8da7993046d736637c62c36cfd29ee2dd127c66e3709f54d51547af8813c7fc5"
+        }
+      ]
+    },
+    {
+      "action": {
+        "providerId": "exowatt",
+        "modelId": "sol",
+        "effort": "off"
+      },
+      "status": "unsupported_by_provider",
+      "errorText": "OpenAI API error (500): {\"message\":\"litellm.APIConnectionError: Bedrock_mantleException - {\\\"error\\\":{\\\"code\\\":\\\"unsupported_value\\\",\\\"message\\\":\\\"Unsupported value: 'none' is not supported with the 'openai.gpt-6.1-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'.\\\",\\\"param\\\":\\\"reasoning.effort\\\",\\\"type\\\":\\\"invalid_request_error\\\"}}\",\"type\":null,\"param\":null,\"code\":\"500\"}",
+      "observedAt": "2026-10-07",
+      "evidence": [
+        {
+          "path": "catalogue-widen-probe-20261007/probe-terra-luna-sol-off.json",
+          "sha256": "8da7993046d736637c62c36cfd29ee2dd127c66e3709f54d51547af8813c7fc5"
+        }
+      ]
+    },
+    {
+      "action": {
+        "providerId": "exowatt",
+        "modelId": "sol",
+        "effort": "minimal"
+      },
+      "status": "unsupported_by_provider",
+      "errorText": "OpenAI API error (500): {\"message\":\"litellm.APIConnectionError: Bedrock_mantleException - {\\\"error\\\":{\\\"code\\\":\\\"unsupported_value\\\",\\\"message\\\":\\\"Unsupported value: 'minimal' is not supported with the 'openai.gpt-6.1-sol' model. Supported values are: 'none', 'low', 'medium', 'high', 'xhigh', and 'max'.\\\",\\\"param\\\":\\\"reasoning.effort\\\",\\\"type\\\":\\\"invalid_request_error\\\"}}\",\"type\":null,\"param\":null,\"code\":\"500\"}",
+      "observedAt": "2026-10-07",
+      "evidence": [
+        {
+          "path": "catalogue-widen-probe-20261007/probe-sol.json",
+          "sha256": "490e604527e047e45b3c1b8b749dcd4b1e5073cb37f9ede002029242ee1c55b1"
+        }
+      ]
+    }
+  ]
+}

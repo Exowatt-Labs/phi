@@ -1,0 +1,16 @@
+{
+ "schema": "phi-router/jev-checker-questions/v1",
+ "id": "jev-subagent-facet-writes-code-v1",
+ "note": "Router v7 sub-agent facet writes_code (docs/spec/router-v7.md §v7.8.2 step 3; exact text of the spec). One noul question per request, state = {message} (the brief's task text, first params.v7.question.inputChars characters); asked only when listed in params.v7.subagents.facets. Digest = sha256 over canonical JSON (keys sorted, `digest` removed).",
+ "questions": [
+  {
+   "id": "FACET_writes_code",
+   "group": "facet",
+   "state": "message",
+   "jev": {
+    "type": "noul",
+    "instructions": "Does this task require the worker to create, edit, delete or move files, or to change the state of a system, rather than only reading, searching, running read-only commands and reporting?"
+   }
+  }
+ ]
+}

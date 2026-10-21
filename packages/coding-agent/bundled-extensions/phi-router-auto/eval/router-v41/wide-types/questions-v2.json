@@ -1,0 +1,9 @@
+{
+  "schema": "phi-router.jev.wide-type-questions.v2",
+  "note": "Jev question templates for taxonomy v2 recognition. Option texts come from taxonomy-v2.json (`what: …; not_for: …; examples: …`). Domain L1: all domains + other, `rotations` rotated option orders (k = round(p*n/R) % n over the file order), averaged; sent build-order. Type menu (L2): the types of the smallest prefix of L1's domain ranking with cumulative probability >= recognition.domainCut (min/max domains), sorted base, rotated, build-order. Flat L1 (challenger mode): all types + other, rotated. Trait questions: one noul per jevAskable trait (traits-v1.json). Question-set digests are computed from these texts and pinned through the params file digests.",
+  "rotations": 3,
+  "domainL1": { "prefix": "dom_p", "instructions": "`state.firstUserTurn` is the first message a user sent to an AI assistant (it may be a coding agent working in their repository, or a general assistant). Which domain is its primary request in, i.e. what the assistant must mainly do? Classify by what is asked, not the language it is written in. Choose `other` only when no domain fits." },
+  "typeMenu": { "prefix": "type_p", "instructions": "`state.firstUserTurn` is the first message a user sent to an AI assistant. Only these task types remain plausible. Pick the one describing the main work the assistant must do to satisfy the request (not side mentions). Read every not_for clause before choosing; choose `other` only if it is offered and no listed type fits." },
+  "flatL1": { "prefix": "flat_p", "instructions": "`state.firstUserTurn` is the first message a user sent to an AI assistant (it may be a coding agent working in their repository, or a general assistant). Which task type is its primary intent, i.e. what the assistant must mainly do? Classify by what is asked, not the language it is written in. Choose `other` only when no type fits." },
+  "traits": { "prefix": "trait_" }
+}

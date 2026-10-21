@@ -1,0 +1,459 @@
+{
+  "schema": "phi-router.task-signals.v3",
+  "revision": "task-signals-v7",
+  "note": "Deterministic recognition rules for taxonomy v2 (the real-session path while Jev egress is locked, and the fallback when Jev cannot answer). Software types are scored by the frozen builtin task-signals-v2 (src/router-v41/task-recognition.ts) and count only when a software domain cue fires. Every other type is scored by the data rules below: `intent` rules read what the user asks for; `topic` rules only name a subject (never decisive alone). A type is decisive when its score >= minScore and beats the runner-up by minMargin; otherwise the domain is decisive when its summed cue+type score >= domainMinScore and beats the runner-up domain by domainMinMargin (the start then uses the domain default). v3 was written from the taxonomy definitions before any v2 label existed (held-out: decisive on 42%, type accuracy 0.248). v4 revises v3 on the pass-A-labelled DEV pool only (the 696 candidates outside evalset-v2): question leads without '?', question + pasted passage (Dolly closed-QA style), numeric word problems, story/dialogue/episode/scenario requests, emails/letters/reviews, ideas/tips/steps, file/order/vehicle operations, assistant self-questions, and a word-boundary fix (compute ≠ computer). Revisions are frozen so measured accuracy stays held-out. Patterns are JavaScript regular expressions. v4 also moves non-Latin translation verbs (翻译/翻訳/번역/переведи) outside the \\\\b group (a word boundary never matches next to CJK/Cyrillic without the u flag; found by a unit test, not by held-out data). v5 = v4 rules verbatim + a `context` section (session-context-signals.ts, revision session-context-v1): features count only when the session is a code repository (a git work tree with program files); every other session keeps the v4 message-only scoring. Context weights tuned on the DEV pool of eval/task-types/context-set-v1.jsonl only (scripts/task-types-context-eval.ts). v6 (2026-10-09, V6-FULL-SMOKE-V1 findings 2 and 3) = v5 + two code-repo context rules, everything else byte-identical (message-only scoring is unchanged): `conversational-greeting` (chitchat: a short greeting / how-are-you turn with no code evidence and no work verb, so the code-repo default no longer captures chit-chat) and `read-explain-code` (review_explain: a read / explain / tell-me / what-does question that names a repo file, a path or an identifier, with no change verb, so a code-reading question is not typed as writing). Context rules may carry `requires` (any-of session-context features) and `excludes` (none-of). v7 (2026-10-09, human-approved after a real session: \"whats the weather\" → untyped → code-repo default sol@medium; \"hi! in one short sentence: what is 2+2?\" → math_solve sol@high) = v6 rules byte-identical + a `simpleQuestion` section: a short question (≤ 25 words, question form) with no code evidence, no change verb and no polite work request (can/could/would you …, help me) is typed factual_qa in every session (code repo included, so the code-repo default never captures it); it replaces only an untyped result (or factual_qa itself), and math_solve only for trivial arithmetic; every other decisive type is kept. Needs-current-info questions (weather, news, today's price) stay on it and are logged: no pool model has web access (web_current unsatisfiable).",
+  "decision": {
+    "minScore": 3,
+    "minMargin": 2,
+    "domainMinScore": 3,
+    "domainMinMargin": 2
+  },
+  "software": {
+    "builtin": "task-signals-v2",
+    "gate": "software-cue"
+  },
+  "domainCues": [
+    {
+      "domain": "software",
+      "id": "software-cue",
+      "w": 2,
+      "pattern": "```|\\b(code|coding|program(ming)?|function|class|method|variable|compile[rd]?|debug\\w*|script|api|endpoint|repo(sitory)?|git(hub)?|commit|pull request|stack ?trace|traceback|exception|npm|pip|docker|kubernetes|sql|regex|json schema|python|javascript|typescript|java\\b|c\\+\\+|c#|golang|rust\\b|php|ruby|kotlin|swift\\b|bash|shell|terminal|linux|html|css|react|node\\.?js|django|flask|unity|excel formula|vba|frontend|backend|database|server|deploy\\w*|unit tests?|pytest|jest)\\b",
+      "flags": "i"
+    },
+    {
+      "domain": "math",
+      "id": "math-cue",
+      "w": 1,
+      "pattern": "\\b(equation|integral|derivative|theorem|lemma|probability|matrix|polynomial|algebra|calculus|geometry|trigonometr\\w+|prime numbers?|logarithm|factorial|\\d+\\s*[x×*/+^-]\\s*\\d+\\s*=)",
+      "flags": "i"
+    },
+    {
+      "domain": "language",
+      "id": "language-cue",
+      "w": 1,
+      "pattern": "\\b(in (english|spanish|french|german|chinese|japanese|korean|russian|arabic|portuguese|italian|hindi|turkish|vietnamese|dutch|polish)|grammar|vocabulary|conjugat\\w+|pronounc\\w+)\\b",
+      "flags": "i"
+    }
+  ],
+  "rules": [
+    {
+      "type": "factual_qa",
+      "id": "wh-question",
+      "kind": "intent",
+      "w": 2,
+      "pattern": "^\\s*(who|what|when|where|which|why|how (many|much|long|far|old|big|does|do|did|is|are))\\b[^\\n]{0,160}\\?\\s*$",
+      "flags": "i"
+    },
+    {
+      "type": "factual_qa",
+      "id": "tell-me-about",
+      "kind": "intent",
+      "w": 2,
+      "pattern": "^\\s*(please\\s+)?(tell me (about|what)|what is|what are|what was|who is|who was|define|explain what|give me (a|the) (recipe|definition|history))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "factual_qa",
+      "id": "recipe-product",
+      "kind": "topic",
+      "w": 1,
+      "pattern": "\\b(recipe|ingredients|history of|capital of|population of|meaning of|difference between)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "math_solve",
+      "id": "solve",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(solve|calculate|compute|evaluate|simplify|integrate|differentiate|find the (value|derivative|integral|limit|probability|area|volume|sum|roots?)|how many ways)\\b|\\bwhat is \\d[\\d.,]*\\s*[x×*/+^%-]\\s*\\d",
+      "flags": "i"
+    },
+    {
+      "type": "math_solve",
+      "id": "word-problem",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "^(?=(?:[^\\d]*\\d+){2})[\\s\\S]{0,900}\\b(how (many|much|long|far|old|fast)|what (percentage|percent|fraction|is the total|was the original))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "math_proof",
+      "id": "prove",
+      "kind": "intent",
+      "w": 4,
+      "pattern": "\\b(prove|proof|show that|demonstrate that|derive (the|a) (formula|expression|equation)|disprove|counterexample)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "writing_compose",
+      "id": "compose",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(write|draft|compose|create|prepare)\\b[^.\\n]{0,40}\\b(e-?mail|letter|cover letter|essay|article|blog( post)?|post|tweet|caption|speech|toast|eulogy|bio(graphy)?|resume|cv|product description|ad copy|advert\\w*|slogan|press release|report|proposal|statement of purpose|personal statement|newsletter|announcement|message to)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "writing_edit",
+      "id": "edit",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(proofread|paraphrase|rephrase|reword|rewrite|re-write|polish|edit|correct (the )?(grammar|spelling)|fix (the )?(grammar|spelling|punctuation)|improve (this|my|the) (text|writing|paragraph|essay|email|letter|sentence)|make (this|it) (sound )?(more )?(formal|professional|concise|friendly|polite|shorter|longer|clearer)|shorten|condense this|give (me )?feedback on (my|this))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "creative_writing",
+      "id": "fiction",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(write|tell|create|compose|continue)\\b[^.\\n]{0,40}\\b(story|stories|fiction|fanfic\\w*|fan fiction|poem|poetry|haiku|sonnet|limerick|lyrics|song|rap|joke|script|screenplay|scene|chapter|novel|fairy tale|fable)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "creative_writing",
+      "id": "roleplay",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(role-?play|roleplay|pretend (to be|you are)|act as (a|an|my)\\b(?![^.\\n]{0,40}\\b(linux terminal|interviewer|translator|tutor|teacher))|you are (a|an) [^.\\n]{0,40}(character|wizard|pirate|knight|villain|dungeon master)|let'?s play a game|text adventure|stay in character)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "summarize_extract",
+      "id": "summarize",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(summari[sz]e|summary of|sum up|tl;?dr|key (points|takeaways)|main (points|ideas)|outline (this|the following)|extract (all|the)|list (all )?the (names|dates|entities|action items)|classify (these|the following|this)|according to (the|this) (text|passage|article|document))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "summarize_extract",
+      "id": "long-paste",
+      "kind": "topic",
+      "w": 1,
+      "pattern": "[\\s\\S]{1500,}",
+      "flags": ""
+    },
+    {
+      "type": "data_analysis",
+      "id": "interpret-data",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(interpret|analy[sz]e|what (do|does) (these|this|the) (numbers|results|data|figures|statistics) (mean|show|tell)|which (month|year|product|region|category) (had|has|grew|was)|find (the )?(trend|trends|outliers?)|regression output|p-?value of)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "data_analysis",
+      "id": "table-data",
+      "kind": "topic",
+      "w": 1,
+      "pattern": "(\\|[^\\n]*\\|[^\\n]*\\n){2,}|\\b(table|dataset|survey results|sales figures|statistics|percentages|chart)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "research_synthesis",
+      "id": "research",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(literature review|research (report|paper|on|about)|systematic review|state of the art|market (research|analysis)|competitor analysis|competitive landscape|what does (the )?(research|evidence|literature) say|in-?depth (analysis|report)|comprehensive (report|overview|analysis)|with (citations|references|sources))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "advice_ideas",
+      "id": "advice",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(should i|what should i do|any (tips|advice)|give me (some )?(tips|advice)|how (can|do|should) i (deal|cope|improve|prepare|ask|tell|convince|become|get|stop|start|lose|save|find)|help me (decide|plan|choose)|(plan|itinerary|schedule|routine|workout|diet|meal plan|budget)\\b[^.\\n]{0,30}\\b(for (me|my|a|the)|days?|weeks?)|i need (advice|help deciding))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "advice_ideas",
+      "id": "brainstorm",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(brainstorm|ideas? for|name ideas|suggest (some|a few|\\d+) (names|ideas|ways|options|titles)|give me \\d+ (ideas|names|ways|tips|titles|suggestions)|come up with (some|a few|\\d+)?\\s*(ideas|names|titles))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "tutoring",
+      "id": "teach",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(teach me|quiz me|test me|explain (it |this )?(to me )?like i'?m|eli5|step[- ]by[- ]step explanation|help me (understand|learn|study|revise)|flashcards?|practice (questions|problems)|lesson plan|study (plan|guide)|i('m| am) (learning|studying)|for my (exam|test|class|homework))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "translation",
+      "id": "translate",
+      "kind": "intent",
+      "w": 4,
+      "pattern": "\\b(translate|translation|traduc\\w+|übersetz\\w+|how do (you|i) say|what does [^?\\n]{1,40} mean in|in (english|spanish|french|german|chinese|japanese|korean|russian|arabic|portuguese|italian) (please|for me)?\\s*[:.]?\\s*$)|翻译|翻譯|翻訳|번역|переведи|перевод|traduis|traduza|traduce",
+      "flags": "im"
+    },
+    {
+      "type": "translation",
+      "id": "grammar",
+      "kind": "intent",
+      "w": 2,
+      "pattern": "\\b(is (this|it) (grammatically )?correct (in|to say)|which is correct|conjugat\\w+|difference between [\"']?\\w+[\"']? and [\"']?\\w+[\"']? in (spanish|french|german|japanese|chinese|italian|english))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "chitchat",
+      "id": "greeting-only",
+      "kind": "intent",
+      "w": 4,
+      "pattern": "^\\s*(hi|hello|hey|yo|hola|bonjour|hallo|你好|привет|good (morning|afternoon|evening)|thanks?( you)?( so much)?|thank you|ok(ay)?|cool|nice|lol|how are you( doing)?|what'?s up|who are you|what is your name|what'?s your name|are you (there|ok|alive|conscious|sentient|human|chatgpt|an ai))[\\s!.?,:)]*(how are you|there|bot|buddy|friend)?[\\s!.?]*$",
+      "flags": "i"
+    },
+    {
+      "type": "chitchat",
+      "id": "feelings",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "^\\s*(i('m| am) (so |really |feeling )?(sad|lonely|bored|tired|stressed|depressed|anxious|happy|excited)|i just want(ed)? to (talk|chat|vent)|can we (just )?(talk|chat)|let'?s (talk|chat))\\b",
+      "flags": "i"
+    },
+    {
+      "type": "agent_ops",
+      "id": "act",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "^\\s*(please\\s+|can you\\s+|could you\\s+)?(book|reserve|order|buy|purchase|schedule|reschedule|cancel|send|forward|reply to|transfer|pay|move|rename|delete|organi[sz]e|upload|download|check my|set (a|an|up a) (reminder|alarm|meeting)|add [^.\\n]{0,40} to my (calendar|cart|list)|turn (on|off)|fill (in|out))\\b[^.\\n]{0,80}\\b(flight|hotel|table|ticket|meeting|appointment|calendar|e-?mails?|message|inbox|files?|folders?|photos|invoice|order|payment|account|reminder|alarm|lights?|thermostat|form|cart|reservation|\\$\\d+)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "factual_qa",
+      "id": "short-question",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "^(?=[^\\n]{0,300}$)\\s*(who|what|when|where|which|why|how|is|are|was|were|does|do|did)\\b[^\\n]*$",
+      "flags": "i"
+    },
+    {
+      "type": "factual_qa",
+      "id": "list-of",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "^\\s*(please\\s+)?(give me|list|name|tell me)\\s+(a |the )?(bulleted |short |numbered )?(list of|the \\d+|\\d+)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "summarize_extract",
+      "id": "question-plus-passage",
+      "kind": "intent",
+      "w": 4,
+      "pattern": "^[^\\n]{5,400}\\n\\s*\\n[\\s\\S]{300,}",
+      "flags": ""
+    },
+    {
+      "type": "summarize_extract",
+      "id": "based-on-passage",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(based on|given|from|using) (this|the|a) (passage|paragraph|text|reference( text)?|article|information|context|document)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "creative_writing",
+      "id": "story-forms",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(write|make|produce|create|generate|tell me|give me)\\b[^.\\n]{0,60}\\b(dialog(ue)?s?|episodes?|campaign|scenario|alternate history|crossover|fictional|fictive|tale|plot|fanfic|parody|rap|lyrics)\\b|\\blet'?s play\\b|\\bwhat if\\b[^.\\n]{0,80}\\b(met|was|were|had)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "writing_compose",
+      "id": "compose-forms",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(write|draft|make|compose|prepare)\\b[^.\\n]{0,40}\\b(intro(duction)?|review|handout|piece|bio|profile|summary for|thank[- ]you note|apology|complaint|invitation|resignation)\\b|^\\s*(an? )?(e-?mail|letter|message|note|reply) (to|for)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "advice_ideas",
+      "id": "ideas-tips",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(give me (some )?(ideas|tips|advice|suggestions)|ideas (on|for|about)|steps to|tips (on|for|to)|suggestions? (for|on)|recommend (me )?(a|an|some)|prepare me \\d+|\\d+ (titles|names|slogans|ideas|suggestions) for)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "agent_ops",
+      "id": "files-orders-vehicle",
+      "kind": "intent",
+      "w": 3,
+      "pattern": "\\b(cd|locate|find|move|copy|rename|delete|create|gather|list)\\b[^.\\n]{0,80}\\b(files?|folders?|director(y|ies)|documents?)\\b|\\b(purchase|buy|sell|place an order|initiate an order)\\b[^.\\n]{0,60}\\b(shares|stocks?|tickets?|order)\\b|\\b(fuel|gas tank|tank|tire pressure|lock the doors|engine|cruise control|thermostat|headlights)\\b",
+      "flags": "i"
+    },
+    {
+      "type": "chitchat",
+      "id": "about-assistant",
+      "kind": "intent",
+      "w": 4,
+      "pattern": "^\\s*(hi|hello|hey)?[\\s,.!]*(what can you do|what you can (to )?do|who are you|introduce yourself|are you (gpt|chatgpt|claude|an ai|a bot|human)[^\\n]{0,20})[\\s?.!]*$",
+      "flags": "i"
+    }
+  ],
+  "context": {
+    "revision": "context-weights-v2",
+    "note": "Counted only when the session is a code repo (session-context-signals.ts repo.kind code_repo). gate 'evidence': the software cue gate opens when the message carries code evidence (path token, repo file, identifiers, code block, error/trace, the repo's language, a code-change verb lead) or the v4 message cue fires; softwareTypeBoost is added to software types that scored > 0 when the gate is open; nonSoftwarePenalty (0 here) would subtract from non-software types; softwareCue adds to the software domain cue; features add to a domain cue or a type; rules are message rules counted only in a code repo (software-type rules only with the gate open). Tuned on the DEV pool of eval/task-types/context-set-v1.jsonl only (CONTEXT-SIGNALS-V5 in docs/EXPERIMENTS.md): gate always cost non-software items 5.6 pts, nonSoftwarePenalty 1 cost 2 pts for +1.9 software, so both were rejected.",
+    "codeRepo": {
+      "gate": "evidence",
+      "softwareCue": 1,
+      "softwareTypeBoost": 2,
+      "nonSoftwarePenalty": 0
+    },
+    "longMessageChars": 800,
+    "features": [
+      {
+        "id": "repo-file-mention",
+        "when": "repoFileMention",
+        "domain": "software",
+        "w": 2
+      },
+      {
+        "id": "path-token",
+        "when": "pathToken",
+        "domain": "software",
+        "w": 1
+      },
+      {
+        "id": "symbols",
+        "when": "symbols",
+        "domain": "software",
+        "w": 1
+      },
+      {
+        "id": "code-block",
+        "when": "codeBlock",
+        "domain": "software",
+        "w": 1
+      },
+      {
+        "id": "error-trace",
+        "when": "errorOrTrace",
+        "type": "bug_fix",
+        "w": 1
+      },
+      {
+        "id": "names-repo-language",
+        "when": "namesRepoLanguage",
+        "domain": "software",
+        "w": 1
+      }
+    ],
+    "rules": [
+      {
+        "type": "feature",
+        "id": "write-code",
+        "kind": "intent",
+        "w": 3,
+        "pattern": "^\\s*(please\\s+|can you\\s+|could you\\s+)?(write|create|implement|design|develop|generate|code|make|build|construct)\\b[^.?!\\n]{0,60}\\b(code|program|function|method|class|script (to|that|which)|routine|algorithm|snippet|query|app)\\b",
+        "flags": "i"
+      },
+      {
+        "type": "feature",
+        "id": "exercise-spec",
+        "kind": "intent",
+        "w": 3,
+        "pattern": "^\\s*#\\s*instructions\\b",
+        "flags": "i"
+      },
+      {
+        "type": "feature",
+        "id": "add-option",
+        "kind": "intent",
+        "w": 2,
+        "pattern": "\\b(add|adding|adicionar|ajouter|support)\\b[^.?!\\n]{0,40}\\b(option|argument|arg|flag|parameter|param|field|column|check ?box|button|endpoint|setting|config\\w*|plugin|command|menu|toggle|filter)\\b",
+        "flags": "i"
+      },
+      {
+        "type": "qa_howto",
+        "id": "howto-lead",
+        "kind": "intent",
+        "w": 2,
+        "pattern": "^\\s*(hi[!,. ]*)?(how (do|can|to|would|should) (i|you|we)?|how to|is (it|there) (possible|a way)|what('s| is| are) the (best way|difference)|why (does|do|is|isn'?t|doesn'?t))\\b",
+        "flags": "i"
+      },
+      {
+        "type": "chitchat",
+        "id": "conversational-greeting",
+        "kind": "intent",
+        "w": 4,
+        "pattern": "^\\s*((hi|hello|hey|hiya|howdy|yo|greetings|good (morning|afternoon|evening|night))[\\s,!.]*(there|all|again|buddy|friend|mate|man|claude|phi)?[\\s,!.?]*((how('?s| is) it going|how are (you|things|you doing)|how('?s| has| is) your day( been| going)?|what'?s up|how have you been))?|(how('?s| is) it going|how are (you|things|you doing)|how('?s| has| is) your day( been| going)?|what'?s up|how have you been))[\\s,!.?]*(((just )?(say|reply|respond)( with)? (hi|hello|hey)( back)?( to me)?( in [^\\n.!?]{0,30})?))?[\\s!.?]*$",
+        "flags": "i",
+        "excludes": [
+          "repoFileMention",
+          "pathToken",
+          "symbols",
+          "codeBlock",
+          "errorOrTrace",
+          "changeVerbLead",
+          "namesRepoLanguage"
+        ]
+      },
+      {
+        "type": "review_explain",
+        "id": "read-explain-code",
+        "kind": "intent",
+        "w": 8,
+        "pattern": "^(?![\\s\\S]*(?<!\\b(?:not|never|don'?t|without|no need to)\\s)\\b(fix|debug|add|implement|refactor|rename|change|update|modify|remove|delete|write|create|migrate|replace|edit|bump|patch|rewrite)\\b)(?![\\s\\S]*\\b(does ?n[o']?t work|not working|incorrect|wrong|broken|bug|error|exception|fails?|failing|crash\\w*)\\b)[\\s\\S]*(^|[.:;!?\\n]\\s*|,\\s*)(please\\s+|can you\\s+|could you\\s+)?(read|explain|walk me through|tell me|describe|summari[sz]e|show me|review (the|this|my|our)|look at)\\b|^(?![\\s\\S]*(?<!\\b(?:not|never|don'?t|without|no need to)\\s)\\b(fix|debug|add|implement|refactor|rename|change|update|modify|remove|delete|write|create|migrate|replace|edit|bump|patch|rewrite)\\b)(?![\\s\\S]*\\b(does ?n[o']?t work|not working|incorrect|wrong|broken|bug|error|exception|fails?|failing|crash\\w*)\\b)[\\s\\S]*(^|[.:;!?\\n]\\s*|\\b(and|also)\\s+)(what|how|where|why|which) (does|do|is|are)\\b",
+        "flags": "i",
+        "requires": [
+          "repoFileMention",
+          "pathToken",
+          "symbols"
+        ],
+        "excludes": [
+          "errorOrTrace",
+          "changeVerbLead",
+          "codeBlock"
+        ]
+      },
+      {
+        "type": "review_explain",
+        "id": "read-explain-constant",
+        "kind": "intent",
+        "w": 8,
+        "pattern": "(?=[\\s\\S]*\\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\\b)(?:^(?![\\s\\S]*(?<!\\b(?:not|never|don'?t|without|no need to)\\s)\\b(fix|debug|add|implement|refactor|rename|change|update|modify|remove|delete|write|create|migrate|replace|edit|bump|patch|rewrite)\\b)(?![\\s\\S]*\\b(does ?n[o']?t work|not working|incorrect|wrong|broken|bug|error|exception|fails?|failing|crash\\w*)\\b)[\\s\\S]*(^|[.:;!?\\n]\\s*|,\\s*)(please\\s+|can you\\s+|could you\\s+)?(read|explain|walk me through|tell me|describe|summari[sz]e|show me|review (the|this|my|our)|look at)\\b|^(?![\\s\\S]*(?<!\\b(?:not|never|don'?t|without|no need to)\\s)\\b(fix|debug|add|implement|refactor|rename|change|update|modify|remove|delete|write|create|migrate|replace|edit|bump|patch|rewrite)\\b)(?![\\s\\S]*\\b(does ?n[o']?t work|not working|incorrect|wrong|broken|bug|error|exception|fails?|failing|crash\\w*)\\b)[\\s\\S]*(^|[.:;!?\\n]\\s*|\\b(and|also)\\s+)(what|how|where|why|which) (does|do|is|are)\\b)",
+        "flags": "i",
+        "excludes": [
+          "errorOrTrace",
+          "changeVerbLead",
+          "codeBlock"
+        ]
+      }
+    ]
+  },
+  "simpleQuestion": {
+    "revision": "simple-question-v1",
+    "note": "Applied after the scores decide (src/router-v41/wide-recognition.ts simpleQuestionCheck / simpleQuestionReplaces), also over a Jev decision. Code evidence = the session-context message features (repo file, path token, identifier, code block, error/trace, repo language) plus `codeEvidence`.",
+    "maxWords": 25,
+    "type": "factual_qa",
+    "replaces": [],
+    "arithmeticType": "math_solve",
+    "question": {
+      "pattern": "[?？]\\s*$|^\\s*((hi|hello|hey|yo)\\b[\\s,!.]*)?((new|another|different|next|quick|unrelated|random|simple|separate) (task|question|topic|one|thing)\\s*[:,.!-]*\\s*)?(who|whom|whose|what|whats|when|where|which|why|how|is|are|does|did|should|tell me|define)\\b",
+      "flags": "i"
+    },
+    "request": {
+      "pattern": "\\b(can|could|would|will|wo?n'?t) (you|u)\\b(?!\\s+(please\\s+)?(tell|remind) me\\b)|\\bhelp me\\b|\\bi (want|need) you to\\b",
+      "flags": "i"
+    },
+    "codeEvidence": {
+      "pattern": "`|\\b\\w+\\(\\)|(^|\\s)--?[a-z][\\w-]*|^\\s*\\$\\s|\\b(npm|npx|git|pip|uv|node|python3?|bash|zsh|docker|kubectl|cargo|make|phi)\\s+[a-z][\\w-]*|\\bimplementation\\b|\\b(code|script|function|snippet|program|regex|query) (for|that|to|which)\\b",
+      "flags": "i"
+    },
+    "changeVerb": {
+      "pattern": "\\b(fix|debug|add|implement|refactor|rename|change|update|modify|remove|delete|write|create|migrate|replace|edit|bump|patch|rewrite|build|make|run|install|deploy|commit|push|merge|generate|draft|compose|translate|summari[sz]e|convert|look at|check|review|test|investigate)\\b",
+      "flags": "i"
+    },
+    "trivialArithmetic": {
+      "pattern": "(^|[\\s:,!.])(what('?s|’s| is)|whats|calculate|compute|evaluate|how much is)\\s*:?\\s*\\(?-?\\d[\\d.,]*\\)?(\\s*([-+*/x×÷^%]|plus|minus|times|divided by|over)\\s*\\(?-?\\d[\\d.,]*\\)?){1,4}\\s*[?.!=]*\\s*$|^\\s*-?\\d[\\d.,]*(\\s*[-+*/x×÷^%]\\s*-?\\d[\\d.,]*){1,4}\\s*=?\\s*\\??\\s*$",
+      "flags": "i"
+    },
+    "currentInfo": {
+      "pattern": "\\b(weather|forecast|temperature (today|now|outside|in)|news|headlines?|today'?s?|tonight|tomorrow|right now|currently|latest|stock price|share price|price of|exchange rate|score of|who won)\\b",
+      "flags": "i"
+    }
+  }
+}

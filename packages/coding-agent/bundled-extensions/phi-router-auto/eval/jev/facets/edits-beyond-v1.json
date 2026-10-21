@@ -1,0 +1,16 @@
+{
+ "schema": "phi-router/jev-checker-questions/v1",
+ "id": "jev-subagent-facet-edits-beyond-named-paths-v1",
+ "note": "Router v7 sub-agent facet edits_beyond_named_paths (docs/spec/router-v7.md §v7.8.2 step 3; exact text of the spec). One noul question per request, state = {message} (the brief's task text, first params.v7.question.inputChars characters); asked only when listed in params.v7.subagents.facets. Digest = sha256 over canonical JSON (keys sorted, `digest` removed).",
+ "questions": [
+  {
+   "id": "FACET_edits_beyond_named_paths",
+   "group": "facet",
+   "state": "message",
+   "jev": {
+    "type": "noul",
+    "instructions": "Will the worker likely change files other than the files and directories this task names explicitly?"
+   }
+  }
+ ]
+}

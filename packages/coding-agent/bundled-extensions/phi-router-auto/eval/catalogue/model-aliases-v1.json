@@ -1,0 +1,480 @@
+{
+ "schema": "phi-router.model-aliases.v1",
+ "revision": "model-aliases/v1",
+ "source": "pool aliases and served ids from eval/catalogue/gateway-price-card-v2.json (servedBy, read through src/router-v41/serving-aliases.ts servedModelName); vendor names from eval/catalogue/pool-ranking-v1.json aliasWarning and sources (gateway alias luna = GPT-6 Sol, terra = GPT-6 Luna, sol = GPT-6.1 Sol, astra = GPT-6 Astra); declared for the router v7 user-pin detector (docs/spec/router-v7.md §v7.8.3). A phrase with two or more lines is ambiguous: the detector logs pin_unknown and never pins on it.",
+ "providers": [
+  "exowatt",
+  "exowatt-1m"
+ ],
+ "lines": {
+  "exowatt/sol": {
+   "pool": true,
+   "served": "gpt-6.1-sol"
+  },
+  "exowatt/luna": {
+   "pool": true,
+   "served": "gpt-6-sol"
+  },
+  "exowatt/terra": {
+   "pool": true,
+   "served": "gpt-6-luna"
+  },
+  "exowatt/astra": {
+   "pool": true,
+   "served": "gpt-6-astra"
+  },
+  "exowatt/opus": {
+   "pool": true,
+   "served": "claude-opus-5-5"
+  },
+  "exowatt/fable": {
+   "pool": true,
+   "served": "claude-fable-5-1"
+  },
+  "exowatt/sonnet": {
+   "pool": true,
+   "served": "claude-sonnet-5"
+  },
+  "exowatt/haiku": {
+   "pool": false,
+   "served": "claude-haiku-4-5"
+  },
+  "exowatt/claude-opus-5": {
+   "pool": false,
+   "served": "claude-opus-5"
+  },
+  "exowatt/kimi": {
+   "pool": false,
+   "served": null
+  },
+  "exowatt-1m/opus": {
+   "pool": false,
+   "served": "claude-opus-5-5",
+   "base": "exowatt/opus"
+  },
+  "exowatt-1m/fable": {
+   "pool": false,
+   "served": "claude-fable-5-1",
+   "base": "exowatt/fable"
+  }
+ },
+ "aliases": [
+  {
+   "phrase": "sol",
+   "lines": [
+    "exowatt/sol"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "luna",
+   "lines": [
+    "exowatt/luna"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "terra",
+   "lines": [
+    "exowatt/terra"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "astra",
+   "lines": [
+    "exowatt/astra"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "opus",
+   "lines": [
+    "exowatt/opus"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "fable",
+   "lines": [
+    "exowatt/fable"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "sonnet",
+   "lines": [
+    "exowatt/sonnet"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "haiku",
+   "lines": [
+    "exowatt/haiku"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "kimi",
+   "lines": [
+    "exowatt/kimi"
+   ],
+   "kind": "pool_alias"
+  },
+  {
+   "phrase": "gpt-6.1-sol",
+   "lines": [
+    "exowatt/sol"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "gpt-6-sol",
+   "lines": [
+    "exowatt/luna"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "gpt-6-luna",
+   "lines": [
+    "exowatt/terra"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "gpt-6-astra",
+   "lines": [
+    "exowatt/astra"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "claude-opus-5-5",
+   "lines": [
+    "exowatt/opus"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "claude-fable-5-1",
+   "lines": [
+    "exowatt/fable"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "claude-sonnet-5",
+   "lines": [
+    "exowatt/sonnet"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "claude-haiku-4-5",
+   "lines": [
+    "exowatt/haiku"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "claude-opus-5",
+   "lines": [
+    "exowatt/claude-opus-5"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "claude-haiku-4-5-20251001-v1:0",
+   "lines": [
+    "exowatt/haiku"
+   ],
+   "kind": "served_id"
+  },
+  {
+   "phrase": "gpt-6.1 sol",
+   "lines": [
+    "exowatt/sol"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt 6.1 sol",
+   "lines": [
+    "exowatt/sol"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt6.1 sol",
+   "lines": [
+    "exowatt/sol"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt-6 sol",
+   "lines": [
+    "exowatt/luna"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt 6 sol",
+   "lines": [
+    "exowatt/luna"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt6 sol",
+   "lines": [
+    "exowatt/luna"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt-6 luna",
+   "lines": [
+    "exowatt/terra"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt 6 luna",
+   "lines": [
+    "exowatt/terra"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt6 luna",
+   "lines": [
+    "exowatt/terra"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt-6 astra",
+   "lines": [
+    "exowatt/astra"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt 6 astra",
+   "lines": [
+    "exowatt/astra"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "gpt6 astra",
+   "lines": [
+    "exowatt/astra"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude opus",
+   "lines": [
+    "exowatt/opus"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "opus 5.5",
+   "lines": [
+    "exowatt/opus"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude opus 5.5",
+   "lines": [
+    "exowatt/opus"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude-opus-5.5",
+   "lines": [
+    "exowatt/opus"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "opus-5.5",
+   "lines": [
+    "exowatt/opus"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "opus 5",
+   "lines": [
+    "exowatt/claude-opus-5"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude opus 5",
+   "lines": [
+    "exowatt/claude-opus-5"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude fable",
+   "lines": [
+    "exowatt/fable"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "fable 5.1",
+   "lines": [
+    "exowatt/fable"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "fable 5",
+   "lines": [
+    "exowatt/fable"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude fable 5.1",
+   "lines": [
+    "exowatt/fable"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude sonnet",
+   "lines": [
+    "exowatt/sonnet"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "sonnet 5",
+   "lines": [
+    "exowatt/sonnet"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "sonnet 5.5",
+   "lines": [
+    "exowatt/sonnet"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude sonnet 5",
+   "lines": [
+    "exowatt/sonnet"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude haiku",
+   "lines": [
+    "exowatt/haiku"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "haiku 4.5",
+   "lines": [
+    "exowatt/haiku"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "haiku 5.5",
+   "lines": [
+    "exowatt/haiku"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "opus 1m",
+   "lines": [
+    "exowatt-1m/opus"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "1m opus",
+   "lines": [
+    "exowatt-1m/opus"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "fable 1m",
+   "lines": [
+    "exowatt-1m/fable"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "1m fable",
+   "lines": [
+    "exowatt-1m/fable"
+   ],
+   "kind": "vendor_name"
+  },
+  {
+   "phrase": "claude",
+   "lines": [
+    "exowatt/opus",
+    "exowatt/fable",
+    "exowatt/sonnet",
+    "exowatt/haiku"
+   ],
+   "kind": "ambiguous"
+  },
+  {
+   "phrase": "gpt-6",
+   "lines": [
+    "exowatt/luna",
+    "exowatt/terra",
+    "exowatt/astra"
+   ],
+   "kind": "ambiguous"
+  },
+  {
+   "phrase": "gpt 6",
+   "lines": [
+    "exowatt/luna",
+    "exowatt/terra",
+    "exowatt/astra"
+   ],
+   "kind": "ambiguous"
+  },
+  {
+   "phrase": "gpt sol",
+   "lines": [
+    "exowatt/sol",
+    "exowatt/luna"
+   ],
+   "kind": "ambiguous"
+  },
+  {
+   "phrase": "gpt",
+   "lines": [
+    "exowatt/sol",
+    "exowatt/luna",
+    "exowatt/terra",
+    "exowatt/astra"
+   ],
+   "kind": "ambiguous"
+  }
+ ]
+}
