@@ -328,6 +328,79 @@ export default function(pi) {
 			expect(globalState[loadCountKey]).toBe(1);
 		});
 
+		describe("afterProjectExtensions inline extensions", () => {
+			let logKey: string;
+			let userExtPath: string;
+			let projectExtPath: string;
+			const globalState = globalThis as typeof globalThis & Record<string, string[] | undefined>;
+
+			beforeEach(() => {
+				logKey = `__piInlineOrderLog_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+				globalState[logKey] = [];
+				userExtPath = join(agentDir, "extensions", "user.ts");
+				projectExtPath = join(cwd, ".pi", "extensions", "project.ts");
+				mkdirSync(join(agentDir, "extensions"), { recursive: true });
+				mkdirSync(join(cwd, ".pi", "extensions"), { recursive: true });
+				for (const [path, label] of [
+					[userExtPath, "user"],
+					[projectExtPath, "project"],
+				]) {
+					writeFileSync(
+						path,
+						`export default function() { globalThis[${JSON.stringify(logKey)}].push(${JSON.stringify(label)}); }\n`,
+					);
+				}
+			});
+
+			afterEach(() => {
+				delete globalState[logKey];
+			});
+
+			const createLoader = () =>
+				new DefaultResourceLoader({
+					cwd,
+					agentDir,
+					extensionFactories: [
+						{ name: "late", factory: () => void globalState[logKey]?.push("late"), afterProjectExtensions: true },
+						{ name: "early", factory: () => void globalState[logKey]?.push("early") },
+					],
+				});
+			const loadedPaths = (loader: DefaultResourceLoader) =>
+				loader.getExtensions().extensions.map((extension) => extension.path);
+
+			it("should load after the project extension, once, when the project is trusted", async () => {
+				const loader = createLoader();
+				let preTrustPaths: string[] | undefined;
+				await loader.reload({
+					resolveProjectTrust: async ({ extensionsResult }) => {
+						preTrustPaths = extensionsResult.extensions.map((extension) => extension.path);
+						return true;
+					},
+				});
+
+				expect(preTrustPaths).toEqual([userExtPath, "<inline:early>"]);
+				// Unflagged inline extensions keep running in the pre-trust pass, before project extensions.
+				expect(globalState[logKey]).toEqual(["user", "early", "project", "late"]);
+				expect(loadedPaths(loader)).toEqual([projectExtPath, userExtPath, "<inline:early>", "<inline:late>"]);
+			});
+
+			it("should still load once, after path-based extensions, when the project is not trusted", async () => {
+				const loader = createLoader();
+				await loader.reload({ resolveProjectTrust: async () => false });
+
+				expect(globalState[logKey]).toEqual(["user", "early", "late"]);
+				expect(loadedPaths(loader)).toEqual([userExtPath, "<inline:early>", "<inline:late>"]);
+			});
+
+			it("should load once, after path-based extensions, without a trust prompt", async () => {
+				const loader = createLoader();
+				await loader.reload();
+
+				expect(globalState[logKey]).toEqual(["project", "user", "late", "early"]);
+				expect(loadedPaths(loader)).toEqual([projectExtPath, userExtPath, "<inline:late>", "<inline:early>"]);
+			});
+		});
+
 		it("should keep both extensions loaded when command names collide", async () => {
 			const userExtDir = join(agentDir, "extensions");
 			const projectExtDir = join(cwd, ".pi", "extensions");
