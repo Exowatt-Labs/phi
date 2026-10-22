@@ -22,6 +22,7 @@
 - Do not preserve backward compatibility unless the user asks for it.
 - Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add defaults to `DEFAULT_EDITOR_KEYBINDINGS` or `DEFAULT_APP_KEYBINDINGS` so they stay configurable.
 - Never modify `packages/ai/src/models.generated.ts` directly; update `packages/ai/scripts/generate-models.ts` instead, then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes.
+- `packages/ai/src/providers/data/` is committed and frozen so `npm run check` and tests never drift with live provider catalogs. Builds, CI and tests use it as-is; only release builds fetch live data. To refresh it, run `npm run hydrate:model-data` and commit the result in its own PR together with any test fixes it needs. Never refresh it as a side effect of other work.
 
 ## Commands
 
