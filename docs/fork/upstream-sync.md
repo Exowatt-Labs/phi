@@ -21,7 +21,8 @@ fetches and reports divergence for phi, forca, and feads in one pass.
 2. Create a sync branch from main: `git checkout -b sync/upstream-YYYY-MM-DD main`
 3. `git merge upstream/main` — resolve conflicts (the smaller our delta, the rarer these are;
    see [Exowatt delta](exowatt-delta.md) for what we own).
-4. Build + smoke-test the coding agent locally.
+4. Build + smoke-test the coding agent locally. If upstream tests reference models missing from the committed
+   `packages/ai/src/providers/data/`, run `npm run hydrate:model-data` and commit the refreshed data in the sync PR.
 5. PR to `main` as usual. Title it `sync: upstream YYYY-MM-DD (<n> commits)`.
 
 ## Cadence

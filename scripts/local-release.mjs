@@ -212,22 +212,25 @@ const bunInstallDirectory = join(outDir, "bun-install");
 const binaryDirectory = join(outDir, "bun");
 mkdirSync(tarballDirectory, { recursive: true });
 
-// Release artifacts always use a freshly generated, strictly validated catalog,
-// including when checks or tests are explicitly skipped.
-run("npm", ["run", "generate:models"], { cwd: repoRoot });
-
+// Checks and tests run against the committed model data so they cannot drift
+// with live provider catalogs.
 if (!options.skipCheck) {
 	run("npm", ["run", "check"], { cwd: repoRoot });
 }
 
 for (const pkg of packages) {
 	run("npm", ["run", "clean"], { cwd: pkg.directory });
-	run("npm", ["run", pkg.directory === "packages/ai" ? "build:offline" : "build"], { cwd: pkg.directory });
+	run("npm", ["run", "build"], { cwd: pkg.directory });
 }
 
 if (!options.skipTest) {
 	run("./test.sh", [], { cwd: repoRoot });
 }
+
+// Release artifacts always use a freshly generated, strictly validated catalog.
+run("npm", ["run", "generate:models"], { cwd: repoRoot });
+run("npm", ["run", "clean"], { cwd: "packages/ai" });
+run("npm", ["run", "build"], { cwd: "packages/ai" });
 
 const tarballs = new Map();
 for (const pkg of packages) {
