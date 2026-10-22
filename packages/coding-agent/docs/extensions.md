@@ -1031,6 +1031,8 @@ pi.on("tool_result", async (event, ctx) => {
 
 Control flow helpers. `ctx.isIdle()` is false while Pi is processing an agent run, automatic retry, auto-compaction retry, or queued continuation.
 
+`ctx.abort()` aborts the current call but lets the run continue with messages the extension queues afterwards (for example a re-issue note via `pi.sendMessage(..., { deliverAs: "steer" })`). In the interactive TUI it also clears the queues and restores user-queued messages to the editor, like Esc. A user abort discards extension-queued `steer`/`followUp` messages so the cancelled run does not resume: Esc in the TUI clears every queue, and RPC `abort` / SDK `session.abort()` drop extension messages (including ones queued while the abort settles) while keeping user-queued messages.
+
 ### ctx.shutdown()
 
 Request a graceful shutdown of pi.

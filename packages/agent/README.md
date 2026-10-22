@@ -358,7 +358,7 @@ agent.clearFollowUpQueue();
 agent.clearAllQueues();
 ```
 
-Use clearSteeringQueue, clearFollowUpQueue, or clearAllQueues to drop queued messages.
+Use clearSteeringQueue, clearFollowUpQueue, or clearAllQueues to drop queued messages. `removeQueuedMessages(predicate)` drops only the matching messages from both queues and returns them.
 
 When steering messages are detected after a turn completes:
 1. All tool calls from the current assistant message have already finished
