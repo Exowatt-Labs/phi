@@ -166,6 +166,17 @@ const QUESTION_OPENERS = new Set(["why", "how", "what", "when", "where", "which"
   "can", "could", "should", "would"]);
 /** Openers that make a question even without a question mark (chat often drops it). */
 const BARE_QUESTION_OPENERS = new Set(["why", "did", "was", "were"]);
+/** "can / could / will / would you [please] use | switch to | run …": a polite request, not a question about what ran. */
+const POLITE_OPENERS = new Set(["can", "could", "will", "would"]);
+const POLITE_FILLERS = new Set(["please", "kindly", "just", "jsut"]);
+const REQUEST_VERBS = new Set(["use", "switch", "run"]);
+function politeRequest(tok: readonly string[]): boolean {
+  if (!POLITE_OPENERS.has(tok[0]!) || tok[1] !== "you") return false;
+  let k = 2;
+  while (POLITE_FILLERS.has(tok[k]!)) k++;
+  if (tok[k] === "not") k++;
+  return REQUEST_VERBS.has(tok[k]!);
+}
 /** Tokens that continue a coordinated list of models ("opus, sonnet or fable"); commas are not tokens. */
 const LIST_JOINERS = new Set(["and", "or", "nor", "&", "plus"]);
 
@@ -239,7 +250,7 @@ export function detectMentions(text: string, t: AliasTable, messageIndex: number
   if (text.includes("\u0000") || controls > Math.max(2, text.length / 100)) return { kind: "untokenisable", cause: "untokenisable_binary" };
   const out: ModelMention[] = [];
   for (const { tok, sep, question } of clauses(text)) {
-    const asks = tok.length > 0 && (BARE_QUESTION_OPENERS.has(tok[0]!) || (question && QUESTION_OPENERS.has(tok[0]!)));
+    const asks = tok.length > 0 && (BARE_QUESTION_OPENERS.has(tok[0]!) || (question && QUESTION_OPENERS.has(tok[0]!) && !politeRequest(tok)));
     let prev: { end: number; directive: boolean; negated: boolean } | null = null;
     for (let i = 0; i < tok.length; i++) {
       const m = mentionAt(tok, i, t);

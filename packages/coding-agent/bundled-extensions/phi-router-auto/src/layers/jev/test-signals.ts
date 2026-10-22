@@ -295,6 +295,18 @@ const testNamed = (name: string): boolean => { const w = nameWords(name); return
 const DOCKER_VALUE_OPTIONS = ["-e", "--env", "--env-file", "-w", "--workdir", "-v", "--volume", "-u", "--user", "--name", "-p", "--publish", "--entrypoint", "--network", "-l", "--label",
   "--platform", "--mount", "--profile", "-f", "--file", "--project-name"];
 
+const NODE_VALUE_OPTIONS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--input-type", "--title"]);
+const NODE_EVAL_OPTIONS = new Set(["-e", "--eval", "-p", "--print", "--test", "-"]);
+/** JS runner bins a `node_modules` package path can name (the js families of RUNNER_FAMILIES). */
+const JS_RUNNER_BINS = new Set(RUNNER_FAMILIES.filter((f) => f.ecosystem === "js" && f.id !== "pm-test" && f.id !== "node-test").flatMap((f) => f.bins));
+/** The runner a script path inside `node_modules` runs (`node_modules/.bin/jest`, `node_modules/vitest/dist/cli.js`, `node_modules/@playwright/test/cli.js`), or null. */
+function nodeModulesRunner(path: string): string | null {
+  const m = /(?:^|\/)node_modules\/(?:\.bin\/([^/]+)$|(?:@([^/]+)\/)?([^/.][^/]*)\/)/.exec(path);
+  if (m === null) return null;
+  const candidates = m[1] !== undefined ? [m[1].replace(/\.(c|m)?js$/, "")] : [m[3]!, ...(m[2] === undefined ? [] : [m[2]])];
+  return candidates.find((c) => JS_RUNNER_BINS.has(c)) ?? null;
+}
+
 function unwrap(words: readonly string[]): { argv: readonly string[]; nested: string | null; viaRunner: boolean } {
   let t = [...words];
   let viaRunner = false;
@@ -336,6 +348,14 @@ function unwrap(words: readonly string[]): { argv: readonly string[]; nested: st
       if (t[k] === "-m" && t[k + 1] !== undefined) { t = t.slice(k + 1); continue; }
       // `python x.py args`: the script runs (manage.py test, runtests.py, setup.py test, test_x.py).
       if (t[k] !== undefined && t[k] !== "-c" && t[k] !== "-") { t = t.slice(k); continue; }
+      break;
+    }
+    // A runner's Node CLI entry point (`node ../../node_modules/vitest/dist/cli.js --run`, `node node_modules/.bin/jest`) → the runner.
+    if (h === "node") {
+      let k = 1;
+      while (t[k] !== undefined && t[k]!.startsWith("-") && !NODE_EVAL_OPTIONS.has(t[k]!)) k += NODE_VALUE_OPTIONS.has(t[k]!) ? 2 : 1;
+      const bin = t[k] === undefined ? null : nodeModulesRunner(t[k]!);
+      if (bin !== null) { t = [bin, ...t.slice(k + 1)]; continue; }
       break;
     }
     if (h === "coverage" && t[1] === "run") { t = t.slice(2); while (t[0] !== undefined && t[0].startsWith("-") && t[0] !== "-m") { const o = t.shift()!; if (["--rcfile", "--source", "--omit", "--include", "--data-file"].includes(o)) t.shift(); } if (t[0] === "-m") t.shift(); continue; }
@@ -459,6 +479,8 @@ function attribution(segs: readonly ShellSegment[], k: number): Attribution {
     if (c === "|") continue;
     break;
   }
+  // A backgrounded test (`pytest > log 2>&1 &`): the shell reports the launch, never the test's own status.
+  if (segs[k]!.after === "&") return { exit: "none" };
   let base: Attribution | null = null;
   if (k === segs.length - 1) base = { exit: "exit" };
   else {

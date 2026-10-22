@@ -422,6 +422,8 @@ export function v7StatusText(shadow: boolean, d: TurnDecision, applied: V7ApplyK
   const head = shadow ? "router v7 shadow" : "router v7";
   if (d.reason === "user_hold") return `${head}: held by your selection (${d.from === null ? "unknown" : d.from.slice(d.from.indexOf("/") + 1)})`;
   if (!d.apply) return `${head}: ${tier} — stays on ${d.from === null ? "unknown" : d.from.slice(d.from.indexOf("/") + 1)} (${d.reason})`;
+  // A switch that did not happen keeps the action in force; the proposal (and its tier) is not shown as active.
+  if (applied === "rejected" || applied === "refused" || applied === "liveab_held") return `${head}: stays on ${d.from === null ? "unknown" : d.from.slice(d.from.indexOf("/") + 1)} (${d.reason}; switch ${applied})`;
   return shadow || applied === "shadow_suppressed" ? `${head}: would use ${short} (${tier}); nothing applied` : `${head}: ${short} (${tier})`;
 }
 

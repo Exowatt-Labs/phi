@@ -12,7 +12,8 @@
  *    a deadline abort is rewritten to stopReason `error` so it leaves the context and the turn can be re-issued.
  *  - before_provider_request / message_update: per-call stall deadline (no stream progress → ctx.abort()). ctx.abort is
  *    AgentSession.abort in RPC and interactive mode alike (interactive first moves queued user messages back to the
- *    editor); the steer note is queued after the abort, at message_end, so it survives. A retry / switch shows a notice.
+ *    editor); the steer note (pi.sendMessage deliverAs steer → Phi's agent-level steering queue) is queued after the abort,
+ *    at message_end, so it survives that abort. A retry / switch shows a notice.
  *    That abort also aborts ctx.signal (exo.65: agent.signal), so after a deadline retry_same queues its note before the
  *    wait and does not read that signal (not in shadow, where ctx.abort is suppressed).
  *  - agent_settled: a queued re-issue note with no provider call since is recorded as unsent; a retry_same row whose note
@@ -40,7 +41,7 @@ import { known, unknown, type Digest, type ExactAction } from "../contracts/core
 import { classifyAssistantOutcome, classifyAssistantOutcomeRefusalAware, shortDetail, type ProviderRefusal, type ServingOutcome } from "./serving-errors.ts";
 import {
   clearRefusals, commitDecision, decideAtBoundary, familyOf, decideOnFailure, decideOnRefusal, decideRefusedAtBoundary, formatAction, initialServingState, logicalAction, observeApplied, recordOutcome, servingNote,
-  retargetStandIn, startServingRequest, startServingTask, type DominanceCost, type ServedNames, type ServingCandidate, type ServingDecision, type ServingRefusal, type ServingState,
+  releaseProbe, retargetStandIn, startServingCall, startServingRequest, startServingTask, type DominanceCost, type ProbeMark, type ServedNames, type ServingCandidate, type ServingDecision, type ServingRefusal, type ServingState,
 } from "./serving.ts";
 import {
   bandScorer, estimateOnline, initialOnlineHealth, observeOnline, onlineDeadlineMs, onlineRowSnapshot, shouldOpenOnFailRate, type BandScorer, type OnlineHealth,
@@ -186,6 +187,13 @@ export function installServing(pi: ExtensionAPI, deps: ServingDeps): ServingHand
   let onlineLoaded = false;
   let call: { startMs: number; firstProgressMs: number | undefined } | undefined;
   let lastRefusal = false;
+  /** Half-open probe the current call marked (startServingCall); settled at message_end, released when it has no outcome. */
+  let probing: { readonly action: ExactAction; readonly mark: ProbeMark } | null = null;
+  const settleProbe = (outcome: ServingOutcome | null) => {
+    if (probing === null) return;
+    if (outcome === null || outcome.kind === "not_serving") state = releaseProbe(state, probing.action, probing.mark);
+    probing = null;
+  };
   /** A queued re-issue note whose call has not started yet (cleared at before_provider_request; reported at agent_settled). */
   let pendingReissue: { readonly reason: string; readonly noteDigest: Digest } | null = null;
   let taskKey: string | null | undefined;
@@ -401,6 +409,7 @@ export function installServing(pi: ExtensionAPI, deps: ServingDeps): ServingHand
   // A re-issue note is only a request to Phi: the row says it was queued; a run that settles without a further provider call
   // is recorded here, so no log implies a call that never happened.
   pi.on("agent_settled", () => {
+    settleProbe(null); // a probe call that never reached message_end
     if (pendingReissue === null) return;
     deps.record("router_v5_serving_reissue_unsent", { ...pendingReissue, why: "the run settled with no further provider call" });
     pendingReissue = null;
@@ -415,6 +424,14 @@ export function installServing(pi: ExtensionAPI, deps: ServingDeps): ServingHand
     const observed = (deps.observedAction ?? deps.currentAction)(ctx);
     const ms = deadlineFor(cfg, observed);
     deadline = { timer: undefined, fired: false, action, observed, ms };
+    // Health belongs to the model Phi really calls: its cooled-down breakers become this call's half-open probe.
+    settleProbe(null);
+    const probed = observed ?? action;
+    if (probed !== undefined) {
+      const started = startServingCall(state, probed, now(), cfg.params);
+      state = started.state;
+      probing = started.probe === null ? null : { action: probed, mark: started.probe };
+    }
     if (ms !== null) armDeadline(ctx, ms);
     return undefined;
   });
@@ -513,6 +530,7 @@ export function installServing(pi: ExtensionAPI, deps: ServingDeps): ServingHand
     // The failure (health, the fallback decision) belongs to the model Phi really called; the switch is applied against the
     // router's own action (shadow mode: the virtual one), so the transaction never sees two views of the model.
     const failedOn = observed ?? issuing;
+    settleProbe(outcome);
     state = recordOutcome(state, failedOn, outcome, now(), cfg.params, { forceOpen });
     if (aware?.refusal != null && outcome.kind === "not_serving") {
       return onRefusal(ctx, event.message as unknown as Record<string, unknown>, msg, failedOn, outcome, aware.refusal, op, issuing);
@@ -565,10 +583,12 @@ export function installServing(pi: ExtensionAPI, deps: ServingDeps): ServingHand
       if (deadlineFired && runSignal?.aborted === true && deps.isShadow?.() !== true) {
         // After a deadline the run signal was already aborted by the deadline's own ctx.abort() (Phi exo.65: ctx.signal =
         // agent.signal), so it says nothing about Esc (isort-2491 p1-nudge-paired-v1: the retry was never sent). The note is
-        // queued before the wait (message_end is awaited, so the wait still delays the re-issue): a TUI Esc during the wait
-        // clears Phi's queues, removing it, and agent_settled records the re-issue as unsent. An RPC `abort` does not clear
-        // the queues, so an RPC Esc in that window is not honoured. (Shadow: ctx.abort is suppressed, so an aborted
-        // signal is the user's and takes the Esc path below.)
+        // queued before the wait (message_end is awaited, so the wait still delays the re-issue). A user abort in that window
+        // is invisible here (the signal is already aborted; Phi emits no abort event), so cancelling relies on Phi: a TUI Esc
+        // clears the queues, and an RPC `abort` needs phi with abort clearing extension follow-ups (PR #95 core change;
+        // exo.65's AgentSession.abort() leaves the note queued and the run continues). Either way the note is discarded and
+        // agent_settled records the re-issue as unsent. (Shadow: ctx.abort is suppressed, so an aborted signal is the user's
+        // and takes the Esc path below.)
         earlyNote = { digest: queueNote(d) };
         if (d.backoffMs > 0) await sleep(d.backoffMs);
       } else {

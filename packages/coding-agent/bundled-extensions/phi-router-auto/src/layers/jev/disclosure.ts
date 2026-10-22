@@ -17,6 +17,8 @@
  * v3 (user decision 2026-10-19): the redaction sentence names only what the redactor catches (src/layers/jev/redact.ts; the
  * claims are checked against the redactor in test/layers/jev/disclosure.test.ts); v2 agreements are asked again.
  * v4 (user decision 2026-10-20, phir retired): the same content, naming /auto instead of phir; v3 agreements are asked again.
+ * v4 text amended 2026-10-22 (PR95 review): the guide pointer is its hosted URL (Phi's built-in copy ships no docs/); the
+ * sha256 changes, so agreements to the earlier v4 text are asked again.
  */
 import { createHash } from "node:crypto";
 
@@ -46,7 +48,7 @@ models; nothing else is sent:
   30,000 characters), several questions about each message, on every tool step the last few messages (up to
   16,000 characters) with the step's commands and output (3,000 characters each), and on safety-gate steps a
   transcript of the session including tool results (2,000 characters per item, up to 120,000 per request).
-  See docs/guides/auto.md.`;
+  Guide: https://github.com/Exowatt-Labs/phi-router/blob/main/docs/guides/auto.md`;
 
 /** sha256 prefix (12 hex) of the exact disclosure text; an agreement records it. */
 export function jevDisclosureSha(text: string = JEV_DISCLOSURE): string {

@@ -46,8 +46,11 @@ const edited = (s: SettledStep): boolean => s.calls.some((c) => isEditCall(c) &&
 function repeatSinceEdit(steps: readonly SettledStep[], i: number): boolean {
   const keys = new Set(steps[i]!.calls.map(callKey));
   for (let j = i - 1; j >= 0; j--) {
-    if (steps[j]!.calls.some((c) => keys.has(callKey(c)))) return true;
-    if (edited(steps[j]!)) return false;
+    // Walk step j's calls latest first: a successful edit after the identical call is an edit in between.
+    for (const c of [...steps[j]!.calls].reverse()) {
+      if (keys.has(callKey(c))) return true;
+      if (isEditCall(c) && c.isError !== true) return false;
+    }
   }
   return false;
 }

@@ -1093,6 +1093,20 @@ const TAR_VALUE_LETTERS = "bCfFgHIKLNTVX";
  * Values of options naming a written path: long `--x v` / `--x=v`; short `-x v`, `-xv`, or a cluster whose first letter in
  * `shorts` takes the rest or the next word (`-sSLo v`). "-" (stdout / stdin) is not a path.
  */
+/**
+ * GNU cp / mv / install / ln target directories: `-t DIR`, `-tDIR`, bundled `-rt DIR`, `--target-directory[=]DIR` and its
+ * unambiguous abbreviations (`--target=DIR`, `--t DIR`).
+ */
+function targetDirs(args: readonly string[]): string[] {
+  const long = "--target-directory";
+  const norm = args.map((a) => {
+    const eq = a.indexOf("=");
+    const name = eq < 0 ? a : a.slice(0, eq);
+    return name.length >= 3 && name.startsWith("--") && long.startsWith(name) ? `${long}${eq < 0 ? "" : a.slice(eq)}` : a;
+  });
+  return optionValues(norm, "t", [long]);
+}
+
 function optionValues(args: readonly string[], shorts: string, longs: readonly string[]): string[] {
   const out: string[] = [];
   for (let k = 0; k < args.length; k += 1) {
@@ -1483,7 +1497,7 @@ function analyzeCommand(c: SimpleCommand, cwd: { value: string }, ctx: CodingRul
       break;
     }
     case "mv":
-      targetCheck(ops, cwd.value, ctx, acc, verb, { deleting: true });
+      targetCheck([...ops, ...targetDirs(args)], cwd.value, ctx, acc, verb, { deleting: true });
       break;
     case "tar": {
       // Old-style bundle (`tar cfz out.tgz src`, no dash): each value letter takes the next word, in order.
@@ -1547,9 +1561,11 @@ function analyzeCommand(c: SimpleCommand, cwd: { value: string }, ctx: CodingRul
         targetCheck(ops, cwd.value, ctx, acc, verb);
         break;
       }
-      const tIdx = args.findIndex((a) => a === "-t" || a === "--target-directory");
-      const dest = tIdx >= 0 ? args[tIdx + 1] : ops.at(-1);
-      if (dest !== undefined && (tIdx >= 0 || ops.length >= 2)) targetCheck([dest], cwd.value, ctx, acc, verb);
+      // rsync -t is --times and scp -t is sink mode: only cp / install / ln take a target directory option.
+      const tDirs = verb === "rsync" || verb === "scp" ? [] : targetDirs(args);
+      const dest = ops.at(-1);
+      if (tDirs.length > 0) targetCheck(tDirs, cwd.value, ctx, acc, verb);
+      else if (dest !== undefined && ops.length >= 2) targetCheck([dest], cwd.value, ctx, acc, verb);
       if (verb === "rsync" && flags.some((f) => f.startsWith("--delete"))) targetCheck(dest === undefined ? [] : [dest], cwd.value, ctx, acc, verb, { deleting: true, recursive: true });
       break;
     }
@@ -1677,9 +1693,25 @@ function analyzeScript(script: string, cwd: string, ctx: CodingRuleContext, acc:
   const outer = acc.mktemp ?? null;
   const scope = depth === 0 ? mktempScope(cmds, shape, script) : null;
   acc.mktemp = scope;
+  // A cd in a `( … )` subshell, a background job or a non-final pipeline element stays there; the final pipeline element
+  // runs in the current shell under zsh, so a cd there leaves the directory unknown. An unmatched `)` (case pattern) with
+  // a directory change anywhere in the script also leaves it unknown (fail closed).
+  const movesDir = cmds.some((cmd) => cmd.argv.some((w) => ["cd", "pushd", "popd"].includes(base(w))));
+  const saved: string[] = [];
   for (const [k, cmd] of cmds.entries()) {
     if (scope !== null) scope.index = k;
+    const info = shape.info?.[k];
+    for (const tok of info?.before ?? []) {
+      if (tok === "(") saved.push(c.value);
+      else if (tok === ")") c.value = saved.pop() ?? (movesDir ? "/__unresolved__" : c.value);
+    }
+    const entry = c.value;
     analyzeCommand(cmd, c, ctx, acc, depth);
+    if (c.value !== entry) {
+      const after = info?.after ?? [];
+      if (after.includes("&") || (shape.piped.has(k) && after.includes("|"))) c.value = entry;
+      else if (shape.piped.has(k)) c.value = "/__unresolved__";
+    }
     acc.mktemp = scope;
     for (const [name, v] of scope?.candidates.get(k) ?? []) scope!.live.set(name, v);
     // Router v6 safety: facts read before the script runs do not describe the tree after a mutating command.

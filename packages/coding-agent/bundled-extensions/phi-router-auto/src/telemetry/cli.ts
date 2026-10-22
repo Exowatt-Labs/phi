@@ -31,6 +31,8 @@ export interface CliIo {
   /** Reads one line from the terminal; undefined = not interactive. */
   readonly ask?: (question: string) => Promise<string>;
   readonly platform?: string;
+  /** Pauses this process's telemetry (uploads and new events) until the returned resume runs (/auto, before a delete). */
+  readonly pauseUploads?: () => Promise<() => void>;
 }
 
 const sleepReal = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -129,11 +131,17 @@ async function del(rest: readonly string[], io: CliIo, f: FetchLike, configPath:
     const a = (await io.ask("phir-telemetry: delete every event you uploaded and the unsent ones on this machine? type delete to confirm: ")).trim();
     if (a !== "delete") { io.out("phir-telemetry: nothing deleted"); return 1; }
   }
-  const local = await new Spool({ dir: telemetryStateDir(io.env) }).clear();
-  io.out(`phir-telemetry: deleted ${local} unsent events on this machine`);
-  if (c.token === undefined || !validCollectorUrl(c.url)) { io.err("phir-telemetry: not logged in, so the server copy was not deleted; run phir-telemetry login, then phir-telemetry delete"); return 1; }
-  const r = await deleteMyData(f, normalizeUrl(c.url), c.token, timeout(15_000));
-  if (r.kind !== "ok") { io.err(`phir-telemetry: server delete failed (${r.kind === "auth" ? `HTTP ${r.status}; run phir-telemetry login` : `${r.why}; on the VPN?`}); try again`); return 1; }
-  io.out(`phir-telemetry: deleted ${String(r.body.deleted ?? "?")} events on the server`);
-  return 0;
+  // An upload in flight in this process would write deleted events back: pause and drain it first.
+  const resume = io.pauseUploads === undefined ? () => undefined : await io.pauseUploads();
+  try {
+    const local = await new Spool({ dir: telemetryStateDir(io.env) }).clear();
+    io.out(`phir-telemetry: deleted ${local} unsent events on this machine`);
+    if (c.token === undefined || !validCollectorUrl(c.url)) { io.err("phir-telemetry: not logged in, so the server copy was not deleted; run phir-telemetry login, then phir-telemetry delete"); return 1; }
+    const r = await deleteMyData(f, normalizeUrl(c.url), c.token, timeout(15_000));
+    if (r.kind !== "ok") { io.err(`phir-telemetry: server delete failed (${r.kind === "auth" ? `HTTP ${r.status}; run phir-telemetry login` : `${r.why}; on the VPN?`}); try again`); return 1; }
+    io.out(`phir-telemetry: deleted ${String(r.body.deleted ?? "?")} events on the server`);
+    return 0;
+  } finally {
+    resume();
+  }
 }

@@ -135,6 +135,8 @@ export class PhirTelemetry {
   private closing = false;
   /** Event building (redaction, then append), in arrival order. */
   private chain: Promise<void> = Promise.resolve();
+  /** Set while /auto telemetry delete runs: no event is spooled and no upload pass starts. */
+  private paused = false;
 
   constructor(o: PhirTelemetryOptions = {}) {
     this.o = o;
@@ -190,7 +192,7 @@ export class PhirTelemetry {
   /** Re-read the config (a logout or a new login in another shell) and say whether an event may be spooled now. */
   private canSpool(): boolean {
     this.refresh();
-    return this.g.active && this.session !== null && this.authStoppedToken === null;
+    return !this.paused && this.g.active && this.session !== null && this.authStoppedToken === null;
   }
 
   /**
@@ -301,6 +303,7 @@ export class PhirTelemetry {
   /** One upload pass (single flight). */
   tick(): Promise<void> {
     if (this.ticking !== null) return this.ticking;
+    if (this.paused) return Promise.resolve();
     const t = this.runTick().catch((e: unknown) => {
       this.diag("telemetry_tick_error", { error: String((e as Error)?.name ?? "error") });
       this.failures += 1;
@@ -327,16 +330,21 @@ export class PhirTelemetry {
     const client: TelemetryClientInfo = { phir_version: await (this.o.phirVersion ?? checkoutVersion)().catch(() => "unknown"), arm: this.arm, install_id: cfg.install_id, disclosure: this.o.requireConsent === false ? "none" : LEGACY_TELEMETRY_CONSENT.disclosure };
     let stop: SendResult["stop"] = "none";
     const tot = { accepted: 0, duplicates: 0, rejected: 0, held: 0, batches: 0, status: "none" };
+    // Claims settled this tick; any other (hold or finish threw, e.g. a full disk) goes back as ready in `finally`, since
+    // claim() takes only ready files and adoptOrphans() skips this live process's work files.
+    const settled = new Set<(typeof claimed)[number]>();
     try {
       for (const c of claimed) {
-        if (stop !== "none") { await this.spool.release(c); continue; }
+        if (stop !== "none" || this.paused) { await this.spool.release(c); settled.add(c); continue; }
         const r = await this.send(normalizeUrl(cfg.url), cfg.token, client, c.lines);
         await this.spool.hold(r.held);
         await this.spool.finish(c, r.remaining);
+        settled.add(c);
         stop = r.stop;
         tot.accepted += r.accepted; tot.duplicates += r.duplicates; tot.rejected += r.rejected; tot.held += r.held.length; tot.batches += r.batches; tot.status = r.status;
       }
     } finally {
+      for (const c of claimed) if (!settled.has(c)) await this.spool.release(c).catch(() => undefined);
       this.claimed = [];
     }
     if (tot.batches > 0) {
@@ -397,7 +405,7 @@ export class PhirTelemetry {
     let storeDropped = 0;
     while (queue.length > 0) {
       const batch = queue.shift()!;
-      if (out.stop !== "none") { out.remaining.push(...back(batch)); continue; }
+      if (out.stop !== "none" || this.paused) { out.remaining.push(...back(batch)); continue; }
       out.batches += 1;
       const r = await this.post(base, token, envelopeOf(client, batch));
       if (r.kind === "ok") {
@@ -468,6 +476,22 @@ export class PhirTelemetry {
       }
       this.schedule(null);
     } catch { /* never reaches Phi */ }
+  }
+
+  /**
+   * Before /auto telemetry delete clears the spool and deletes the server copy: drop the prompt not yet spooled, stop new
+   * events and upload passes, and wait for queued appends and for an upload pass in flight (it stops after its current
+   * request), so nothing deleted is written back afterwards. Both stay stopped until the returned resume runs.
+   */
+  async pauseForDelete(): Promise<() => void> {
+    this.paused = true;
+    this.schedule(null);
+    this.pending = null;
+    if (this.pendingTimer !== null) { clearTimeout(this.pendingTimer); this.pendingTimer = null; }
+    await this.chain;
+    await this.spool.flush();
+    if (this.ticking !== null) await this.ticking;
+    return () => { this.paused = false; };
   }
 
   /** Stop timers (tests; the process exits anyway since every timer is unref'd). */

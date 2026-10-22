@@ -24,6 +24,7 @@
  * device until the batch refit measures them against graded cells.
  */
 
+import { splitShell } from "../layers/jev/test-signals.ts";
 import { OUTCOME_PROXY_VERSION, type OutcomeProxyBody, type ProxyLabel, type ProxySignal } from "./outcome-proxy-types.ts";
 import { classifyUserReaction, USER_REACTION_CUE_VERSION, type UserReactionLabel } from "./user-reaction-cues.ts";
 
@@ -91,14 +92,57 @@ const TYPECHECK_RE = /(^|[\s;&|(])((npx |uv run )?(tsc|mypy|pyright|basedpyright
 const BUILD_RE = /(^|[\s;&|(])((npm|pnpm|yarn|bun) (run )?build\b|cargo build\b|go build\b|mvn (\S+ )*(package|compile|install)\b|\.?\/?gradlew? (\S+ )*(build|assemble)\b|cmake --build\b|make\b(?! (test|check|clean))|dotnet build\b|swift build\b|(npx )?(vite|next|webpack) build\b|python3? -m (build|py_compile|compileall)\b)/;
 const LINT_RE = /(^|[\s;&|(])((npx |uv run )?(eslint|ruff|flake8|pylint|shellcheck|rubocop|golangci-lint|stylelint)\b|black --check\b|prettier (--check|-c)\b|cargo clippy\b|biome (check|lint)\b|(npm|pnpm|yarn) (run )?lint\b)/;
 
-/** Strongest check class in a command (test > typecheck > build > lint); null when none. */
-export function classifyCheckCommand(command: string): CheckClass | null {
-  const c = command.replace(/\s+/g, " ");
+/** Segment heads that name a tool without running it (`which pytest`, `echo mypy`, `grep jest`, `brew install ruff`). */
+const NAMING_HEADS = new Set(["which", "whereis", "type", "hash", "man", "help", "info", "echo", "printf", "cat", "less", "more", "head", "tail", "ls", "grep", "egrep", "fgrep",
+  "rg", "ag", "find", "file", "stat", "brew", "apt", "apt-get", "dnf", "yum", "apk", "gem", "pip", "pip3", "pipx"]);
+/** Package-manager subcommands that install / remove a tool (`npm install -D vitest`, `uv add --dev pytest`, `uv pip install ruff`). */
+const INSTALL_SUBS: Readonly<Record<string, ReadonlySet<string>>> = Object.freeze({
+  npm: new Set(["install", "i", "ci", "add", "uninstall", "remove", "rm", "update", "info", "view", "ls", "list"]),
+  pnpm: new Set(["install", "i", "add", "remove", "rm", "uninstall", "update", "up", "info", "view", "ls", "list", "why"]),
+  yarn: new Set(["install", "add", "remove", "upgrade", "info", "why", "list"]),
+  bun: new Set(["install", "i", "add", "remove", "rm", "update"]),
+  uv: new Set(["pip", "add", "remove", "tool", "sync", "lock"]),
+  poetry: new Set(["add", "remove", "install", "show"]),
+  conda: new Set(["install", "remove", "list"]), mamba: new Set(["install", "remove", "list"]),
+  cargo: new Set(["install", "add", "remove", "uninstall"]),
+  go: new Set(["install", "get"]),
+});
+/** True when the segment's invoked executable only names / installs a tool (the check regexes then do not apply to it). */
+function namesWithoutRunning(words: readonly string[]): boolean {
+  let k = 0;
+  while (words[k] !== undefined && (/^[A-Za-z_]\w*=/.test(words[k]!) || words[k] === "sudo")) k += 1;
+  const w = words.slice(k);
+  const head = w[0]?.slice(w[0].lastIndexOf("/") + 1);
+  if (head === undefined) return false;
+  if (NAMING_HEADS.has(head)) return true;
+  if (head === "command" && (w[1] === "-v" || w[1] === "-V")) return true;
+  const sub = w.slice(1).find((x) => !x.startsWith("-"));
+  return sub !== undefined && INSTALL_SUBS[head]?.has(sub) === true;
+}
+
+function classifySegment(text: string): CheckClass | null {
+  const c = text.replace(/\s+/g, " ");
   if (TEST_RE.test(c)) return "test";
   if (TYPECHECK_RE.test(c)) return "typecheck";
   if (BUILD_RE.test(c)) return "build";
   if (LINT_RE.test(c)) return "lint";
   return null;
+}
+
+/**
+ * Strongest check class in a command (test > typecheck > build > lint); null when none. Classified per shell segment, and a
+ * segment whose executable only names or installs a tool (`which pytest`, `pip install mypy`) is not a check run.
+ */
+export function classifyCheckCommand(command: string, depth = 0): CheckClass | null {
+  const rank: readonly CheckClass[] = ["test", "typecheck", "build", "lint"];
+  let best: CheckClass | null = null;
+  for (const g of splitShell(command)) {
+    if (namesWithoutRunning(g.words)) continue;
+    const ci = /^(bash|sh|zsh|dash|ksh)$/.test(g.words[0] ?? "") ? g.words.findIndex((x, i) => i > 0 && /^-[a-z]*c[a-z]*$/.test(x)) : -1;
+    const cls = ci > 0 && g.words[ci + 1] !== undefined && depth < 2 ? classifyCheckCommand(g.words[ci + 1]!, depth + 1) : classifySegment(g.words.join(" "));
+    if (cls !== null && (best === null || rank.indexOf(cls) < rank.indexOf(best))) best = cls;
+  }
+  return best;
 }
 
 export interface CheckCounts {
@@ -383,7 +427,11 @@ export function computeOutcomeProxies(obs: readonly SessionObservation[], opts: 
           if (files > 0) hits.push({ actor, via: rc.via, files });
         }
       };
-      for (const e of r.after) if (e.kind === "user_bash") revertHits(e.command, "user");
+      // A revert attempt that failed (`error: pathspec … did not match`, non-zero exit) discarded nothing. The status is the
+      // revert's only when it is the line's last segment (`git checkout -- a.ts && npm test` failing says nothing about it).
+      const failed = (command: string, isError: boolean | null, exitCode: number | null, output: string | null): boolean =>
+        (isError === true || (exitCodeOf(exitCode, output) ?? 0) !== 0) && parseRevertCommands(splitShell(command).at(-1)?.text ?? "").length > 0;
+      for (const e of r.after) if (e.kind === "user_bash" && !failed(e.command, null, e.exitCode, e.output)) revertHits(e.command, "user");
       for (const e of r.after) {
         if (e.kind !== "workspace_edit") continue;
         const hit = editedPaths.find((p) => pathHits(e.path, p));
@@ -391,7 +439,15 @@ export function computeOutcomeProxies(obs: readonly SessionObservation[], opts: 
         const mine = editedLines.get(hit);
         if (e.lines === null || mine === undefined || overlaps(e.lines, mine)) hits.push({ actor: "user", via: e.lines !== null && mine !== undefined ? "overwrite_lines" : "overwrite_file", files: 1 });
       }
-      if (next !== undefined) for (const e of next.events) if (e.kind === "tool_call" && e.command !== null && e.toolName.toLowerCase() === "bash") revertHits(e.command, "agent");
+      if (next !== undefined) {
+        const nextResults = new Map<string, Extract<SessionObservation, { kind: "tool_result" }>>();
+        for (const e of next.events) if (e.kind === "tool_result") nextResults.set(e.toolCallId, e);
+        for (const e of next.events) {
+          if (e.kind !== "tool_call" || e.command === null || e.toolName.toLowerCase() !== "bash") continue;
+          const res = nextResults.get(e.toolCallId);
+          if (res === undefined || !failed(e.command, res.isError, res.exitCode, res.output)) revertHits(e.command, "agent");
+        }
+      }
       if (hits.length > 0) {
         const strongest = hits.find((h) => h.via !== "overwrite_file") ?? hits[0]!;
         signals.push({

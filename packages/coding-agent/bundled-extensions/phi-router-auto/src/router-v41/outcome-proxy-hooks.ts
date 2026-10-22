@@ -125,10 +125,12 @@ export function createOutcomeProxyTracker(config: OutcomeProxyTrackerConfig): Ou
         kind: "user_input", at: now, requestKey: keys.requestKey, taskKey: keys.taskKey, source: e.source, streaming: e.streamingBehavior ?? null,
         ...(config.textCues === true ? { text: e.text } : {}),
       });
-      // The previous request's reaction is now known; a task closes when the task key changes. Agent reverts in the
-      // NEW request still count against the previous one, so its row waits until this new request's next input.
+      // The previous request's reaction is now known. Agent reverts in the NEW request still count against the previous
+      // one, so its row waits until this new request's next input; a task closes once all its requests are final (its
+      // last request's revert window included), so it never closes while the previous request is still open.
       const finalReq = new Set(prev.slice(0, -1).map((p) => p.requestKey));
-      const finalTasks = new Set(prev.filter((p) => p.taskKey !== keys.taskKey).map((p) => p.taskKey));
+      const open = new Set([keys.taskKey, ...prev.slice(-1).map((p) => p.taskKey)]);
+      const finalTasks = new Set(prev.filter((p) => !open.has(p.taskKey)).map((p) => p.taskKey));
       return emit({ requests: finalReq, tasks: finalTasks }, now);
     },
     onToolCall(e, requestKey, now) {

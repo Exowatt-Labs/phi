@@ -905,6 +905,11 @@ export interface ContinuityGateInstallOptions {
    * and no `/rf` command; the Phi entry point (default export) passes the process instance.
    */
   readonly telemetry?: PhirTelemetry | null;
+  /**
+   * Told at each session start whether the router is running (true) or disabled for the session (false: params or
+   * catalogue failed, plain Phi). /auto (extensions/router-auto.ts) turns Phi's fallback chains off only while it runs.
+   */
+  readonly onRouterReady?: (running: boolean) => void;
   /** phir telemetry: whether stdin is a terminal (tests); default process.stdin.isTTY (piped stdin joins the initial message). */
   readonly telemetryStdinIsTTY?: boolean;
   /** ROUTER-V6 inherited-default guard: Phi's argv (tests); default process.argv (a CLI --model / --provider / --models is an explicit pick). */
@@ -1895,6 +1900,7 @@ export function installContinuityBoundaryGate(phi: ExtensionAPI, options: Contin
         v6Notify(ctx, `router disabled for this session (plain Phi) — ${reason.slice(0, 300)}`, "warning");
         // Persistent footer (the load is retried, and this re-set, at every session start: /new re-announces it).
         setStatusLine(ctx, "router", `router: off (plain Phi) — ${reason.replace(/^params unavailable: /, "").slice(0, 80)}`);
+        options.onRouterReady?.(false);
         return;
       }
       const recorder = new LiveSignalRecorder(`continuity-gate:${randomUUID()}`);
@@ -1934,6 +1940,7 @@ export function installContinuityBoundaryGate(phi: ExtensionAPI, options: Contin
     const binding = parseReceiptBinding(pi.getFlag(RECEIPTS_FLAG));
     if (binding !== undefined) processState.officialReceipts ??= new OfficialToolReceiptAdapter(binding);
     processState.boundary ??= new ContinuityGateBoundary({ enabled: true });
+    options.onRouterReady?.(true);
     processState.gateState ??= initialBoundaryGateState(processState.runtime.loaded.minimumDwellCalls);
     void ctx;
     record("gate_installed", {

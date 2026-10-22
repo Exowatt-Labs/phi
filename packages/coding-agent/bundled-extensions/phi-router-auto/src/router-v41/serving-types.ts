@@ -36,7 +36,7 @@ export interface ServingParams {
   readonly failureThreshold: number;
   /** Consecutive gateway-scope failures (unreachable / timeout / deadline) across one provider that open its gateway breaker. */
   readonly gatewayFailureThreshold: number;
-  /** Open time before one half-open probe (a return to the intended action is that probe). */
+  /** Open time before one half-open probe (the next call of the action, e.g. after a return to it; in flight from its request start). */
   readonly cooldownMs: number;
   /** Same-model retry backoff: base · 2^(attempt−1), capped. */
   readonly backoffBaseMs: number;
