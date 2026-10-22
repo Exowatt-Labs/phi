@@ -137,7 +137,7 @@ import type { SettingsManager } from "./settings-manager.ts";
 import { runSideQuestion } from "./side-question.ts";
 import type { SlashCommandInfo } from "./slash-commands.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
-import { type BuildSystemPromptOptions, buildSystemPrompt } from "./system-prompt.ts";
+import { type BuildSystemPromptOptions, buildSystemPrompt, type SystemPromptRuntime } from "./system-prompt.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
@@ -1653,8 +1653,37 @@ export class AgentSession {
 			selectedTools: validToolNames,
 			toolSnippets,
 			promptGuidelines,
+			runtime: this._systemPromptRuntime(),
 		};
 		return buildSystemPrompt(this._baseSystemPromptOptions);
+	}
+
+	private _systemPromptRuntime(): SystemPromptRuntime {
+		const model = this.agent.state.model;
+		if (!model) return { now: new Date() };
+		const tier = this.serviceTier;
+		const fastUnavailable = tier === "fast" && !this.fastTierKind;
+		return {
+			now: new Date(),
+			model: `${model.provider}/${model.id}`,
+			thinkingLevel: model.reasoning ? this.agent.state.thinkingLevel : "off (not supported)",
+			speed: tier === "default" || fastUnavailable ? "standard" : tier,
+		};
+	}
+
+	/**
+	 * Rebuild the base prompt so its date/time, model, thinking level and speed are
+	 * current. Runs at each run start and on model/thinking/speed changes, never per
+	 * tool step, so the prompt prefix stays cacheable within a run.
+	 */
+	private _refreshSystemPrompt(): void {
+		const previousBase = this._baseSystemPrompt;
+		this._baseSystemPrompt = this._rebuildSystemPrompt(this.getActiveToolNames());
+		// before_agent_start overrides extend the base; keep the extension text on the new base.
+		if (previousBase && this._systemPromptOverride?.startsWith(previousBase)) {
+			this._systemPromptOverride = this._baseSystemPrompt + this._systemPromptOverride.slice(previousBase.length);
+		}
+		this.agent.state.systemPrompt = this._systemPromptOverride ?? this._baseSystemPrompt;
 	}
 
 	// =========================================================================
@@ -1697,6 +1726,7 @@ export class AgentSession {
 
 	private async _runQueuedContinuation(): Promise<void> {
 		this._isAgentRunActive = true;
+		this._refreshSystemPrompt();
 		try {
 			await this.agent.continue();
 			while (await this._handlePostAgentRun()) {
@@ -1712,6 +1742,7 @@ export class AgentSession {
 	}
 
 	private async _prepareAgentStart(prompt: string, images?: ImageContent[]): Promise<AgentMessage[]> {
+		this._refreshSystemPrompt();
 		const result = await this._extensionRunner.emitBeforeAgentStart(
 			prompt,
 			images,
@@ -2356,6 +2387,7 @@ export class AgentSession {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
+		this._refreshSystemPrompt();
 		await this._extensionRunner.emit({
 			type: "model_select",
 			model: nextModel,
@@ -2502,6 +2534,7 @@ export class AgentSession {
 		this.sessionManager.appendCustomEntry(SERVICE_TIER_ENTRY_TYPE, { tier: tier ?? null });
 		const next = this.serviceTier;
 		if (next !== previous) {
+			this._refreshSystemPrompt();
 			this._emit({ type: "service_tier_changed", tier: next });
 		}
 	}
@@ -2582,6 +2615,7 @@ export class AgentSession {
 		this.agent.state.thinkingLevel = effectiveLevel;
 
 		if (isChanging) {
+			this._refreshSystemPrompt();
 			this.sessionManager.appendThinkingLevelChange(effectiveLevel);
 			this._emit({ type: "thinking_level_changed", level: effectiveLevel });
 			void this._extensionRunner.emit({

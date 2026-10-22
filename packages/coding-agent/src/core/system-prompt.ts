@@ -22,6 +22,34 @@ export interface BuildSystemPromptOptions {
 	contextFiles?: Array<{ path: string; content: string }>;
 	/** Pre-loaded skills. */
 	skills?: Skill[];
+	/** Current date/time and the selected model, thinking level and speed, appended last. */
+	runtime?: SystemPromptRuntime;
+}
+
+export interface SystemPromptRuntime {
+	now: Date;
+	/** `provider/id` of the selected model. */
+	model?: string;
+	thinkingLevel?: string;
+	speed?: string;
+}
+
+function formatRuntime(runtime: SystemPromptRuntime | undefined): string {
+	if (!runtime) return "";
+	const date = runtime.now.toLocaleString("en-US", {
+		weekday: "long",
+		year: "numeric",
+		month: "long",
+		day: "numeric",
+		hour: "numeric",
+		minute: "2-digit",
+		timeZoneName: "short",
+	});
+	let text = `\nCurrent date and time: ${date}`;
+	if (runtime.model) {
+		text += `\nCurrent model: ${runtime.model} (thinking: ${runtime.thinkingLevel ?? "off"}, speed: ${runtime.speed ?? "standard"})`;
+	}
+	return text;
 }
 
 /** Build the system prompt with tools, guidelines, and context */
@@ -67,6 +95,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 		}
 
 		prompt += `\nCurrent working directory: ${promptCwd}`;
+		prompt += formatRuntime(options.runtime);
 
 		return prompt;
 	}
@@ -157,6 +186,7 @@ ${APP_NAME} documentation (read only when the user asks about ${APP_NAME} itself
 	}
 
 	prompt += `\nCurrent working directory: ${promptCwd}`;
+	prompt += formatRuntime(options.runtime);
 
 	return prompt;
 }
