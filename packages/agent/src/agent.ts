@@ -161,6 +161,12 @@ class PendingMessageQueue {
 	clear(): void {
 		this.messages = [];
 	}
+
+	remove(predicate: (message: AgentMessage) => boolean): AgentMessage[] {
+		const removed = this.messages.filter(predicate);
+		if (removed.length > 0) this.messages = this.messages.filter((message) => !predicate(message));
+		return removed;
+	}
 }
 
 type ActiveRun = {
@@ -315,6 +321,11 @@ export class Agent {
 	clearAllQueues(): void {
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();
+	}
+
+	/** Remove queued steering and follow-up messages matching `predicate`; returns the removed messages. */
+	removeQueuedMessages(predicate: (message: AgentMessage) => boolean): AgentMessage[] {
+		return [...this.steeringQueue.remove(predicate), ...this.followUpQueue.remove(predicate)];
 	}
 
 	/** Returns true when either queue still contains pending messages. */

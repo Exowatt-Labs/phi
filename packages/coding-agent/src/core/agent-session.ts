@@ -490,6 +490,8 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
+	/** Host aborts (see abort()) waiting for the run to settle; while > 0 the run must not continue. */
+	private _hostAbortsPending = 0;
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
@@ -1764,6 +1766,14 @@ export class AgentSession {
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
+		if (this._hostAbortsPending > 0) {
+			// A host abort is settling: drop what extensions queued while it settled and
+			// never continue (no retry, fallback, or queued-message run).
+			this._discardExtensionQueuedMessages();
+			this._lastAssistantMessage = undefined;
+			this._pendingNewContext = undefined;
+			return false;
+		}
 		const msg = this._takeForcedRefusal(this._lastAssistantMessage);
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
@@ -2363,11 +2373,37 @@ export class AgentSession {
 
 	/**
 	 * Abort current operation and wait for agent to become idle.
+	 *
+	 * By default this is a host (user) abort: it also discards messages extensions queued
+	 * with `sendMessage` (steer/followUp) and stops the post-run continuation (retry,
+	 * fallback, queued messages) so nothing resumes the cancelled run. User-queued
+	 * `steer`/`followUp` messages stay queued, as before, and are delivered with the next
+	 * prompt. `allowContinuation: true` keeps the old behaviour; an extension's own
+	 * `ctx.abort()` uses it so it can abort a call and queue its own re-issue.
 	 */
-	async abort(): Promise<void> {
+	async abort(options?: { allowContinuation?: boolean }): Promise<void> {
 		this.abortRetry();
 		this.agent.abort();
-		await this.waitForIdle();
+		if (options?.allowContinuation) {
+			await this.waitForIdle();
+			return;
+		}
+		this._discardExtensionQueuedMessages();
+		if (this.isIdle) return;
+		this._hostAbortsPending++;
+		try {
+			await this.waitForIdle();
+		} finally {
+			this._hostAbortsPending--;
+		}
+	}
+
+	/**
+	 * Drop queued custom messages (extension `sendMessage` steer/followUp). User messages
+	 * (role "user", tracked in the visible steering/follow-up queues) are kept.
+	 */
+	private _discardExtensionQueuedMessages(): void {
+		this.agent.removeQueuedMessages((message) => message.role !== "user");
 	}
 
 	async waitForIdle(): Promise<void> {
@@ -2708,7 +2744,7 @@ export class AgentSession {
 	 */
 	async compact(customInstructions?: string): Promise<CompactionResult> {
 		this._disconnectFromAgent();
-		await this.abort();
+		await this.abort({ allowContinuation: true });
 		this._compactionAbortController = new AbortController();
 		this._emit({ type: "compaction_start", reason: "manual" });
 
@@ -3797,7 +3833,7 @@ export class AgentSession {
 						this._extensionAbortHandler();
 						return;
 					}
-					void this.abort();
+					void this.abort({ allowContinuation: true });
 				},
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				shutdown: () => {
