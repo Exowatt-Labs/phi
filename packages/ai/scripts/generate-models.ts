@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { fileURLToPath } from "url";
 import { getEffortThinkingLevelMap, type ModelsDevReasoningOption } from "./models-dev-reasoning-options.ts";
@@ -2812,13 +2812,18 @@ async function generateModels() {
 			}
 
 			const hadPreviousData = existsSync(dataDir);
-			if (hadPreviousData) renameSync(dataDir, previousDataDir);
+			// Copy, not rename: the committed data dir sits in a lower overlayfs layer in
+			// container builds, and renaming such a directory fails with EXDEV.
+			if (hadPreviousData) {
+				cpSync(dataDir, previousDataDir, { recursive: true });
+				rmSync(dataDir, { recursive: true, force: true });
+			}
 			try {
 				renameSync(stagedDataDir, dataDir);
 				validateGeneratedModelData(packageRoot);
 			} catch (error) {
 				rmSync(dataDir, { recursive: true, force: true });
-				if (hadPreviousData && existsSync(previousDataDir)) renameSync(previousDataDir, dataDir);
+				if (hadPreviousData && existsSync(previousDataDir)) cpSync(previousDataDir, dataDir, { recursive: true });
 				throw error;
 			}
 			restoreGeneratedCatalog = undefined;
