@@ -153,4 +153,130 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 		await promptPromise;
 		expect(getAssistantTexts(harness)).toContain("re-issued");
 	});
+
+	describe("host abort during awaited post-run steps", () => {
+		/** Transient (retryable) but not provider-down: retry runs first, then the fallback ladder. */
+		const TRANSIENT_ERROR = "500: internal server error";
+		/** Provider-down: rerouted to the fallback chain immediately, no same-model retry. */
+		const PROVIDER_DOWN_ERROR =
+			'500: {"message":"litellm.APIConnectionError: <html><head><title>503 Service Temporarily Unavailable</title></head></html>"}';
+
+		function waitForEvent(harness: Harness, type: "auto_retry_start"): Promise<void> {
+			return new Promise((resolve) => {
+				const unsubscribe = harness.session.subscribe((event) => {
+					if (event.type === type) {
+						unsubscribe();
+						resolve();
+					}
+				});
+			});
+		}
+
+		it("keeps user steering queued and starts no run when aborted during retry backoff", async () => {
+			const harness = await createHarness({
+				settings: {
+					retry: { enabled: true, maxRetries: 3, baseDelayMs: 60_000 },
+					errorFallback: { enabled: false },
+				},
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: TRANSIENT_ERROR }),
+				fauxAssistantMessage("should not run"),
+			]);
+
+			const retryStarted = waitForEvent(harness, "auto_retry_start");
+			const promptPromise = harness.session.prompt("start");
+			await retryStarted;
+			await harness.session.steer("user typed this");
+			await harness.session.abort();
+			await promptPromise;
+
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(harness.session.getSteeringMessages()).toEqual(["user typed this"]);
+			expect(getAssistantTexts(harness)).not.toContain("should not run");
+			expect(harness.session.isIdle).toBe(true);
+		});
+
+		it("does not reroute to the fallback chain when aborted during retry backoff", async () => {
+			const harness = await createHarness({
+				models: [{ id: "primary" }, { id: "backup" }],
+				settings: {
+					retry: { enabled: true, maxRetries: 3, baseDelayMs: 60_000 },
+					errorFallback: { enabled: true, chain: ["faux/primary", "faux/backup"] },
+				},
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: TRANSIENT_ERROR }),
+				fauxAssistantMessage("should not run"),
+			]);
+
+			const retryStarted = waitForEvent(harness, "auto_retry_start");
+			const promptPromise = harness.session.prompt("start");
+			await retryStarted;
+			await harness.session.abort();
+			await promptPromise;
+
+			expect(harness.eventsOfType("error_fallback")).toEqual([]);
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(harness.session.model?.id).toBe("primary");
+			expect(harness.session.isIdle).toBe(true);
+		});
+
+		it("starts no fallback run and discards late extension notes when aborted during fallback preparation", async () => {
+			let releaseModelSelect: () => void = () => {};
+			const modelSelectGate = new Promise<void>((resolve) => {
+				releaseModelSelect = resolve;
+			});
+			let enteredModelSelect: () => void = () => {};
+			const inModelSelect = new Promise<void>((resolve) => {
+				enteredModelSelect = resolve;
+			});
+			let extensionApi: ExtensionAPI | undefined;
+			let gated = false;
+			const harness = await createHarness({
+				models: [{ id: "primary" }, { id: "backup" }],
+				settings: {
+					retry: { enabled: false },
+					errorFallback: { enabled: true, sticky: true, chain: ["faux/primary", "faux/backup"] },
+				},
+				extensionFactories: [
+					(pi) => {
+						extensionApi = pi;
+						pi.on("model_select", async () => {
+							if (gated) return;
+							gated = true;
+							enteredModelSelect();
+							await modelSelectGate;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: PROVIDER_DOWN_ERROR }),
+				fauxAssistantMessage("should not run"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await inModelSelect;
+			await harness.session.steer("user typed this");
+			const abortPromise = harness.session.abort();
+			extensionApi?.sendMessage(
+				{ customType: "late-note", content: "late", display: false },
+				{ deliverAs: "followUp" },
+			);
+			releaseModelSelect();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(harness.session.getSteeringMessages()).toEqual(["user typed this"]);
+			expect(harness.session.agent.hasQueuedMessages()).toBe(true);
+			expect(customTypes(harness)).toEqual([]);
+			expect(harness.session.isIdle).toBe(true);
+		});
+	});
 });

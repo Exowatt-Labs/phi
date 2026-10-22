@@ -1765,15 +1765,35 @@ export class AgentSession {
 		return messages;
 	}
 
-	private async _handlePostAgentRun(): Promise<boolean> {
-		if (this._hostAbortsPending > 0) {
-			// A host abort is settling: drop what extensions queued while it settled and
-			// never continue (no retry, fallback, or queued-message run).
-			this._discardExtensionQueuedMessages();
-			this._lastAssistantMessage = undefined;
-			this._pendingNewContext = undefined;
-			return false;
+	/**
+	 * Whether a host abort is settling. If so, drop what extensions queued while it
+	 * settled and the per-run continuation state; the caller must not continue (no
+	 * retry, fallback, or queued-message run). User-queued messages stay queued.
+	 * Checked before post-run handling, after every awaited step in it, and before
+	 * its result can start a continuation: the abort can land during any of them.
+	 */
+	private _hostAbortSettling(): boolean {
+		if (this._hostAbortsPending === 0) return false;
+		this._discardExtensionQueuedMessages();
+		this._lastAssistantMessage = undefined;
+		this._pendingNewContext = undefined;
+		if (this._retryAttempt > 0) {
+			// Close out a retry sequence the abort cut short (e.g. during the reroute after it).
+			const attempt = this._retryAttempt;
+			this._retryAttempt = 0;
+			this._emit({ type: "auto_retry_end", success: false, attempt, finalError: "Retry cancelled" });
 		}
+		return true;
+	}
+
+	private async _handlePostAgentRun(): Promise<boolean> {
+		if (this._hostAbortSettling()) return false;
+		const shouldContinue = await this._decidePostAgentRun();
+		if (this._hostAbortSettling()) return false;
+		return shouldContinue;
+	}
+
+	private async _decidePostAgentRun(): Promise<boolean> {
 		const msg = this._takeForcedRefusal(this._lastAssistantMessage);
 		this._lastAssistantMessage = undefined;
 		if (!msg) {
@@ -1794,6 +1814,7 @@ export class AgentSession {
 		if (isRefusalAssistantError(msg) && (await this._prepareRefusalFallback(msg))) {
 			return true;
 		}
+		if (this._hostAbortSettling()) return false;
 
 		// A provider that is down (or out of quota) stays down for longer than the
 		// retry budget's backoff: same-model retries would re-ask a dead endpoint
@@ -1801,16 +1822,20 @@ export class AgentSession {
 		if (isProviderUnavailableAssistantError(msg) && (await this._prepareErrorFallback(msg))) {
 			return true;
 		}
+		if (this._hostAbortSettling()) return false;
 
 		if (this._isRetryableError(msg)) {
 			if (await this._prepareRetry(msg)) {
 				return true;
 			}
+			// A host abort cancels the backoff sleep; it must not fall through to a reroute.
+			if (this._hostAbortSettling()) return false;
 			// Retry budget exhausted on a transient-looking error: rerouting to
 			// another model is still better than surfacing the failure.
 			if (await this._prepareErrorFallback(msg)) {
 				return true;
 			}
+			if (this._hostAbortSettling()) return false;
 		}
 
 		if (msg.stopReason === "error" && this._retryAttempt > 0) {
@@ -1824,6 +1849,7 @@ export class AgentSession {
 		}
 
 		const compacted = await this._checkCompaction(msg);
+		if (this._hostAbortSettling()) return false;
 		if (this._consumeNewContext()) {
 			return msg.stopReason !== "stop" || this.agent.hasQueuedMessages();
 		}
