@@ -30,5 +30,6 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "loop", factory: loopExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },
-	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true },
+	// After project-local extensions even in the pre-trust pass: a project's own phi-router copy owns /auto.
+	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true, afterProjectExtensions: true },
 ];

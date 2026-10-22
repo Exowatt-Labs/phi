@@ -1657,6 +1657,11 @@ export type InlineExtension =
 			factory: ExtensionFactory;
 			/** Omit this extension from the startup Extensions list. */
 			hidden?: boolean;
+			/**
+			 * Load only after project-local extensions: skipped in the pre-trust bootstrap pass and run in the
+			 * final pass after every path-based extension, so a project copy of the same extension loads first.
+			 */
+			afterProjectExtensions?: boolean;
 	  };
 
 // ============================================================================

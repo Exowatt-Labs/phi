@@ -49,6 +49,7 @@ describe("built-in phi-router-auto", () => {
 			name: "phi-router-auto",
 			factory: phiRouterAutoExtension,
 			hidden: true,
+			afterProjectExtensions: true,
 		});
 		const entry = getPhiRouterAutoEntry();
 		expect(existsSync(entry)).toBe(true);

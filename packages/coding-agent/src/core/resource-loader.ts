@@ -26,6 +26,9 @@ import { loadSkills } from "./skills.ts";
 import { createSourceInfo, type SourceInfo } from "./source-info.ts";
 import { resetTimings } from "./timings.ts";
 
+/** Which inline factories a pass runs: all, all but afterProjectExtensions ones (pre-trust), or only those. */
+type InlineFactoryPhase = "all" | "early" | "late";
+
 export interface ResourceExtensionPaths {
 	skillPaths?: Array<{ path: string; metadata: PathMetadata }>;
 	promptPaths?: Array<{ path: string; metadata: PathMetadata }>;
@@ -415,7 +418,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		// extensions/packages out while still loading user/global and temporary CLI extensions.
 		this.settingsManager.setProjectTrusted(false);
 		await this.settingsManager.reload();
-		return this.loadCurrentExtensionSet({ includeInlineFactories: true });
+		return this.loadCurrentExtensionSet({ includeInlineFactories: true, inlinePhase: "early" });
 	}
 
 	async reload(options?: ResourceLoaderReloadOptions): Promise<void> {
@@ -581,7 +584,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 		this.loaded = true;
 	}
 
-	private async loadCurrentExtensionSet(options: { includeInlineFactories: boolean }): Promise<LoadExtensionsResult> {
+	private async loadCurrentExtensionSet(options: {
+		includeInlineFactories: boolean;
+		inlinePhase?: InlineFactoryPhase;
+	}): Promise<LoadExtensionsResult> {
 		const resolvedPaths = await this.packageManager.resolve();
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
@@ -600,7 +606,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 			return extensionsResult;
 		}
 
-		const inlineExtensions = await this.loadExtensionFactories(extensionsResult.runtime);
+		const inlineExtensions = await this.loadExtensionFactories(
+			extensionsResult.runtime,
+			options.inlinePhase ?? "all",
+		);
 		extensionsResult.extensions.push(...inlineExtensions.extensions);
 		extensionsResult.errors.push(...inlineExtensions.errors);
 		return extensionsResult;
@@ -662,10 +671,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.map((path) => loadedByPath.get(this.resolveExtensionLoadPath(path)))
 			.filter((extension): extension is Extension => extension !== undefined);
 		orderedExtensions.push(...inlineExtensions);
+		// Inline extensions that must follow project-local ones were skipped by the pre-trust pass.
+		const lateInline = await this.loadExtensionFactories(preTrustExtensions.runtime, "late");
+		orderedExtensions.push(...lateInline.extensions);
 
 		const extensionsResult: LoadExtensionsResult = {
 			extensions: orderedExtensions,
-			errors: [...preTrustExtensions.errors, ...remainingExtensions.errors],
+			errors: [...preTrustExtensions.errors, ...remainingExtensions.errors, ...lateInline.errors],
 			runtime: preTrustExtensions.runtime,
 		};
 		this.addExtensionConflictDiagnostics(extensionsResult);
@@ -991,7 +1003,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 	}
 
-	private async loadExtensionFactories(runtime: ExtensionRuntime): Promise<{
+	private async loadExtensionFactories(
+		runtime: ExtensionRuntime,
+		phase: InlineFactoryPhase = "all",
+	): Promise<{
 		extensions: Extension[];
 		errors: Array<{ path: string; error: string }>;
 	}> {
@@ -1000,6 +1015,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 
 		for (const [index, input] of this.extensionFactories.entries()) {
 			const isNamed = typeof input !== "function";
+			const late = isNamed && input.afterProjectExtensions === true;
+			if ((phase === "early" && late) || (phase === "late" && !late)) continue;
 			const factory = isNamed ? input.factory : input;
 			const extensionPath = `<inline:${isNamed ? input.name : index + 1}>`;
 			try {
