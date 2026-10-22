@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The system prompt now ends with the current local date and time and the selected model with its thinking level and speed (`Current model: provider/id (thinking: high, speed: fast)`). It is refreshed at the start of each run and when the model, thinking level, or service tier changes, not per tool step, so the prefix stays cacheable within a run; each new user prompt starts a fresh prompt-cache write.
+
 ### Fixed
 
 - Subagents can no longer run away silently. A tool call that never finishes but keeps printing (a `createdb` re-prompting `Password:` with no TTY streamed for 17 hours) no longer counts as alive: the watchdog kills a child once a single tool call has been outstanding for `subagents.toolMaxMinutes` (default 90), and runs without `timeoutSeconds` have an absolute `subagents.maxHardRunMinutes` cap (default 360) that applies even while producing. Background runs that soft-stall, go over budget, or are killed wake the parent once per condition with a short ephemeral note, and background parallel groups deliver each run's result as soon as it finishes instead of holding all of them for the slowest. See [Subagents and watchdog](../../docs/fork/subagents.md#liveness-watchdog-and-budgets).
