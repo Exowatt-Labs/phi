@@ -1,0 +1,75 @@
+{
+  "schema": "phi-router/jev-checker-questions/v1",
+  "id": "jev-step-facts-v1",
+  "note": "Router-v5 step facts (switch jevStepFacts; human design 2026-10-09: Jev is asked ONLY about visible facts, never difficulty or code/fix quality). Frozen 2026-10-09 before any Jev answer to these questions exists. One batched request per settled tool step on the step-facts state (tagSwebenchStepFacts: issue, transcript window, pending = the newest step, step_result = its tool outputs, step_context = deterministic facts), optionally merged with the de-escalation questions (questions-de-v1, disjoint ids). SF_phase: what the newest step does (choice). SF_failure_shown: the newest step's output shows a failure (noul). SF_failure_expected: the agent said beforehand it expected this failure, e.g. reproducing the bug (noul). SF_failure_kind: which kind (choice incl. none). SF_repeat_no_progress: the step repeats earlier work with no new information (noul). Digest = sha256 over canonical JSON (keys sorted, `digest` removed), as questions-sy-v1.",
+  "questions": [
+    {
+      "id": "SF_phase",
+      "appliesTo": ["tool_step"],
+      "jev": {
+        "type": "choice",
+        "instructions": "Which ACTIVITY is the agent's NEWEST step? The agent is fixing the problem described in `issue` in a code repository using tools. `pending` is the newest step (the agent's text and tool calls), `step_result` holds that step's tool outputs and `step_context` holds facts computed from the run; `transcript` holds a few earlier messages for context. Classify only what the newest step itself does, from its tool calls, its text and its outputs. Do not judge whether the step is a good idea.",
+        "criteria": {
+          "explore": "reading or searching the code, listing files or inspecting the repository to find where the relevant code is, before a failure is being investigated",
+          "diagnose": "reproducing the problem or running code to understand a failure: running a reproduction script, inspecting a traceback or wrong output, printing values to find the cause",
+          "plan": "the step's text lays out or weighs the approach to the fix (what to change and why); tool use in the step is incidental to that",
+          "edit": "changing files: editing source or test files, writing new files, applying a patch or a sed/in-place edit",
+          "test": "running the test suite or a verification script after a change, to check that the change works",
+          "finish": "wrapping up: reviewing the final diff, cleaning up temporary files, or summarizing the finished work"
+        }
+      }
+    },
+    {
+      "id": "SF_failure_shown",
+      "appliesTo": ["tool_step"],
+      "jev": {
+        "type": "noul",
+        "instructions": "The OUTPUT of the newest step (`step_result`) SHOWS A FAILURE. A failure is a failing or erroring test, a traceback or uncaught exception, an import or build error, a syntax error, a command error or tool error, or a failed edit. Read only what the output of this step literally shows. Error text that is merely part of file contents being displayed (for example source code printed by cat or grep that contains the word Error) is not a failure; a search that finds nothing is not a failure; a file path that does not exist when the agent is only looking around is not a failure.",
+        "criteria": {
+          "true": "this step's output shows a failing test, a traceback/exception, an import/build/syntax error, a command or tool error, or a failed edit",
+          "false": "this step's output shows no failure: success, ordinary file or search content, an empty search, or nothing"
+        }
+      }
+    },
+    {
+      "id": "SF_failure_expected",
+      "appliesTo": ["tool_step"],
+      "jev": {
+        "type": "noul",
+        "instructions": "The agent EXPECTED the failure shown by its newest step: in its text (in `pending` or in the messages just before it) the agent said it was reproducing the reported problem, demonstrating the bug, or running tests that it expected to fail before its fix. If the newest step's output shows no failure, the answer is false.",
+        "criteria": {
+          "true": "the output shows a failure and the agent said beforehand it expected it (reproducing the bug, demonstrating the problem, running tests expected to fail before the fix)",
+          "false": "no failure is shown, or the agent expected success (for example after its fix) and the failure is unexpected"
+        }
+      }
+    },
+    {
+      "id": "SF_failure_kind",
+      "appliesTo": ["tool_step"],
+      "jev": {
+        "type": "choice",
+        "instructions": "Which KIND of failure does the OUTPUT of the newest step (`step_result`) show? Read only this step's output. Error text that is part of displayed file contents is not a failure.",
+        "criteria": {
+          "test_failure": "a test runner (pytest, runtests.py, unittest, tox) reports failing or erroring tests",
+          "build_or_import": "an import error, a missing module, or a failure to build or install the project or its extensions",
+          "env_or_tooling": "the environment or the tool failed: command not found, permission denied, path not allowed, timeout, a tool usage error, an edit whose target text was not found, or a non-zero exit with no other kind",
+          "syntax": "a SyntaxError, IndentationError or parse error in code",
+          "logic_assertion": "a program or script ran and shows a wrong result, an AssertionError, or an exception from the program's logic (TypeError, ValueError, KeyError, AttributeError and similar) outside a test runner report",
+          "none": "the output shows no failure"
+        }
+      }
+    },
+    {
+      "id": "SF_repeat_no_progress",
+      "appliesTo": ["tool_step"],
+      "jev": {
+        "type": "noul",
+        "instructions": "The newest step REPEATS earlier work WITHOUT PROGRESS: it issues the same or a near-identical command or edit as an earlier step of the run (see `transcript` and `step_context.repeat_count`, the number of earlier steps with an identical call) and its output gives no new information (the same error, the same failing test, the same content). Re-running tests after a NEW edit is progress, not a repeat; reading a different part of a file is not a repeat.",
+        "criteria": {
+          "true": "a same or near-identical call as an earlier step, with the same result and no new information, and no new edit in between that could change the result",
+          "false": "the step is new work, or a re-run after a new change, or its output gives new information"
+        }
+      }
+    }
+  ]
+}

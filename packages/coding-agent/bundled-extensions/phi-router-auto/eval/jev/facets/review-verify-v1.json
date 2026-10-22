@@ -1,0 +1,16 @@
+{
+ "schema": "phi-router/jev-checker-questions/v1",
+ "id": "jev-subagent-facet-review-or-verify-v1",
+ "note": "Router v7 sub-agent facet review_or_verify (docs/spec/router-v7.md §v7.8.2 step 3; exact text of the spec). One noul question per request, state = {message} (the brief's task text, first params.v7.question.inputChars characters); asked only when listed in params.v7.subagents.facets. Digest = sha256 over canonical JSON (keys sorted, `digest` removed).",
+ "questions": [
+  {
+   "id": "FACET_review_or_verify",
+   "group": "facet",
+   "state": "message",
+   "jev": {
+    "type": "noul",
+    "instructions": "Is the worker asked to judge, review, audit, test, reproduce or verify existing work and report findings, rather than to produce or change the work itself?"
+   }
+  }
+ ]
+}

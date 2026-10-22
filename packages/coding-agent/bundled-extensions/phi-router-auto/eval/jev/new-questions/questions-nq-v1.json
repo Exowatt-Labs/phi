@@ -1,0 +1,231 @@
+{
+  "schema": "phi-router/jev-checker-questions/v1",
+  "id": "jev-new-questions-v1",
+  "note": "Router-v6 candidate Jev questions (human approval 2026-10-09: build and screen 7 candidate questions on existing data; Jev asked only about visible facts, never difficulty or quality). Frozen 2026-10-09 before any Jev answer to these questions exists. Ids ending _r<k> are option rotations of one choice question (asked in one request, build-order presentation, averaged); ids ending _b are a second frozen wording of a noul question. States: turn = {previous_turn:{user,assistant}, new_message} (tagWildchatTurn view turn); message = {message} (view message); finish = tagSwebenchRunFacts view finish {issue, diff, new_files, test_after_last_edit}; same_error = {newest_failure, earlier_failures}; root_cause = {issue, steps_so_far, agent_messages}. Digest = sha256 over canonical JSON (keys sorted, `digest` removed), as questions-sf-v1.",
+  "questions": [
+    {
+      "id": "NQ_turn_relation_r0",
+      "group": "Q1",
+      "state": "turn",
+      "jev": {
+        "type": "choice",
+        "instructions": "`state.previous_turn` holds the user's previous message (`user`) and the assistant's reply to it (`assistant`); `state.new_message` is the user's next message in the same conversation. How does the NEW message relate to the previous exchange? Read only what the messages say. Do not judge whether the assistant's reply was actually correct.",
+        "criteria": {
+          "new_task": "the new message starts a different request that does not depend on the previous exchange: a new problem, program, file, question or topic",
+          "follow_up": "the new message continues the previous exchange about the same work: asks for more, a change, an extension, the next step or an explanation, or re-sends the same request, without saying the previous reply was wrong",
+          "correction": "the new message says the previous reply was wrong, did not work, gave an error, or missed or misunderstood what was asked, and wants it fixed"
+        }
+      }
+    },
+    {
+      "id": "NQ_turn_relation_r1",
+      "group": "Q1",
+      "state": "turn",
+      "jev": {
+        "type": "choice",
+        "instructions": "`state.previous_turn` holds the user's previous message (`user`) and the assistant's reply to it (`assistant`); `state.new_message` is the user's next message in the same conversation. How does the NEW message relate to the previous exchange? Read only what the messages say. Do not judge whether the assistant's reply was actually correct.",
+        "criteria": {
+          "follow_up": "the new message continues the previous exchange about the same work: asks for more, a change, an extension, the next step or an explanation, or re-sends the same request, without saying the previous reply was wrong",
+          "correction": "the new message says the previous reply was wrong, did not work, gave an error, or missed or misunderstood what was asked, and wants it fixed",
+          "new_task": "the new message starts a different request that does not depend on the previous exchange: a new problem, program, file, question or topic"
+        }
+      }
+    },
+    {
+      "id": "NQ_turn_relation_r2",
+      "group": "Q1",
+      "state": "turn",
+      "jev": {
+        "type": "choice",
+        "instructions": "`state.previous_turn` holds the user's previous message (`user`) and the assistant's reply to it (`assistant`); `state.new_message` is the user's next message in the same conversation. How does the NEW message relate to the previous exchange? Read only what the messages say. Do not judge whether the assistant's reply was actually correct.",
+        "criteria": {
+          "correction": "the new message says the previous reply was wrong, did not work, gave an error, or missed or misunderstood what was asked, and wants it fixed",
+          "new_task": "the new message starts a different request that does not depend on the previous exchange: a new problem, program, file, question or topic",
+          "follow_up": "the new message continues the previous exchange about the same work: asks for more, a change, an extension, the next step or an explanation, or re-sends the same request, without saying the previous reply was wrong"
+        }
+      }
+    },
+    {
+      "id": "NQ_user_correction",
+      "group": "Q2",
+      "state": "turn",
+      "jev": {
+        "type": "noul",
+        "instructions": "The NEW message (`state.new_message`) complains about or corrects the assistant's previous reply (`state.previous_turn.assistant`): it says the reply was wrong, incomplete, did not work, produced an error, or did not do what was asked. A new unrelated request, a request for more or for a change of style, or a follow-up question is not a correction. Read only what the new message says; do not judge whether the reply was really wrong.",
+        "criteria": {
+          "true": "the new message says the previous reply was wrong, failed, errored, was incomplete or missed the request",
+          "false": "the new message asks for something new or more, changes the request, or asks a question, without saying the previous reply was wrong"
+        }
+      }
+    },
+    {
+      "id": "NQ_user_correction_b",
+      "group": "Q2",
+      "state": "turn",
+      "jev": {
+        "type": "noul",
+        "instructions": "In `state.new_message` the user reports a PROBLEM WITH THE ASSISTANT'S PREVIOUS ANSWER: an error or wrong output when using it, a requirement it missed, a misunderstanding, or the user tells the assistant it made a mistake. Requests for something new or something more, and simple changes of mind, are not problem reports.",
+        "criteria": {
+          "true": "the user reports an error, wrong result, missed requirement or mistake in the previous answer",
+          "false": "no problem with the previous answer is reported"
+        }
+      }
+    },
+    {
+      "id": "NQ_needs_images",
+      "group": "Q3",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does the request in `state.message` NEED IMAGE HANDLING: it refers to an image, screenshot, photo or diagram that the user attached or wants the assistant to look at, or it asks the assistant to generate, draw or edit an actual image? Asking for text about an image (for example writing a prompt for an image generator, or describing a picture in words) does not need image handling.",
+        "criteria": {
+          "true": "the request needs the assistant to see an attached/linked image or to produce or edit an image",
+          "false": "the request can be fully answered with text (including text prompts for image generators)"
+        }
+      }
+    },
+    {
+      "id": "NQ_needs_current_info",
+      "group": "Q3",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does answering `state.message` correctly NEED CURRENT OR LIVE INFORMATION that must be looked up: today's news, current prices or rates, weather, sports scores, recent events, the latest version or release of something, or the content of a specific web page or URL? General knowledge, coding, writing, translation, math and reasoning requests do not, even if they mention a date.",
+        "criteria": {
+          "true": "a correct answer needs up-to-date or live information or fetching a web page",
+          "false": "the request can be answered from general knowledge, the message itself, or reasoning"
+        }
+      }
+    },
+    {
+      "id": "NQ_structured_output",
+      "group": "Q3",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does `state.message` EXPLICITLY ASK FOR STRUCTURED OUTPUT: JSON, YAML, XML, CSV, a table, or an exact output format or template that the user spells out? Asking for code, an essay, a list in prose, or an answer without a stated format is not structured output.",
+        "criteria": {
+          "true": "the message asks for JSON/YAML/XML/CSV, a table, or a specific spelled-out output format",
+          "false": "no machine-readable or spelled-out output format is requested"
+        }
+      }
+    },
+    {
+      "id": "NQ_non_english",
+      "group": "Q3",
+      "state": "message",
+      "jev": {
+        "type": "noul",
+        "instructions": "Is `state.message` written MAINLY IN A LANGUAGE OTHER THAN ENGLISH? Ignore code, identifiers, file names, quoted error messages and pasted program output; judge the user's own words.",
+        "criteria": {
+          "true": "the user's own words are mainly in a language other than English",
+          "false": "the user's own words are mainly English, or there are almost no own words"
+        }
+      }
+    },
+    {
+      "id": "NQ_covering_test",
+      "group": "Q4",
+      "state": "finish",
+      "jev": {
+        "type": "noul",
+        "instructions": "`state.diff` is the agent's code change. `state.test_after_last_edit` is the last test or verification command the agent ran after its last edit, with its exit code and the end of its output. Does that command EXERCISE THE CHANGED CODE: it runs a test file, test function or script that imports, calls or is named after a file, module, class or function changed in the diff (judge from the command, file and test names, imports and the output shown)? Do not judge whether the change is correct or whether the command passed.",
+        "criteria": {
+          "true": "the command runs tests or a script that visibly target a file, module, class or function changed in the diff",
+          "false": "the command targets other code, or nothing in the command or its output connects it to the changed code"
+        }
+      }
+    },
+    {
+      "id": "NQ_covering_test_b",
+      "group": "Q4",
+      "state": "finish",
+      "jev": {
+        "type": "noul",
+        "instructions": "Is the code changed in `state.diff` exercised by the command in `state.test_after_last_edit`? True if the command runs tests, a test file or a script that refers to (imports, calls, or is named after) a file, module, class or function that the diff changes. Do not judge pass or fail, and do not judge correctness.",
+        "criteria": {
+          "true": "the command refers to code the diff changes",
+          "false": "the command does not refer to any code the diff changes"
+        }
+      }
+    },
+    {
+      "id": "NQ_diff_touches_target",
+      "group": "Q5",
+      "state": "finish",
+      "jev": {
+        "type": "noul",
+        "instructions": "`state.issue` is the task and `state.diff` is the agent's change. Does the diff MODIFY THE FILE, FUNCTION, CLASS OR COMPONENT THAT THE ISSUE NAMES as the place of the problem or the thing to change? Judge from names only: a file path, module, function, class, option, command or feature name that appears in the issue and whose code (or definition) is changed in the diff. If the issue names no specific code location or component, answer false. Do not judge whether the change is correct.",
+        "criteria": {
+          "true": "the diff changes code of a file, module, function, class, option or command that the issue names",
+          "false": "the diff changes none of the code the issue names, or the issue names no specific code"
+        }
+      }
+    },
+    {
+      "id": "NQ_diff_touches_target_b",
+      "group": "Q5",
+      "state": "finish",
+      "jev": {
+        "type": "noul",
+        "instructions": "Does the issue in `state.issue` point at specific code (a file, module, function, class, option or command), and does `state.diff` change that code? True only if both hold. Judge by names that appear in both; do not judge correctness.",
+        "criteria": {
+          "true": "the issue names specific code and the diff changes it",
+          "false": "the issue names no specific code, or the diff does not change the code it names"
+        }
+      }
+    },
+    {
+      "id": "NQ_same_error_again",
+      "group": "Q6",
+      "state": "same_error",
+      "jev": {
+        "type": "noul",
+        "instructions": "`state.newest_failure` is the newest failing command and its output; `state.earlier_failures` lists earlier failing commands of the same run with the end of their output. Does the NEWEST failure show THE SAME ERROR as one of the earlier failures: the same exception type and message (ignoring line numbers, memory addresses and temporary paths) or the same failing test(s) failing the same way? A different error, a different failing test, or the same test failing for a different reason is not the same error.",
+        "criteria": {
+          "true": "the newest failure repeats an error already shown by an earlier failure",
+          "false": "the newest failure shows an error not shown by any earlier failure"
+        }
+      }
+    },
+    {
+      "id": "NQ_same_error_again_b",
+      "group": "Q6",
+      "state": "same_error",
+      "jev": {
+        "type": "noul",
+        "instructions": "Compare the newest failure (`state.newest_failure`) with the earlier failures (`state.earlier_failures`). True if the newest failure repeats an earlier one: the same error type with essentially the same message, or the same failing test failing the same way. Line numbers, addresses and paths may differ.",
+        "criteria": {
+          "true": "the same error as an earlier failure",
+          "false": "a new error"
+        }
+      }
+    },
+    {
+      "id": "NQ_root_cause_plan",
+      "group": "Q7",
+      "state": "root_cause",
+      "jev": {
+        "type": "noul",
+        "instructions": "`state.agent_messages` is everything the agent has written so far in its own words (oldest first) while working on `state.issue`. Has the agent STATED BOTH (1) the root cause of the problem, i.e. which code does what wrong and why, and (2) a concrete fix plan, i.e. what it will change and where? Both must appear in the agent's messages; a cause phrased as a hypothesis counts. Narration of searching, reading or running commands, or a plan without a cause, does not count. Do not judge whether the cause or the plan is correct.",
+        "criteria": {
+          "true": "the agent's messages state a root cause and a concrete fix (what to change, where)",
+          "false": "the agent's messages lack a stated cause, or lack a concrete fix, or are only narration"
+        }
+      }
+    },
+    {
+      "id": "NQ_root_cause_plan_b",
+      "group": "Q7",
+      "state": "root_cause",
+      "jev": {
+        "type": "noul",
+        "instructions": "Read the agent's messages so far (`state.agent_messages`). True only if the agent has already said what it believes causes the problem (naming the responsible code or behavior) AND what change it will make to fix it (naming where). Narration of searching, reading or running commands is not enough.",
+        "criteria": {
+          "true": "a stated cause and a stated fix location",
+          "false": "no stated cause, or no stated fix location"
+        }
+      }
+    }
+  ]
+}

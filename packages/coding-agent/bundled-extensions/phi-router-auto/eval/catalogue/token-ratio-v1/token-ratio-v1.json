@@ -1,0 +1,492 @@
+{
+ "schema": "phi-router.token-ratio.v1",
+ "revision": "token-ratio/v1",
+ "generatedAt": "2026-10-11",
+ "command": "node eval/catalogue/token-ratio-v1/derive.mjs --first-call-root \"~/.local/state/phi-router/swebench-rebench/runs\" --first-call-root \"~/.local/state/phi-router/swebench-rebench/devbox-copies=devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)\" --fork-tails \"/private/tmp/claude-502/-Users-andrewliu-orca-workspaces-model-router-phi-router/e608fe6a-b080-4ab7-8cb2-d49fdec80efc/scratchpad/tokratio/devbox-fork-finish-v1/tails=devbox:~/.local/state/phi-router/swebench-rebench/runs/fork-finish-v1/tails (point.json + */cell-result.json copied 2026-10-11)\"",
+ "definition": "k(from → to) = prompt tokens billed by the TO model for a context the FROM model billed as 1 token (prompt = usage.input + cacheRead + cacheWrite). Same tokenizer group → k = 1. A model outside every group, or a group pair without a ratio → k unknown (the router fails closed).",
+ "params": {
+  "groups": {
+   "exowatt-1m/fable": "anthropic-claude5",
+   "exowatt-1m/opus": "anthropic-claude5",
+   "exowatt/astra": "openai-gpt6",
+   "exowatt/fable": "anthropic-claude5",
+   "exowatt/luna": "openai-gpt6",
+   "exowatt/opus": "anthropic-claude5",
+   "exowatt/sol": "openai-gpt6",
+   "exowatt/sonnet": "anthropic-claude5",
+   "exowatt/terra": "openai-gpt6"
+  },
+  "ratios": [
+   {
+    "from": "openai-gpt6",
+    "to": "anthropic-claude5",
+    "k": 1.6739
+   },
+   {
+    "from": "anthropic-claude5",
+    "to": "openai-gpt6",
+    "k": 0.5974
+   }
+  ]
+ },
+ "evidence": {
+  "kUsed": {
+   "openai-gpt6->anthropic-claude5": {
+    "k": 1.6739,
+    "basis": "median over content-identical fork points (first tail call on the switch vs the stay action of the same forked session; FORK-FINISH-V1 finish points, SWE-rebench dev, sol@medium → opus@medium)",
+    "n": 22,
+    "median": 1.6739,
+    "p10": 1.6204,
+    "p90": 1.7705,
+    "min": 1.4185,
+    "max": 1.8602
+   },
+   "anthropic-claude5->openai-gpt6": {
+    "k": 0.5974,
+    "basis": "reciprocal of the measured openai→anthropic ratio. NOT directly measured: no content-identical anthropic→openai fork exists yet; Phi's cross-provider conversion of reasoning blocks may make the reverse asymmetric"
+   }
+  },
+  "firstCall": {
+   "exowatt/luna / exowatt/sol": {
+    "n": 9,
+    "median": 1.0005,
+    "p10": 1.0001,
+    "p90": 1.0008,
+    "min": 1,
+    "max": 1.0009
+   },
+   "exowatt/terra / exowatt/sol": {
+    "n": 9,
+    "median": 1.0004,
+    "p10": 1.0001,
+    "p90": 1.0014,
+    "min": 0.9998,
+    "max": 1.0016
+   },
+   "exowatt/astra / exowatt/sol": {
+    "n": 9,
+    "median": 1.0005,
+    "p10": 0.9999,
+    "p90": 1.0011,
+    "min": 0.9997,
+    "max": 1.0019
+   },
+   "exowatt/fable / exowatt/opus": {
+    "n": 6,
+    "median": 0.9998,
+    "p10": 0.9994,
+    "p90": 1,
+    "min": 0.9993,
+    "max": 1
+   },
+   "exowatt/sonnet / exowatt/opus": {
+    "n": 5,
+    "median": 1.0165,
+    "p10": 1.0068,
+    "p90": 1.023,
+    "min": 1.0037,
+    "max": 1.0237
+   },
+   "exowatt-1m/opus / exowatt/opus": {
+    "n": 0,
+    "note": "no first-call pair (member by served-model identity)"
+   },
+   "exowatt-1m/fable / exowatt/opus": {
+    "n": 0,
+    "note": "no first-call pair (member by served-model identity)"
+   },
+   "exowatt/opus / exowatt/sol": {
+    "n": 100,
+    "median": 1.8583,
+    "p10": 1.7665,
+    "p90": 1.905,
+    "min": 1.2946,
+    "max": 1.9199
+   }
+  },
+  "firstCallNote": "First-call (step 1) ratios carry the fixed system prompt + tool schemas, which tokenize differently from conversation content: the cross-group first-call ratio is higher than the mid/late-trajectory fork ratio, so it is not used for k (C2 review: k = 1.86 from first calls gives median realized/predicted 0.85 vs 0.94 with the mid-trajectory k).",
+  "matchedIndexDiagnostic": {
+   "rejected": true,
+   "why": "independent opus and sol trajectories of the same task at a matched call index (j ≥ 4, ≤ 75% of the shorter) differ in content, not only tokenizer: the ratio measures behaviour (files read, output written), not token units",
+   "exowatt/opus / exowatt/sol": {
+    "n": 71,
+    "median": 1.0453,
+    "p10": 0.6522,
+    "p90": 1.6239,
+    "min": 0.3879,
+    "max": 2.0387
+   }
+  },
+  "forkPoints": [
+   {
+    "decisionId": "agentscope-ai__qwenpaw-3278__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 5378,
+    "stepsSoFar": 5,
+    "fromPrompt": 5467.5,
+    "toPrompt": 9485,
+    "zeroUsageReplicates": [],
+    "k": 1.7348
+   },
+   {
+    "decisionId": "astronomy-commons__lsdb-1349__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 31648,
+    "stepsSoFar": 15,
+    "fromPrompt": 31738,
+    "toPrompt": 53426,
+    "zeroUsageReplicates": [],
+    "k": 1.6833
+   },
+   {
+    "decisionId": "aws__bedrock-agentcore-sdk-python-279_interface__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 11237,
+    "stepsSoFar": 5,
+    "fromPrompt": 11356.5,
+    "toPrompt": 21050,
+    "zeroUsageReplicates": [],
+    "k": 1.8536
+   },
+   {
+    "decisionId": "careamics__careamics-688__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 11510,
+    "stepsSoFar": 6,
+    "fromPrompt": 11606.5,
+    "toPrompt": 19097,
+    "zeroUsageReplicates": [],
+    "k": 1.6454
+   },
+   {
+    "decisionId": "getmoto__moto-9841__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 10910,
+    "stepsSoFar": 6,
+    "fromPrompt": 11024.5,
+    "toPrompt": 19544,
+    "zeroUsageReplicates": [],
+    "k": 1.7728
+   },
+   {
+    "decisionId": "holoviz__param-1117__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 11108,
+    "stepsSoFar": 10,
+    "fromPrompt": 11192.5,
+    "toPrompt": 18134,
+    "zeroUsageReplicates": [],
+    "k": 1.6202
+   },
+   {
+    "decisionId": "milvus-io__pymilvus-3273__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 6167,
+    "stepsSoFar": 4,
+    "fromPrompt": 6317,
+    "toPrompt": 10314,
+    "zeroUsageReplicates": [],
+    "k": 1.6327
+   },
+   {
+    "decisionId": "ncar__geocat-comp-811__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 23069,
+    "stepsSoFar": 9,
+    "fromPrompt": 23205,
+    "toPrompt": 32916,
+    "zeroUsageReplicates": [],
+    "k": 1.4185
+   },
+   {
+    "decisionId": "newton-physics__newton-1653__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 27316,
+    "stepsSoFar": 17,
+    "fromPrompt": 27428,
+    "toPrompt": 46270,
+    "zeroUsageReplicates": [],
+    "k": 1.687
+   },
+   {
+    "decisionId": "pallets__click-3239__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 10376,
+    "stepsSoFar": 9,
+    "fromPrompt": 10502,
+    "toPrompt": 17162,
+    "zeroUsageReplicates": [],
+    "k": 1.6342
+   },
+   {
+    "decisionId": "pycqa__isort-2491__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 19488,
+    "stepsSoFar": 20,
+    "fromPrompt": 19579.5,
+    "toPrompt": 31767,
+    "zeroUsageReplicates": [],
+    "k": 1.6225
+   },
+   {
+    "decisionId": "pyinfra-dev__pyinfra-1630__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 28771,
+    "stepsSoFar": 10,
+    "fromPrompt": 28863.5,
+    "toPrompt": 50390,
+    "zeroUsageReplicates": [],
+    "k": 1.7458
+   },
+   {
+    "decisionId": "python-markdown__markdown-1587__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 12385,
+    "stepsSoFar": 9,
+    "fromPrompt": 12509.5,
+    "toPrompt": 20822,
+    "zeroUsageReplicates": [],
+    "k": 1.6645
+   },
+   {
+    "decisionId": "reframe-hpc__reframe-3660_interface__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 12981,
+    "stepsSoFar": 9,
+    "fromPrompt": 13114,
+    "toPrompt": 21713,
+    "zeroUsageReplicates": [],
+    "k": 1.6557
+   },
+   {
+    "decisionId": "run-llama__llama_index-20748_interface__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 12932,
+    "stepsSoFar": 6,
+    "fromPrompt": 13033.5,
+    "toPrompt": 22809,
+    "zeroUsageReplicates": [],
+    "k": 1.75
+   },
+   {
+    "decisionId": "scrapy__scrapy-7255__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 27646,
+    "stepsSoFar": 8,
+    "fromPrompt": 27747.5,
+    "toPrompt": 51615,
+    "zeroUsageReplicates": [],
+    "k": 1.8602
+   },
+   {
+    "decisionId": "skypilot-org__skypilot-8908__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 8929,
+    "stepsSoFar": 6,
+    "fromPrompt": 9040.5,
+    "toPrompt": 15680,
+    "zeroUsageReplicates": [],
+    "k": 1.7344
+   },
+   {
+    "decisionId": "tox-dev__tox-3683__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 25686,
+    "stepsSoFar": 6,
+    "fromPrompt": 25813.5,
+    "toPrompt": 44709,
+    "zeroUsageReplicates": [],
+    "k": 1.732
+   },
+   {
+    "decisionId": "tox-dev__tox-3931__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 10151,
+    "stepsSoFar": 5,
+    "fromPrompt": 10249,
+    "toPrompt": 17017,
+    "zeroUsageReplicates": [],
+    "k": 1.6604
+   },
+   {
+    "decisionId": "ultraplot__ultraplot-696__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 21515,
+    "stepsSoFar": 13,
+    "fromPrompt": 21657,
+    "toPrompt": 34799,
+    "zeroUsageReplicates": [
+     "switch-r1"
+    ],
+    "k": 1.6068
+   },
+   {
+    "decisionId": "unit8co__darts-3065__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 13720,
+    "stepsSoFar": 8,
+    "fromPrompt": 13818,
+    "toPrompt": 22760,
+    "zeroUsageReplicates": [],
+    "k": 1.6471
+   },
+   {
+    "decisionId": "zarr-developers__virtualizarr-979__router-v6-full__rep1__finish1",
+    "from": "exowatt/sol",
+    "to": "exowatt/opus",
+    "evContextTokens": 22071,
+    "stepsSoFar": 17,
+    "fromPrompt": 22173.5,
+    "toPrompt": 38536,
+    "zeroUsageReplicates": [],
+    "k": 1.7379
+   }
+  ],
+  "limits": [
+   "one cross-group pair measured mid-trajectory (sol → opus); fable / sonnet / luna / terra / astra join their groups by first-call identity (within ±3%)",
+   "fork points are late (finish) positions of one task family (SWE bug_fix); the ratio depends on content type (range over points shown)",
+   "the validation of the EV switch cost on these same fork points is in-sample for k"
+  ]
+ },
+ "sources": [
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "router-perf-smoke-v1",
+   "cellsUsed": 1,
+   "sha256": "6397674500a34218ac2d6ae6a130eef9d2181b388e824ef3250cfa7cb271faa5"
+  },
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swe-v6-smoke-v1",
+   "cellsUsed": 2,
+   "sha256": "77fa78c0c93b1ccb7d2c8ee78cfc2a09a92a02c540ffbbcc5d6adb18a4f9dcc6"
+  },
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swe-v6-smoke-v2",
+   "cellsUsed": 2,
+   "sha256": "fbdfaf7eefc7d96ee7faecec97107dc73f4639620e559700f4beb5d5bc85462b"
+  },
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-docker-exec-smoke-v1",
+   "cellsUsed": 2,
+   "sha256": "d10110ee74510d8198809b1fc08d07642af6958bf7092826d590ba8bcf1357b9"
+  },
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-exec-parity-v1-docker",
+   "cellsUsed": 1,
+   "sha256": "a6f592614e53b778068d12f7bb259ccf30e064e241fbd43026e5c74d350edf16"
+  },
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-exec-parity-v1-host",
+   "cellsUsed": 1,
+   "sha256": "bac1b1b9415848e6adce9b983035df1f01cfcd8453fb360c94fe2697bf3c01fe"
+  },
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-room-check-v1-r1",
+   "cellsUsed": 205,
+   "sha256": "bb104c2ebd6959280c33be12f55a2d550265235331cb39c7d4f92fafb7966e66"
+  },
+  {
+   "kind": "first_call",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-v6-dev-v1",
+   "cellsUsed": 67,
+   "sha256": "05ded05449de7a55eed862bae3117da3cc2ca87a431445df8ad868e896a81d82"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "pricing-astra-v1",
+   "cellsUsed": 27,
+   "sha256": "e6ea1ed9b25f4a28e73af24ac42819728b752d3dbea2fb8392c4382d3d6b62a6"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "pricing-fable-v1",
+   "cellsUsed": 16,
+   "sha256": "db005f743a11f76cb0f353fa0dd170f04a10b0ce1c85f139762f2b679c3902dd"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "pricing-luna-v1",
+   "cellsUsed": 27,
+   "sha256": "1cdc2d286511a224f77418eb5b753877293147469a2c5e889fb481b8c6028f16"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "pricing-opus-v1",
+   "cellsUsed": 30,
+   "sha256": "c854d3dbeba140577352ded721c4da07787c0c78e5bda1d3ef6fedf3f74bfaa1"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "pricing-sol-v1",
+   "cellsUsed": 30,
+   "sha256": "00b222768a9ef72aa61129e6f2662c730a3bb18ae7d9af80cc1baa406cbdc071"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "pricing-sonnet-v1",
+   "cellsUsed": 14,
+   "sha256": "360c0c9f4e6e3934960a5e9a86dcf9000304990bd4784ce59c006402ee1ea622"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "pricing-terra-v1",
+   "cellsUsed": 27,
+   "sha256": "7ce71c983a442f16873039ed92fd4ba6b4b53cbd4d46c9aca52667a67a2c4804"
+  },
+  {
+   "kind": "first_call",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (pricing-*-v1 cell-result.json copies)",
+   "runId": "swerebench-v6full-dev-devbox-v1",
+   "cellsUsed": 19,
+   "sha256": "eef6edf0afd310c1e4c451c789e41384a422406e5132bc6558dd785bbbaeb4bd"
+  },
+  {
+   "kind": "fork_tails",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs/fork-finish-v1/tails (point.json + */cell-result.json copied 2026-10-11)",
+   "points": 22,
+   "sha256": "04bec53c6f5992dc106e6c700a3d9e97e6530ca3ec27f0bd3fcec2d227ef7e7b"
+  }
+ ]
+}

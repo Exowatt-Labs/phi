@@ -1,0 +1,64 @@
+{
+ "schema": "phi-router/jev-checker-questions/v1",
+ "id": "jev-tier-choice-v1",
+ "note": "Router v7 Q-TIER (docs/spec/router-v7.md §v7.5; exact text of the spec, not tuned to any benchmark). One question per request; ids TIER_r<k> are option rotations (criteria in `order`, build-order presentation; k-th rotation of cheap, balanced, strong), sent concurrently and averaged. state = {message}: the newest human message, last params.v7.question.inputChars characters. Digest = sha256 over canonical JSON (keys sorted, `digest` removed), as questions-nq-v1.",
+ "questions": [
+  {
+   "id": "TIER_r0",
+   "group": "Q-TIER",
+   "state": "message",
+   "order": [
+    "cheap",
+    "balanced",
+    "strong"
+   ],
+   "jev": {
+    "type": "choice",
+    "instructions": "Choose the least expensive capability tier that is likely to complete this request well in one pass, judging from the request alone. Explicit targets, clear acceptance criteria, small or reversible changes, lookups, and short factual or conversational replies lower the required tier. Ambiguity, open-ended design, novel diagnosis, conflicting constraints, broad scope, subtle correctness, and consequential security, data or financial actions raise it. The length of the request, the length of the expected output, and the expected runtime are not difficulty signals. Return one tier for the whole task.",
+    "criteria": {
+     "cheap": "Direct lookups and extraction, status checks, mechanical or templated edits with explicit targets, short factual questions, short conversational replies, and formatting or summarising supplied material.",
+     "balanced": "Ordinary bug fixes, bounded investigations, multi-file implementation against a clear specification, drafting and editing prose, standard data analysis, and partially specified but local work.",
+     "strong": "Architecture and design, requirements disambiguation, novel root-cause reasoning, subtle semantic review, proofs and hard quantitative problems, cross-component or multi-repository judgment, and high-stakes decisions."
+    }
+   }
+  },
+  {
+   "id": "TIER_r1",
+   "group": "Q-TIER",
+   "state": "message",
+   "order": [
+    "balanced",
+    "strong",
+    "cheap"
+   ],
+   "jev": {
+    "type": "choice",
+    "instructions": "Choose the least expensive capability tier that is likely to complete this request well in one pass, judging from the request alone. Explicit targets, clear acceptance criteria, small or reversible changes, lookups, and short factual or conversational replies lower the required tier. Ambiguity, open-ended design, novel diagnosis, conflicting constraints, broad scope, subtle correctness, and consequential security, data or financial actions raise it. The length of the request, the length of the expected output, and the expected runtime are not difficulty signals. Return one tier for the whole task.",
+    "criteria": {
+     "balanced": "Ordinary bug fixes, bounded investigations, multi-file implementation against a clear specification, drafting and editing prose, standard data analysis, and partially specified but local work.",
+     "strong": "Architecture and design, requirements disambiguation, novel root-cause reasoning, subtle semantic review, proofs and hard quantitative problems, cross-component or multi-repository judgment, and high-stakes decisions.",
+     "cheap": "Direct lookups and extraction, status checks, mechanical or templated edits with explicit targets, short factual questions, short conversational replies, and formatting or summarising supplied material."
+    }
+   }
+  },
+  {
+   "id": "TIER_r2",
+   "group": "Q-TIER",
+   "state": "message",
+   "order": [
+    "strong",
+    "cheap",
+    "balanced"
+   ],
+   "jev": {
+    "type": "choice",
+    "instructions": "Choose the least expensive capability tier that is likely to complete this request well in one pass, judging from the request alone. Explicit targets, clear acceptance criteria, small or reversible changes, lookups, and short factual or conversational replies lower the required tier. Ambiguity, open-ended design, novel diagnosis, conflicting constraints, broad scope, subtle correctness, and consequential security, data or financial actions raise it. The length of the request, the length of the expected output, and the expected runtime are not difficulty signals. Return one tier for the whole task.",
+    "criteria": {
+     "strong": "Architecture and design, requirements disambiguation, novel root-cause reasoning, subtle semantic review, proofs and hard quantitative problems, cross-component or multi-repository judgment, and high-stakes decisions.",
+     "cheap": "Direct lookups and extraction, status checks, mechanical or templated edits with explicit targets, short factual questions, short conversational replies, and formatting or summarising supplied material.",
+     "balanced": "Ordinary bug fixes, bounded investigations, multi-file implementation against a clear specification, drafting and editing prose, standard data analysis, and partially specified but local work."
+    }
+   }
+  }
+ ]
+}

@@ -1,0 +1,344 @@
+{
+ "schema": "phi-router.gateway-price-card.v2",
+ "version": "gateway-v2",
+ "currency": "USD",
+ "unit": "per-million-tokens",
+ "note": "Authoritative router/runner rate card from the LiteLLM gateway's own /v1/model/info (nominal, not verified billing). cost = short tier; cost.tiers = Phi models.json request-wide tier shape. otherCosts: per-token fields scaled to USD/MTok (1hr cache write, batches, …); search_context_cost_per_query kept raw (USD/query). Loader: src/eval/tau2/rate-card.ts (loadPriceCard('gateway-v2')). Old card eval/tau2/gateway-price-registry-2026-10-07.json and the installed ~/.pi/agent/models.json stay loadable for reproducing old runs.",
+ "tierRule": {
+  "kind": "request-wide",
+  "thresholdTokens": 272000,
+  "comparator": ">",
+  "usage": "input + cacheRead + cacheWrite",
+  "appliesTo": "all four buckets of the whole request",
+  "source": "LiteLLM *_above_272k_tokens fields; Phi docs models.md ('when total input usage (input + cacheRead + cacheWrite) exceeds 272K tokens, phi applies the long-context rates to the whole request')"
+ },
+ "provenance": {
+  "endpoint": "https://llm.dev.exowatt.com/v1/model/info",
+  "method": "GET",
+  "observedAt": "2026-10-09T16:48:35.381Z",
+  "httpStatus": 200,
+  "phiVersion": "0.83.0-exo.65",
+  "credentialSource": "phi auth print-api-key --provider exowatt --model opus (bearer; never stored or printed)",
+  "inferenceCalls": 0,
+  "raw": "eval/catalogue/price-card-v2/raw/model-info.json",
+  "rawSha256": "24dca7d597148ead068c14365dcd25cdb585ef771d5297a39e211726b46f2d33",
+  "command": "node eval/catalogue/price-card-v2/gateway-card.ts fetch && node eval/catalogue/price-card-v2/gateway-card.ts build"
+ },
+ "providers": {
+  "exowatt": {
+   "models": [
+    {
+     "id": "astra",
+     "contextWindow": 1050000,
+     "servedBy": [
+      "bedrock_mantle/openai.gpt-6-astra"
+     ],
+     "cost": {
+      "input": 11,
+      "output": 55,
+      "cacheRead": 1.1,
+      "cacheWrite": 13.75,
+      "tiers": [
+       {
+        "inputTokensAbove": 272000,
+        "input": 22,
+        "output": 82.5,
+        "cacheRead": 2.2,
+        "cacheWrite": 27.5
+       }
+      ]
+     },
+     "longTier": {
+      "basis": "gateway-tier",
+      "estimated": false,
+      "source": "gateway model_info *_above_272k_tokens"
+     },
+     "otherCosts": {}
+    },
+    {
+     "id": "sol",
+     "contextWindow": 1050000,
+     "servedBy": [
+      "bedrock_mantle/openai.gpt-6.1-sol"
+     ],
+     "cost": {
+      "input": 2.2,
+      "output": 11,
+      "cacheRead": 0.11,
+      "cacheWrite": 2.75,
+      "tiers": [
+       {
+        "inputTokensAbove": 272000,
+        "input": 4.4,
+        "output": 16.5,
+        "cacheRead": 0.22,
+        "cacheWrite": 5.5
+       }
+      ]
+     },
+     "longTier": {
+      "basis": "gateway-tier",
+      "estimated": false,
+      "source": "gateway model_info *_above_272k_tokens"
+     },
+     "otherCosts": {}
+    },
+    {
+     "id": "terra",
+     "contextWindow": 1050000,
+     "servedBy": [
+      "bedrock_mantle/openai.gpt-6-luna"
+     ],
+     "cost": {
+      "input": 0.11,
+      "output": 0.55,
+      "cacheRead": 0.011,
+      "cacheWrite": 0.1375,
+      "tiers": [
+       {
+        "inputTokensAbove": 272000,
+        "input": 0.22,
+        "output": 0.825,
+        "cacheRead": 0.022,
+        "cacheWrite": 0.275
+       }
+      ]
+     },
+     "longTier": {
+      "basis": "gateway-tier",
+      "estimated": false,
+      "source": "gateway model_info *_above_272k_tokens"
+     },
+     "otherCosts": {}
+    },
+    {
+     "id": "luna",
+     "contextWindow": 1050000,
+     "servedBy": [
+      "bedrock_mantle/openai.gpt-6-sol"
+     ],
+     "cost": {
+      "input": 2.2,
+      "output": 11,
+      "cacheRead": 0.22,
+      "cacheWrite": 2.75,
+      "tiers": [
+       {
+        "inputTokensAbove": 272000,
+        "input": 4.4,
+        "output": 16.5,
+        "cacheRead": 0.44,
+        "cacheWrite": 5.5
+       }
+      ]
+     },
+     "longTier": {
+      "basis": "gateway-tier",
+      "estimated": false,
+      "source": "gateway model_info *_above_272k_tokens"
+     },
+     "otherCosts": {}
+    },
+    {
+     "id": "opus",
+     "contextWindow": 1000000,
+     "servedBy": [
+      "bedrock/converse/global.anthropic.claude-opus-5-5"
+     ],
+     "cost": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 5
+     },
+     "longTier": {
+      "basis": "provider-flat",
+      "estimated": false,
+      "source": "Anthropic pricing page (platform.claude.com/docs/en/about-claude/pricing, read 2026-10-09): 'Claude 4.6 and later models (except Claude Haiku 5.5) ... include the full 1M token context window at standard pricing.' Gateway lists no *_above_* field for this alias."
+     },
+     "otherCosts": {
+      "cache_creation_input_token_cost_above_1hr": 8,
+      "search_context_cost_per_query": {
+       "search_context_size_high": 0.01,
+       "search_context_size_low": 0.01,
+       "search_context_size_medium": 0.01
+      }
+     }
+    },
+    {
+     "id": "fable",
+     "contextWindow": 1000000,
+     "servedBy": [
+      "bedrock/anthropic.claude-fable-5-1",
+      "bedrock/global.anthropic.claude-fable-5-1"
+     ],
+     "cost": {
+      "input": 10,
+      "output": 50,
+      "cacheRead": 0.25,
+      "cacheWrite": 12.5
+     },
+     "longTier": {
+      "basis": "provider-flat",
+      "estimated": false,
+      "source": "Anthropic pricing page (platform.claude.com/docs/en/about-claude/pricing, read 2026-10-09): 'Claude 4.6 and later models (except Claude Haiku 5.5) ... include the full 1M token context window at standard pricing.' Gateway lists no *_above_* field for this alias."
+     },
+     "otherCosts": {
+      "cache_creation_input_token_cost_above_1hr": 20,
+      "search_context_cost_per_query": {
+       "search_context_size_high": 0.01,
+       "search_context_size_low": 0.01,
+       "search_context_size_medium": 0.01
+      }
+     }
+    },
+    {
+     "id": "sonnet",
+     "contextWindow": 1000000,
+     "servedBy": [
+      "bedrock/global.anthropic.claude-sonnet-5"
+     ],
+     "cost": {
+      "input": 2,
+      "output": 10,
+      "cacheRead": 0.2,
+      "cacheWrite": 2.5
+     },
+     "longTier": {
+      "basis": "provider-flat",
+      "estimated": false,
+      "source": "Anthropic pricing page (platform.claude.com/docs/en/about-claude/pricing, read 2026-10-09): 'Claude 4.6 and later models (except Claude Haiku 5.5) ... include the full 1M token context window at standard pricing.' Gateway lists no *_above_* field for this alias."
+     },
+     "otherCosts": {
+      "cache_creation_input_token_cost_above_1hr": 4,
+      "search_context_cost_per_query": {
+       "search_context_size_high": 0.01,
+       "search_context_size_low": 0.01,
+       "search_context_size_medium": 0.01
+      }
+     }
+    },
+    {
+     "id": "haiku",
+     "contextWindow": 200000,
+     "servedBy": [
+      "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0"
+     ],
+     "cost": {
+      "input": 1,
+      "output": 5,
+      "cacheRead": 0.1,
+      "cacheWrite": 1.25
+     },
+     "longTier": {
+      "basis": "unreachable",
+      "estimated": false,
+      "source": "gateway max_input_tokens 200000 < 272000"
+     },
+     "otherCosts": {
+      "cache_creation_input_token_cost_above_1hr": 2,
+      "input_cost_per_token_batches": 0.5,
+      "output_cost_per_token_batches": 2.5
+     }
+    },
+    {
+     "id": "claude-opus-5",
+     "contextWindow": 1000000,
+     "servedBy": [
+      "bedrock/global.anthropic.claude-opus-5"
+     ],
+     "cost": {
+      "input": 5,
+      "output": 25,
+      "cacheRead": 0.5,
+      "cacheWrite": 6.25
+     },
+     "longTier": {
+      "basis": "provider-flat",
+      "estimated": false,
+      "source": "Anthropic pricing page (platform.claude.com/docs/en/about-claude/pricing, read 2026-10-09): 'Claude 4.6 and later models (except Claude Haiku 5.5) ... include the full 1M token context window at standard pricing.' Gateway lists no *_above_* field for this alias."
+     },
+     "otherCosts": {
+      "cache_creation_input_token_cost_above_1hr": 10,
+      "search_context_cost_per_query": {
+       "search_context_size_high": 0.01,
+       "search_context_size_low": 0.01,
+       "search_context_size_medium": 0.01
+      }
+     }
+    }
+   ]
+  },
+  "exowatt-1m": {
+   "models": [
+    {
+     "id": "opus",
+     "contextWindow": 1000000,
+     "servedBy": [
+      "bedrock/converse/global.anthropic.claude-opus-5-5"
+     ],
+     "cost": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 5
+     },
+     "longTier": {
+      "basis": "provider-flat",
+      "estimated": false,
+      "source": "Anthropic pricing page (platform.claude.com/docs/en/about-claude/pricing, read 2026-10-09): 'Claude 4.6 and later models (except Claude Haiku 5.5) ... include the full 1M token context window at standard pricing.' Gateway lists no *_above_* field for this alias."
+     },
+     "otherCosts": {
+      "cache_creation_input_token_cost_above_1hr": 8,
+      "search_context_cost_per_query": {
+       "search_context_size_high": 0.01,
+       "search_context_size_low": 0.01,
+       "search_context_size_medium": 0.01
+      }
+     },
+     "note": "Phi provider exowatt-1m sends the same gateway alias with anthropic-beta context-1m-2025-08-07; same gateway price row."
+    },
+    {
+     "id": "fable",
+     "contextWindow": 1000000,
+     "servedBy": [
+      "bedrock/anthropic.claude-fable-5-1",
+      "bedrock/global.anthropic.claude-fable-5-1"
+     ],
+     "cost": {
+      "input": 10,
+      "output": 50,
+      "cacheRead": 0.25,
+      "cacheWrite": 12.5
+     },
+     "longTier": {
+      "basis": "provider-flat",
+      "estimated": false,
+      "source": "Anthropic pricing page (platform.claude.com/docs/en/about-claude/pricing, read 2026-10-09): 'Claude 4.6 and later models (except Claude Haiku 5.5) ... include the full 1M token context window at standard pricing.' Gateway lists no *_above_* field for this alias."
+     },
+     "otherCosts": {
+      "cache_creation_input_token_cost_above_1hr": 20,
+      "search_context_cost_per_query": {
+       "search_context_size_high": 0.01,
+       "search_context_size_low": 0.01,
+       "search_context_size_medium": 0.01
+      }
+     },
+     "note": "Phi provider exowatt-1m sends the same gateway alias with anthropic-beta context-1m-2025-08-07; same gateway price row."
+    }
+   ]
+  }
+ },
+ "estimates": [],
+ "unknown": [],
+ "absentFromGateway": [
+  {
+   "id": "exowatt-1m/opus",
+   "resolution": "priced as gateway alias opus"
+  },
+  {
+   "id": "exowatt-1m/fable",
+   "resolution": "priced as gateway alias fable"
+  }
+ ]
+}

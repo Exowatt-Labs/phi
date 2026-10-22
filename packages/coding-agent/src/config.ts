@@ -448,6 +448,17 @@ export function getChangelogPath(): string {
 }
 
 /**
+ * Get path to the bundled file-based extensions directory (shipped with package).
+ * The extension loader imports them from disk, so their relative imports and
+ * import.meta.url reads resolve next to them in every runtime.
+ * - For Bun binary: bundled-extensions/ next to executable
+ * - For Node.js and tsx: bundled-extensions/ in the package root
+ */
+export function getBundledExtensionsDir(): string {
+	return resolve(join(getPackageDir(), "bundled-extensions"));
+}
+
+/**
  * Get path to built-in interactive assets directory.
  * - For Bun binary: assets/ next to executable
  * - For Node.js (dist/): dist/modes/interactive/assets/

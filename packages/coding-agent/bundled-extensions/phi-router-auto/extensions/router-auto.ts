@@ -1,0 +1,295 @@
+/**
+ * `/auto`: router v7 for plain Phi, per user (the only user path since phir was retired, 2026-10-20). This file is the
+ * package entry (package.json pi.extensions). It registers /auto and nothing else until the user has turned it on
+ * (src/auto/state.ts); the router itself (experimental-continuation-gate.ts) is imported only then. The flag path
+ * (benchmark harnesses, an old phir alias) always wins: with the gate flag on the command line this file only registers
+ * /auto. Telemetry is always on in /auto sessions (user decision 2026-10-20); it collects once the user is logged in.
+ */
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+import {
+  autoConfigPath, autoDecision, AUTO_SCHEMA, checkJevKeyFile, currentJevConsent, jevConsentCurrent, readAutoState, writeAutoState,
+  type AutoDecision, type AutoState,
+} from "../src/auto/state.ts";
+import { hideJevKeyFromEnvironment, JEV_KEY_ENV_NAME, JEV_KEY_FILE_ENV, resolveJevApiKey } from "../src/layers/jev/api-key.ts";
+import { JEV_DISCLOSURE, JEV_DISCLOSURE_VERSION } from "../src/layers/jev/disclosure.ts";
+import { runCli, type CliIo } from "../src/telemetry/cli.ts";
+import { readTelemetryConfig, telemetryConfigPath, telemetryGate, TELEMETRY_SESSION_ENV } from "../src/telemetry/config.ts";
+import { phirTelemetryForProcess, type PhirTelemetry } from "../src/telemetry/telemetry.ts";
+
+/** The gate's flag names (experimental-continuation-gate.ts GATE_FLAG, PARAMS_FLAG, ROUTER_V41_DECISIONS_FLAG; a test pins them). */
+export const AUTO_GATE_FLAGS = Object.freeze({
+  gate: "router-continuity-boundary-gate",
+  params: "router-continuity-params",
+  decisions: "router-v41-decisions-jsonl",
+});
+export const AUTO_PARAMS_PATH = fileURLToPath(new URL("../eval/tau2/continuity/params-v7.json", import.meta.url));
+export const AUTO_DECISIONS_PATH = join(homedir(), ".local", "state", "phi-router", "v7", "decisions.jsonl");
+/** Phi reads both at each failure (SettingsManager), so setting them at load keeps Phi's own reroute from moving the model. */
+export const AUTO_FALLBACK_ENV = Object.freeze({ PI_ERROR_FALLBACK_CHAIN: "off", PI_REFUSAL_FALLBACK_CHAIN: "off" });
+const ROUTER_PROCESS_KEY = Symbol.for("phi-router.continuity-boundary-gate.process-v2");
+const TELEMETRY_HOLDER = Symbol.for("phi-router.telemetry.v1");
+const AUTO_PROCESS_KEY = Symbol.for("phi-router.auto.process-v1");
+
+const USAGE = "/auto on | off | status | key [<path to env file> | none] | telemetry status|login|delete | report";
+/** Said before `/auto on` asks for the typed yes: telemetry needs no agreement, but it is never silent. */
+export const AUTO_TELEMETRY_NOTICE = "Telemetry is always on with /auto: what you type (redacted the same way), the router's pick and the model that answered, and /rf and /router good|bad notes upload to router-telemetry.apps.exowatt.com, an internal Exowatt app on the VPN. Nothing is collected until you log in (started for you below). /auto telemetry status|login|delete manage it.";
+
+/** Process-wide /auto facts (an extension instance is re-created at /new, /resume and /reload). */
+interface AutoProcess {
+  /** The decision of the latest extension load in this process. */
+  decision: AutoDecision | null;
+  /** Fallback env values before /auto set them (restored when a later load is not active). */
+  savedFallbackEnv: Record<string, string | undefined> | null;
+}
+
+export interface RouterAutoOptions {
+  readonly env?: Record<string, string | undefined>;
+  readonly argv?: readonly string[];
+  readonly now?: () => number;
+  /** Installs the router on the flag facade (tests); default: lazy import of experimental-continuation-gate.ts. */
+  readonly installGate?: (pi: ExtensionAPI, telemetry: PhirTelemetry | null) => Promise<void> | void;
+  /** The telemetry account commands (tests); default src/telemetry/cli.ts runCli. */
+  readonly telemetryCli?: (args: readonly string[], io: CliIo) => Promise<number>;
+  /** Telemetry instance for this process (tests); default phirTelemetryForProcess. */
+  readonly telemetryForProcess?: (env: Record<string, string | undefined>, o: { readonly requireConsent: boolean }) => PhirTelemetry;
+  /** Resolves and hides the Jev key (tests); default hideJevKeyFromEnvironment on `env`. */
+  readonly hideKey?: (env: Record<string, string | undefined>) => void;
+  /** Writes the local report (tests); default scripts/phir-report.ts writePhirReport (imported on use). */
+  readonly writeReport?: () => Promise<{ readonly summary: string; readonly out: string }>;
+  readonly processState?: AutoProcess;
+}
+
+const processAuto = (): AutoProcess => {
+  const g = globalThis as Record<symbol, unknown>;
+  return (g[AUTO_PROCESS_KEY] ??= { decision: null, savedFallbackEnv: null }) as AutoProcess;
+};
+
+/** `pi` with the three router flags answered from /auto (other router flags unset); flag registration is skipped. */
+function flagFacade(pi: ExtensionAPI): ExtensionAPI {
+  const flags: Record<string, unknown> = { [AUTO_GATE_FLAGS.gate]: true, [AUTO_GATE_FLAGS.params]: AUTO_PARAMS_PATH, [AUTO_GATE_FLAGS.decisions]: AUTO_DECISIONS_PATH };
+  return new Proxy(pi, {
+    get(target, prop) {
+      if (prop === "getFlag") return (name: string) => (Object.hasOwn(flags, name) ? flags[name] : undefined);
+      if (prop === "registerFlag") return () => undefined;
+      const v = Reflect.get(target, prop, target) as unknown;
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+}
+
+const defaultInstallGate = async (pi: ExtensionAPI, telemetry: PhirTelemetry | null): Promise<void> => {
+  const gate = await import("./experimental-continuation-gate.ts");
+  gate.installContinuityBoundaryGate(pi, { telemetry });
+};
+
+const defaultWriteReport = async (): Promise<{ readonly summary: string; readonly out: string }> => {
+  const report = await import("../scripts/phir-report.ts");
+  return report.writePhirReport();
+};
+
+export async function installRouterAuto(pi: ExtensionAPI, options: RouterAutoOptions = {}): Promise<void> {
+  const env = options.env ?? process.env;
+  const now = options.now ?? Date.now;
+  const proc = options.processState ?? processAuto();
+  const configPath = autoConfigPath(env);
+  const decision = autoDecision({ argv: options.argv ?? process.argv, env, read: readAutoState(configPath) });
+  proc.decision = decision;
+
+  registerAutoCommand(pi, { env, now, proc, configPath, cli: options.telemetryCli ?? runCli, writeReport: options.writeReport ?? defaultWriteReport });
+
+  if (!decision.active) {
+    // A later load in the same process after /auto off: give Phi its own fallback chains back.
+    if (proc.savedFallbackEnv !== null) {
+      for (const [k, v] of Object.entries(proc.savedFallbackEnv)) { if (v === undefined) delete env[k]; else env[k] = v; }
+      proc.savedFallbackEnv = null;
+    }
+    return;
+  }
+  const state = decision.state;
+  if (proc.savedFallbackEnv === null) proc.savedFallbackEnv = Object.fromEntries(Object.keys(AUTO_FALLBACK_ENV).map((k) => [k, env[k]]));
+  Object.assign(env, AUTO_FALLBACK_ENV);
+  // Jev key: only the key file /auto recorded (an exported key never shadows it); the key and the path leave the
+  // environment before any tool runs. Nothing to hide → the holder stays unwritten (a key added later with /auto key
+  // takes effect at the next session start).
+  if (state.jevKeyFile !== null) { env[JEV_KEY_ENV_NAME] = ""; env[JEV_KEY_FILE_ENV] = state.jevKeyFile; }
+  else if (env[JEV_KEY_ENV_NAME] !== undefined || env[JEV_KEY_FILE_ENV] !== undefined) { env[JEV_KEY_ENV_NAME] = ""; env[JEV_KEY_FILE_ENV] = ""; }
+  if (env[JEV_KEY_ENV_NAME] !== undefined || env[JEV_KEY_FILE_ENV] !== undefined) (options.hideKey ?? ((e) => { hideJevKeyFromEnvironment(e); }))(env);
+  // Telemetry: always a telemetry session, with no consent record needed (it still collects only once logged in).
+  const telemetry = (options.telemetryForProcess ?? phirTelemetryForProcess)({ [TELEMETRY_SESSION_ENV]: "1" }, { requireConsent: false });
+  await (options.installGate ?? defaultInstallGate)(flagFacade(pi), telemetry);
+}
+
+interface CommandDeps {
+  readonly env: Record<string, string | undefined>;
+  readonly now: () => number;
+  readonly proc: AutoProcess;
+  readonly configPath: string;
+  readonly cli: (args: readonly string[], io: CliIo) => Promise<number>;
+  readonly writeReport: () => Promise<{ readonly summary: string; readonly out: string }>;
+}
+
+const notify = (ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info"): void => {
+  try { ctx.ui.notify(text, level); } catch { /* UI is best effort */ }
+};
+
+function stateOrNull(configPath: string): AutoState | null {
+  const r = readAutoState(configPath);
+  return r.kind === "ok" ? r.state : null;
+}
+
+function save(deps: CommandDeps, prior: AutoState | null, patch: Partial<Omit<AutoState, "schema" | "updatedAt">>): AutoState {
+  const next: AutoState = {
+    schema: AUTO_SCHEMA, enabled: prior?.enabled ?? false, jevConsent: prior?.jevConsent ?? null, jevKeyFile: prior?.jevKeyFile ?? null,
+    updatedAt: new Date(deps.now()).toISOString(), ...patch,
+  };
+  writeAutoState(deps.configPath, next);
+  return next;
+}
+
+/** The account commands' lines as Phi notices, with /auto names for their remedies (they never print the token). */
+const cliText = (l: string): string => l.replace(/^phir-telemetry: /, "/auto telemetry: ").replace(/phir-telemetry (login|delete|logout)/g, "/auto telemetry $1");
+const cliIo = (deps: CommandDeps, ctx: ExtensionContext, ask?: CliIo["ask"]): CliIo => ({
+  env: deps.env, out: (l) => notify(ctx, cliText(l)), err: (l) => notify(ctx, cliText(l), "warning"), ...(ask === undefined ? {} : { ask }),
+});
+
+const loggedIn = (deps: CommandDeps): boolean => readTelemetryConfig(telemetryConfigPath(deps.env))?.token !== undefined;
+
+/** Device-flow login in the background (it waits for the browser approval); its lines arrive as notices. */
+function startTelemetryLogin(deps: CommandDeps, ctx: ExtensionContext): void {
+  notify(ctx, "/auto telemetry: logging in to the internal collector (Exowatt Google login, VPN); approve the code in your browser");
+  void deps.cli(["login"], cliIo(deps, ctx)).catch(() => notify(ctx, "/auto telemetry: login did not complete; nothing is collected until you run /auto telemetry login", "warning"));
+}
+
+async function askKeyFile(ctx: ExtensionContext): Promise<string | null> {
+  const raw = await ctx.ui.input("Path to an env file with your own TYPESAFE_API_KEY= line (empty: no Jev, deterministic routing)", "~/.config/typesafe/env");
+  return raw === undefined || raw.trim() === "" ? null : raw;
+}
+
+function setKey(deps: CommandDeps, ctx: ExtensionContext, prior: AutoState | null, raw: string): AutoState | null {
+  const c = checkJevKeyFile(raw);
+  if (!c.ok) { notify(ctx, `/auto key: ${c.why}; key file not changed`, "warning"); return null; }
+  if (c.warning !== null) notify(ctx, `/auto key: warning: ${c.warning}`, "warning");
+  const s = save(deps, prior, { jevKeyFile: c.path });
+  notify(ctx, "/auto key: key file recorded (the key itself is never shown or copied); it is used from the next session start (/new or restart)");
+  return s;
+}
+
+async function autoOn(deps: CommandDeps, ctx: ExtensionContext): Promise<void> {
+  const prior = stateOrNull(deps.configPath);
+  const needJev = !jevConsentCurrent(prior?.jevConsent);
+  if (needJev) {
+    if (!ctx.hasUI) { notify(ctx, "/auto on needs the interactive Phi terminal to show the Jev disclosure and ask you to agree; nothing changed", "error"); return; }
+    notify(ctx, JEV_DISCLOSURE);
+    notify(ctx, AUTO_TELEMETRY_NOTICE);
+    const answer = await ctx.ui.input(`Type yes to agree to the Jev disclosure ${JEV_DISCLOSURE_VERSION} above and turn on router v7`, "yes");
+    if ((answer ?? "").trim().toLowerCase() !== "yes") { notify(ctx, "/auto: not agreed; nothing changed (router v7 stays off)"); return; }
+  }
+  let state = save(deps, prior, { enabled: true, ...(needJev ? { jevConsent: currentJevConsent(new Date(deps.now())) } : {}) });
+  if (state.jevKeyFile === null && ctx.hasUI) {
+    const raw = await askKeyFile(ctx);
+    if (raw !== null) state = setKey(deps, ctx, state, raw) ?? state;
+  }
+  if (state.jevKeyFile === null) notify(ctx, "/auto: no Jev key file, so the router uses its deterministic path (no Jev); add one with /auto key <path>", "warning");
+  if (!loggedIn(deps)) startTelemetryLogin(deps, ctx);
+  notify(ctx, `/auto: on. Router v7 starts at the next session start: run /new (or restart Phi). ${deps.proc.decision?.active === true ? "(already running in this session)" : ""}`.trim());
+}
+
+async function telemetryCommand(deps: CommandDeps, ctx: ExtensionContext, arg: string | undefined): Promise<void> {
+  if (arg === undefined || arg === "status") { await deps.cli(["status"], cliIo(deps, ctx)); return; }
+  if (arg === "login") { startTelemetryLogin(deps, ctx); return; }
+  if (arg === "delete") {
+    if (!ctx.hasUI) { notify(ctx, "/auto telemetry delete needs the interactive Phi terminal to confirm; nothing deleted", "error"); return; }
+    const ask = async (q: string): Promise<string> => (await ctx.ui.input(q.replace(/^phir-telemetry: /, ""), "delete")) ?? "";
+    await deps.cli(["delete"], cliIo(deps, ctx, ask));
+    return;
+  }
+  notify(ctx, `usage: ${USAGE}`, "warning");
+}
+
+function statusLines(deps: CommandDeps): string[] {
+  const r = readAutoState(deps.configPath);
+  const s = r.kind === "ok" ? r.state : null;
+  const d = deps.proc.decision;
+  const saved = r.kind === "absent" ? "not set up" : r.kind === "invalid" ? `invalid (${r.why})` : s!.enabled ? "on" : "off";
+  const now = d?.active === true ? "router v7 running (loaded by /auto)" : d === null ? "unknown"
+    : d.reason === "flag_path" || d.reason === "subagent_child" ? d.why : "router v7 not running (/auto was not on when this session started)";
+  const pending = s?.enabled === true && d?.active !== true && d?.reason !== "flag_path" && d?.reason !== "subagent_child" && jevConsentCurrent(s.jevConsent)
+    ? " — pending: turns on at the next session start (/new or restart)"
+    : s !== null && !s.enabled && d?.active === true ? " — pending: turns off at the next session start (/new or restart)" : "";
+  const router = (globalThis as Record<symbol, unknown>)[ROUTER_PROCESS_KEY] as { runtime?: { loaded?: { digest?: unknown } } } | undefined;
+  const digest = router?.runtime?.loaded?.digest;
+  const keyFile = s?.jevKeyFile ?? null;
+  const keyPresent = keyFile !== null && checkJevKeyFile(keyFile).ok;
+  const jevNow = d?.active === true ? (resolveJevApiKey() !== "" ? "Jev on in this session" : "Jev off in this session (deterministic path)") : "";
+  const gate = telemetryGate(deps.env, readTelemetryConfig(telemetryConfigPath(deps.env)), true, false);
+  const holder = (globalThis as Record<symbol, unknown>)[TELEMETRY_HOLDER] as PhirTelemetry | undefined;
+  const telemetry = d?.active === true
+    ? (holder?.active === true ? "on, collecting in this session" : `on, not collecting in this session (${gate.active ? "logged in after it started; from /new" : gate.why})`)
+    : d?.reason === "flag_path" ? "flag path: collects only with the agreement the retired phir installer recorded"
+    : `on in /auto sessions (${gate.active ? "logged in" : gate.why}); not collecting here (router v7 is not running)`;
+  return [
+    `/auto: ${saved}${pending}`,
+    `this session: ${now}${typeof digest === "string" && d?.active === true ? ` (params ${digest.slice(0, 19)}; /router shows the model, tier and pins)` : ""}`,
+    `Jev key: ${keyPresent ? "yes" : "no"}${keyFile !== null && !keyPresent ? " (the recorded key file is missing or has no key; /auto key <path>)" : ""}${jevNow === "" ? "" : `; ${jevNow}`}`,
+    `Jev egress agreement: ${jevConsentCurrent(s?.jevConsent) ? `disclosure ${JEV_DISCLOSURE_VERSION} (${s!.jevConsent!.at})` : "none for the current disclosure"}`,
+    `telemetry: ${telemetry}`,
+    `Phi fallback chains: ${d?.active === true ? "off in this session (PI_ERROR_FALLBACK_CHAIN=off, PI_REFUSAL_FALLBACK_CHAIN=off, set by /auto)" : "Phi defaults"}`,
+  ];
+}
+
+function registerAutoCommand(pi: ExtensionAPI, deps: CommandDeps): void {
+  pi.registerCommand("auto", {
+    description: `Router v7 for plain Phi: ${USAGE}`,
+    handler: async (args: string, ctx: ExtensionContext) => {
+      const [sub, arg, ...rest] = (typeof args === "string" ? args : "").trim().split(/\s+/).filter((x) => x !== "");
+      try {
+        switch (sub) {
+          case undefined: case "status": notify(ctx, statusLines(deps).join("\n")); return;
+          case "on": await autoOn(deps, ctx); return;
+          case "off": {
+            save(deps, stateOrNull(deps.configPath), { enabled: false });
+            notify(ctx, "/auto: off. Plain Phi from the next session start (/new or restart); your key file path and telemetry login are kept");
+            return;
+          }
+          case "key": {
+            const prior = stateOrNull(deps.configPath);
+            if (arg === "none") { save(deps, prior, { jevKeyFile: null }); notify(ctx, "/auto key: removed; Jev off from the next session start (the file itself is untouched)"); return; }
+            const raw = arg !== undefined ? [arg, ...rest].join(" ") : ctx.hasUI ? await askKeyFile(ctx) : null;
+            if (raw === null) { notify(ctx, "/auto key: give the path to an env file with a TYPESAFE_API_KEY= line: /auto key <path>", "warning"); return; }
+            setKey(deps, ctx, prior, raw);
+            return;
+          }
+          case "telemetry": await telemetryCommand(deps, ctx, arg); return;
+          case "report": {
+            const { summary, out } = await deps.writeReport();
+            notify(ctx, `${summary}\n\nwrote ${out}\nIt holds counts only (no message text, names, paths or ids). Look it over before you share it.`);
+            return;
+          }
+          default: notify(ctx, `usage: ${USAGE}`, "warning");
+        }
+      } catch (e) {
+        notify(ctx, `/auto: ${String((e as Error)?.message ?? e).slice(0, 300)}`, "error");
+      }
+    },
+  });
+}
+
+/** The first /auto copy loaded in a process owns it (by file URL); a second copy (hub bundle and a package) stays inert. */
+const AUTO_OWNER_KEY = Symbol.for("phi-router.auto.owner-v1");
+export function claimAutoOwner(url: string, g: Record<symbol, unknown> = globalThis as Record<symbol, unknown>): boolean {
+  g[AUTO_OWNER_KEY] ??= url;
+  return g[AUTO_OWNER_KEY] === url;
+}
+
+export default async function routerAuto(pi: ExtensionAPI): Promise<void> {
+  if (!claimAutoOwner(import.meta.url)) {
+    process.stderr.write(`[phi-router] /auto is loaded twice; ${import.meta.url} stays inert (${String((globalThis as Record<symbol, unknown>)[AUTO_OWNER_KEY])} owns it)\n`);
+    return;
+  }
+  await installRouterAuto(pi);
+}

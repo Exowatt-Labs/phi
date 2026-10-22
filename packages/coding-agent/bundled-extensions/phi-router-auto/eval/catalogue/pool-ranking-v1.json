@@ -1,0 +1,1331 @@
+{
+ "schema": "pool-ranking/v1",
+ "generated": "2026-10-09",
+ "policy": "Declared ordering from gateway price card + public benchmarks + vendor effort docs ONLY. No router or fixed-arm result of ours (90 Verified, SWE-rebench local, tau2) was used. No paid calls.",
+ "qualityScale": "FrontierCode v1.1 (Main) equivalent: the only public agentic-coding benchmark with vendor numbers for nearly every served model incl. per-effort OpenAI curves. DeepSWE v1.1, Terminal-Bench 4.0, SWE-rebench (2026-05-15..07-01 window), AA indices used as cross-checks and to derive missing cells. Cross-vendor harness spread is ~+/-3..5 points (e.g. Opus 5 FC 53.4 in OpenAI's run vs 48.0 in Anthropic's): differences < ~3 points are ties.",
+ "costScale": "Expected gateway USD per SWE-rebench/DeepSWE-size task from public per-task costs (list) re-priced to the gateway card. Absolute level uncertain x0.5..x2 and will differ from Phi's scaffold; the ORDER is driven by token efficiency observed on SWE-rebench (OpenAI GPT-5.6 Sol 0.6M tokens/problem vs Opus 5 4.3M, Sonnet 5 4.6M, Fable 5 2.5M).",
+ "aliasWarning": "Gateway aliases do not match OpenAI product names: alias luna -> GPT-6 Sol, alias terra -> GPT-6 Luna, alias sol -> GPT-6.1 Sol, alias astra -> GPT-6 Astra. Prices match (gateway = 1.1x OpenAI list: Sol 2/10, Luna 0.10/0.50, Astra 10/50). ~/.pi/agent/models.json labels luna 'cheap' and terra 'mid' with inverted prices; gateway card is authoritative here.",
+ "unknowns": [
+  "haiku served model (Haiku 4.5 vs 5.5) and effort semantics",
+  "sonnet may now serve Sonnet 5.5 (FC 52.1 xhigh, TB4.0 70.6) at the same price; would move sonnet onto the frontier",
+  "astra cache prices",
+  "OpenAI-family tool-call compatibility and xhigh admission through Phi/Bedrock-mantle",
+  "served effort is unknown everywhere",
+  "cross-family switching forfeits prompt cache (cold prefill)"
+ ],
+ "sources": [
+  {
+   "id": "swe-rebench",
+   "url": "https://swe-rebench.com/",
+   "fetched": "2026-10-09",
+   "note": "window 2026-05-15..07-01, 111 problems, 5 runs; Fable 5 high 64.5 $4.40; Opus 5 high 63.4 $3.47; GPT-5.6 Sol medium 62.3 $0.85; Sonnet 5 high 56.8 $1.43; GPT-5.6 Luna medium 43.6 $0.11"
+  },
+  {
+   "id": "anthropic-opus-5-5",
+   "url": "https://www.anthropic.com/claude-opus-5-5",
+   "date": "2026-09-22",
+   "note": "TB4.0 66.4 (xhigh) vs Fable 5.1 55.8, Astra 57.9; FrontierCode 54.4 (54.6 medium) vs Fable 5.1 50.3; CursorBench 57.8 vs 51.8; default effort medium; price 4/20/0.2/5"
+  },
+  {
+   "id": "anthropic-haiku-5-5",
+   "url": "https://anthropic.com/claude-haiku-5-5",
+   "date": "2026-10-07",
+   "note": "Haiku 5.5 TB4.0 39.2, FC 46.4; Haiku 4.5 TB4.0 0.0; GPT-6 Luna TB4.0 16.4, FC 42.4; Sonnet 5.5 TB4.0 70.6; first Haiku with effort levels; price 0.10/0.50"
+  },
+  {
+   "id": "openai-gpt-6-sol-luna",
+   "url": "https://openai.com/index/introducing-gpt-6-sol-and-luna/",
+   "date": "2026-09-22",
+   "note": "403 to fetch; per-effort FC 1.1 and DeepSWE v1.1 score+cost for GPT-6 Sol/Luna/Astra/Opus 5/Fable 5 taken from secondary transcription https://kingy.ai/blog/gpt-6-sol-luna-specs-benchmarks-pricing-comparison/ (UNVERIFIED against primary)"
+  },
+  {
+   "id": "openai-gpt-6-1-sol",
+   "url": "https://openai.com/index/introducing-gpt-6-1-sol/",
+   "date": "2026-09-29",
+   "note": "403 to fetch; DeepSWE v1.1 per effort (64.4/73.0/75.2/71.9/71.9 at $0.17/0.42/0.65/0.79/1.57) via https://codingfleet.com/blog/claude-opus-5-5-vs-gpt-6-1-sol/ (UNVERIFIED); efforts low..max, no none/minimal"
+  },
+  {
+   "id": "aa-intelligence-v4.3.2",
+   "url": "https://codingfleet.com/blog/claude-opus-5-5-vs-gpt-6-1-sol/",
+   "date": "2026-10-06",
+   "note": "AA index per effort GPT-6.1 Sol 42/48/50/51/52 ($0.13/0.21/0.32/0.39/0.72), Opus 5.5 42/51/54/56/58 ($0.55/1.34/1.82/3.46/5.98); TB4.0 max Opus 5.5 59.6, Sol 56.1"
+  },
+  {
+   "id": "aa-astra",
+   "url": "https://artificialanalysis.ai/articles/benchmarking-gpt-6-astra",
+   "date": "2026-09-09",
+   "note": "Coding Agent Index Astra max 62 ($7.09), Fable 5.1 62, Opus 5 60, GPT-5.6 Sol 55"
+  },
+  {
+   "id": "sonnet-5-5-table",
+   "url": "https://www.vellum.ai/blog/claude-sonnet-5-5-benchmarks-explained",
+   "date": "2026-09-28",
+   "note": "secondary: Sonnet 5 FC 42.4, TB4.0 10.3, CursorBench 34.1; Sonnet 5.5 FC 52.1 xhigh / 46.2 max"
+  },
+  {
+   "id": "swebench-pro",
+   "url": "https://labs.scale.com/leaderboard/swe_bench_pro_public",
+   "fetched": "2026-10-09",
+   "note": "cited in docs/research/2026-10-09-harder-swe-benchmarks.md; V2 Haiku 4.5 25.5 vs Haiku 5.5 52.9 vs Sonnet 5 xhigh 88.2"
+  },
+  {
+   "id": "swebench-verified-public",
+   "path": "eval/swebench/public-baselines-v1.json",
+   "note": "public mini-SWE-agent v2 costs Haiku 4.5 $0.34, Sonnet 4.5 $0.66 (used only for haiku/sonnet cost ratio)"
+  }
+ ],
+ "entries": [
+  {
+   "id": "haiku@low",
+   "model": "haiku",
+   "effort": "low",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "unknown",
+    "basis": "never observed; gateway 1/5 equals Haiku 4.5 list; Haiku 5.5 (2026-10-07) lists 0.10/0.50"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 25.0,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "guess",
+    "source": "IF Haiku 4.5: TB4.0 0.0 (vs GPT-6 Luna 16.4), SWE-bench Pro V2 25.5 vs Haiku 5.5 52.9; no FC number. Haiku 4.5 has no effort control -> all efforts tie. IF Haiku 5.5: FC 46.4, TB4.0 39.2"
+   },
+   "price": {
+    "inputPerM": 1,
+    "outputPerM": 5,
+    "cacheReadPerM": 0.1,
+    "cacheWritePerM": 1.25,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out (incompleteModels); cache ASSUMED 0.1x/1.25x"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.74,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "IF Haiku 4.5 at 1/5: 0.52 x sonnet@high (public Verified mini-SWE-agent Haiku 4.5 $0.34 vs Sonnet 4.5 $0.66); no effort control -> same for all efforts. IF Haiku 5.5 billed at 1/5: similar; at its 0.1/0.5 list ~$0.07"
+   },
+   "strengthRank": 16,
+   "costRank": 13,
+   "strengthTie": [
+    "haiku@medium",
+    "haiku@high"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "terra@low",
+    "terra@medium",
+    "terra@high"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "haiku@medium",
+   "model": "haiku",
+   "effort": "medium",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "unknown",
+    "basis": "never observed; gateway 1/5 equals Haiku 4.5 list; Haiku 5.5 (2026-10-07) lists 0.10/0.50"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 25.0,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "guess",
+    "source": "see haiku@low"
+   },
+   "price": {
+    "inputPerM": 1,
+    "outputPerM": 5,
+    "cacheReadPerM": 0.1,
+    "cacheWritePerM": 1.25,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out (incompleteModels); cache ASSUMED 0.1x/1.25x"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.74,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "see haiku@low"
+   },
+   "strengthRank": 16,
+   "costRank": 13,
+   "strengthTie": [
+    "haiku@low",
+    "haiku@high"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "terra@low",
+    "terra@medium",
+    "terra@high"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "haiku@high",
+   "model": "haiku",
+   "effort": "high",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "unknown",
+    "basis": "never observed; gateway 1/5 equals Haiku 4.5 list; Haiku 5.5 (2026-10-07) lists 0.10/0.50"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 25.0,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "guess",
+    "source": "see haiku@low"
+   },
+   "price": {
+    "inputPerM": 1,
+    "outputPerM": 5,
+    "cacheReadPerM": 0.1,
+    "cacheWritePerM": 1.25,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out (incompleteModels); cache ASSUMED 0.1x/1.25x"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.74,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "see haiku@low"
+   },
+   "strengthRank": 16,
+   "costRank": 13,
+   "strengthTie": [
+    "haiku@low",
+    "haiku@medium"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "terra@low",
+    "terra@medium",
+    "terra@high"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "sonnet@low",
+   "model": "sonnet",
+   "effort": "low",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "basis": "observed; Sonnet 5.5 (2026-09-28, same 2/10 list) may now serve: unverified"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 37.0,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "Sonnet 5 default minus Anthropic low-effort drop"
+   },
+   "price": {
+    "inputPerM": 2,
+    "outputPerM": 10,
+    "cacheReadPerM": 0.2,
+    "cacheWritePerM": 2.5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out; cache from 2026-10-06 list registry"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.43,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "sonnet@high x 0.30 (Opus 5.5 low/high cost ratio)"
+   },
+   "strengthRank": 13,
+   "costRank": 8,
+   "strengthTie": [
+    "terra@high",
+    "terra@xhigh",
+    "luna@low"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "terra@high",
+    "terra@xhigh",
+    "luna@low"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "sonnet@medium",
+   "model": "sonnet",
+   "effort": "medium",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "basis": "observed; Sonnet 5.5 (2026-09-28, same 2/10 list) may now serve: unverified"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 41.0,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "Sonnet 5 default minus small drop"
+   },
+   "price": {
+    "inputPerM": 2,
+    "outputPerM": 10,
+    "cacheReadPerM": 0.2,
+    "cacheWritePerM": 2.5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out; cache from 2026-10-06 list registry"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 1.06,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "sonnet@high x 0.74"
+   },
+   "strengthRank": 12,
+   "costRank": 16,
+   "strengthTie": [],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low",
+    "luna@medium",
+    "sol@medium"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "sonnet@high",
+   "model": "sonnet",
+   "effort": "high",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-sonnet-5",
+    "basis": "observed; Sonnet 5.5 (2026-09-28, same 2/10 list) may now serve: unverified"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 42.4,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 Sonnet 5 42.4 (Anthropic Sonnet 5.5 table via Vellum; effort unstated, assumed default=high); TB4.0 10.3; SWE-rebench Sonnet 5 high 56.8 vs GPT-5.6 Sol medium 62.3"
+   },
+   "price": {
+    "inputPerM": 2,
+    "outputPerM": 10,
+    "cacheReadPerM": 0.2,
+    "cacheWritePerM": 2.5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out; cache from 2026-10-06 list registry"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 1.43,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "SWE-rebench Sonnet 5 high $1.43 (list = gateway card)"
+   },
+   "strengthRank": 11,
+   "costRank": 19,
+   "strengthTie": [
+    "astra@low"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low",
+    "luna@medium",
+    "sol@medium"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "opus@low",
+   "model": "opus",
+   "effort": "low",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-opus-5-5",
+    "basis": "observed (some 2026-10-05 t05 calls served claude-opus-5)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 48.5,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "Opus 5.5 AA index low 42 vs medium 51 (= GPT-6.1 Sol low 42 -> FC~49); TB4 effort chart shows low well below default"
+   },
+   "price": {
+    "inputPerM": 4,
+    "outputPerM": 20,
+    "cacheReadPerM": 0.2,
+    "cacheWritePerM": 5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.62,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "opus@medium x AA Opus 5.5 low/medium cost ratio 0.41"
+   },
+   "strengthRank": 8,
+   "costRank": 10,
+   "strengthTie": [
+    "luna@high",
+    "luna@xhigh"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low",
+    "sol@medium"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "opus@medium",
+   "model": "opus",
+   "effort": "medium",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-opus-5-5",
+    "basis": "observed (some 2026-10-05 t05 calls served claude-opus-5)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 54.6,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 Opus 5.5 at medium 54.6 (Anthropic launch page); max 54.4; TB4.0 66.4 xhigh / 59.6 max (AA)"
+   },
+   "price": {
+    "inputPerM": 4,
+    "outputPerM": 20,
+    "cacheReadPerM": 0.2,
+    "cacheWritePerM": 5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 1.5,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "geo-mean of two routes: SWE-rebench Opus 5 high $3.47 repriced to Opus 5.5 card (x0.56) x medium/high 0.74 -> $1.4..1.5; DeepSWE Opus 5 medium $3.29 x 0.6 (Anthropic '40% cheaper') -> $1.97"
+   },
+   "strengthRank": 1,
+   "costRank": 20,
+   "strengthTie": [
+    "opus@high"
+   ],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "escalation 2 (cross-family; top quality anchor)"
+  },
+  {
+   "id": "opus@high",
+   "model": "opus",
+   "effort": "high",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-opus-5-5",
+    "basis": "observed (some 2026-10-05 t05 calls served claude-opus-5)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 54.8,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "FC flat medium->max (54.6/54.4); AA index high 54 vs medium 51; ties with opus@medium within noise"
+   },
+   "price": {
+    "inputPerM": 4,
+    "outputPerM": 20,
+    "cacheReadPerM": 0.2,
+    "cacheWritePerM": 5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 2.04,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "opus@medium x AA high/medium ratio 1.36"
+   },
+   "strengthRank": 1,
+   "costRank": 22,
+   "strengthTie": [
+    "opus@medium"
+   ],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "escalation 3 (last resort; within noise of opus@medium)"
+  },
+  {
+   "id": "fable@low",
+   "model": "fable",
+   "effort": "low",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-fable-5-1",
+    "basis": "observed served string in retained receipts (RouterArena/HLE ledgers)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 45.0,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "Fable 5.1 medium minus Opus-5.5-like low drop"
+   },
+   "price": {
+    "inputPerM": 10,
+    "outputPerM": 50,
+    "cacheReadPerM": 0.25,
+    "cacheWritePerM": 12.5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out; cache from 2026-10-06 list registry"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 1.07,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "fable@medium x 0.41"
+   },
+   "strengthRank": 10,
+   "costRank": 17,
+   "strengthTie": [],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low",
+    "luna@medium",
+    "sol@medium"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "fable@medium",
+   "model": "fable",
+   "effort": "medium",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-fable-5-1",
+    "basis": "observed served string in retained receipts (RouterArena/HLE ledgers)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 50.6,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 Fable 5.1 medium 50.9 (OpenAI chart) / 50.3 (Anthropic table); TB4.0 55.8; CursorBench 51.8 vs Opus 5.5 57.8"
+   },
+   "price": {
+    "inputPerM": 10,
+    "outputPerM": 50,
+    "cacheReadPerM": 0.25,
+    "cacheWritePerM": 12.5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out; cache from 2026-10-06 list registry"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 2.6,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "geo-mean: SWE-rebench Fable 5 high $4.40 repriced to gateway cache-read 0.25 -> $2.61 x 0.74; DeepSWE Fable 5 medium $6.09 at list cache -> ~$3.5"
+   },
+   "strengthRank": 5,
+   "costRank": 23,
+   "strengthTie": [
+    "astra@medium"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@medium",
+    "sol@high",
+    "sol@xhigh"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "fable@high",
+   "model": "fable",
+   "effort": "high",
+   "family": "anthropic",
+   "servedModelEvidence": {
+    "provider": "anthropic",
+    "model": "claude-fable-5-1",
+    "basis": "observed served string in retained receipts (RouterArena/HLE ledgers)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 50.0,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "between medium 50.6 and xhigh 48.7 (OpenAI chart): no gain from effort above medium"
+   },
+   "price": {
+    "inputPerM": 10,
+    "outputPerM": 50,
+    "cacheReadPerM": 0.25,
+    "cacheWritePerM": 12.5,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out; cache from 2026-10-06 list registry"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 3.5,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "fable@medium x 1.36"
+   },
+   "strengthRank": 6,
+   "costRank": 25,
+   "strengthTie": [],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@medium",
+    "sol@high",
+    "sol@xhigh"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "terra@low",
+   "model": "terra",
+   "effort": "low",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-luna",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'terra' serves GPT-6 *Luna*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 25.7,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FrontierCode 1.1 GPT-6 Luna low (OpenAI launch chart, via kingy.ai); DeepSWE v1.1 2.4%"
+   },
+   "price": {
+    "inputPerM": 0.11,
+    "outputPerM": 0.55,
+    "cacheReadPerM": 0.011,
+    "cacheWritePerM": 0.1375,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.007,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE GPT-6 Luna low $0.006 x1.1 gateway"
+   },
+   "strengthRank": 15,
+   "costRank": 1,
+   "strengthTie": [],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "never (DeepSWE 2.4%)"
+  },
+  {
+   "id": "terra@medium",
+   "model": "terra",
+   "effort": "medium",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-luna",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'terra' serves GPT-6 *Luna*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 35.5,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 GPT-6 Luna medium; DeepSWE 44.5%"
+   },
+   "price": {
+    "inputPerM": 0.11,
+    "outputPerM": 0.55,
+    "cacheReadPerM": 0.011,
+    "cacheWritePerM": 0.1375,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.057,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.052 x1.1; SWE-rebench GPT-5.6 Luna medium $0.11, GPT-6 'halves cost' -> ~0.055"
+   },
+   "strengthRank": 14,
+   "costRank": 2,
+   "strengthTie": [],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "never for SWE (frontier only at the extreme low end; DeepSWE 44.5%)"
+  },
+  {
+   "id": "terra@high",
+   "model": "terra",
+   "effort": "high",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-luna",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'terra' serves GPT-6 *Luna*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 37.3,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 GPT-6 Luna high; DeepSWE 59.3%"
+   },
+   "price": {
+    "inputPerM": 0.11,
+    "outputPerM": 0.55,
+    "cacheReadPerM": 0.011,
+    "cacheWritePerM": 0.1375,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.092,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.084 x1.1"
+   },
+   "strengthRank": 13,
+   "costRank": 3,
+   "strengthTie": [
+    "sonnet@low",
+    "terra@xhigh",
+    "luna@low"
+   ],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "start (cheap probe; easy/short tasks only)"
+  },
+  {
+   "id": "terra@xhigh",
+   "model": "terra",
+   "effort": "xhigh",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-luna",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'terra' serves GPT-6 *Luna*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 37.1,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 GPT-6 Luna xhigh; DeepSWE 61.3%; TB4.0 16.4% (Anthropic Haiku 5.5 table, effort unstated)"
+   },
+   "price": {
+    "inputPerM": 0.11,
+    "outputPerM": 0.55,
+    "cacheReadPerM": 0.011,
+    "cacheWritePerM": 0.1375,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.12,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.11 x1.1"
+   },
+   "strengthRank": 13,
+   "costRank": 4,
+   "strengthTie": [
+    "sonnet@low",
+    "terra@high",
+    "luna@low"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "terra@high"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "luna@low",
+   "model": "luna",
+   "effort": "low",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'luna' serves GPT-6 *Sol*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 37.3,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 GPT-6 Sol low; DeepSWE 37.2%"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.22,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.18,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE GPT-6 Sol low $0.16 x1.1"
+   },
+   "strengthRank": 13,
+   "costRank": 5,
+   "strengthTie": [
+    "sonnet@low",
+    "terra@high",
+    "terra@xhigh"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "terra@high"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "luna@medium",
+   "model": "luna",
+   "effort": "medium",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'luna' serves GPT-6 *Sol*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 45.9,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 GPT-6 Sol medium; DeepSWE 56.6%"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.22,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.42,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.38 x1.1; SWE-rebench GPT-5.6 Sol medium $0.85 halved -> 0.43"
+   },
+   "strengthRank": 9,
+   "costRank": 7,
+   "strengthTie": [],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "luna@high",
+   "model": "luna",
+   "effort": "high",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'luna' serves GPT-6 *Sol*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 47.7,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 GPT-6 Sol high; DeepSWE 65.3%"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.22,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.7,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.64 x1.1"
+   },
+   "strengthRank": 8,
+   "costRank": 11,
+   "strengthTie": [
+    "opus@low",
+    "luna@xhigh"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low",
+    "sol@medium",
+    "opus@low"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "luna@xhigh",
+   "model": "luna",
+   "effort": "xhigh",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007; NOTE alias 'luna' serves GPT-6 *Sol*"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 48.4,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 GPT-6 Sol xhigh; DeepSWE 66.6%"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.22,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 1.1,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $1.00 x1.1"
+   },
+   "strengthRank": 8,
+   "costRank": 18,
+   "strengthTie": [
+    "opus@low",
+    "luna@high"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low",
+    "sol@medium",
+    "opus@low"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "sol@low",
+   "model": "sol",
+   "effort": "low",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6.1-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007 (eval/tau2/catalogue-overrides.json)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 49.2,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "derived",
+    "source": "GPT-6.1 Sol DeepSWE v1.1 low 64.4% mapped to FC via GPT-6 Sol/Astra pairs (FC = 45.9 + 0.42*(DeepSWE-56.6)); AA Intelligence v4.3.2 low 42"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.11,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.19,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE GPT-6.1 Sol low $0.17 x1.1"
+   },
+   "strengthRank": 7,
+   "costRank": 6,
+   "strengthTie": [],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "optional start (frontier, but weak evidence; skip in v1)"
+  },
+  {
+   "id": "sol@medium",
+   "model": "sol",
+   "effort": "medium",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6.1-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007 (eval/tau2/catalogue-overrides.json)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 52.8,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "derived",
+    "source": "DeepSWE 73.0% mapped; AA index medium 48 (Opus 5.5 medium 51)"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.11,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.46,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.42 x1.1"
+   },
+   "strengthRank": 3,
+   "costRank": 9,
+   "strengthTie": [
+    "astra@high",
+    "astra@xhigh"
+   ],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "start (default SWE start tier)"
+  },
+  {
+   "id": "sol@high",
+   "model": "sol",
+   "effort": "high",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6.1-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007 (eval/tau2/catalogue-overrides.json)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 53.7,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "derived",
+    "source": "DeepSWE 75.2% (= Astra xhigh 74.1) mapped; AA index high 50; TB4.0 max 56.1 (AA) vs Opus 5.5 max 59.6"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.11,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.72,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.65 x1.1"
+   },
+   "strengthRank": 2,
+   "costRank": 12,
+   "strengthTie": [],
+   "dominated": false,
+   "dominatedBy": [],
+   "swePoolRole": "escalation 1"
+  },
+  {
+   "id": "sol@xhigh",
+   "model": "sol",
+   "effort": "xhigh",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6.1-sol",
+    "basis": "Bedrock-mantle error text, catalogue-widen-probe-20261007 (eval/tau2/catalogue-overrides.json)"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 52.3,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "derived",
+    "source": "DeepSWE 71.9% (dip vs high) mapped; AA index xhigh 51"
+   },
+   "price": {
+    "inputPerM": 2.2,
+    "outputPerM": 11,
+    "cacheReadPerM": 0.11,
+    "cacheWritePerM": 2.75,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.87,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE $0.79 x1.1"
+   },
+   "strengthRank": 4,
+   "costRank": 15,
+   "strengthTie": [],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@medium",
+    "sol@high"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "astra@low",
+   "model": "astra",
+   "effort": "low",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-astra",
+    "basis": "assistant-message attribution only (docs/research/2026-10-04-task-routing.md); not independently verified"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 42.2,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "Astra FC max 53.3 minus GPT-6 Sol low-vs-xhigh delta (-11.1)"
+   },
+   "price": {
+    "inputPerM": 11,
+    "outputPerM": 55,
+    "cacheReadPerM": null,
+    "cacheWritePerM": null,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out (incompleteModels); cache unknown"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 0.78,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "Astra DeepSWE xhigh $4.43 x1.1, scaled by GPT-6 Sol effort cost ratio 0.16"
+   },
+   "strengthRank": 11,
+   "costRank": 14,
+   "strengthTie": [
+    "sonnet@high"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@low",
+    "luna@medium",
+    "sol@medium"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "astra@medium",
+   "model": "astra",
+   "effort": "medium",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-astra",
+    "basis": "assistant-message attribution only (docs/research/2026-10-04-task-routing.md); not independently verified"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 50.8,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "FC 53.3 minus GPT-6 Sol medium delta (-2.5)"
+   },
+   "price": {
+    "inputPerM": 11,
+    "outputPerM": 55,
+    "cacheReadPerM": null,
+    "cacheWritePerM": null,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out (incompleteModels); cache unknown"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 1.85,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "xhigh x GPT-6 Sol ratio 0.38"
+   },
+   "strengthRank": 5,
+   "costRank": 21,
+   "strengthTie": [
+    "fable@medium"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@medium",
+    "sol@high",
+    "sol@xhigh"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "astra@high",
+   "model": "astra",
+   "effort": "high",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-astra",
+    "basis": "assistant-message attribution only (docs/research/2026-10-04-task-routing.md); not independently verified"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 52.6,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "estimate",
+    "source": "FC 53.3 minus GPT-6 Sol high delta (-0.7); TB4.0 57.9 at high (OpenAI-reported)"
+   },
+   "price": {
+    "inputPerM": 11,
+    "outputPerM": 55,
+    "cacheReadPerM": null,
+    "cacheWritePerM": null,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out (incompleteModels); cache unknown"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 3.12,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "xhigh x GPT-6 Sol ratio 0.64"
+   },
+   "strengthRank": 3,
+   "costRank": 24,
+   "strengthTie": [
+    "sol@medium",
+    "astra@xhigh"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@medium",
+    "sol@high",
+    "opus@medium"
+   ],
+   "swePoolRole": "never (dominated)"
+  },
+  {
+   "id": "astra@xhigh",
+   "model": "astra",
+   "effort": "xhigh",
+   "family": "openai",
+   "servedModelEvidence": {
+    "provider": "openai",
+    "model": "openai.gpt-6-astra",
+    "basis": "assistant-message attribution only (docs/research/2026-10-04-task-routing.md); not independently verified"
+   },
+   "servability": "unverified (eval/catalogue/servability-v1.json absent at write time)",
+   "quality": {
+    "score": 53.3,
+    "scale": "FrontierCode v1.1 Main-equivalent, agentic coding",
+    "basis": "direct",
+    "source": "FC 1.1 Astra 53.3 (max; used for xhigh); DeepSWE xhigh 74.1%; AA Coding Agent Index 62 (max)"
+   },
+   "price": {
+    "inputPerM": 11,
+    "outputPerM": 55,
+    "cacheReadPerM": null,
+    "cacheWritePerM": null,
+    "source": "eval/tau2/gateway-price-registry-2026-10-07.json; gateway in/out (incompleteModels); cache unknown"
+   },
+   "expectedUsdPerSweTask": {
+    "point": 4.87,
+    "band": "x0.5..x2 (cross-harness, public-leaderboard token profiles)",
+    "scale": "SWE-rebench/DeepSWE-size task, gateway prices",
+    "source": "DeepSWE Astra xhigh $4.43 x1.1"
+   },
+   "strengthRank": 3,
+   "costRank": 26,
+   "strengthTie": [
+    "sol@medium",
+    "astra@high"
+   ],
+   "dominated": true,
+   "dominatedBy": [
+    "sol@high",
+    "opus@medium",
+    "opus@high"
+   ],
+   "swePoolRole": "never (dominated)"
+  }
+ ],
+ "paretoFrontier": [
+  {
+   "id": "terra@low",
+   "quality": 25.7,
+   "usdPerTask": 0.007
+  },
+  {
+   "id": "terra@medium",
+   "quality": 35.5,
+   "usdPerTask": 0.057
+  },
+  {
+   "id": "terra@high",
+   "quality": 37.3,
+   "usdPerTask": 0.092
+  },
+  {
+   "id": "sol@low",
+   "quality": 49.2,
+   "usdPerTask": 0.19
+  },
+  {
+   "id": "sol@medium",
+   "quality": 52.8,
+   "usdPerTask": 0.46
+  },
+  {
+   "id": "sol@high",
+   "quality": 53.7,
+   "usdPerTask": 0.72
+  },
+  {
+   "id": "opus@medium",
+   "quality": 54.6,
+   "usdPerTask": 1.5
+  },
+  {
+   "id": "opus@high",
+   "quality": 54.8,
+   "usdPerTask": 2.04
+  }
+ ],
+ "recommendedSweLadder": {
+  "start": [
+   "sol@medium"
+  ],
+  "cheapStartOptional": [
+   "terra@high"
+  ],
+  "escalation": [
+   "sol@high",
+   "opus@medium",
+   "opus@high"
+  ],
+  "never": [
+   "haiku@low",
+   "haiku@medium",
+   "haiku@high",
+   "sonnet@low",
+   "sonnet@medium",
+   "sonnet@high",
+   "opus@low",
+   "fable@low",
+   "fable@medium",
+   "fable@high",
+   "terra@low",
+   "terra@medium",
+   "terra@xhigh",
+   "luna@low",
+   "luna@medium",
+   "luna@high",
+   "luna@xhigh",
+   "sol@xhigh",
+   "astra@low",
+   "astra@medium",
+   "astra@high",
+   "astra@xhigh"
+  ],
+  "claudeOnlyFallback": {
+   "ladder": [
+    "sonnet@low",
+    "opus@medium",
+    "opus@high"
+   ],
+   "use": "if OpenAI aliases fail servability/tool-compat; sonnet@low is dominated cross-family but is the cheapest Claude rung; fable never"
+  },
+  "rationale": "opus@medium is the top-quality anchor (FC 54.6, TB4.0 66.4) and beats fable@any on every shared public agentic-coding benchmark at ~0.4x fable cost, so fable leaves the ladder. GPT-6.1 Sol (alias sol) at medium/high sits within ~1-2 FC points of opus@medium at ~0.3-0.5x cost (DeepSWE high = Astra xhigh), so it is the natural start tier; escalate to opus for the residual. Treat all start/escalation splits as hypotheses to qualify on a held-out SWE set; differences < 3 points are ties."
+ },
+ "changesVsCurrentLadder": "current sonnet@low < opus@medium < fable@high: public evidence says fable@high is NOT stronger than opus@medium for agentic coding (Opus 5.5 > Fable 5.1 on TB4.0, FrontierCode, CursorBench in Anthropic's own table) and costs ~2.3x; sonnet@low (Sonnet 5) is dominated by OpenAI-family entries (terra@high at ~0.2x cost, sol@low at ~0.45x cost with +12 pts)."
+}

@@ -1,0 +1,125 @@
+{
+ "schema": "phi-router.remaining-calls.v1",
+ "revision": "remaining-calls/v1",
+ "generatedAt": "2026-10-12",
+ "command": "node eval/catalogue/remaining-calls-v1/derive.mjs --until 2026-10-12T00:00:00Z --out <json>",
+ "definition": "remaining calls at a decision point = counted main-agent calls of the turn not yet made; a bucket's statistics are over the turns that reached its lower edge (callsSoFarMin calls made), remaining = calls in the turn − callsSoFarMin. Router lookup: the bucket whose range holds callsSoFar; value = its median (a bucket with fewer than minTurns turns backs off to the nearest lower bucket that has them).",
+ "cohort": {
+  "source": "~/.pi/agent/sessions (the user's real Phi sessions; local only)",
+  "until": "2026-10-12T00:00:00Z",
+  "firstCallDate": "2026-08-26",
+  "lastCallDate": "2026-10-11",
+  "sessionsFound": 177,
+  "sessionsExcluded": 11,
+  "sessionsWithCalls": 158,
+  "turns": 1766,
+  "calls": 34491,
+  "excludeCwd": "^(\\/private)?\\/tmp(\\/|$)|\\/eval\\/|swebench|tau2|bench|\\/runs\\/",
+  "turnRule": "one user message + main-agent assistant calls until the next user message; a call counts when input+output+cacheRead+cacheWrite > 0; turns with no counted call dropped"
+ },
+ "privacy": "aggregates only: no message text, paths, session ids or model names",
+ "heldOut": "no benchmark data: benchmark and scratch cwd sessions are excluded; subagent sessions are not in the directory (their calls are not counted)",
+ "minTurns": 30,
+ "overall": {
+  "n": 1766,
+  "mean": 19.5,
+  "p25": 1,
+  "median": 3,
+  "p75": 11,
+  "p90": 35,
+  "max": 1129
+ },
+ "buckets": [
+  {
+   "callsSoFarMin": 0,
+   "callsSoFarMax": 0,
+   "turns": 1766,
+   "mean": 19.5,
+   "p25": 1,
+   "median": 3,
+   "p75": 11,
+   "p90": 35
+  },
+  {
+   "callsSoFarMin": 1,
+   "callsSoFarMax": 1,
+   "turns": 1218,
+   "mean": 26.9,
+   "p25": 2,
+   "median": 5,
+   "p75": 16,
+   "p90": 55
+  },
+  {
+   "callsSoFarMin": 2,
+   "callsSoFarMax": 2,
+   "turns": 984,
+   "mean": 32,
+   "p25": 2,
+   "median": 7,
+   "p75": 20,
+   "p90": 70
+  },
+  {
+   "callsSoFarMin": 3,
+   "callsSoFarMax": 4,
+   "turns": 842,
+   "mean": 36.3,
+   "p25": 3,
+   "median": 8,
+   "p75": 26,
+   "p90": 88
+  },
+  {
+   "callsSoFarMin": 5,
+   "callsSoFarMax": 9,
+   "turns": 663,
+   "mean": 43.7,
+   "p25": 4,
+   "median": 10,
+   "p75": 31,
+   "p90": 120
+  },
+  {
+   "callsSoFarMin": 10,
+   "callsSoFarMax": 19,
+   "turns": 443,
+   "mean": 59,
+   "p25": 5,
+   "median": 18,
+   "p75": 57,
+   "p90": 168
+  },
+  {
+   "callsSoFarMin": 20,
+   "callsSoFarMax": 49,
+   "turns": 267,
+   "mean": 84.9,
+   "p25": 10,
+   "median": 25,
+   "p75": 105,
+   "p90": 239
+  },
+  {
+   "callsSoFarMin": 50,
+   "callsSoFarMax": 99,
+   "turns": 126,
+   "mean": 136.6,
+   "p25": 26,
+   "median": 77,
+   "p75": 180,
+   "p90": 306
+  },
+  {
+   "callsSoFarMin": 100,
+   "callsSoFarMax": null,
+   "turns": 78,
+   "mean": 156.6,
+   "p25": 34,
+   "median": 90,
+   "p75": 202,
+   "p90": 400
+  }
+ ],
+ "digest": "sha256:777024f54cbe9a3066fea0415e5d9825a7117a1391b092a654faa8d7df933a23"
+}

@@ -1,0 +1,3077 @@
+{
+ "schema": "phi-router.realized-effort-tokens.swe.v4",
+ "generatedAt": "2026-10-11T20:36:44.646Z",
+ "field": "cell-result.json calls[].usage.output (served calls; includes reasoning/thinking: Phi usage has no split); action = calls[].action.applied (the requested exowatt alias)",
+ "callFilter": "per call only: stopReason toolUse or stop, no errorMessage, integer usage buckets. No cell-level filter: the served calls of censored / infrastructure / cap-clipped cells count (sources[].cellsNotNaturalEnd lists those cells; sources[].cellsUsedList lists every cell whose calls are used)",
+ "statistic": "selected.outputTokensPerCall = expected output tokens per call on the opus anchor's dev task mix: SWE-rebench dev family → anchor-relative, task-matched (taskMix); swebench-verified family → the raw mean, unadjusted. selected.rawMeanOutputTokens = the unadjusted call mean",
+ "taskMix": {
+  "method": "anchor-relative: anchor = the opus collapse group at its task-weighted dev-mix mean R (equal weight per dev task it ran). Broad units (≥ minCalls calls off the pricing tasks) = R × own / anchor call mean over the tasks every broad unit covers. Every other unit = its reference unit's value × Σ_t n_ref(t)·m_u(t) / Σ_t n_ref(t)·m_ref(t) over the tasks both cover (m = per-task mean output per call, n_ref = the reference's per-task call count, so both sides use the reference's task weights; reference: the broad unit of the same model, else the same gateway family, else the anchor) — this also corrects per-unit coverage (units seen on 5, 6 or 9 of the 10 pricing tasks are compared only on those). selected.taskMix.band = reference value × [min, max] of the distinct ratio estimators (selected.taskMix.estimators: reference-weighted, call-weighted, task-weighted, geometric per-task, plus via-anchor only when the reference is not the anchor)",
+  "why": "units are observed on different task sets: the 10 seeded pricing tasks run longer per call than the other dev tasks, some units cover only part of them, and relative costs differ between the pricing and broad task sets (opus / sol@medium 1.87 on the pricing tasks vs 2.13 on shared broad tasks), so one pricing→dev scale factor hid a real effect",
+  "rejected": [
+   "call-weighted narrow-unit point (compares tasks with different per-task call counts, so the point sat at the band edge)",
+   "the anchor's call-weighted mean as R (26% of its calls are on the 10 pricing tasks)",
+   "one broad scale K over pricing-task means (hid the pricing vs broad difference between units; claimed every unit was measured on the same 10 tasks, false for sonnet 5 / fable 6 / astra, luna, terra@low, terra@medium 9)",
+   "Poisson per-task fixed effects α_u · β_t (units not separable across task sets; sol@high / sol@medium 2.00)"
+  ],
+  "anchor": "group:exowatt/opus",
+  "anchorDevMixMean": 374.4,
+  "anchorDevMixMeanBasis": "task-weighted (equal weight per dev task the anchor ran)",
+  "anchorCallWeightedMean": 390.4,
+  "broadUnits": [
+   "exowatt/sol@low",
+   "exowatt/sol@medium",
+   "exowatt/terra@high",
+   "group:exowatt/opus"
+  ],
+  "broadSharedTasks": 72,
+  "broadSharedPricingTasks": 10,
+  "pricingTasks": [
+   "careamics__careamics-688",
+   "celestoai__smolvm-172",
+   "getmoto__moto-9727",
+   "huggingface__transformers-43721_interface",
+   "ncar__geocat-comp-811",
+   "pyinfra-dev__pyinfra-1630",
+   "pyinfra-dev__pyinfra-1665",
+   "pytest-dev__pyfakefs-1286",
+   "python-markdown__markdown-1587",
+   "python-scim__scim2-models-126"
+  ],
+  "coverage": {
+   "exowatt/astra@high": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 103
+   },
+   "exowatt/astra@low": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 72
+   },
+   "exowatt/astra@medium": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 96
+   },
+   "exowatt/luna@high": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 152
+   },
+   "exowatt/luna@low": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 80
+   },
+   "exowatt/luna@medium": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 118
+   },
+   "exowatt/sol@high": {
+    "pricingTasks": 10,
+    "otherDevTasks": 0,
+    "calls": 107
+   },
+   "exowatt/sol@low": {
+    "pricingTasks": 10,
+    "otherDevTasks": 62,
+    "calls": 629
+   },
+   "exowatt/sol@medium": {
+    "pricingTasks": 10,
+    "otherDevTasks": 100,
+    "calls": 1435
+   },
+   "exowatt/sonnet@low": {
+    "pricingTasks": 5,
+    "otherDevTasks": 0,
+    "calls": 73
+   },
+   "exowatt/terra@high": {
+    "pricingTasks": 10,
+    "otherDevTasks": 63,
+    "calls": 1288
+   },
+   "exowatt/terra@low": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 90
+   },
+   "exowatt/terra@medium": {
+    "pricingTasks": 9,
+    "otherDevTasks": 0,
+    "calls": 126
+   },
+   "group:exowatt/fable": {
+    "pricingTasks": 6,
+    "otherDevTasks": 0,
+    "calls": 287
+   },
+   "group:exowatt/opus": {
+    "pricingTasks": 10,
+    "otherDevTasks": 90,
+    "calls": 1904
+   },
+   "group:exowatt/sonnet": {
+    "pricingTasks": 5,
+    "otherDevTasks": 0,
+    "calls": 234
+   }
+  }
+ },
+ "selection": "per action: swe-rebench-dev if ≥ 100 calls, else swebench-verified if ≥ 100, else selected null (router uses the pool's τ² value; never imputed). Effort-collapsed groups (eval/catalogue/effort-collapse-v1.json): the same rule on the group's POOLED calls, and every member gets the group's value (selected.pooled lists the members)",
+ "collapse": {
+  "file": "eval/catalogue/effort-collapse-v1.json",
+  "sha256": "56f2a519240e4d0793a9f5873f7c274dff2da628a2447cbd917f69fcede6ef33",
+  "groups": [
+   {
+    "model": "exowatt/opus",
+    "members": [
+     "exowatt/opus@low",
+     "exowatt/opus@medium",
+     "exowatt/opus@high"
+    ],
+    "canonical": "exowatt/opus@medium"
+   },
+   {
+    "model": "exowatt/fable",
+    "members": [
+     "exowatt/fable@low",
+     "exowatt/fable@medium",
+     "exowatt/fable@high"
+    ],
+    "canonical": "exowatt/fable@medium"
+   },
+   {
+    "model": "exowatt/sonnet",
+    "members": [
+     "exowatt/sonnet@medium",
+     "exowatt/sonnet@high"
+    ],
+    "canonical": "exowatt/sonnet@medium"
+   }
+  ]
+ },
+ "gatewayBackends": {
+  "file": "eval/catalogue/gateway-price-card-v2.json",
+  "sha256": "4cd3d52d97dcb256012a789e5f1ba9815a0ee6ae6b26772a5f9b91992b4f35f7",
+  "byAlias": {
+   "exowatt/astra": [
+    "bedrock_mantle/openai.gpt-6-astra"
+   ],
+   "exowatt/sol": [
+    "bedrock_mantle/openai.gpt-6.1-sol"
+   ],
+   "exowatt/terra": [
+    "bedrock_mantle/openai.gpt-6-luna"
+   ],
+   "exowatt/luna": [
+    "bedrock_mantle/openai.gpt-6-sol"
+   ],
+   "exowatt/opus": [
+    "bedrock/converse/global.anthropic.claude-opus-5-5"
+   ],
+   "exowatt/fable": [
+    "bedrock/anthropic.claude-fable-5-1",
+    "bedrock/global.anthropic.claude-fable-5-1"
+   ],
+   "exowatt/sonnet": [
+    "bedrock/global.anthropic.claude-sonnet-5"
+   ],
+   "exowatt/haiku": [
+    "bedrock/global.anthropic.claude-haiku-4-5-20251001-v1:0"
+   ],
+   "exowatt/claude-opus-5": [
+    "bedrock/global.anthropic.claude-opus-5"
+   ]
+  },
+  "note": "gateway card servedBy is authoritative (terra → gpt-6-luna, luna → gpt-6-sol, sol → gpt-6.1-sol); Phi's local ~/.pi/agent/models.json labels luna 'cheap' and terra 'mid' with inverted prices and is not used"
+ },
+ "split": {
+  "file": "eval/swebench/subsets/swerebench-room-check-split-v1.json",
+  "key": "devRoomCheck",
+  "sha256": "c633fda7d59494b8c44094ce0d6c1133ff36aa73a3292f2384cfa3e62fe98cde",
+  "heldOutRead": false,
+  "verifiedOutcomesRead": false
+ },
+ "devboxRuns": {
+  "host": "devbox",
+  "path": "~/.local/state/phi-router/swebench-rebench/runs",
+  "copied": "2026-10-11 (cell-result.json, run-config.json, summary.json only)",
+  "pricing": {
+   "ids": [
+    "pricing-astra-v1",
+    "pricing-fable-v1",
+    "pricing-luna-v1",
+    "pricing-opus-v1",
+    "pricing-sol-v1",
+    "pricing-sonnet-v1",
+    "pricing-terra-v1"
+   ],
+   "commit": "fcf7bbd0",
+   "design": "fixed arms exowatt/<model>@{low,medium,high}, 10 seeded dev tasks (seed 626729), --max-calls 350, scripts/swebench-run.mjs --dataset swe-rebench"
+  },
+  "cheapStart": {
+   "ids": [
+    "cheap-start-screen-v1",
+    "cheap-start-drift-v1"
+   ],
+   "design": "fixed arms on the dev split, scripts/swebench-run.mjs --dataset swe-rebench --exec host: cheap-start-screen-v1 = exowatt/terra@high (73 cells) + exowatt/sol@low (72 cells); cheap-start-drift-v1 = exowatt/sol@medium (10 cells)"
+  },
+  "other": [
+   "swerebench-v6full-dev-devbox-v1 (router:v6-full, already in v3)"
+  ]
+ },
+ "olderSources": [
+  "eval/catalogue/realized-effort-tokens-swe-v3 (no cheap-start runs, raw means)",
+  "eval/catalogue/realized-effort-tokens-swe-v2 (per action, no pricing runs, no pooling)",
+  "eval/catalogue/realized-effort-tokens-v1 (τ², the pool's outputTokensPerCall)"
+ ],
+ "minCalls": 100,
+ "sources": [
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "router-perf-smoke-v1",
+   "cellsFinished": 1,
+   "cellsUsed": 1,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 5,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "router:v6-perf": 1
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "pypa__twine-1309__router-v6-perf__rep1"
+   ],
+   "cellResultSha256": "6397674500a34218ac2d6ae6a130eef9d2181b388e824ef3250cfa7cb271faa5",
+   "runConfigSha256": "33f315ab6ab9687cab3725cba6fd7eecb4f316e31a3f120955ed7eb2c011c850",
+   "summarySha256": "2a793d0f3de4adcae489aa46a190b25ba82ac175614f1fdef8ad3d0f8dfc215f"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swe-v6-smoke-v1",
+   "cellsFinished": 2,
+   "cellsUsed": 2,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 19,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "router:v6": 2
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "python-markdown__markdown-1587__router-v6__rep1",
+    "scrapy__scrapy-7255__router-v6__rep1"
+   ],
+   "cellResultSha256": "77fa78c0c93b1ccb7d2c8ee78cfc2a09a92a02c540ffbbcc5d6adb18a4f9dcc6",
+   "runConfigSha256": null,
+   "summarySha256": "f2d76843c0fff92e73a3c3c596663dd608e9d09902eb1871e839229cc2d4b3b1"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swe-v6-smoke-v2",
+   "cellsFinished": 2,
+   "cellsUsed": 2,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 21,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "router:v6": 2
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "python-markdown__markdown-1587__router-v6__rep1",
+    "scrapy__scrapy-7255__router-v6__rep1"
+   ],
+   "cellResultSha256": "fbdfaf7eefc7d96ee7faecec97107dc73f4639620e559700f4beb5d5bc85462b",
+   "runConfigSha256": null,
+   "summarySha256": "8ba4bd3aec55105163463b68e85db1e1b55acccef011b9d355bc09e546fc5015"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-docker-exec-smoke-v1",
+   "cellsFinished": 0,
+   "cellsUsed": 0,
+   "cellsSkippedNotDev": 2,
+   "callsUsed": 0,
+   "callsSkipped": 0,
+   "cellsByArm": {},
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [],
+   "cellResultSha256": null,
+   "runConfigSha256": "6c47c6167e6154922c57d29d797880a9f4a5b989ea3cedfa45ab9592c7a4b6d2",
+   "summarySha256": "29806bf7d83d0e50aae412f196d8744aff237590162e6cd3443097e56e0a2605"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-exec-parity-v1-docker",
+   "cellsFinished": 1,
+   "cellsUsed": 1,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 9,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "exowatt/sol@low": 1
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "pyinfra-dev__pyinfra-1630__exowatt-sol-low__rep1"
+   ],
+   "cellResultSha256": "a6f592614e53b778068d12f7bb259ccf30e064e241fbd43026e5c74d350edf16",
+   "runConfigSha256": "82ea778e0b7064cbb9380992c78474b932226eea86badaf79b7d8731ac903514",
+   "summarySha256": "74d22edc55a1e3ba85068466c5169a91c3fdf8c8f7d972b24e52bdb44b99158b"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-exec-parity-v1-host",
+   "cellsFinished": 1,
+   "cellsUsed": 1,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 8,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "exowatt/sol@low": 1
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "pyinfra-dev__pyinfra-1630__exowatt-sol-low__rep1"
+   ],
+   "cellResultSha256": "bac1b1b9415848e6adce9b983035df1f01cfcd8453fb360c94fe2697bf3c01fe",
+   "runConfigSha256": "d90945e744f71bd002d7f0d7361cbea92108bc02551f28e2ef0e22abe878a7ba",
+   "summarySha256": "3440ac10f9bd66721651ea7263b49bf702d9e4da76d06cc53daff3994b252e47"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-room-check-v1-r1",
+   "cellsFinished": 205,
+   "cellsUsed": 205,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 1928,
+   "callsSkipped": 3,
+   "cellsByArm": {
+    "exowatt/opus@medium": 95,
+    "exowatt/sol@medium": 110
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "beeware__briefcase-2651__exowatt-sol-medium__rep1",
+     "state": "cap_clipped_wall",
+     "callsUsed": 8
+    },
+    {
+     "cell": "jlowin__fastmcp-3235__exowatt-sol-medium__rep1",
+     "state": "censored",
+     "callsUsed": 8
+    },
+    {
+     "cell": "joke2k__faker-2309__exowatt-sol-medium__rep1",
+     "state": "censored",
+     "callsUsed": 1
+    },
+    {
+     "cell": "raullenchai__rapid-mlx-289__exowatt-sol-medium__rep1",
+     "state": "provider_error_incomplete",
+     "callsUsed": 2
+    }
+   ],
+   "cellsUsedList": [
+    "a2aproject__a2a-python-682_interface__exowatt-opus-medium__rep1",
+    "a2aproject__a2a-python-682_interface__exowatt-sol-medium__rep1",
+    "aallan__vera-662_interface__exowatt-opus-medium__rep1",
+    "aallan__vera-662_interface__exowatt-sol-medium__rep1",
+    "agentscope-ai__qwenpaw-3278__exowatt-opus-medium__rep1",
+    "agentscope-ai__qwenpaw-3278__exowatt-sol-medium__rep1",
+    "agronholm__anyio-1134__exowatt-opus-medium__rep1",
+    "agronholm__anyio-1134__exowatt-sol-medium__rep1",
+    "apache__iceberg-python-3295__exowatt-opus-medium__rep1",
+    "apache__iceberg-python-3295__exowatt-sol-medium__rep1",
+    "astronomy-commons__lsdb-1349__exowatt-opus-medium__rep1",
+    "astronomy-commons__lsdb-1349__exowatt-sol-medium__rep1",
+    "avaiga__taipy-2797__exowatt-opus-medium__rep1",
+    "avaiga__taipy-2797__exowatt-sol-medium__rep1",
+    "aws-cloudformation__cfn-python-lint-4368__exowatt-opus-medium__rep1",
+    "aws-cloudformation__cfn-python-lint-4368__exowatt-sol-medium__rep1",
+    "aws__bedrock-agentcore-sdk-python-279_interface__exowatt-opus-medium__rep1",
+    "aws__bedrock-agentcore-sdk-python-279_interface__exowatt-sol-medium__rep1",
+    "azure-samples__azure-search-openai-demo-3025__exowatt-opus-medium__rep1",
+    "azure-samples__azure-search-openai-demo-3025__exowatt-sol-medium__rep1",
+    "beever-ai__beever-atlas-102__exowatt-opus-medium__rep1",
+    "beever-ai__beever-atlas-102__exowatt-sol-medium__rep1",
+    "beeware__briefcase-2651__exowatt-opus-medium__rep1",
+    "beeware__briefcase-2651__exowatt-sol-medium__rep1",
+    "careamics__careamics-688__exowatt-opus-medium__rep1",
+    "careamics__careamics-688__exowatt-sol-medium__rep1",
+    "celestoai__smolvm-172__exowatt-opus-medium__rep1",
+    "celestoai__smolvm-172__exowatt-sol-medium__rep1",
+    "con__nwb2bids-347_interface__exowatt-sol-medium__rep1",
+    "conan-io__conan-19735_interface__exowatt-opus-medium__rep1",
+    "conan-io__conan-19735_interface__exowatt-sol-medium__rep1",
+    "conan-io__conan-19750__exowatt-opus-medium__rep1",
+    "conan-io__conan-19750__exowatt-sol-medium__rep1",
+    "containers__ramalama-2487__exowatt-opus-medium__rep1",
+    "containers__ramalama-2487__exowatt-sol-medium__rep1",
+    "cpp-linter__cpp-linter-hooks-206_interface__exowatt-opus-medium__rep1",
+    "cpp-linter__cpp-linter-hooks-206_interface__exowatt-sol-medium__rep1",
+    "cs-si__eodag-2176__exowatt-opus-medium__rep1",
+    "cs-si__eodag-2176__exowatt-sol-medium__rep1",
+    "dagster-io__dagster-33605__exowatt-sol-medium__rep1",
+    "deepset-ai__haystack-10547__exowatt-sol-medium__rep1",
+    "delgan__loguru-1451__exowatt-opus-medium__rep1",
+    "delgan__loguru-1451__exowatt-sol-medium__rep1",
+    "docling-project__docling-2998__exowatt-opus-medium__rep1",
+    "docling-project__docling-2998__exowatt-sol-medium__rep1",
+    "gammapy__gammapy-6409__exowatt-opus-medium__rep1",
+    "gammapy__gammapy-6409__exowatt-sol-medium__rep1",
+    "getmoto__moto-9727__exowatt-opus-medium__rep1",
+    "getmoto__moto-9727__exowatt-sol-medium__rep1",
+    "getmoto__moto-9841__exowatt-opus-medium__rep1",
+    "getmoto__moto-9841__exowatt-sol-medium__rep1",
+    "getmoto__moto-9903__exowatt-opus-medium__rep1",
+    "getmoto__moto-9903__exowatt-sol-medium__rep1",
+    "google__flax-5171__exowatt-opus-medium__rep1",
+    "google__flax-5171__exowatt-sol-medium__rep1",
+    "graphistry__pygraphistry-1277__exowatt-opus-medium__rep1",
+    "graphistry__pygraphistry-1277__exowatt-sol-medium__rep1",
+    "harumiweb__exstruct-113__exowatt-sol-medium__rep1",
+    "hiero-ledger__hiero-sdk-python-1914_interface__exowatt-opus-medium__rep1",
+    "hiero-ledger__hiero-sdk-python-1914_interface__exowatt-sol-medium__rep1",
+    "hiero-ledger__hiero-sdk-python-2007_interface__exowatt-opus-medium__rep1",
+    "hiero-ledger__hiero-sdk-python-2007_interface__exowatt-sol-medium__rep1",
+    "hkuds__openharness-217__exowatt-opus-medium__rep1",
+    "hkuds__openharness-217__exowatt-sol-medium__rep1",
+    "holoviz__holoviews-6783__exowatt-opus-medium__rep1",
+    "holoviz__holoviews-6783__exowatt-sol-medium__rep1",
+    "holoviz__param-1117__exowatt-opus-medium__rep1",
+    "holoviz__param-1117__exowatt-sol-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-opus-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sol-medium__rep1",
+    "idaholab__montepy-882__exowatt-opus-medium__rep1",
+    "idaholab__montepy-882__exowatt-sol-medium__rep1",
+    "idaholab__montepy-933_interface__exowatt-opus-medium__rep1",
+    "idaholab__montepy-933_interface__exowatt-sol-medium__rep1",
+    "jlowin__fastmcp-3235__exowatt-opus-medium__rep1",
+    "jlowin__fastmcp-3235__exowatt-sol-medium__rep1",
+    "jlowin__fastmcp-3237_interface__exowatt-opus-medium__rep1",
+    "jlowin__fastmcp-3237_interface__exowatt-sol-medium__rep1",
+    "joke2k__faker-2309__exowatt-sol-medium__rep1",
+    "jsonpickle__jsonpickle-587__exowatt-opus-medium__rep1",
+    "jsonpickle__jsonpickle-587__exowatt-sol-medium__rep1",
+    "koxudaxi__datamodel-code-generator-2993__exowatt-opus-medium__rep1",
+    "koxudaxi__datamodel-code-generator-2993__exowatt-sol-medium__rep1",
+    "koxudaxi__datamodel-code-generator-3046__exowatt-sol-medium__rep1",
+    "koxudaxi__datamodel-code-generator-3070__exowatt-opus-medium__rep1",
+    "koxudaxi__datamodel-code-generator-3070__exowatt-sol-medium__rep1",
+    "line__line-bot-sdk-python-981_interface__exowatt-opus-medium__rep1",
+    "line__line-bot-sdk-python-981_interface__exowatt-sol-medium__rep1",
+    "linkml__linkml-3098__exowatt-opus-medium__rep1",
+    "linkml__linkml-3098__exowatt-sol-medium__rep1",
+    "mempalace__mempalace-1004__exowatt-opus-medium__rep1",
+    "mempalace__mempalace-1004__exowatt-sol-medium__rep1",
+    "microsoft__qcodes-8039__exowatt-sol-medium__rep1",
+    "milvus-io__pymilvus-3273__exowatt-opus-medium__rep1",
+    "milvus-io__pymilvus-3273__exowatt-sol-medium__rep1",
+    "modelcontextprotocol__python-sdk-1864__exowatt-opus-medium__rep1",
+    "modelcontextprotocol__python-sdk-1864__exowatt-sol-medium__rep1",
+    "narwhals-dev__narwhals-3478__exowatt-opus-medium__rep1",
+    "narwhals-dev__narwhals-3478__exowatt-sol-medium__rep1",
+    "ncar__geocat-comp-807__exowatt-opus-medium__rep1",
+    "ncar__geocat-comp-807__exowatt-sol-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-opus-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-sol-medium__rep1",
+    "nesquena__hermes-webui-2056__exowatt-opus-medium__rep1",
+    "nesquena__hermes-webui-2056__exowatt-sol-medium__rep1",
+    "nesquena__hermes-webui-330_interface__exowatt-opus-medium__rep1",
+    "nesquena__hermes-webui-330_interface__exowatt-sol-medium__rep1",
+    "newton-physics__newton-1582__exowatt-sol-medium__rep1",
+    "newton-physics__newton-1653__exowatt-opus-medium__rep1",
+    "newton-physics__newton-1653__exowatt-sol-medium__rep1",
+    "nilearn__nilearn-6031_interface__exowatt-opus-medium__rep1",
+    "nilearn__nilearn-6031_interface__exowatt-sol-medium__rep1",
+    "olofk__fusesoc-776_interface__exowatt-opus-medium__rep1",
+    "olofk__fusesoc-776_interface__exowatt-sol-medium__rep1",
+    "omni-us__jsonargparse-827__exowatt-sol-medium__rep1",
+    "optuna__optuna-6428__exowatt-opus-medium__rep1",
+    "optuna__optuna-6428__exowatt-sol-medium__rep1",
+    "pallets__click-3239__exowatt-opus-medium__rep1",
+    "pallets__click-3239__exowatt-sol-medium__rep1",
+    "psd-tools__psd-tools-551__exowatt-opus-medium__rep1",
+    "psd-tools__psd-tools-551__exowatt-sol-medium__rep1",
+    "psf__black-4952__exowatt-sol-medium__rep1",
+    "pycqa__isort-2491__exowatt-opus-medium__rep1",
+    "pycqa__isort-2491__exowatt-sol-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-opus-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-sol-medium__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-opus-medium__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-sol-medium__rep1",
+    "pypa__twine-1309__exowatt-opus-medium__rep1",
+    "pypa__twine-1309__exowatt-sol-medium__rep1",
+    "pypsa__pypsa-1653__exowatt-opus-medium__rep1",
+    "pypsa__pypsa-1653__exowatt-sol-medium__rep1",
+    "pytest-dev__pyfakefs-1269__exowatt-opus-medium__rep1",
+    "pytest-dev__pyfakefs-1269__exowatt-sol-medium__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-opus-medium__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-sol-medium__rep1",
+    "python-markdown__markdown-1587__exowatt-opus-medium__rep1",
+    "python-markdown__markdown-1587__exowatt-sol-medium__rep1",
+    "python-scim__scim2-models-120__exowatt-opus-medium__rep1",
+    "python-scim__scim2-models-120__exowatt-sol-medium__rep1",
+    "python-scim__scim2-models-126__exowatt-opus-medium__rep1",
+    "python-scim__scim2-models-126__exowatt-sol-medium__rep1",
+    "python-wheel-build__fromager-1106__exowatt-opus-medium__rep1",
+    "python-wheel-build__fromager-1106__exowatt-sol-medium__rep1",
+    "python-wheel-build__fromager-1124__exowatt-opus-medium__rep1",
+    "python-wheel-build__fromager-1124__exowatt-sol-medium__rep1",
+    "pytorch__ignite-3532_interface__exowatt-opus-medium__rep1",
+    "pytorch__ignite-3532_interface__exowatt-sol-medium__rep1",
+    "raullenchai__rapid-mlx-227__exowatt-sol-medium__rep1",
+    "raullenchai__rapid-mlx-289__exowatt-opus-medium__rep1",
+    "raullenchai__rapid-mlx-289__exowatt-sol-medium__rep1",
+    "raullenchai__rapid-mlx-341_interface__exowatt-opus-medium__rep1",
+    "raullenchai__rapid-mlx-341_interface__exowatt-sol-medium__rep1",
+    "reframe-hpc__reframe-3660_interface__exowatt-opus-medium__rep1",
+    "reframe-hpc__reframe-3660_interface__exowatt-sol-medium__rep1",
+    "researchobject__ro-crate-py-248__exowatt-opus-medium__rep1",
+    "researchobject__ro-crate-py-248__exowatt-sol-medium__rep1",
+    "run-llama__llama_index-20748_interface__exowatt-opus-medium__rep1",
+    "run-llama__llama_index-20748_interface__exowatt-sol-medium__rep1",
+    "scipp__plopp-513__exowatt-opus-medium__rep1",
+    "scipp__plopp-513__exowatt-sol-medium__rep1",
+    "sciunto-org__python-bibtexparser-515__exowatt-opus-medium__rep1",
+    "sciunto-org__python-bibtexparser-515__exowatt-sol-medium__rep1",
+    "scrapy__scrapy-7255__exowatt-opus-medium__rep1",
+    "scrapy__scrapy-7255__exowatt-sol-medium__rep1",
+    "scrapy__scrapy-7351_interface__exowatt-opus-medium__rep1",
+    "scrapy__scrapy-7351_interface__exowatt-sol-medium__rep1",
+    "skypilot-org__skypilot-8908__exowatt-opus-medium__rep1",
+    "skypilot-org__skypilot-8908__exowatt-sol-medium__rep1",
+    "spack__spack-52244__exowatt-opus-medium__rep1",
+    "spack__spack-52244__exowatt-sol-medium__rep1",
+    "sqlfluff__sqlfluff-7617__exowatt-opus-medium__rep1",
+    "sqlfluff__sqlfluff-7617__exowatt-sol-medium__rep1",
+    "stanfordnlp__dspy-9478_interface__exowatt-opus-medium__rep1",
+    "stanfordnlp__dspy-9478_interface__exowatt-sol-medium__rep1",
+    "strands-agents__sdk-python-1719__exowatt-opus-medium__rep1",
+    "strands-agents__sdk-python-1719__exowatt-sol-medium__rep1",
+    "strands-agents__sdk-python-1734__exowatt-sol-medium__rep1",
+    "stravalib__stravalib-709_interface__exowatt-opus-medium__rep1",
+    "stravalib__stravalib-709_interface__exowatt-sol-medium__rep1",
+    "sunpy__sunpy-8548_interface__exowatt-opus-medium__rep1",
+    "sunpy__sunpy-8548_interface__exowatt-sol-medium__rep1",
+    "tobymao__sqlglot-6991__exowatt-opus-medium__rep1",
+    "tobymao__sqlglot-6991__exowatt-sol-medium__rep1",
+    "tobymao__sqlglot-7187__exowatt-opus-medium__rep1",
+    "tobymao__sqlglot-7187__exowatt-sol-medium__rep1",
+    "tobymao__sqlglot-7479__exowatt-opus-medium__rep1",
+    "tobymao__sqlglot-7479__exowatt-sol-medium__rep1",
+    "tox-dev__tox-3666__exowatt-opus-medium__rep1",
+    "tox-dev__tox-3666__exowatt-sol-medium__rep1",
+    "tox-dev__tox-3683__exowatt-opus-medium__rep1",
+    "tox-dev__tox-3683__exowatt-sol-medium__rep1",
+    "tox-dev__tox-3931__exowatt-opus-medium__rep1",
+    "tox-dev__tox-3931__exowatt-sol-medium__rep1",
+    "ultraplot__ultraplot-696__exowatt-opus-medium__rep1",
+    "ultraplot__ultraplot-696__exowatt-sol-medium__rep1",
+    "unit8co__darts-2985__exowatt-sol-medium__rep1",
+    "unit8co__darts-3065__exowatt-opus-medium__rep1",
+    "unit8co__darts-3065__exowatt-sol-medium__rep1",
+    "vprusso__toqito-1484_interface__exowatt-opus-medium__rep1",
+    "vprusso__toqito-1484_interface__exowatt-sol-medium__rep1",
+    "vprusso__toqito-1538__exowatt-sol-medium__rep1",
+    "vyperlang__vyper-4801__exowatt-sol-medium__rep1",
+    "zarr-developers__virtualizarr-979__exowatt-opus-medium__rep1",
+    "zarr-developers__virtualizarr-979__exowatt-sol-medium__rep1"
+   ],
+   "cellResultSha256": "bb104c2ebd6959280c33be12f55a2d550265235331cb39c7d4f92fafb7966e66",
+   "runConfigSha256": null,
+   "summarySha256": null
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "~/.local/state/phi-router/swebench-rebench/runs",
+   "runId": "swerebench-v6-dev-v1",
+   "cellsFinished": 67,
+   "cellsUsed": 67,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 670,
+   "callsSkipped": 1,
+   "cellsByArm": {
+    "router:v6": 67
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "pycqa__isort-2491__router-v6__rep1",
+     "state": "censored",
+     "callsUsed": 33
+    },
+    {
+     "cell": "vyperlang__vyper-4801__router-v6__rep1",
+     "state": "cap_clipped_wall",
+     "callsUsed": 20
+    }
+   ],
+   "cellsUsedList": [
+    "aallan__vera-662_interface__router-v6__rep1",
+    "agentscope-ai__qwenpaw-3278__router-v6__rep1",
+    "agronholm__anyio-1134__router-v6__rep1",
+    "astronomy-commons__lsdb-1349__router-v6__rep1",
+    "avaiga__taipy-2797__router-v6__rep1",
+    "aws-cloudformation__cfn-python-lint-4368__router-v6__rep1",
+    "aws__bedrock-agentcore-sdk-python-279_interface__router-v6__rep1",
+    "azure-samples__azure-search-openai-demo-3025__router-v6__rep1",
+    "beeware__briefcase-2651__router-v6__rep1",
+    "careamics__careamics-688__router-v6__rep1",
+    "celestoai__smolvm-172__router-v6__rep1",
+    "con__nwb2bids-347_interface__router-v6__rep1",
+    "dagster-io__dagster-33605__router-v6__rep1",
+    "docling-project__docling-2998__router-v6__rep1",
+    "getmoto__moto-9727__router-v6__rep1",
+    "getmoto__moto-9903__router-v6__rep1",
+    "google__flax-5171__router-v6__rep1",
+    "graphistry__pygraphistry-1277__router-v6__rep1",
+    "hiero-ledger__hiero-sdk-python-2007_interface__router-v6__rep1",
+    "hkuds__openharness-217__router-v6__rep1",
+    "holoviz__holoviews-6783__router-v6__rep1",
+    "holoviz__param-1117__router-v6__rep1",
+    "huggingface__transformers-43721_interface__router-v6__rep1",
+    "idaholab__montepy-933_interface__router-v6__rep1",
+    "jlowin__fastmcp-3237_interface__router-v6__rep1",
+    "jsonpickle__jsonpickle-587__router-v6__rep1",
+    "koxudaxi__datamodel-code-generator-2993__router-v6__rep1",
+    "koxudaxi__datamodel-code-generator-3070__router-v6__rep1",
+    "line__line-bot-sdk-python-981_interface__router-v6__rep1",
+    "mempalace__mempalace-1004__router-v6__rep1",
+    "microsoft__qcodes-8039__router-v6__rep1",
+    "milvus-io__pymilvus-3273__router-v6__rep1",
+    "narwhals-dev__narwhals-3478__router-v6__rep1",
+    "nesquena__hermes-webui-2056__router-v6__rep1",
+    "nesquena__hermes-webui-330_interface__router-v6__rep1",
+    "nilearn__nilearn-6031_interface__router-v6__rep1",
+    "olofk__fusesoc-776_interface__router-v6__rep1",
+    "omni-us__jsonargparse-827__router-v6__rep1",
+    "optuna__optuna-6428__router-v6__rep1",
+    "pallets__click-3239__router-v6__rep1",
+    "psd-tools__psd-tools-551__router-v6__rep1",
+    "pycqa__isort-2491__router-v6__rep1",
+    "pypa__twine-1309__router-v6__rep1",
+    "pypsa__pypsa-1653__router-v6__rep1",
+    "pytest-dev__pyfakefs-1269__router-v6__rep1",
+    "python-markdown__markdown-1587__router-v6__rep1",
+    "python-scim__scim2-models-120__router-v6__rep1",
+    "python-wheel-build__fromager-1106__router-v6__rep1",
+    "python-wheel-build__fromager-1124__router-v6__rep1",
+    "pytorch__ignite-3532_interface__router-v6__rep1",
+    "researchobject__ro-crate-py-248__router-v6__rep1",
+    "scrapy__scrapy-7255__router-v6__rep1",
+    "scrapy__scrapy-7351_interface__router-v6__rep1",
+    "skypilot-org__skypilot-8908__router-v6__rep1",
+    "spack__spack-52244__router-v6__rep1",
+    "sqlfluff__sqlfluff-7617__router-v6__rep1",
+    "strands-agents__sdk-python-1719__router-v6__rep1",
+    "stravalib__stravalib-709_interface__router-v6__rep1",
+    "sunpy__sunpy-8548_interface__router-v6__rep1",
+    "tobymao__sqlglot-6991__router-v6__rep1",
+    "tobymao__sqlglot-7187__router-v6__rep1",
+    "tox-dev__tox-3666__router-v6__rep1",
+    "tox-dev__tox-3683__router-v6__rep1",
+    "tox-dev__tox-3931__router-v6__rep1",
+    "ultraplot__ultraplot-696__router-v6__rep1",
+    "unit8co__darts-3065__router-v6__rep1",
+    "vyperlang__vyper-4801__router-v6__rep1"
+   ],
+   "cellResultSha256": "05ded05449de7a55eed862bae3117da3cc2ca87a431445df8ad868e896a81d82",
+   "runConfigSha256": "e4f6e3eb471c4044b2e9e4a9ad6277b52055a5de1ce12b93a6ab5e54554431bc",
+   "summarySha256": null
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "cheap-start-drift-v1",
+   "cellsFinished": 10,
+   "cellsUsed": 10,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 87,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "exowatt/sol@medium": 10
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "a2aproject__a2a-python-682_interface__exowatt-sol-medium__rep1",
+    "aallan__vera-662_interface__exowatt-sol-medium__rep1",
+    "agentscope-ai__qwenpaw-3278__exowatt-sol-medium__rep1",
+    "agronholm__anyio-1134__exowatt-sol-medium__rep1",
+    "astronomy-commons__lsdb-1349__exowatt-sol-medium__rep1",
+    "avaiga__taipy-2797__exowatt-sol-medium__rep1",
+    "aws-cloudformation__cfn-python-lint-4368__exowatt-sol-medium__rep1",
+    "aws__bedrock-agentcore-sdk-python-279_interface__exowatt-sol-medium__rep1",
+    "azure-samples__azure-search-openai-demo-3025__exowatt-sol-medium__rep1",
+    "beever-ai__beever-atlas-102__exowatt-sol-medium__rep1"
+   ],
+   "cellResultSha256": "7eeacdecb4c6737bd4af20b01c54942ffb85d42d90b8277d25f044475b6add23",
+   "runConfigSha256": "11331ae619b1362d2935d33644ebd6a37b8ad088abcb84bb3fa249d56346767b",
+   "summarySha256": "985ee0e88de88fde9ffeb4a843d0c7c976015b20d955e89b7baaafa659d0f4b7"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "cheap-start-screen-v1",
+   "cellsFinished": 145,
+   "cellsUsed": 145,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 1698,
+   "callsSkipped": 2,
+   "cellsByArm": {
+    "exowatt/sol@low": 72,
+    "exowatt/terra@high": 73
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "raullenchai__rapid-mlx-289__exowatt-sol-low__rep1",
+     "state": "provider_error_incomplete",
+     "callsUsed": 3
+    },
+    {
+     "cell": "raullenchai__rapid-mlx-289__exowatt-terra-high__rep1",
+     "state": "provider_error_incomplete",
+     "callsUsed": 2
+    },
+    {
+     "cell": "sciunto-org__python-bibtexparser-515__exowatt-terra-high__rep1",
+     "state": "cap_clipped_calls",
+     "callsUsed": 7
+    }
+   ],
+   "cellsUsedList": [
+    "a2aproject__a2a-python-682_interface__exowatt-sol-low__rep1",
+    "a2aproject__a2a-python-682_interface__exowatt-terra-high__rep1",
+    "aallan__vera-662_interface__exowatt-sol-low__rep1",
+    "aallan__vera-662_interface__exowatt-terra-high__rep1",
+    "agentscope-ai__qwenpaw-3278__exowatt-sol-low__rep1",
+    "agentscope-ai__qwenpaw-3278__exowatt-terra-high__rep1",
+    "agronholm__anyio-1134__exowatt-sol-low__rep1",
+    "agronholm__anyio-1134__exowatt-terra-high__rep1",
+    "astronomy-commons__lsdb-1349__exowatt-sol-low__rep1",
+    "astronomy-commons__lsdb-1349__exowatt-terra-high__rep1",
+    "avaiga__taipy-2797__exowatt-sol-low__rep1",
+    "avaiga__taipy-2797__exowatt-terra-high__rep1",
+    "aws-cloudformation__cfn-python-lint-4368__exowatt-sol-low__rep1",
+    "aws-cloudformation__cfn-python-lint-4368__exowatt-terra-high__rep1",
+    "aws__bedrock-agentcore-sdk-python-279_interface__exowatt-sol-low__rep1",
+    "aws__bedrock-agentcore-sdk-python-279_interface__exowatt-terra-high__rep1",
+    "azure-samples__azure-search-openai-demo-3025__exowatt-sol-low__rep1",
+    "azure-samples__azure-search-openai-demo-3025__exowatt-terra-high__rep1",
+    "beever-ai__beever-atlas-102__exowatt-sol-low__rep1",
+    "beever-ai__beever-atlas-102__exowatt-terra-high__rep1",
+    "beeware__briefcase-2651__exowatt-sol-low__rep1",
+    "beeware__briefcase-2651__exowatt-terra-high__rep1",
+    "careamics__careamics-688__exowatt-sol-low__rep1",
+    "careamics__careamics-688__exowatt-terra-high__rep1",
+    "celestoai__smolvm-172__exowatt-sol-low__rep1",
+    "celestoai__smolvm-172__exowatt-terra-high__rep1",
+    "conan-io__conan-19735_interface__exowatt-sol-low__rep1",
+    "conan-io__conan-19735_interface__exowatt-terra-high__rep1",
+    "conan-io__conan-19750__exowatt-sol-low__rep1",
+    "conan-io__conan-19750__exowatt-terra-high__rep1",
+    "containers__ramalama-2487__exowatt-sol-low__rep1",
+    "containers__ramalama-2487__exowatt-terra-high__rep1",
+    "cpp-linter__cpp-linter-hooks-206_interface__exowatt-sol-low__rep1",
+    "cpp-linter__cpp-linter-hooks-206_interface__exowatt-terra-high__rep1",
+    "cs-si__eodag-2176__exowatt-sol-low__rep1",
+    "cs-si__eodag-2176__exowatt-terra-high__rep1",
+    "delgan__loguru-1451__exowatt-sol-low__rep1",
+    "delgan__loguru-1451__exowatt-terra-high__rep1",
+    "docling-project__docling-2998__exowatt-sol-low__rep1",
+    "docling-project__docling-2998__exowatt-terra-high__rep1",
+    "getmoto__moto-9727__exowatt-sol-low__rep1",
+    "getmoto__moto-9727__exowatt-terra-high__rep1",
+    "getmoto__moto-9841__exowatt-sol-low__rep1",
+    "getmoto__moto-9841__exowatt-terra-high__rep1",
+    "getmoto__moto-9903__exowatt-sol-low__rep1",
+    "getmoto__moto-9903__exowatt-terra-high__rep1",
+    "google__flax-5171__exowatt-sol-low__rep1",
+    "google__flax-5171__exowatt-terra-high__rep1",
+    "graphistry__pygraphistry-1277__exowatt-sol-low__rep1",
+    "graphistry__pygraphistry-1277__exowatt-terra-high__rep1",
+    "hiero-ledger__hiero-sdk-python-1914_interface__exowatt-sol-low__rep1",
+    "hiero-ledger__hiero-sdk-python-1914_interface__exowatt-terra-high__rep1",
+    "hiero-ledger__hiero-sdk-python-2007_interface__exowatt-sol-low__rep1",
+    "hiero-ledger__hiero-sdk-python-2007_interface__exowatt-terra-high__rep1",
+    "hkuds__openharness-217__exowatt-sol-low__rep1",
+    "hkuds__openharness-217__exowatt-terra-high__rep1",
+    "holoviz__holoviews-6783__exowatt-sol-low__rep1",
+    "holoviz__holoviews-6783__exowatt-terra-high__rep1",
+    "holoviz__param-1117__exowatt-sol-low__rep1",
+    "holoviz__param-1117__exowatt-terra-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sol-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-terra-high__rep1",
+    "idaholab__montepy-882__exowatt-sol-low__rep1",
+    "idaholab__montepy-882__exowatt-terra-high__rep1",
+    "idaholab__montepy-933_interface__exowatt-sol-low__rep1",
+    "idaholab__montepy-933_interface__exowatt-terra-high__rep1",
+    "jlowin__fastmcp-3235__exowatt-sol-low__rep1",
+    "jlowin__fastmcp-3235__exowatt-terra-high__rep1",
+    "jlowin__fastmcp-3237_interface__exowatt-sol-low__rep1",
+    "jlowin__fastmcp-3237_interface__exowatt-terra-high__rep1",
+    "jsonpickle__jsonpickle-587__exowatt-sol-low__rep1",
+    "jsonpickle__jsonpickle-587__exowatt-terra-high__rep1",
+    "koxudaxi__datamodel-code-generator-2993__exowatt-sol-low__rep1",
+    "koxudaxi__datamodel-code-generator-2993__exowatt-terra-high__rep1",
+    "koxudaxi__datamodel-code-generator-3070__exowatt-sol-low__rep1",
+    "koxudaxi__datamodel-code-generator-3070__exowatt-terra-high__rep1",
+    "line__line-bot-sdk-python-981_interface__exowatt-sol-low__rep1",
+    "line__line-bot-sdk-python-981_interface__exowatt-terra-high__rep1",
+    "linkml__linkml-3098__exowatt-sol-low__rep1",
+    "linkml__linkml-3098__exowatt-terra-high__rep1",
+    "mempalace__mempalace-1004__exowatt-sol-low__rep1",
+    "mempalace__mempalace-1004__exowatt-terra-high__rep1",
+    "milvus-io__pymilvus-3273__exowatt-sol-low__rep1",
+    "milvus-io__pymilvus-3273__exowatt-terra-high__rep1",
+    "modelcontextprotocol__python-sdk-1864__exowatt-sol-low__rep1",
+    "modelcontextprotocol__python-sdk-1864__exowatt-terra-high__rep1",
+    "narwhals-dev__narwhals-3478__exowatt-sol-low__rep1",
+    "narwhals-dev__narwhals-3478__exowatt-terra-high__rep1",
+    "ncar__geocat-comp-807__exowatt-sol-low__rep1",
+    "ncar__geocat-comp-807__exowatt-terra-high__rep1",
+    "ncar__geocat-comp-811__exowatt-sol-low__rep1",
+    "ncar__geocat-comp-811__exowatt-terra-high__rep1",
+    "nesquena__hermes-webui-2056__exowatt-sol-low__rep1",
+    "nesquena__hermes-webui-2056__exowatt-terra-high__rep1",
+    "nesquena__hermes-webui-330_interface__exowatt-sol-low__rep1",
+    "nesquena__hermes-webui-330_interface__exowatt-terra-high__rep1",
+    "newton-physics__newton-1653__exowatt-sol-low__rep1",
+    "newton-physics__newton-1653__exowatt-terra-high__rep1",
+    "nilearn__nilearn-6031_interface__exowatt-sol-low__rep1",
+    "nilearn__nilearn-6031_interface__exowatt-terra-high__rep1",
+    "olofk__fusesoc-776_interface__exowatt-sol-low__rep1",
+    "olofk__fusesoc-776_interface__exowatt-terra-high__rep1",
+    "optuna__optuna-6428__exowatt-sol-low__rep1",
+    "optuna__optuna-6428__exowatt-terra-high__rep1",
+    "pallets__click-3239__exowatt-sol-low__rep1",
+    "pallets__click-3239__exowatt-terra-high__rep1",
+    "pycqa__isort-2491__exowatt-sol-low__rep1",
+    "pycqa__isort-2491__exowatt-terra-high__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-sol-low__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-terra-high__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-sol-low__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-terra-high__rep1",
+    "pypa__twine-1309__exowatt-sol-low__rep1",
+    "pypa__twine-1309__exowatt-terra-high__rep1",
+    "pypsa__pypsa-1653__exowatt-sol-low__rep1",
+    "pypsa__pypsa-1653__exowatt-terra-high__rep1",
+    "pytest-dev__pyfakefs-1269__exowatt-sol-low__rep1",
+    "pytest-dev__pyfakefs-1269__exowatt-terra-high__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-sol-low__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-terra-high__rep1",
+    "python-markdown__markdown-1587__exowatt-sol-low__rep1",
+    "python-markdown__markdown-1587__exowatt-terra-high__rep1",
+    "python-scim__scim2-models-120__exowatt-sol-low__rep1",
+    "python-scim__scim2-models-120__exowatt-terra-high__rep1",
+    "python-scim__scim2-models-126__exowatt-sol-low__rep1",
+    "python-scim__scim2-models-126__exowatt-terra-high__rep1",
+    "python-wheel-build__fromager-1106__exowatt-sol-low__rep1",
+    "python-wheel-build__fromager-1106__exowatt-terra-high__rep1",
+    "python-wheel-build__fromager-1124__exowatt-sol-low__rep1",
+    "python-wheel-build__fromager-1124__exowatt-terra-high__rep1",
+    "pytorch__ignite-3532_interface__exowatt-sol-low__rep1",
+    "pytorch__ignite-3532_interface__exowatt-terra-high__rep1",
+    "raullenchai__rapid-mlx-289__exowatt-sol-low__rep1",
+    "raullenchai__rapid-mlx-289__exowatt-terra-high__rep1",
+    "raullenchai__rapid-mlx-341_interface__exowatt-sol-low__rep1",
+    "raullenchai__rapid-mlx-341_interface__exowatt-terra-high__rep1",
+    "reframe-hpc__reframe-3660_interface__exowatt-sol-low__rep1",
+    "reframe-hpc__reframe-3660_interface__exowatt-terra-high__rep1",
+    "researchobject__ro-crate-py-248__exowatt-sol-low__rep1",
+    "researchobject__ro-crate-py-248__exowatt-terra-high__rep1",
+    "run-llama__llama_index-20748_interface__exowatt-sol-low__rep1",
+    "run-llama__llama_index-20748_interface__exowatt-terra-high__rep1",
+    "scipp__plopp-513__exowatt-sol-low__rep1",
+    "scipp__plopp-513__exowatt-terra-high__rep1",
+    "sciunto-org__python-bibtexparser-515__exowatt-terra-high__rep1"
+   ],
+   "cellResultSha256": "f3baaa574e6e0d8b24c7440f2093e38f03fb512517ed62d6837cd4a283e6f148",
+   "runConfigSha256": "baeba0130a35c867e7fb578163dc3d874e14471e4ba9caa6d4ae04f4bf24b444",
+   "summarySha256": "b5158ed5c6dd0b1e1d47495a60d91934f35367772c38dd4250fe41e9c21a62a9"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "pricing-astra-v1",
+   "cellsFinished": 27,
+   "cellsUsed": 27,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 271,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "exowatt/astra@high": 9,
+    "exowatt/astra@low": 9,
+    "exowatt/astra@medium": 9
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "celestoai__smolvm-172__exowatt-astra-high__rep1",
+     "state": "cap_clipped_budget",
+     "callsUsed": 18
+    },
+    {
+     "cell": "python-markdown__markdown-1587__exowatt-astra-high__rep1",
+     "state": "cap_clipped_budget",
+     "callsUsed": 7
+    }
+   ],
+   "cellsUsedList": [
+    "careamics__careamics-688__exowatt-astra-high__rep1",
+    "careamics__careamics-688__exowatt-astra-low__rep1",
+    "careamics__careamics-688__exowatt-astra-medium__rep1",
+    "celestoai__smolvm-172__exowatt-astra-high__rep1",
+    "celestoai__smolvm-172__exowatt-astra-low__rep1",
+    "celestoai__smolvm-172__exowatt-astra-medium__rep1",
+    "getmoto__moto-9727__exowatt-astra-high__rep1",
+    "getmoto__moto-9727__exowatt-astra-low__rep1",
+    "getmoto__moto-9727__exowatt-astra-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-astra-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-astra-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-astra-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-astra-high__rep1",
+    "ncar__geocat-comp-811__exowatt-astra-low__rep1",
+    "ncar__geocat-comp-811__exowatt-astra-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-astra-high__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-astra-low__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-astra-medium__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-astra-high__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-astra-low__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-astra-medium__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-astra-high__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-astra-low__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-astra-medium__rep1",
+    "python-markdown__markdown-1587__exowatt-astra-high__rep1",
+    "python-markdown__markdown-1587__exowatt-astra-low__rep1",
+    "python-markdown__markdown-1587__exowatt-astra-medium__rep1"
+   ],
+   "cellResultSha256": "e6ea1ed9b25f4a28e73af24ac42819728b752d3dbea2fb8392c4382d3d6b62a6",
+   "runConfigSha256": "cec1c4ba7277fa160d37b01c04477224e6ecb9817ab002e5cf64c2cfc72b1129",
+   "summarySha256": "c43b947be00ed5ccfe8aa0717cffa60231124c1abda04e961237064968608bee"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "pricing-fable-v1",
+   "cellsFinished": 16,
+   "cellsUsed": 16,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 287,
+   "callsSkipped": 1,
+   "cellsByArm": {
+    "exowatt/fable@high": 5,
+    "exowatt/fable@low": 6,
+    "exowatt/fable@medium": 5
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "huggingface__transformers-43721_interface__exowatt-fable-low__rep1",
+     "state": "provider_error_incomplete",
+     "callsUsed": 22
+    },
+    {
+     "cell": "pyinfra-dev__pyinfra-1630__exowatt-fable-low__rep1",
+     "state": "cap_clipped_budget",
+     "callsUsed": 21
+    }
+   ],
+   "cellsUsedList": [
+    "careamics__careamics-688__exowatt-fable-high__rep1",
+    "careamics__careamics-688__exowatt-fable-low__rep1",
+    "careamics__careamics-688__exowatt-fable-medium__rep1",
+    "celestoai__smolvm-172__exowatt-fable-high__rep1",
+    "celestoai__smolvm-172__exowatt-fable-low__rep1",
+    "celestoai__smolvm-172__exowatt-fable-medium__rep1",
+    "getmoto__moto-9727__exowatt-fable-high__rep1",
+    "getmoto__moto-9727__exowatt-fable-low__rep1",
+    "getmoto__moto-9727__exowatt-fable-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-fable-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-fable-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-fable-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-fable-high__rep1",
+    "ncar__geocat-comp-811__exowatt-fable-low__rep1",
+    "ncar__geocat-comp-811__exowatt-fable-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-fable-low__rep1"
+   ],
+   "cellResultSha256": "db005f743a11f76cb0f353fa0dd170f04a10b0ce1c85f139762f2b679c3902dd",
+   "runConfigSha256": "9907155e265cf3cdab8cfbf1413ee4d9cd15eb8a3c88c3fab2a8a15384d65b93",
+   "summarySha256": "32bfbf28727d2e76aa214c8a091a53a3f437820c7fafd7aca775e745d76bf73d"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "pricing-luna-v1",
+   "cellsFinished": 27,
+   "cellsUsed": 27,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 350,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "exowatt/luna@high": 9,
+    "exowatt/luna@low": 9,
+    "exowatt/luna@medium": 9
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "careamics__careamics-688__exowatt-luna-high__rep1",
+    "careamics__careamics-688__exowatt-luna-low__rep1",
+    "careamics__careamics-688__exowatt-luna-medium__rep1",
+    "celestoai__smolvm-172__exowatt-luna-high__rep1",
+    "celestoai__smolvm-172__exowatt-luna-low__rep1",
+    "celestoai__smolvm-172__exowatt-luna-medium__rep1",
+    "getmoto__moto-9727__exowatt-luna-high__rep1",
+    "getmoto__moto-9727__exowatt-luna-low__rep1",
+    "getmoto__moto-9727__exowatt-luna-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-luna-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-luna-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-luna-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-luna-high__rep1",
+    "ncar__geocat-comp-811__exowatt-luna-low__rep1",
+    "ncar__geocat-comp-811__exowatt-luna-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-luna-high__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-luna-low__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-luna-medium__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-luna-high__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-luna-low__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-luna-medium__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-luna-high__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-luna-low__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-luna-medium__rep1",
+    "python-markdown__markdown-1587__exowatt-luna-high__rep1",
+    "python-markdown__markdown-1587__exowatt-luna-low__rep1",
+    "python-markdown__markdown-1587__exowatt-luna-medium__rep1"
+   ],
+   "cellResultSha256": "1cdc2d286511a224f77418eb5b753877293147469a2c5e889fb481b8c6028f16",
+   "runConfigSha256": "b0945fe5e130d0cedb9622f5787287889e556ba2bf7f8bc26a31adbbef5da1f6",
+   "summarySha256": "54f31678a76047ec3c349dfab950eb292546654350fbda1cf0626c3a593de712"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "pricing-opus-v1",
+   "cellsFinished": 30,
+   "cellsUsed": 30,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 321,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "exowatt/opus@high": 10,
+    "exowatt/opus@low": 10,
+    "exowatt/opus@medium": 10
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "pytest-dev__pyfakefs-1286__exowatt-opus-high__rep1",
+     "state": "infrastructure_error",
+     "callsUsed": 15
+    },
+    {
+     "cell": "pytest-dev__pyfakefs-1286__exowatt-opus-low__rep1",
+     "state": "infrastructure_error",
+     "callsUsed": 15
+    }
+   ],
+   "cellsUsedList": [
+    "careamics__careamics-688__exowatt-opus-high__rep1",
+    "careamics__careamics-688__exowatt-opus-low__rep1",
+    "careamics__careamics-688__exowatt-opus-medium__rep1",
+    "celestoai__smolvm-172__exowatt-opus-high__rep1",
+    "celestoai__smolvm-172__exowatt-opus-low__rep1",
+    "celestoai__smolvm-172__exowatt-opus-medium__rep1",
+    "getmoto__moto-9727__exowatt-opus-high__rep1",
+    "getmoto__moto-9727__exowatt-opus-low__rep1",
+    "getmoto__moto-9727__exowatt-opus-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-opus-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-opus-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-opus-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-opus-high__rep1",
+    "ncar__geocat-comp-811__exowatt-opus-low__rep1",
+    "ncar__geocat-comp-811__exowatt-opus-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-opus-high__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-opus-low__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-opus-medium__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-opus-high__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-opus-low__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-opus-medium__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-opus-high__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-opus-low__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-opus-medium__rep1",
+    "python-markdown__markdown-1587__exowatt-opus-high__rep1",
+    "python-markdown__markdown-1587__exowatt-opus-low__rep1",
+    "python-markdown__markdown-1587__exowatt-opus-medium__rep1",
+    "python-scim__scim2-models-126__exowatt-opus-high__rep1",
+    "python-scim__scim2-models-126__exowatt-opus-low__rep1",
+    "python-scim__scim2-models-126__exowatt-opus-medium__rep1"
+   ],
+   "cellResultSha256": "c854d3dbeba140577352ded721c4da07787c0c78e5bda1d3ef6fedf3f74bfaa1",
+   "runConfigSha256": "a24d390a008e456e91e219168e582678f565f1e4abf72f04432d7258c2405819",
+   "summarySha256": "28f94cd37f12e8709b576f83779f86696654a896f69b051cd2f0d878b49a87fa"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "pricing-sol-v1",
+   "cellsFinished": 30,
+   "cellsUsed": 30,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 280,
+   "callsSkipped": 1,
+   "cellsByArm": {
+    "exowatt/sol@high": 10,
+    "exowatt/sol@low": 10,
+    "exowatt/sol@medium": 10
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "python-markdown__markdown-1587__exowatt-sol-low__rep1",
+     "state": "censored",
+     "callsUsed": 3
+    }
+   ],
+   "cellsUsedList": [
+    "careamics__careamics-688__exowatt-sol-high__rep1",
+    "careamics__careamics-688__exowatt-sol-low__rep1",
+    "careamics__careamics-688__exowatt-sol-medium__rep1",
+    "celestoai__smolvm-172__exowatt-sol-high__rep1",
+    "celestoai__smolvm-172__exowatt-sol-low__rep1",
+    "celestoai__smolvm-172__exowatt-sol-medium__rep1",
+    "getmoto__moto-9727__exowatt-sol-high__rep1",
+    "getmoto__moto-9727__exowatt-sol-low__rep1",
+    "getmoto__moto-9727__exowatt-sol-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sol-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sol-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sol-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-sol-high__rep1",
+    "ncar__geocat-comp-811__exowatt-sol-low__rep1",
+    "ncar__geocat-comp-811__exowatt-sol-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-sol-high__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-sol-low__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-sol-medium__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-sol-high__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-sol-low__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-sol-medium__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-sol-high__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-sol-low__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-sol-medium__rep1",
+    "python-markdown__markdown-1587__exowatt-sol-high__rep1",
+    "python-markdown__markdown-1587__exowatt-sol-low__rep1",
+    "python-markdown__markdown-1587__exowatt-sol-medium__rep1",
+    "python-scim__scim2-models-126__exowatt-sol-high__rep1",
+    "python-scim__scim2-models-126__exowatt-sol-low__rep1",
+    "python-scim__scim2-models-126__exowatt-sol-medium__rep1"
+   ],
+   "cellResultSha256": "00b222768a9ef72aa61129e6f2662c730a3bb18ae7d9af80cc1baa406cbdc071",
+   "runConfigSha256": "417bed50fe2e614a0cd47a768bc40bac1c70911e9eff9ac198d3c06140731c4c",
+   "summarySha256": "b1527a7c81bcf7921e69846a8b8a458f394e40f7306595a7a59e025051d610ce"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "pricing-sonnet-v1",
+   "cellsFinished": 14,
+   "cellsUsed": 14,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 307,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "exowatt/sonnet@high": 4,
+    "exowatt/sonnet@low": 5,
+    "exowatt/sonnet@medium": 5
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "huggingface__transformers-43721_interface__exowatt-sonnet-high__rep1",
+     "state": "cap_clipped_budget",
+     "callsUsed": 22
+    },
+    {
+     "cell": "huggingface__transformers-43721_interface__exowatt-sonnet-medium__rep1",
+     "state": "cap_clipped_budget",
+     "callsUsed": 52
+    },
+    {
+     "cell": "ncar__geocat-comp-811__exowatt-sonnet-low__rep1",
+     "state": "cap_clipped_budget",
+     "callsUsed": 6
+    },
+    {
+     "cell": "ncar__geocat-comp-811__exowatt-sonnet-medium__rep1",
+     "state": "cap_clipped_budget",
+     "callsUsed": 1
+    }
+   ],
+   "cellsUsedList": [
+    "careamics__careamics-688__exowatt-sonnet-high__rep1",
+    "careamics__careamics-688__exowatt-sonnet-low__rep1",
+    "careamics__careamics-688__exowatt-sonnet-medium__rep1",
+    "celestoai__smolvm-172__exowatt-sonnet-high__rep1",
+    "celestoai__smolvm-172__exowatt-sonnet-low__rep1",
+    "celestoai__smolvm-172__exowatt-sonnet-medium__rep1",
+    "getmoto__moto-9727__exowatt-sonnet-high__rep1",
+    "getmoto__moto-9727__exowatt-sonnet-low__rep1",
+    "getmoto__moto-9727__exowatt-sonnet-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sonnet-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sonnet-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-sonnet-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-sonnet-low__rep1",
+    "ncar__geocat-comp-811__exowatt-sonnet-medium__rep1"
+   ],
+   "cellResultSha256": "360c0c9f4e6e3934960a5e9a86dcf9000304990bd4784ce59c006402ee1ea622",
+   "runConfigSha256": "9907155e265cf3cdab8cfbf1413ee4d9cd15eb8a3c88c3fab2a8a15384d65b93",
+   "summarySha256": "3bbb261d1c671e4e21dd4f3666d805f2c70b4b75eac98fe44d24a22ba9e2b8a7"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "pricing-terra-v1",
+   "cellsFinished": 27,
+   "cellsUsed": 27,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 349,
+   "callsSkipped": 1,
+   "cellsByArm": {
+    "exowatt/terra@high": 9,
+    "exowatt/terra@low": 9,
+    "exowatt/terra@medium": 9
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "pyinfra-dev__pyinfra-1665__exowatt-terra-medium__rep1",
+     "state": "censored",
+     "callsUsed": 4
+    },
+    {
+     "cell": "python-markdown__markdown-1587__exowatt-terra-high__rep1",
+     "state": "cap_clipped_calls",
+     "callsUsed": 7
+    }
+   ],
+   "cellsUsedList": [
+    "careamics__careamics-688__exowatt-terra-high__rep1",
+    "careamics__careamics-688__exowatt-terra-low__rep1",
+    "careamics__careamics-688__exowatt-terra-medium__rep1",
+    "celestoai__smolvm-172__exowatt-terra-high__rep1",
+    "celestoai__smolvm-172__exowatt-terra-low__rep1",
+    "celestoai__smolvm-172__exowatt-terra-medium__rep1",
+    "getmoto__moto-9727__exowatt-terra-high__rep1",
+    "getmoto__moto-9727__exowatt-terra-low__rep1",
+    "getmoto__moto-9727__exowatt-terra-medium__rep1",
+    "huggingface__transformers-43721_interface__exowatt-terra-high__rep1",
+    "huggingface__transformers-43721_interface__exowatt-terra-low__rep1",
+    "huggingface__transformers-43721_interface__exowatt-terra-medium__rep1",
+    "ncar__geocat-comp-811__exowatt-terra-high__rep1",
+    "ncar__geocat-comp-811__exowatt-terra-low__rep1",
+    "ncar__geocat-comp-811__exowatt-terra-medium__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-terra-high__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-terra-low__rep1",
+    "pyinfra-dev__pyinfra-1630__exowatt-terra-medium__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-terra-high__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-terra-low__rep1",
+    "pyinfra-dev__pyinfra-1665__exowatt-terra-medium__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-terra-high__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-terra-low__rep1",
+    "pytest-dev__pyfakefs-1286__exowatt-terra-medium__rep1",
+    "python-markdown__markdown-1587__exowatt-terra-high__rep1",
+    "python-markdown__markdown-1587__exowatt-terra-low__rep1",
+    "python-markdown__markdown-1587__exowatt-terra-medium__rep1"
+   ],
+   "cellResultSha256": "7ce71c983a442f16873039ed92fd4ba6b4b53cbd4d46c9aca52667a67a2c4804",
+   "runConfigSha256": "5ffe314b87bdffad0142eda4a413ae5304da43330992e32bfd8d1b0018d1fa77",
+   "summarySha256": "eb560e595f2a03a13d7378fff1827e02abf63651fed6d69c29c1d7413d5e2059"
+  },
+  {
+   "family": "swe-rebench-dev",
+   "root": "devbox:~/.local/state/phi-router/swebench-rebench/runs (cell-result.json, run-config.json, summary.json copied 2026-10-11 to a session scratchpad; verify by cellResultSha256)",
+   "runId": "swerebench-v6full-dev-devbox-v1",
+   "cellsFinished": 19,
+   "cellsUsed": 19,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 184,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "router:v6-full": 19
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "a2aproject__a2a-python-682_interface__router-v6-full__rep1",
+    "aallan__vera-662_interface__router-v6-full__rep1",
+    "agentscope-ai__qwenpaw-3278__router-v6-full__rep1",
+    "agronholm__anyio-1134__router-v6-full__rep1",
+    "astronomy-commons__lsdb-1349__router-v6-full__rep1",
+    "avaiga__taipy-2797__router-v6-full__rep1",
+    "aws-cloudformation__cfn-python-lint-4368__router-v6-full__rep1",
+    "aws__bedrock-agentcore-sdk-python-279_interface__router-v6-full__rep1",
+    "azure-samples__azure-search-openai-demo-3025__router-v6-full__rep1",
+    "beever-ai__beever-atlas-102__router-v6-full__rep1",
+    "beeware__briefcase-2651__router-v6-full__rep1",
+    "careamics__careamics-688__router-v6-full__rep1",
+    "celestoai__smolvm-172__router-v6-full__rep1",
+    "conan-io__conan-19735_interface__router-v6-full__rep1",
+    "conan-io__conan-19750__router-v6-full__rep1",
+    "containers__ramalama-2487__router-v6-full__rep1",
+    "cpp-linter__cpp-linter-hooks-206_interface__router-v6-full__rep1",
+    "cs-si__eodag-2176__router-v6-full__rep1",
+    "delgan__loguru-1451__router-v6-full__rep1"
+   ],
+   "cellResultSha256": "eef6edf0afd310c1e4c451c789e41384a422406e5132bc6558dd785bbbaeb4bd",
+   "runConfigSha256": "8432381014b2baf8727aea688acda621531138cb98d0971f383b43288f50e7be",
+   "summarySha256": null
+  },
+  {
+   "family": "swebench-verified",
+   "root": "~/.local/state/phi-router/swebench/runs",
+   "runId": "swe-fixed-opus-medium-v1",
+   "cellsFinished": 90,
+   "cellsUsed": 90,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 510,
+   "callsSkipped": 1,
+   "cellsByArm": {
+    "exowatt/opus@medium": 90
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "django__django-13401__exowatt-opus-medium__rep1",
+     "state": "cap_clipped_wall",
+     "callsUsed": 3
+    }
+   ],
+   "cellsUsedList": [
+    "astropy__astropy-13236__exowatt-opus-medium__rep1",
+    "astropy__astropy-13398__exowatt-opus-medium__rep1",
+    "astropy__astropy-13453__exowatt-opus-medium__rep1",
+    "astropy__astropy-13579__exowatt-opus-medium__rep1",
+    "astropy__astropy-14309__exowatt-opus-medium__rep1",
+    "astropy__astropy-14365__exowatt-opus-medium__rep1",
+    "astropy__astropy-14369__exowatt-opus-medium__rep1",
+    "astropy__astropy-14508__exowatt-opus-medium__rep1",
+    "astropy__astropy-14539__exowatt-opus-medium__rep1",
+    "astropy__astropy-14995__exowatt-opus-medium__rep1",
+    "django__django-11095__exowatt-opus-medium__rep1",
+    "django__django-11138__exowatt-opus-medium__rep1",
+    "django__django-11141__exowatt-opus-medium__rep1",
+    "django__django-11149__exowatt-opus-medium__rep1",
+    "django__django-11179__exowatt-opus-medium__rep1",
+    "django__django-11206__exowatt-opus-medium__rep1",
+    "django__django-11211__exowatt-opus-medium__rep1",
+    "django__django-11239__exowatt-opus-medium__rep1",
+    "django__django-11265__exowatt-opus-medium__rep1",
+    "django__django-11276__exowatt-opus-medium__rep1",
+    "django__django-11292__exowatt-opus-medium__rep1",
+    "django__django-11299__exowatt-opus-medium__rep1",
+    "django__django-11333__exowatt-opus-medium__rep1",
+    "django__django-11400__exowatt-opus-medium__rep1",
+    "django__django-11433__exowatt-opus-medium__rep1",
+    "django__django-11451__exowatt-opus-medium__rep1",
+    "django__django-11477__exowatt-opus-medium__rep1",
+    "django__django-11490__exowatt-opus-medium__rep1",
+    "django__django-11532__exowatt-opus-medium__rep1",
+    "django__django-11551__exowatt-opus-medium__rep1",
+    "django__django-11555__exowatt-opus-medium__rep1",
+    "django__django-11603__exowatt-opus-medium__rep1",
+    "django__django-11728__exowatt-opus-medium__rep1",
+    "django__django-11734__exowatt-opus-medium__rep1",
+    "django__django-11740__exowatt-opus-medium__rep1",
+    "django__django-11749__exowatt-opus-medium__rep1",
+    "django__django-11790__exowatt-opus-medium__rep1",
+    "django__django-11815__exowatt-opus-medium__rep1",
+    "django__django-11820__exowatt-opus-medium__rep1",
+    "django__django-11848__exowatt-opus-medium__rep1",
+    "django__django-11880__exowatt-opus-medium__rep1",
+    "django__django-11885__exowatt-opus-medium__rep1",
+    "django__django-11951__exowatt-opus-medium__rep1",
+    "django__django-11964__exowatt-opus-medium__rep1",
+    "django__django-12039__exowatt-opus-medium__rep1",
+    "django__django-12050__exowatt-opus-medium__rep1",
+    "django__django-12125__exowatt-opus-medium__rep1",
+    "django__django-12143__exowatt-opus-medium__rep1",
+    "django__django-12155__exowatt-opus-medium__rep1",
+    "django__django-12193__exowatt-opus-medium__rep1",
+    "django__django-12209__exowatt-opus-medium__rep1",
+    "django__django-12304__exowatt-opus-medium__rep1",
+    "django__django-12308__exowatt-opus-medium__rep1",
+    "django__django-12406__exowatt-opus-medium__rep1",
+    "django__django-12419__exowatt-opus-medium__rep1",
+    "django__django-12663__exowatt-opus-medium__rep1",
+    "django__django-12708__exowatt-opus-medium__rep1",
+    "django__django-12713__exowatt-opus-medium__rep1",
+    "django__django-12741__exowatt-opus-medium__rep1",
+    "django__django-12754__exowatt-opus-medium__rep1",
+    "django__django-12774__exowatt-opus-medium__rep1",
+    "django__django-12858__exowatt-opus-medium__rep1",
+    "django__django-12965__exowatt-opus-medium__rep1",
+    "django__django-13012__exowatt-opus-medium__rep1",
+    "django__django-13023__exowatt-opus-medium__rep1",
+    "django__django-13028__exowatt-opus-medium__rep1",
+    "django__django-13033__exowatt-opus-medium__rep1",
+    "django__django-13089__exowatt-opus-medium__rep1",
+    "django__django-13109__exowatt-opus-medium__rep1",
+    "django__django-13112__exowatt-opus-medium__rep1",
+    "django__django-13121__exowatt-opus-medium__rep1",
+    "django__django-13128__exowatt-opus-medium__rep1",
+    "django__django-13158__exowatt-opus-medium__rep1",
+    "django__django-13195__exowatt-opus-medium__rep1",
+    "django__django-13212__exowatt-opus-medium__rep1",
+    "django__django-13279__exowatt-opus-medium__rep1",
+    "django__django-13297__exowatt-opus-medium__rep1",
+    "django__django-13315__exowatt-opus-medium__rep1",
+    "django__django-13343__exowatt-opus-medium__rep1",
+    "django__django-13344__exowatt-opus-medium__rep1",
+    "django__django-13346__exowatt-opus-medium__rep1",
+    "django__django-13363__exowatt-opus-medium__rep1",
+    "django__django-13401__exowatt-opus-medium__rep1",
+    "django__django-13406__exowatt-opus-medium__rep1",
+    "django__django-13417__exowatt-opus-medium__rep1",
+    "django__django-13449__exowatt-opus-medium__rep1",
+    "django__django-13512__exowatt-opus-medium__rep1",
+    "django__django-13513__exowatt-opus-medium__rep1",
+    "django__django-13516__exowatt-opus-medium__rep1",
+    "django__django-13568__exowatt-opus-medium__rep1"
+   ],
+   "cellResultSha256": "01d890353ca28fdfd4c9640ac6b07dfcfa9492e9be6d804900d4ad33ad954e08",
+   "runConfigSha256": null,
+   "summarySha256": "b1512ea71c07e99f4d0cd677d6d2741ea99c174ae959b392a6c243b6da7adf4a"
+  },
+  {
+   "family": "swebench-verified",
+   "root": "~/.local/state/phi-router/swebench/runs",
+   "runId": "swe-router-v41-errsig-v1",
+   "cellsFinished": 90,
+   "cellsUsed": 90,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 512,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "router:v41-swe-errsig": 90
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "astropy__astropy-13236__router-v41-swe-errsig__rep1",
+    "astropy__astropy-13398__router-v41-swe-errsig__rep1",
+    "astropy__astropy-13453__router-v41-swe-errsig__rep1",
+    "astropy__astropy-13579__router-v41-swe-errsig__rep1",
+    "astropy__astropy-14309__router-v41-swe-errsig__rep1",
+    "astropy__astropy-14365__router-v41-swe-errsig__rep1",
+    "astropy__astropy-14369__router-v41-swe-errsig__rep1",
+    "astropy__astropy-14508__router-v41-swe-errsig__rep1",
+    "astropy__astropy-14539__router-v41-swe-errsig__rep1",
+    "astropy__astropy-14995__router-v41-swe-errsig__rep1",
+    "django__django-11095__router-v41-swe-errsig__rep1",
+    "django__django-11138__router-v41-swe-errsig__rep1",
+    "django__django-11141__router-v41-swe-errsig__rep1",
+    "django__django-11149__router-v41-swe-errsig__rep1",
+    "django__django-11179__router-v41-swe-errsig__rep1",
+    "django__django-11206__router-v41-swe-errsig__rep1",
+    "django__django-11211__router-v41-swe-errsig__rep1",
+    "django__django-11239__router-v41-swe-errsig__rep1",
+    "django__django-11265__router-v41-swe-errsig__rep1",
+    "django__django-11276__router-v41-swe-errsig__rep1",
+    "django__django-11292__router-v41-swe-errsig__rep1",
+    "django__django-11299__router-v41-swe-errsig__rep1",
+    "django__django-11333__router-v41-swe-errsig__rep1",
+    "django__django-11400__router-v41-swe-errsig__rep1",
+    "django__django-11433__router-v41-swe-errsig__rep1",
+    "django__django-11451__router-v41-swe-errsig__rep1",
+    "django__django-11477__router-v41-swe-errsig__rep1",
+    "django__django-11490__router-v41-swe-errsig__rep1",
+    "django__django-11532__router-v41-swe-errsig__rep1",
+    "django__django-11551__router-v41-swe-errsig__rep1",
+    "django__django-11555__router-v41-swe-errsig__rep1",
+    "django__django-11603__router-v41-swe-errsig__rep1",
+    "django__django-11728__router-v41-swe-errsig__rep1",
+    "django__django-11734__router-v41-swe-errsig__rep1",
+    "django__django-11740__router-v41-swe-errsig__rep1",
+    "django__django-11749__router-v41-swe-errsig__rep1",
+    "django__django-11790__router-v41-swe-errsig__rep1",
+    "django__django-11815__router-v41-swe-errsig__rep1",
+    "django__django-11820__router-v41-swe-errsig__rep1",
+    "django__django-11848__router-v41-swe-errsig__rep1",
+    "django__django-11880__router-v41-swe-errsig__rep1",
+    "django__django-11885__router-v41-swe-errsig__rep1",
+    "django__django-11951__router-v41-swe-errsig__rep1",
+    "django__django-11964__router-v41-swe-errsig__rep1",
+    "django__django-12039__router-v41-swe-errsig__rep1",
+    "django__django-12050__router-v41-swe-errsig__rep1",
+    "django__django-12125__router-v41-swe-errsig__rep1",
+    "django__django-12143__router-v41-swe-errsig__rep1",
+    "django__django-12155__router-v41-swe-errsig__rep1",
+    "django__django-12193__router-v41-swe-errsig__rep1",
+    "django__django-12209__router-v41-swe-errsig__rep1",
+    "django__django-12304__router-v41-swe-errsig__rep1",
+    "django__django-12308__router-v41-swe-errsig__rep1",
+    "django__django-12406__router-v41-swe-errsig__rep1",
+    "django__django-12419__router-v41-swe-errsig__rep1",
+    "django__django-12663__router-v41-swe-errsig__rep1",
+    "django__django-12708__router-v41-swe-errsig__rep1",
+    "django__django-12713__router-v41-swe-errsig__rep1",
+    "django__django-12741__router-v41-swe-errsig__rep1",
+    "django__django-12754__router-v41-swe-errsig__rep1",
+    "django__django-12774__router-v41-swe-errsig__rep1",
+    "django__django-12858__router-v41-swe-errsig__rep1",
+    "django__django-12965__router-v41-swe-errsig__rep1",
+    "django__django-13012__router-v41-swe-errsig__rep1",
+    "django__django-13023__router-v41-swe-errsig__rep1",
+    "django__django-13028__router-v41-swe-errsig__rep1",
+    "django__django-13033__router-v41-swe-errsig__rep1",
+    "django__django-13089__router-v41-swe-errsig__rep1",
+    "django__django-13109__router-v41-swe-errsig__rep1",
+    "django__django-13112__router-v41-swe-errsig__rep1",
+    "django__django-13121__router-v41-swe-errsig__rep1",
+    "django__django-13128__router-v41-swe-errsig__rep1",
+    "django__django-13158__router-v41-swe-errsig__rep1",
+    "django__django-13195__router-v41-swe-errsig__rep1",
+    "django__django-13212__router-v41-swe-errsig__rep1",
+    "django__django-13279__router-v41-swe-errsig__rep1",
+    "django__django-13297__router-v41-swe-errsig__rep1",
+    "django__django-13315__router-v41-swe-errsig__rep1",
+    "django__django-13343__router-v41-swe-errsig__rep1",
+    "django__django-13344__router-v41-swe-errsig__rep1",
+    "django__django-13346__router-v41-swe-errsig__rep1",
+    "django__django-13363__router-v41-swe-errsig__rep1",
+    "django__django-13401__router-v41-swe-errsig__rep1",
+    "django__django-13406__router-v41-swe-errsig__rep1",
+    "django__django-13417__router-v41-swe-errsig__rep1",
+    "django__django-13449__router-v41-swe-errsig__rep1",
+    "django__django-13512__router-v41-swe-errsig__rep1",
+    "django__django-13513__router-v41-swe-errsig__rep1",
+    "django__django-13516__router-v41-swe-errsig__rep1",
+    "django__django-13568__router-v41-swe-errsig__rep1"
+   ],
+   "cellResultSha256": "993d5296798946e47f618fb176adb0843f5b6bac119562d61c96cacc774fb560",
+   "runConfigSha256": null,
+   "summarySha256": "f200240c393c9bc32a0a25753805fb21ab045ccf4d3d842478450ea565b47e0b"
+  },
+  {
+   "family": "swebench-verified",
+   "root": "~/.local/state/phi-router/swebench/runs",
+   "runId": "swe-smoke-sonnet-low-v1",
+   "cellsFinished": 5,
+   "cellsUsed": 5,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 134,
+   "callsSkipped": 1,
+   "cellsByArm": {
+    "exowatt/sonnet@low": 5
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "django__django-11138__exowatt-sonnet-low__rep1",
+     "state": "provider_error_incomplete",
+     "callsUsed": 85
+    }
+   ],
+   "cellsUsedList": [
+    "django__django-11095__exowatt-sonnet-low__rep1",
+    "django__django-11138__exowatt-sonnet-low__rep1",
+    "django__django-11179__exowatt-sonnet-low__rep1",
+    "django__django-11206__exowatt-sonnet-low__rep1",
+    "django__django-11265__exowatt-sonnet-low__rep1"
+   ],
+   "cellResultSha256": "5604a6fbfb23ec4127b7f40570c4f4b6bd6cfc09641bccde79efd36a82327075",
+   "runConfigSha256": null,
+   "summarySha256": "52b42e9df55ffd547abd1a225331bcfe7c71a26c277ff85f88e4f6ff0ea96748"
+  },
+  {
+   "family": "swebench-verified",
+   "root": "~/.local/state/phi-router/swebench/runs",
+   "runId": "swe-v5-full-dev-smoke-v1",
+   "cellsFinished": 2,
+   "cellsUsed": 2,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 17,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "router:v5-swe-full": 2
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "django__django-13410__router-v5-swe-full__rep1",
+    "django__django-13551__router-v5-swe-full__rep1"
+   ],
+   "cellResultSha256": "3690a94053f8dd6b5f95999a12221f769a10895d58b00729e4d189b2889fc01c",
+   "runConfigSha256": null,
+   "summarySha256": "14fd4e029b7ecba638a9157e61a7c319eb87ea779904ab65b5536af9e47b63bb"
+  },
+  {
+   "family": "swebench-verified",
+   "root": "~/.local/state/phi-router/swebench/runs",
+   "runId": "swe-v5-full-v1",
+   "cellsFinished": 90,
+   "cellsUsed": 90,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 1069,
+   "callsSkipped": 1,
+   "cellsByArm": {
+    "router:v5-swe-full": 90
+   },
+   "cellsNotNaturalEnd": [
+    {
+     "cell": "astropy__astropy-13398__router-v5-swe-full__rep1",
+     "state": "provider_error_incomplete",
+     "callsUsed": 21
+    },
+    {
+     "cell": "django__django-11265__router-v5-swe-full__rep1",
+     "state": "cap_clipped_wall",
+     "callsUsed": 10
+    },
+    {
+     "cell": "django__django-13401__router-v5-swe-full__rep1",
+     "state": "cap_clipped_wall",
+     "callsUsed": 3
+    }
+   ],
+   "cellsUsedList": [
+    "astropy__astropy-13236__router-v5-swe-full__rep1",
+    "astropy__astropy-13398__router-v5-swe-full__rep1",
+    "astropy__astropy-13453__router-v5-swe-full__rep1",
+    "astropy__astropy-13579__router-v5-swe-full__rep1",
+    "astropy__astropy-14309__router-v5-swe-full__rep1",
+    "astropy__astropy-14365__router-v5-swe-full__rep1",
+    "astropy__astropy-14369__router-v5-swe-full__rep1",
+    "astropy__astropy-14508__router-v5-swe-full__rep1",
+    "astropy__astropy-14539__router-v5-swe-full__rep1",
+    "astropy__astropy-14995__router-v5-swe-full__rep1",
+    "django__django-11095__router-v5-swe-full__rep1",
+    "django__django-11138__router-v5-swe-full__rep1",
+    "django__django-11141__router-v5-swe-full__rep1",
+    "django__django-11149__router-v5-swe-full__rep1",
+    "django__django-11179__router-v5-swe-full__rep1",
+    "django__django-11206__router-v5-swe-full__rep1",
+    "django__django-11211__router-v5-swe-full__rep1",
+    "django__django-11239__router-v5-swe-full__rep1",
+    "django__django-11265__router-v5-swe-full__rep1",
+    "django__django-11276__router-v5-swe-full__rep1",
+    "django__django-11292__router-v5-swe-full__rep1",
+    "django__django-11299__router-v5-swe-full__rep1",
+    "django__django-11333__router-v5-swe-full__rep1",
+    "django__django-11400__router-v5-swe-full__rep1",
+    "django__django-11433__router-v5-swe-full__rep1",
+    "django__django-11451__router-v5-swe-full__rep1",
+    "django__django-11477__router-v5-swe-full__rep1",
+    "django__django-11490__router-v5-swe-full__rep1",
+    "django__django-11532__router-v5-swe-full__rep1",
+    "django__django-11551__router-v5-swe-full__rep1",
+    "django__django-11555__router-v5-swe-full__rep1",
+    "django__django-11603__router-v5-swe-full__rep1",
+    "django__django-11728__router-v5-swe-full__rep1",
+    "django__django-11734__router-v5-swe-full__rep1",
+    "django__django-11740__router-v5-swe-full__rep1",
+    "django__django-11749__router-v5-swe-full__rep1",
+    "django__django-11790__router-v5-swe-full__rep1",
+    "django__django-11815__router-v5-swe-full__rep1",
+    "django__django-11820__router-v5-swe-full__rep1",
+    "django__django-11848__router-v5-swe-full__rep1",
+    "django__django-11880__router-v5-swe-full__rep1",
+    "django__django-11885__router-v5-swe-full__rep1",
+    "django__django-11951__router-v5-swe-full__rep1",
+    "django__django-11964__router-v5-swe-full__rep1",
+    "django__django-12039__router-v5-swe-full__rep1",
+    "django__django-12050__router-v5-swe-full__rep1",
+    "django__django-12125__router-v5-swe-full__rep1",
+    "django__django-12143__router-v5-swe-full__rep1",
+    "django__django-12155__router-v5-swe-full__rep1",
+    "django__django-12193__router-v5-swe-full__rep1",
+    "django__django-12209__router-v5-swe-full__rep1",
+    "django__django-12304__router-v5-swe-full__rep1",
+    "django__django-12308__router-v5-swe-full__rep1",
+    "django__django-12406__router-v5-swe-full__rep1",
+    "django__django-12419__router-v5-swe-full__rep1",
+    "django__django-12663__router-v5-swe-full__rep1",
+    "django__django-12708__router-v5-swe-full__rep1",
+    "django__django-12713__router-v5-swe-full__rep1",
+    "django__django-12741__router-v5-swe-full__rep1",
+    "django__django-12754__router-v5-swe-full__rep1",
+    "django__django-12774__router-v5-swe-full__rep1",
+    "django__django-12858__router-v5-swe-full__rep1",
+    "django__django-12965__router-v5-swe-full__rep1",
+    "django__django-13012__router-v5-swe-full__rep1",
+    "django__django-13023__router-v5-swe-full__rep1",
+    "django__django-13028__router-v5-swe-full__rep1",
+    "django__django-13033__router-v5-swe-full__rep1",
+    "django__django-13089__router-v5-swe-full__rep1",
+    "django__django-13109__router-v5-swe-full__rep1",
+    "django__django-13112__router-v5-swe-full__rep1",
+    "django__django-13121__router-v5-swe-full__rep1",
+    "django__django-13128__router-v5-swe-full__rep1",
+    "django__django-13158__router-v5-swe-full__rep1",
+    "django__django-13195__router-v5-swe-full__rep1",
+    "django__django-13212__router-v5-swe-full__rep1",
+    "django__django-13279__router-v5-swe-full__rep1",
+    "django__django-13297__router-v5-swe-full__rep1",
+    "django__django-13315__router-v5-swe-full__rep1",
+    "django__django-13343__router-v5-swe-full__rep1",
+    "django__django-13344__router-v5-swe-full__rep1",
+    "django__django-13346__router-v5-swe-full__rep1",
+    "django__django-13363__router-v5-swe-full__rep1",
+    "django__django-13401__router-v5-swe-full__rep1",
+    "django__django-13406__router-v5-swe-full__rep1",
+    "django__django-13417__router-v5-swe-full__rep1",
+    "django__django-13449__router-v5-swe-full__rep1",
+    "django__django-13512__router-v5-swe-full__rep1",
+    "django__django-13513__router-v5-swe-full__rep1",
+    "django__django-13516__router-v5-swe-full__rep1",
+    "django__django-13568__router-v5-swe-full__rep1"
+   ],
+   "cellResultSha256": "050b2658245a9294f2b37a7ea9fb19c99756e8531b9aba19dfc49db9b476322b",
+   "runConfigSha256": null,
+   "summarySha256": "0f04913437cad1eb6a247f000273bb172d801da5b0479aa1e45e28a50d4616dc"
+  },
+  {
+   "family": "swebench-verified",
+   "root": "~/.local/state/phi-router/swebench/runs",
+   "runId": "swe-v5-jev-full-smoke-v1",
+   "cellsFinished": 4,
+   "cellsUsed": 4,
+   "cellsSkippedNotDev": 0,
+   "callsUsed": 37,
+   "callsSkipped": 0,
+   "cellsByArm": {
+    "router:v5-swe-jev-canary-prefinish0": 2,
+    "router:v5-swe-jev-full": 2
+   },
+   "cellsNotNaturalEnd": [],
+   "cellsUsedList": [
+    "django__django-11820__router-v5-swe-jev-canary-prefinish0__rep1",
+    "django__django-11820__router-v5-swe-jev-full__rep1",
+    "django__django-13513__router-v5-swe-jev-canary-prefinish0__rep1",
+    "django__django-13513__router-v5-swe-jev-full__rep1"
+   ],
+   "cellResultSha256": "261f32b936b6cb85d681f87de3b30b10c3278af693024d5aff2a86b59d02d613",
+   "runConfigSha256": null,
+   "summarySha256": "2877960a5cc8764d952657a7147c0d4d6c9ca23e420732a9a8964b0a226723e2"
+  }
+ ],
+ "rows": [
+  {
+   "action": "exowatt/astra@high",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-astra"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 103,
+    "outputTokensPerCall": 329.9,
+    "rawMeanOutputTokens": 412.5,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "exowatt/sol@medium",
+     "sharedTasks": 9,
+     "sharedPricingTasks": 9,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 1.881,
+      "callWeighted": 1.75,
+      "taskWeighted": 1.796,
+      "geometric": 1.732,
+      "viaAnchor": 1.966
+     },
+     "estimators": 5,
+     "band": [
+      303.8,
+      344.8
+     ]
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 103,
+     "cells": 9,
+     "runs": [
+      "pricing-astra-v1"
+     ],
+     "meanOutputTokens": 412.5,
+     "medianOutputTokens": 235,
+     "p25OutputTokens": 102,
+     "p75OutputTokens": 675,
+     "p90OutputTokens": 844,
+     "pricingTasks": {
+      "calls": 103,
+      "meanOutputTokens": 412.5
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/astra@low",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-astra"
+   ],
+   "selected": null,
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 72,
+     "cells": 9,
+     "runs": [
+      "pricing-astra-v1"
+     ],
+     "meanOutputTokens": 153.9,
+     "medianOutputTokens": 75,
+     "p25OutputTokens": 53,
+     "p75OutputTokens": 179,
+     "p90OutputTokens": 420,
+     "pricingTasks": {
+      "calls": 72,
+      "meanOutputTokens": 153.9
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/astra@medium",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-astra"
+   ],
+   "selected": null,
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 96,
+     "cells": 9,
+     "runs": [
+      "pricing-astra-v1"
+     ],
+     "meanOutputTokens": 230.9,
+     "medianOutputTokens": 117,
+     "p25OutputTokens": 66,
+     "p75OutputTokens": 310,
+     "p90OutputTokens": 525,
+     "pricingTasks": {
+      "calls": 96,
+      "meanOutputTokens": 230.9
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/fable@high",
+   "gatewayBackend": [
+    "bedrock/anthropic.claude-fable-5-1",
+    "bedrock/global.anthropic.claude-fable-5-1"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 287,
+    "outputTokensPerCall": 401.9,
+    "rawMeanOutputTokens": 534.8,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "group:exowatt/opus",
+     "sharedTasks": 6,
+     "sharedPricingTasks": 6,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 1.073,
+      "callWeighted": 1.115,
+      "taskWeighted": 1.133,
+      "geometric": 1.188
+     },
+     "estimators": 4,
+     "band": [
+      401.9,
+      444.8
+     ]
+    },
+    "pooled": [
+     "exowatt/fable@low",
+     "exowatt/fable@medium",
+     "exowatt/fable@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/fable",
+    "members": [
+     "exowatt/fable@low",
+     "exowatt/fable@medium",
+     "exowatt/fable@high"
+    ],
+    "canonical": "exowatt/fable@medium",
+    "why": "output tokens flat across thinking minimal/low/medium/high (585–679 mean, n = 3 each): effort not applied by the gateway",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 287,
+      "cells": 16,
+      "runs": [
+       "pricing-fable-v1"
+      ],
+      "meanOutputTokens": 534.8,
+      "medianOutputTokens": 267,
+      "p25OutputTokens": 137,
+      "p75OutputTokens": 657,
+      "p90OutputTokens": 1243,
+      "pricingTasks": {
+       "calls": 287,
+       "meanOutputTokens": 534.8
+      }
+     },
+     "swebench-verified": {
+      "calls": 254,
+      "cells": 28,
+      "runs": [
+       "swe-router-v41-errsig-v1",
+       "swe-v5-full-v1",
+       "swe-v5-jev-full-smoke-v1"
+      ],
+      "meanOutputTokens": 587.1,
+      "medianOutputTokens": 313,
+      "p25OutputTokens": 181,
+      "p75OutputTokens": 563,
+      "p90OutputTokens": 840,
+      "pricingTasks": {
+       "calls": 0,
+       "meanOutputTokens": null
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 105,
+     "cells": 5,
+     "runs": [
+      "pricing-fable-v1"
+     ],
+     "meanOutputTokens": 523.4,
+     "medianOutputTokens": 284,
+     "p25OutputTokens": 132,
+     "p75OutputTokens": 651,
+     "p90OutputTokens": 1100,
+     "pricingTasks": {
+      "calls": 105,
+      "meanOutputTokens": 523.4
+     }
+    },
+    "swebench-verified": {
+     "calls": 254,
+     "cells": 28,
+     "runs": [
+      "swe-router-v41-errsig-v1",
+      "swe-v5-full-v1",
+      "swe-v5-jev-full-smoke-v1"
+     ],
+     "meanOutputTokens": 587.1,
+     "medianOutputTokens": 313,
+     "p25OutputTokens": 181,
+     "p75OutputTokens": 563,
+     "p90OutputTokens": 840,
+     "pricingTasks": {
+      "calls": 0,
+      "meanOutputTokens": null
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/fable@low",
+   "gatewayBackend": [
+    "bedrock/anthropic.claude-fable-5-1",
+    "bedrock/global.anthropic.claude-fable-5-1"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 287,
+    "outputTokensPerCall": 401.9,
+    "rawMeanOutputTokens": 534.8,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "group:exowatt/opus",
+     "sharedTasks": 6,
+     "sharedPricingTasks": 6,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 1.073,
+      "callWeighted": 1.115,
+      "taskWeighted": 1.133,
+      "geometric": 1.188
+     },
+     "estimators": 4,
+     "band": [
+      401.9,
+      444.8
+     ]
+    },
+    "pooled": [
+     "exowatt/fable@low",
+     "exowatt/fable@medium",
+     "exowatt/fable@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/fable",
+    "members": [
+     "exowatt/fable@low",
+     "exowatt/fable@medium",
+     "exowatt/fable@high"
+    ],
+    "canonical": "exowatt/fable@medium",
+    "why": "output tokens flat across thinking minimal/low/medium/high (585–679 mean, n = 3 each): effort not applied by the gateway",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 287,
+      "cells": 16,
+      "runs": [
+       "pricing-fable-v1"
+      ],
+      "meanOutputTokens": 534.8,
+      "medianOutputTokens": 267,
+      "p25OutputTokens": 137,
+      "p75OutputTokens": 657,
+      "p90OutputTokens": 1243,
+      "pricingTasks": {
+       "calls": 287,
+       "meanOutputTokens": 534.8
+      }
+     },
+     "swebench-verified": {
+      "calls": 254,
+      "cells": 28,
+      "runs": [
+       "swe-router-v41-errsig-v1",
+       "swe-v5-full-v1",
+       "swe-v5-jev-full-smoke-v1"
+      ],
+      "meanOutputTokens": 587.1,
+      "medianOutputTokens": 313,
+      "p25OutputTokens": 181,
+      "p75OutputTokens": 563,
+      "p90OutputTokens": 840,
+      "pricingTasks": {
+       "calls": 0,
+       "meanOutputTokens": null
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 105,
+     "cells": 6,
+     "runs": [
+      "pricing-fable-v1"
+     ],
+     "meanOutputTokens": 535.3,
+     "medianOutputTokens": 230,
+     "p25OutputTokens": 131,
+     "p75OutputTokens": 653,
+     "p90OutputTokens": 1146,
+     "pricingTasks": {
+      "calls": 105,
+      "meanOutputTokens": 535.3
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/fable@medium",
+   "gatewayBackend": [
+    "bedrock/anthropic.claude-fable-5-1",
+    "bedrock/global.anthropic.claude-fable-5-1"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 287,
+    "outputTokensPerCall": 401.9,
+    "rawMeanOutputTokens": 534.8,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "group:exowatt/opus",
+     "sharedTasks": 6,
+     "sharedPricingTasks": 6,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 1.073,
+      "callWeighted": 1.115,
+      "taskWeighted": 1.133,
+      "geometric": 1.188
+     },
+     "estimators": 4,
+     "band": [
+      401.9,
+      444.8
+     ]
+    },
+    "pooled": [
+     "exowatt/fable@low",
+     "exowatt/fable@medium",
+     "exowatt/fable@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/fable",
+    "members": [
+     "exowatt/fable@low",
+     "exowatt/fable@medium",
+     "exowatt/fable@high"
+    ],
+    "canonical": "exowatt/fable@medium",
+    "why": "output tokens flat across thinking minimal/low/medium/high (585–679 mean, n = 3 each): effort not applied by the gateway",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 287,
+      "cells": 16,
+      "runs": [
+       "pricing-fable-v1"
+      ],
+      "meanOutputTokens": 534.8,
+      "medianOutputTokens": 267,
+      "p25OutputTokens": 137,
+      "p75OutputTokens": 657,
+      "p90OutputTokens": 1243,
+      "pricingTasks": {
+       "calls": 287,
+       "meanOutputTokens": 534.8
+      }
+     },
+     "swebench-verified": {
+      "calls": 254,
+      "cells": 28,
+      "runs": [
+       "swe-router-v41-errsig-v1",
+       "swe-v5-full-v1",
+       "swe-v5-jev-full-smoke-v1"
+      ],
+      "meanOutputTokens": 587.1,
+      "medianOutputTokens": 313,
+      "p25OutputTokens": 181,
+      "p75OutputTokens": 563,
+      "p90OutputTokens": 840,
+      "pricingTasks": {
+       "calls": 0,
+       "meanOutputTokens": null
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 77,
+     "cells": 5,
+     "runs": [
+      "pricing-fable-v1"
+     ],
+     "meanOutputTokens": 549.6,
+     "medianOutputTokens": 306,
+     "p25OutputTokens": 150,
+     "p75OutputTokens": 671,
+     "p90OutputTokens": 1457,
+     "pricingTasks": {
+      "calls": 77,
+      "meanOutputTokens": 549.6
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/luna@high",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-sol"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 152,
+    "outputTokensPerCall": 251.3,
+    "rawMeanOutputTokens": 332.6,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "exowatt/sol@medium",
+     "sharedTasks": 9,
+     "sharedPricingTasks": 9,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 1.433,
+      "callWeighted": 1.411,
+      "taskWeighted": 1.531,
+      "geometric": 1.532,
+      "viaAnchor": 1.645
+     },
+     "estimators": 5,
+     "band": [
+      247.4,
+      288.5
+     ]
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 152,
+     "cells": 9,
+     "runs": [
+      "pricing-luna-v1"
+     ],
+     "meanOutputTokens": 332.6,
+     "medianOutputTokens": 220,
+     "p25OutputTokens": 124,
+     "p75OutputTokens": 454,
+     "p90OutputTokens": 647,
+     "pricingTasks": {
+      "calls": 152,
+      "meanOutputTokens": 332.6
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/luna@low",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-sol"
+   ],
+   "selected": null,
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 80,
+     "cells": 9,
+     "runs": [
+      "pricing-luna-v1"
+     ],
+     "meanOutputTokens": 116.9,
+     "medianOutputTokens": 67,
+     "p25OutputTokens": 47,
+     "p75OutputTokens": 128,
+     "p90OutputTokens": 242,
+     "pricingTasks": {
+      "calls": 80,
+      "meanOutputTokens": 116.9
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/luna@medium",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-sol"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 118,
+    "outputTokensPerCall": 166.4,
+    "rawMeanOutputTokens": 224.4,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "exowatt/sol@medium",
+     "sharedTasks": 9,
+     "sharedPricingTasks": 9,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 0.949,
+      "callWeighted": 0.952,
+      "taskWeighted": 1.043,
+      "geometric": 1.048,
+      "viaAnchor": 1.084
+     },
+     "estimators": 5,
+     "band": [
+      166.4,
+      190.1
+     ]
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 118,
+     "cells": 9,
+     "runs": [
+      "pricing-luna-v1"
+     ],
+     "meanOutputTokens": 224.4,
+     "medianOutputTokens": 145,
+     "p25OutputTokens": 87,
+     "p75OutputTokens": 258,
+     "p90OutputTokens": 479,
+     "pricingTasks": {
+      "calls": 118,
+      "meanOutputTokens": 224.4
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/opus@high",
+   "gatewayBackend": [
+    "bedrock/converse/global.anthropic.claude-opus-5-5"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 1904,
+    "outputTokensPerCall": 374.4,
+    "rawMeanOutputTokens": 390.4,
+    "taskMix": {
+     "method": "broad-matched",
+     "anchor": "group:exowatt/opus",
+     "sharedTasks": 72,
+     "sharedPricingTasks": 10,
+     "ownMean": 395.6,
+     "anchorMean": 395.6
+    },
+    "pooled": [
+     "exowatt/opus@low",
+     "exowatt/opus@medium",
+     "exowatt/opus@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/opus",
+    "members": [
+     "exowatt/opus@low",
+     "exowatt/opus@medium",
+     "exowatt/opus@high"
+    ],
+    "canonical": "exowatt/opus@medium",
+    "why": "output tokens flat across thinking minimal/low/medium/high (768–823 mean, n = 3 each): effort not applied by the gateway",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 1904,
+      "cells": 197,
+      "runs": [
+       "pricing-opus-v1",
+       "router-perf-smoke-v1",
+       "swe-v6-smoke-v1",
+       "swe-v6-smoke-v2",
+       "swerebench-room-check-v1-r1",
+       "swerebench-v6-dev-v1"
+      ],
+      "meanOutputTokens": 390.4,
+      "medianOutputTokens": 256,
+      "p25OutputTokens": 126,
+      "p75OutputTokens": 517,
+      "p90OutputTokens": 837,
+      "pricingTasks": {
+       "calls": 499,
+       "meanOutputTokens": 430.8
+      }
+     },
+     "swebench-verified": {
+      "calls": 1282,
+      "cells": 238,
+      "runs": [
+       "swe-fixed-opus-medium-v1",
+       "swe-router-v41-errsig-v1",
+       "swe-v5-full-dev-smoke-v1",
+       "swe-v5-full-v1",
+       "swe-v5-jev-full-smoke-v1"
+      ],
+      "meanOutputTokens": 325.9,
+      "medianOutputTokens": 226,
+      "p25OutputTokens": 108,
+      "p75OutputTokens": 403,
+      "p90OutputTokens": 631,
+      "pricingTasks": {
+       "calls": 0,
+       "meanOutputTokens": null
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 159,
+     "cells": 23,
+     "runs": [
+      "pricing-opus-v1",
+      "swe-v6-smoke-v1",
+      "swerebench-v6-dev-v1"
+     ],
+     "meanOutputTokens": 407.1,
+     "medianOutputTokens": 275,
+     "p25OutputTokens": 156,
+     "p75OutputTokens": 545,
+     "p90OutputTokens": 815,
+     "pricingTasks": {
+      "calls": 119,
+      "meanOutputTokens": 418.9
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/opus@low",
+   "gatewayBackend": [
+    "bedrock/converse/global.anthropic.claude-opus-5-5"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 1904,
+    "outputTokensPerCall": 374.4,
+    "rawMeanOutputTokens": 390.4,
+    "taskMix": {
+     "method": "broad-matched",
+     "anchor": "group:exowatt/opus",
+     "sharedTasks": 72,
+     "sharedPricingTasks": 10,
+     "ownMean": 395.6,
+     "anchorMean": 395.6
+    },
+    "pooled": [
+     "exowatt/opus@low",
+     "exowatt/opus@medium",
+     "exowatt/opus@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/opus",
+    "members": [
+     "exowatt/opus@low",
+     "exowatt/opus@medium",
+     "exowatt/opus@high"
+    ],
+    "canonical": "exowatt/opus@medium",
+    "why": "output tokens flat across thinking minimal/low/medium/high (768–823 mean, n = 3 each): effort not applied by the gateway",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 1904,
+      "cells": 197,
+      "runs": [
+       "pricing-opus-v1",
+       "router-perf-smoke-v1",
+       "swe-v6-smoke-v1",
+       "swe-v6-smoke-v2",
+       "swerebench-room-check-v1-r1",
+       "swerebench-v6-dev-v1"
+      ],
+      "meanOutputTokens": 390.4,
+      "medianOutputTokens": 256,
+      "p25OutputTokens": 126,
+      "p75OutputTokens": 517,
+      "p90OutputTokens": 837,
+      "pricingTasks": {
+       "calls": 499,
+       "meanOutputTokens": 430.8
+      }
+     },
+     "swebench-verified": {
+      "calls": 1282,
+      "cells": 238,
+      "runs": [
+       "swe-fixed-opus-medium-v1",
+       "swe-router-v41-errsig-v1",
+       "swe-v5-full-dev-smoke-v1",
+       "swe-v5-full-v1",
+       "swe-v5-jev-full-smoke-v1"
+      ],
+      "meanOutputTokens": 325.9,
+      "medianOutputTokens": 226,
+      "p25OutputTokens": 108,
+      "p75OutputTokens": 403,
+      "p90OutputTokens": 631,
+      "pricingTasks": {
+       "calls": 0,
+       "meanOutputTokens": null
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 99,
+     "cells": 10,
+     "runs": [
+      "pricing-opus-v1"
+     ],
+     "meanOutputTokens": 417.3,
+     "medianOutputTokens": 250,
+     "p25OutputTokens": 131,
+     "p75OutputTokens": 546,
+     "p90OutputTokens": 866,
+     "pricingTasks": {
+      "calls": 99,
+      "meanOutputTokens": 417.3
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/opus@medium",
+   "gatewayBackend": [
+    "bedrock/converse/global.anthropic.claude-opus-5-5"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 1904,
+    "outputTokensPerCall": 374.4,
+    "rawMeanOutputTokens": 390.4,
+    "taskMix": {
+     "method": "broad-matched",
+     "anchor": "group:exowatt/opus",
+     "sharedTasks": 72,
+     "sharedPricingTasks": 10,
+     "ownMean": 395.6,
+     "anchorMean": 395.6
+    },
+    "pooled": [
+     "exowatt/opus@low",
+     "exowatt/opus@medium",
+     "exowatt/opus@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/opus",
+    "members": [
+     "exowatt/opus@low",
+     "exowatt/opus@medium",
+     "exowatt/opus@high"
+    ],
+    "canonical": "exowatt/opus@medium",
+    "why": "output tokens flat across thinking minimal/low/medium/high (768–823 mean, n = 3 each): effort not applied by the gateway",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 1904,
+      "cells": 197,
+      "runs": [
+       "pricing-opus-v1",
+       "router-perf-smoke-v1",
+       "swe-v6-smoke-v1",
+       "swe-v6-smoke-v2",
+       "swerebench-room-check-v1-r1",
+       "swerebench-v6-dev-v1"
+      ],
+      "meanOutputTokens": 390.4,
+      "medianOutputTokens": 256,
+      "p25OutputTokens": 126,
+      "p75OutputTokens": 517,
+      "p90OutputTokens": 837,
+      "pricingTasks": {
+       "calls": 499,
+       "meanOutputTokens": 430.8
+      }
+     },
+     "swebench-verified": {
+      "calls": 1282,
+      "cells": 238,
+      "runs": [
+       "swe-fixed-opus-medium-v1",
+       "swe-router-v41-errsig-v1",
+       "swe-v5-full-dev-smoke-v1",
+       "swe-v5-full-v1",
+       "swe-v5-jev-full-smoke-v1"
+      ],
+      "meanOutputTokens": 325.9,
+      "medianOutputTokens": 226,
+      "p25OutputTokens": 108,
+      "p75OutputTokens": 403,
+      "p90OutputTokens": 631,
+      "pricingTasks": {
+       "calls": 0,
+       "meanOutputTokens": null
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 1646,
+     "cells": 177,
+     "runs": [
+      "pricing-opus-v1",
+      "router-perf-smoke-v1",
+      "swe-v6-smoke-v1",
+      "swe-v6-smoke-v2",
+      "swerebench-room-check-v1-r1",
+      "swerebench-v6-dev-v1"
+     ],
+     "meanOutputTokens": 387.2,
+     "medianOutputTokens": 255,
+     "p25OutputTokens": 123,
+     "p75OutputTokens": 507,
+     "p90OutputTokens": 837,
+     "pricingTasks": {
+      "calls": 281,
+      "meanOutputTokens": 440.6
+     }
+    },
+    "swebench-verified": {
+     "calls": 1282,
+     "cells": 238,
+     "runs": [
+      "swe-fixed-opus-medium-v1",
+      "swe-router-v41-errsig-v1",
+      "swe-v5-full-dev-smoke-v1",
+      "swe-v5-full-v1",
+      "swe-v5-jev-full-smoke-v1"
+     ],
+     "meanOutputTokens": 325.9,
+     "medianOutputTokens": 226,
+     "p25OutputTokens": 108,
+     "p75OutputTokens": 403,
+     "p90OutputTokens": 631,
+     "pricingTasks": {
+      "calls": 0,
+      "meanOutputTokens": null
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/sol@high",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6.1-sol"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 107,
+    "outputTokensPerCall": 352.1,
+    "rawMeanOutputTokens": 420.3,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "exowatt/sol@medium",
+     "sharedTasks": 10,
+     "sharedPricingTasks": 10,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 2.008,
+      "callWeighted": 1.826,
+      "taskWeighted": 1.887,
+      "geometric": 1.751,
+      "viaAnchor": 2.118
+     },
+     "estimators": 5,
+     "band": [
+      307,
+      371.4
+     ]
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 107,
+     "cells": 10,
+     "runs": [
+      "pricing-sol-v1"
+     ],
+     "meanOutputTokens": 420.3,
+     "medianOutputTokens": 192,
+     "p25OutputTokens": 98,
+     "p75OutputTokens": 682,
+     "p90OutputTokens": 997,
+     "pricingTasks": {
+      "calls": 107,
+      "meanOutputTokens": 420.3
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/sol@low",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6.1-sol"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 629,
+    "outputTokensPerCall": 109.8,
+    "rawMeanOutputTokens": 116,
+    "taskMix": {
+     "method": "broad-matched",
+     "anchor": "group:exowatt/opus",
+     "sharedTasks": 72,
+     "sharedPricingTasks": 10,
+     "ownMean": 116,
+     "anchorMean": 395.6
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 629,
+     "cells": 84,
+     "runs": [
+      "cheap-start-screen-v1",
+      "pricing-sol-v1",
+      "swerebench-exec-parity-v1-docker",
+      "swerebench-exec-parity-v1-host"
+     ],
+     "meanOutputTokens": 116,
+     "medianOutputTokens": 61,
+     "p25OutputTokens": 45,
+     "p75OutputTokens": 122,
+     "p90OutputTokens": 265,
+     "pricingTasks": {
+      "calls": 173,
+      "meanOutputTokens": 134.7
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/sol@medium",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6.1-sol"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 1435,
+    "outputTokensPerCall": 175.4,
+    "rawMeanOutputTokens": 192.5,
+    "taskMix": {
+     "method": "broad-matched",
+     "anchor": "group:exowatt/opus",
+     "sharedTasks": 72,
+     "sharedPricingTasks": 10,
+     "ownMean": 185.3,
+     "anchorMean": 395.6
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 1435,
+     "cells": 149,
+     "runs": [
+      "cheap-start-drift-v1",
+      "pricing-sol-v1",
+      "swerebench-room-check-v1-r1",
+      "swerebench-v6full-dev-devbox-v1"
+     ],
+     "meanOutputTokens": 192.5,
+     "medianOutputTokens": 94,
+     "p25OutputTokens": 58,
+     "p75OutputTokens": 267,
+     "p90OutputTokens": 463,
+     "pricingTasks": {
+      "calls": 247,
+      "meanOutputTokens": 230.2
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/sonnet@high",
+   "gatewayBackend": [
+    "bedrock/global.anthropic.claude-sonnet-5"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 234,
+    "outputTokensPerCall": 358.4,
+    "rawMeanOutputTokens": 552.9,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "group:exowatt/opus",
+     "sharedTasks": 5,
+     "sharedPricingTasks": 5,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 0.957,
+      "callWeighted": 1.154,
+      "taskWeighted": 0.932,
+      "geometric": 0.861
+     },
+     "estimators": 4,
+     "band": [
+      322.3,
+      432.2
+     ]
+    },
+    "pooled": [
+     "exowatt/sonnet@medium",
+     "exowatt/sonnet@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/sonnet",
+    "members": [
+     "exowatt/sonnet@medium",
+     "exowatt/sonnet@high"
+    ],
+    "canonical": "exowatt/sonnet@medium",
+    "why": "medium 1418 ≈ high 1436 mean output tokens (n = 3 each); low 771 and minimal 435 differ: LiteLLM maps budget_tokens 8192 and 16384 to the same effort",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 234,
+      "cells": 9,
+      "runs": [
+       "pricing-sonnet-v1"
+      ],
+      "meanOutputTokens": 552.9,
+      "medianOutputTokens": 239,
+      "p25OutputTokens": 156,
+      "p75OutputTokens": 590,
+      "p90OutputTokens": 1115,
+      "pricingTasks": {
+       "calls": 234,
+       "meanOutputTokens": 552.9
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 109,
+     "cells": 4,
+     "runs": [
+      "pricing-sonnet-v1"
+     ],
+     "meanOutputTokens": 533,
+     "medianOutputTokens": 245,
+     "p25OutputTokens": 178,
+     "p75OutputTokens": 508,
+     "p90OutputTokens": 921,
+     "pricingTasks": {
+      "calls": 109,
+      "meanOutputTokens": 533
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/sonnet@low",
+   "gatewayBackend": [
+    "bedrock/global.anthropic.claude-sonnet-5"
+   ],
+   "selected": {
+    "family": "swebench-verified",
+    "calls": 743,
+    "outputTokensPerCall": 331.7,
+    "rawMeanOutputTokens": 331.7,
+    "taskMix": {
+     "method": "unadjusted",
+     "why": "SWE-bench Verified family, unadjusted: no tasks shared with the SWE-rebench dev runs",
+     "devCrossCheck": {
+      "value": 290.8,
+      "band": [
+       290.8,
+       327.5
+      ],
+      "calls": 73,
+      "sharedTasks": 5,
+      "note": "SWE-rebench dev estimate below minCalls, coverage-corrected; informational only"
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 73,
+     "cells": 5,
+     "runs": [
+      "pricing-sonnet-v1"
+     ],
+     "meanOutputTokens": 419,
+     "medianOutputTokens": 212,
+     "p25OutputTokens": 171,
+     "p75OutputTokens": 439,
+     "p90OutputTokens": 1033,
+     "pricingTasks": {
+      "calls": 73,
+      "meanOutputTokens": 419
+     }
+    },
+    "swebench-verified": {
+     "calls": 743,
+     "cells": 70,
+     "runs": [
+      "swe-smoke-sonnet-low-v1",
+      "swe-v5-full-dev-smoke-v1",
+      "swe-v5-full-v1"
+     ],
+     "meanOutputTokens": 331.7,
+     "medianOutputTokens": 204,
+     "p25OutputTokens": 126,
+     "p75OutputTokens": 361,
+     "p90OutputTokens": 655,
+     "pricingTasks": {
+      "calls": 0,
+      "meanOutputTokens": null
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/sonnet@medium",
+   "gatewayBackend": [
+    "bedrock/global.anthropic.claude-sonnet-5"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 234,
+    "outputTokensPerCall": 358.4,
+    "rawMeanOutputTokens": 552.9,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "group:exowatt/opus",
+     "sharedTasks": 5,
+     "sharedPricingTasks": 5,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 0.957,
+      "callWeighted": 1.154,
+      "taskWeighted": 0.932,
+      "geometric": 0.861
+     },
+     "estimators": 4,
+     "band": [
+      322.3,
+      432.2
+     ]
+    },
+    "pooled": [
+     "exowatt/sonnet@medium",
+     "exowatt/sonnet@high"
+    ]
+   },
+   "pooled": {
+    "group": "exowatt/sonnet",
+    "members": [
+     "exowatt/sonnet@medium",
+     "exowatt/sonnet@high"
+    ],
+    "canonical": "exowatt/sonnet@medium",
+    "why": "medium 1418 ≈ high 1436 mean output tokens (n = 3 each); low 771 and minimal 435 differ: LiteLLM maps budget_tokens 8192 and 16384 to the same effort",
+    "byFamily": {
+     "swe-rebench-dev": {
+      "calls": 234,
+      "cells": 9,
+      "runs": [
+       "pricing-sonnet-v1"
+      ],
+      "meanOutputTokens": 552.9,
+      "medianOutputTokens": 239,
+      "p25OutputTokens": 156,
+      "p75OutputTokens": 590,
+      "p90OutputTokens": 1115,
+      "pricingTasks": {
+       "calls": 234,
+       "meanOutputTokens": 552.9
+      }
+     }
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 125,
+     "cells": 5,
+     "runs": [
+      "pricing-sonnet-v1"
+     ],
+     "meanOutputTokens": 570.3,
+     "medianOutputTokens": 230,
+     "p25OutputTokens": 151,
+     "p75OutputTokens": 645,
+     "p90OutputTokens": 1420,
+     "pricingTasks": {
+      "calls": 125,
+      "meanOutputTokens": 570.3
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/terra@high",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-luna"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 1288,
+    "outputTokensPerCall": 344.5,
+    "rawMeanOutputTokens": 365.3,
+    "taskMix": {
+     "method": "broad-matched",
+     "anchor": "group:exowatt/opus",
+     "sharedTasks": 72,
+     "sharedPricingTasks": 10,
+     "ownMean": 363.9,
+     "anchorMean": 395.6
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 1288,
+     "cells": 82,
+     "runs": [
+      "cheap-start-screen-v1",
+      "pricing-terra-v1"
+     ],
+     "meanOutputTokens": 365.3,
+     "medianOutputTokens": 190,
+     "p25OutputTokens": 79,
+     "p75OutputTokens": 409,
+     "p90OutputTokens": 931,
+     "pricingTasks": {
+      "calls": 319,
+      "meanOutputTokens": 409.7
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/terra@low",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-luna"
+   ],
+   "selected": null,
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 90,
+     "cells": 9,
+     "runs": [
+      "pricing-terra-v1"
+     ],
+     "meanOutputTokens": 131.6,
+     "medianOutputTokens": 81,
+     "p25OutputTokens": 40,
+     "p75OutputTokens": 154,
+     "p90OutputTokens": 351,
+     "pricingTasks": {
+      "calls": 90,
+      "meanOutputTokens": 131.6
+     }
+    }
+   }
+  },
+  {
+   "action": "exowatt/terra@medium",
+   "gatewayBackend": [
+    "bedrock_mantle/openai.gpt-6-luna"
+   ],
+   "selected": {
+    "family": "swe-rebench-dev",
+    "calls": 126,
+    "outputTokensPerCall": 238.8,
+    "rawMeanOutputTokens": 308.3,
+    "taskMix": {
+     "method": "reference-ratio",
+     "reference": "exowatt/terra@high",
+     "sharedTasks": 9,
+     "sharedPricingTasks": 9,
+     "point": "referenceWeighted",
+     "ratio": {
+      "referenceWeighted": 0.693,
+      "callWeighted": 0.739,
+      "taskWeighted": 0.705,
+      "geometric": 0.61,
+      "viaAnchor": 0.766
+     },
+     "estimators": 5,
+     "band": [
+      210.1,
+      263.9
+     ]
+    }
+   },
+   "byFamily": {
+    "swe-rebench-dev": {
+     "calls": 126,
+     "cells": 9,
+     "runs": [
+      "pricing-terra-v1"
+     ],
+     "meanOutputTokens": 308.3,
+     "medianOutputTokens": 174,
+     "p25OutputTokens": 66,
+     "p75OutputTokens": 368,
+     "p90OutputTokens": 822,
+     "pricingTasks": {
+      "calls": 126,
+      "meanOutputTokens": 308.3
+     }
+    }
+   }
+  }
+ ]
+}

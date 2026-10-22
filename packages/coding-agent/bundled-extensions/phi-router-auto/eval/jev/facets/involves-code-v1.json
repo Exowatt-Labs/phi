@@ -1,0 +1,16 @@
+{
+ "schema": "phi-router/jev-checker-questions/v1",
+ "id": "jev-facet-involves-code-v1",
+ "note": "Router v7 floor-scope facet involves_code (docs/spec/router-v7.md §v7.3, §v7.5.1; user decision 2026-10-13; general wording, not tuned to any benchmark). One noul question per request, state = {message} (the newest human message, last params.v7.question.inputChars characters); asked in the turn wave whenever Q-TIER is asked and params.v7.jevTierFloorScope.scope is involves_code. Digest = sha256 over canonical JSON (keys sorted, `digest` removed).",
+ "questions": [
+  {
+   "id": "FACET_involves_code",
+   "group": "facet",
+   "state": "message",
+   "jev": {
+    "type": "noul",
+    "instructions": "Does completing this request involve writing, changing, running, reviewing or debugging code, files, or a software system?"
+   }
+  }
+ ]
+}

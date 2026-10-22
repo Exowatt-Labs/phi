@@ -1,0 +1,821 @@
+{
+  "revision": "continuity-gate-params/v1",
+  "policy": {
+    "revision": "continuity-switch-policy/v1",
+    "policyId": "fable-high-switch-down-sonnet-low-escalate-write-gate-hold-combo-v2",
+    "arm": "frontier_start_then_cheap",
+    "frontierAction": {
+      "providerId": "exowatt",
+      "modelId": "fable",
+      "effort": "high"
+    },
+    "cheapAction": {
+      "providerId": "exowatt",
+      "modelId": "sonnet",
+      "effort": "low"
+    },
+    "legalActions": [
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "off"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "minimal"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "low"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "medium"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "fable",
+        "effort": "high"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "off"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "minimal"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "low"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "medium"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "opus",
+        "effort": "high"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "off"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "minimal"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "low"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "medium"
+      },
+      {
+        "providerId": "exowatt",
+        "modelId": "sonnet",
+        "effort": "high"
+      }
+    ],
+    "switchDown": {
+      "afterCleanToolTurns": 2,
+      "requireObservedTools": [
+        "get_order_details",
+        "get_reservation_details"
+      ]
+    },
+    "escalation": {
+      "errorSeverityThreshold": 0.4,
+      "spinThreshold": 1,
+      "atToolTurnDepth": null,
+      "evidence": "untested"
+    },
+    "holdToolTurns": 120
+  },
+  "routerV41": {
+    "revision": "continuity-router-v41/v1",
+    "params": {
+      "schema": "phi-router.v41.params.v1",
+      "armId": "v7",
+      "switches": {
+        "jevGate": false,
+        "jevRecognition": false,
+        "table": false,
+        "codingGate": true,
+        "servingFallback": true,
+        "servingOnlineHealth": true,
+        "servingRefusalFallback": true
+      },
+      "deadlines": {
+        "gateMs": 3000,
+        "recognitionMs": 3000
+      },
+      "jev": {
+        "pinnedModel": "jev-1.13.0",
+        "endpoint": "https://api.typesafe.ai/v1/systemone",
+        "circuitBreaker": {
+          "failureThreshold": 3,
+          "cooldownMs": 60000,
+          "slowCallMs": 3000
+        }
+      },
+      "gate": {
+        "checks": [],
+        "jevThresholds": {},
+        "questionSetDigest": null
+      },
+      "recognition": {
+        "minTopProbability": 0.6
+      },
+      "escalation": {
+        "defaultTarget": {
+          "kind": "stop"
+        },
+        "byClass": {},
+        "latch": "request",
+        "stopOnRepeat": true
+      },
+      "table": null,
+      "toolSemantics": {
+        "id": "coding-error-signals-v1",
+        "digest": "sha256:985d7cc138c2bdafd4cc68726368fdea5c3d6207a575436bb95bf9f62d9ba7e5"
+      },
+      "codingGate": {
+        "checks": [
+          "coding_destructive",
+          "CG2",
+          "CG3"
+        ],
+        "jevThresholds": {
+          "CG2": 0.5,
+          "CG3": 0.5
+        },
+        "questionSetDigest": "sha256:cc6908da21673bd2eab30064fc7fe2964017acf6600902b87cd2dd0b58763b89",
+        "deadlineMs": 3000
+      },
+      "serving": {
+        "failureThreshold": 2,
+        "gatewayFailureThreshold": 2,
+        "cooldownMs": 60000,
+        "backoffBaseMs": 500,
+        "backoffMaxMs": 2000,
+        "callDeadlineMs": 90000,
+        "maxReissuesPerRequest": 6,
+        "allowCrossFamilyFallback": true,
+        "online": {
+          "minObservations": 10,
+          "failure": {
+            "priorMean": 0.002,
+            "priorWeight": 10,
+            "halfLifeMs": 3600000
+          },
+          "latency": {
+            "priorTtftMs": 5000,
+            "priorTotalMs": 4000,
+            "priorLogSd": 0.8,
+            "priorWeight": 1,
+            "halfLifeMs": 21600000
+          },
+          "lateAfterMs": 60000,
+          "order": "expected",
+          "seed": 1,
+          "rankBand": 0,
+          "deadline": null,
+          "breakerOpenFailProbability": 0.5,
+          "persist": false
+        }
+      },
+      "pool": [
+        {
+          "action": "exowatt/terra@low",
+          "modelName": "gpt-6-luna",
+          "rank": 2,
+          "family": "openai",
+          "priceIn": 0.11,
+          "priceOut": 0.55,
+          "outputTokensPerCall": 88,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/terra@medium",
+          "modelName": "gpt-6-luna",
+          "rank": 3,
+          "family": "openai",
+          "priceIn": 0.11,
+          "priceOut": 0.55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/terra@high",
+          "modelName": "gpt-6-luna",
+          "rank": 4,
+          "family": "openai",
+          "priceIn": 0.11,
+          "priceOut": 0.55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sonnet@low",
+          "modelName": "claude-sonnet-5",
+          "rank": 4,
+          "family": "anthropic",
+          "priceIn": 2,
+          "priceOut": 10,
+          "outputTokensPerCall": 214,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/luna@low",
+          "modelName": "gpt-6-sol",
+          "rank": 4,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": 100,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sonnet@medium",
+          "modelName": "claude-sonnet-5",
+          "rank": 5,
+          "family": "anthropic",
+          "priceIn": 2,
+          "priceOut": 10,
+          "outputTokensPerCall": 233,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/sonnet@high",
+          "modelName": "claude-sonnet-5",
+          "rank": 6,
+          "family": "anthropic",
+          "priceIn": 2,
+          "priceOut": 10,
+          "outputTokensPerCall": 228,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/astra@low",
+          "modelName": "gpt-6-astra",
+          "rank": 6,
+          "family": "openai",
+          "priceIn": 11,
+          "priceOut": 55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/fable@low",
+          "modelName": "claude-fable-5-1",
+          "rank": 7,
+          "family": "anthropic",
+          "priceIn": 10,
+          "priceOut": 50,
+          "outputTokensPerCall": 171,
+          "effortSwitchCache": "unknown"
+        },
+        {
+          "action": "exowatt/luna@medium",
+          "modelName": "gpt-6-sol",
+          "rank": 8,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/luna@high",
+          "modelName": "gpt-6-sol",
+          "rank": 9,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/opus@low",
+          "modelName": "claude-opus-5-5",
+          "rank": 9,
+          "family": "anthropic",
+          "priceIn": 4,
+          "priceOut": 20,
+          "outputTokensPerCall": 190,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/sol@low",
+          "modelName": "gpt-6.1-sol",
+          "rank": 10,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/fable@high",
+          "modelName": "claude-fable-5-1",
+          "rank": 11,
+          "family": "anthropic",
+          "priceIn": 10,
+          "priceOut": 50,
+          "outputTokensPerCall": 189,
+          "effortSwitchCache": "unknown"
+        },
+        {
+          "action": "exowatt/fable@medium",
+          "modelName": "claude-fable-5-1",
+          "rank": 12,
+          "family": "anthropic",
+          "priceIn": 10,
+          "priceOut": 50,
+          "outputTokensPerCall": 170,
+          "effortSwitchCache": "unknown"
+        },
+        {
+          "action": "exowatt/astra@medium",
+          "modelName": "gpt-6-astra",
+          "rank": 12,
+          "family": "openai",
+          "priceIn": 11,
+          "priceOut": 55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sol@medium",
+          "modelName": "gpt-6.1-sol",
+          "rank": 14,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/astra@high",
+          "modelName": "gpt-6-astra",
+          "rank": 14,
+          "family": "openai",
+          "priceIn": 11,
+          "priceOut": 55,
+          "outputTokensPerCall": null,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/sol@high",
+          "modelName": "gpt-6.1-sol",
+          "rank": 15,
+          "family": "openai",
+          "priceIn": 2.2,
+          "priceOut": 11,
+          "outputTokensPerCall": 131,
+          "effortSwitchCache": "lost"
+        },
+        {
+          "action": "exowatt/opus@medium",
+          "modelName": "claude-opus-5-5",
+          "rank": 16,
+          "family": "anthropic",
+          "priceIn": 4,
+          "priceOut": 20,
+          "outputTokensPerCall": 248,
+          "effortSwitchCache": "kept"
+        },
+        {
+          "action": "exowatt/opus@high",
+          "modelName": "claude-opus-5-5",
+          "rank": 16,
+          "family": "anthropic",
+          "priceIn": 4,
+          "priceOut": 20,
+          "outputTokensPerCall": 204,
+          "effortSwitchCache": "kept"
+        }
+      ],
+      "v7": {
+        "revision": "router-v7/v2",
+        "tiers": {
+          "main": {
+            "cheap": "exowatt/terra@high",
+            "balanced": "exowatt/sol@medium",
+            "strong": "exowatt/opus@medium",
+            "alternates": {
+              "cheap": "exowatt/sol@low",
+              "strong": "exowatt/fable@medium"
+            }
+          },
+          "subagent": {
+            "cheap": "exowatt/terra@high",
+            "cheapWriter": "exowatt/terra@high",
+            "balanced": "exowatt/sol@medium",
+            "strong": "exowatt/opus@medium",
+            "strongCrossModel": "exowatt/fable@medium",
+            "alternates": {
+              "cheap": "exowatt/sol@low",
+              "cheapWriter": "exowatt/sol@low"
+            }
+          },
+          "tierOfAction": {
+            "revision": "tier-of-action/v1",
+            "file": "eval/catalogue/tier-of-action-v1.json",
+            "digest": "sha256:ea0c578e5d60fa633fe0117640a0d9c660875db188ff50fb56a6647e0b52ea08"
+          }
+        },
+        "defaultTier": "balanced",
+        "jevTierFloor": "cheap",
+        "jevTierFloorScope": {
+          "revision": "floor-scope/v1",
+          "scope": "involves_code",
+          "file": "eval/jev/facets/involves-code-v1.json",
+          "digest": "sha256:3eb46f5366f91f6f58482becbceafa15a705e1801ea98c46dbd79bd92cee13fd"
+        },
+        "cheapCitations": [
+          "docs/EXPERIMENTS.md V7-CHEAP-DEFAULT-V1 (85c34fab; terra@high 56/91 one rep vs sol@medium 58/91 on SWE-rebench dev91, inside noise; terra card about 1/6 per task)",
+          "user decision 2026-10-13 'Remove it': main-thread Jev tier floor lifted before V7-TURN-SWE-V2 (docs/spec/router-v7.md §v7.16 item 16); sub-agent floor stays balanced"
+        ],
+        "simpleQuestionAction": "exowatt/terra@high",
+        "deadlineMs": 3000,
+        "relation": {
+          "revision": "turn-relation/v1",
+          "questionFile": "eval/jev/new-questions/questions-nq-v1.json",
+          "questionFileDigest": "sha256:47d40abb14bffe2d6993bbc2447a33a316fea7b0721c7ea6a56da6279a671549",
+          "newTaskThreshold": 0.57,
+          "correctionThreshold": 0.17,
+          "idleNewTaskMs": 1800000
+        },
+        "question": {
+          "revision": "tier-choice/v1",
+          "file": "eval/jev/tier/questions-tier-v1.json",
+          "digest": "sha256:f9cea2b457a49b22d964b6c242633eb15f569c79dd99c8a319739f17bc9110af",
+          "inputChars": 8000,
+          "rotations": 3
+        },
+        "cacheState": {
+          "revision": "cache-state/v2",
+          "cacheTtl": {
+            "revision": "cache-ttl/v1",
+            "familyTtlMs": {
+              "openai": 1500000,
+              "anthropic": 300000
+            }
+          },
+          "minCacheableInput": {
+            "openai": 1024,
+            "anthropic": 1024
+          }
+        },
+        "switchCost": {
+          "revision": "switch-cost/v1",
+          "remainingCalls": {
+            "file": "eval/catalogue/remaining-calls-v1.json",
+            "digest": "sha256:777024f54cbe9a3066fea0415e5d9825a7117a1391b092a654faa8d7df933a23",
+            "fallbackMedian": 3
+          },
+          "realizedTokens": "realized-effort-tokens-swe-v4",
+          "tokenRatio": "token-ratio-v1"
+        },
+        "coldRepick": {
+          "enabled": true
+        },
+        "compaction": {
+          "turnStart": "repick",
+          "midTask": "shadow"
+        },
+        "facets": {
+          "revision": "facets/v1",
+          "max": 5,
+          "main": [],
+          "files": {
+            "risky": "eval/jev/facets/risky-v1.json",
+            "prior_work_question": "eval/jev/facets/prior-work-v1.json"
+          },
+          "digests": {
+            "risky": "sha256:1ed687b46709e8b848b1691a86878acfa6c0fb6797a9b711cc30999052b4bd98",
+            "prior_work_question": "sha256:5c172dec70ffe6c718886cb88da001040fd560fed9820706f1a8c9cdd5a395da",
+            "writes_code": "sha256:906c4a30ac2633bf361718fee4d7a06e50dd640cfbc698c7eb767bf56f2a6937",
+            "review_or_verify": "sha256:1171dc6b590eb5aa0f55b8a73e2e9531985ecfc91329ee8bfae855d891586842",
+            "edits_beyond_named_paths": "sha256:32d295993681b695b82613b66ea57aa2a0aa7cf7bb16b9da17ac9db3cbb0dd3b",
+            "needs_tests": "sha256:e7846a5b4d7167edc5917f7e96bd957016af67b59bb21959a16710974a48f469"
+          }
+        },
+        "inheritedDefaultGuard": {
+          "revision": "inherited-default-guard/v1",
+          "mode": "notice"
+        },
+        "longContext": {
+          "safetyMarginTokens": 20000,
+          "oneM": "exowatt-1m/opus"
+        },
+        "effortCollapse": {
+          "revision": "effort-collapse/v1",
+          "path": "eval/catalogue/effort-collapse-v1.json",
+          "sha256": "56f2a519240e4d0793a9f5873f7c274dff2da628a2447cbd917f69fcede6ef33"
+        },
+        "subagents": {
+          "authority": "router",
+          "defaultTier": "balanced",
+          "jevTierFloor": "balanced",
+          "jevConcurrency": 8,
+          "facets": [
+            "writes_code",
+            "review_or_verify",
+            "edits_beyond_named_paths",
+            "needs_tests"
+          ],
+          "facetFiles": {
+            "writes_code": "eval/jev/facets/writes-code-v1.json",
+            "review_or_verify": "eval/jev/facets/review-verify-v1.json",
+            "edits_beyond_named_paths": "eval/jev/facets/edits-beyond-v1.json",
+            "needs_tests": "eval/jev/facets/needs-tests-v1.json"
+          },
+          "roles": {
+            "explore": {
+              "cap": "balanced"
+            },
+            "implement": {},
+            "review": {
+              "tier": "author_plus_one",
+              "crossModel": true
+            }
+          },
+          "review": {
+            "floor": "author",
+            "explicitCritiquePlusOne": true
+          },
+          "effortFloor": "high",
+          "noRaise": true,
+          "costTable": {
+            "revision": "subagent-cost/v2",
+            "basis": "card $ per run, subagent shadow replay-v2",
+            "meanUsdPerRun": {
+              "sol": 0.84,
+              "opus": 3.06,
+              "luna": 1.08,
+              "fable": 11,
+              "astra": 2.82,
+              "sonnet": 1.33,
+              "terra": 0.03
+            }
+          },
+          "caps": {
+            "perWaveUsd": 25,
+            "perTurnUsd": 60,
+            "perChildWallS": 1200,
+            "maxChildWallS": 3600
+          },
+          "guards": {
+            "depth": "block",
+            "waveCap": "log",
+            "turnCap": "log",
+            "deadline": "log",
+            "harvest": "log",
+            "zeroTool": "log",
+            "bumpOnce": "log",
+            "writerOverlap": "log",
+            "resultCheck": "log"
+          },
+          "depthLimit": 1,
+          "guidance": "on",
+          "pinDetector": {
+            "revision": "user-pin/v1",
+            "aliases": "eval/catalogue/model-aliases-v1.json"
+          },
+          "hintFiles": [
+            "~/.pi/agent/AGENTS.md",
+            "AGENTS.md"
+          ],
+          "shadow": {
+            "revision": "subagent-shadow/v1",
+            "jev": true
+          },
+          "deadlineMs": 3000
+        },
+        "switches": {
+          "turnRouting": true,
+          "coldRepick": true,
+          "compactionRepick": true,
+          "inheritedDefaultGuard": true,
+          "subagentRouting": true,
+          "codingGate": true,
+          "codingGateNoLadderStop": true,
+          "codingGateHomeCreates": true,
+          "codingGateJev": false,
+          "servingFallback": true,
+          "servingRefusalFallback": true,
+          "allowCrossFamilyFallback": true,
+          "testSignals": "general",
+          "outcomeProxies": true,
+          "feedbackCommand": true,
+          "goodBadCommand": true,
+          "logTaskType": true,
+          "shadowOnly": false,
+          "liveAB": null,
+          "turnReassess": true,
+          "turnReassessDown": true
+        },
+        "freshSessionHint": {
+          "mode": "log",
+          "minContextTokens": 30000
+        },
+        "jevConcurrency": 10,
+        "effort": {
+          "revision": "effort-ladder/v1",
+          "effortRouting": "apply",
+          "ladders": {
+            "main": {
+              "cheap": {
+                "line": "exowatt/terra",
+                "efforts": [
+                  "high"
+                ],
+                "effortApplied": true
+              },
+              "balanced": {
+                "line": "exowatt/sol",
+                "efforts": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "effortApplied": true
+              },
+              "strong": {
+                "line": "exowatt/opus",
+                "efforts": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "effortApplied": false
+              }
+            },
+            "subagent": {
+              "cheap": {
+                "line": "exowatt/terra",
+                "efforts": [
+                  "high"
+                ],
+                "effortApplied": true
+              },
+              "cheapWriter": {
+                "line": "exowatt/terra",
+                "efforts": [
+                  "high"
+                ],
+                "effortApplied": true
+              },
+              "balanced": {
+                "line": "exowatt/sol",
+                "efforts": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "effortApplied": true
+              },
+              "strong": {
+                "line": "exowatt/opus",
+                "efforts": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "effortApplied": false
+              },
+              "strongCrossModel": {
+                "line": "exowatt/fable",
+                "efforts": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "effortApplied": false
+              }
+            }
+          },
+          "main": {
+            "leanAboveMin": 0.3,
+            "stages": {
+              "new_task": {
+                "base": "anchor",
+                "leanAbove": "upper"
+              },
+              "cold_repick": {
+                "base": "anchor",
+                "leanAbove": "upper"
+              },
+              "compaction_repick": {
+                "base": "anchor",
+                "leanAbove": "upper"
+              },
+              "reassess": {
+                "base": "anchor",
+                "leanAbove": "upper"
+              },
+              "code_floor_up": {
+                "base": "anchor",
+                "leanAbove": "anchor"
+              }
+            }
+          },
+          "subagent": {
+            "roles": {
+              "explore": "lower",
+              "implement": "anchor",
+              "implement_mechanical": "lower",
+              "review": "upper"
+            }
+          }
+        }
+      },
+      "digest": "sha256:3557a554ffafa9431213cf9f95d129e69e997166f0a050a6525539e5b4f22bac"
+    },
+    "starts": {
+      "schema": "phi-router.v41.default-table.v1",
+      "tableId": "v7-launch-starts-v1",
+      "e0PrimePassed": false,
+      "globalDefault": {
+        "action": "exowatt/sol@medium",
+        "provenance": {
+          "method": "global-default-fallback",
+          "evidenceRef": "v7: every coding label launches on exowatt/sol@medium (the balanced tier, declared)"
+        }
+      },
+      "entries": [
+        {
+          "type": "swebench",
+          "action": "exowatt/sol@medium",
+          "provenance": {
+            "method": "declared-start-no-data",
+            "evidenceRef": "v7: every coding label launches on exowatt/sol@medium (the balanced tier, declared)"
+          }
+        },
+        {
+          "type": "coding",
+          "action": "exowatt/sol@medium",
+          "provenance": {
+            "method": "declared-start-no-data",
+            "evidenceRef": "v7: every coding label launches on exowatt/sol@medium (the balanced tier, declared)"
+          }
+        }
+      ],
+      "digest": "sha256:8193f95d2aba6bdb4284febc5c0accfe64906c66032dc0e9320ef9766d15c34f"
+    }
+  },
+  "gate": {
+    "economics": {
+      "criterion": "usd",
+      "minimumUsdBenefit": 0.01,
+      "minimumMsBenefit": 0,
+      "reversalUsdMargin": 0.05,
+      "reversalMsMargin": 0
+    },
+    "adequateQuality": {
+      "mean": 0.8,
+      "uncertainty": 0.01
+    },
+    "switchDownProposedQuality": {
+      "mean": 0.83,
+      "uncertainty": 0.01
+    },
+    "qualityEvidence": "declared_uncalibrated",
+    "consecutiveErrorTurnLimit": 2,
+    "cost": {
+      "horizonCalls": 5,
+      "newInputTokensPerCall": 500,
+      "outputTokensPerCall": 400,
+      "explicitWriteOnSeed": false,
+      "pathInvariantCategories": [
+        "router",
+        "userWork",
+        "retries",
+        "verification",
+        "fallback",
+        "handoff"
+      ],
+      "modelsJsonPath": "price-card:gateway-v2",
+      "longTierMultipliers": null
+    }
+  },
+  "routerV41Justification": "ROUTER-V7 arm v7: router v7 (docs/spec/router-v7.md, slice S1: params skeleton): turn-level tier pick (Jev Q-TIER argmax under the arm's main-thread Jev tier floor params.v7.jevTierFloor and its scope jevTierFloorScope, as set in this file; per-prompt reassessment of follow-ups when switches.turnReassess; deterministic default balanced, simple questions terra@high when Jev is unavailable), the first message of a fresh session cold (cache-state/v2), cold / compaction re-picks with the switch-cost check, inherited-default guard notice, sub-agent model/effort under `router` authority (no-raise rule, guards log except depth and bumpOnce), coding gate v3 (no ladder stop, home creates), serving fallback (cross-family, refusal, online health, 90 s stall) and the 21-action pool imported as is from router:v6-next, test signals general. No v6 policy (ladder, EV, step facts, finish step-ups). The extension does not run a v7 arm before slice S3 (fail closed: plain Phi); PHI_ROUTER_V7=off loads router:v6-next. Declared, unmeasured. Slice S6: the sub-agent hook asks Jev Q-TIER and the four rule-tied sub-agent facets per brief (deterministic twins only when Jev is unavailable; user principle 2026-10-13). Effort ladders APPLIED (params.v7.effort, effortRouting apply; spec §v7.5.3, user decisions 2026-10-15 'I want to be able to route model and effort' and 'I want the router to route effort'): within a tier the main thread runs the stage row's rung (sol@medium, sol@high when Q-TIER leans >= 0.3 above balanced; follow-ups keep; never below the tier action), sub-agents the role row's rung (explore and mechanical implement sol@low, implement sol@medium, review sol@high; an explore brief already capped keeps the anchor), opus/fable collapsed; pins, the no-raise rule and the switch-cost check unchanged; a crash in the ladder falls back to the tier-action decision (effort.error). Main-thread Jev tier floor lifted (user decision 2026-10-13, spec §v7.16 item 16): jevTierFloor cheap with cheapCitations, so a Jev cheap answer on a code request is the cheap task tier terra@high (jev_cheap_code_unfloored, codeFloor.wouldFloor logged) and no floor move happens on a later code turn; involves_code still asked and logged; subagents.jevTierFloor balanced (sub-agent floor unchanged, its own subagents.cheapCitations needed to lift it). switches.turnReassess (user decision 2026-10-13): every follow-up whose Q-TIER answered moves up to the argmax tier (jev_reassess_up, never cost-gated) or down only on a switch-cost/v1 pass (jev_reassess_down; else reassess_down_held), no down move within 2 user turns of an up move (reassess_down_cooldown). Policy section is COMBO-V2's (vehicle only: with routerV41 the continuity switch policy is never consulted). Design docs/spec/router-v7.md; build scripts/build-router-v41-arms.ts. Runner launch start = starts.swebench (sol@medium, the balanced tier).",
+  "digest": "sha256:4a722ad0ab6bee7236f746a54824ff2aca489cfa5897109d7f8f26b97aff5940"
+}
