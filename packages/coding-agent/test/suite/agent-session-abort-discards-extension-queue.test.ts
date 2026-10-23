@@ -36,7 +36,7 @@ async function createReissueHarness(): Promise<{
 					ctx.abort();
 					pi.sendMessage(
 						{ customType: "router-reissue", content: "re-issue the request", display: false },
-						{ deliverAs: "steer" },
+						{ deliverAs: "steer", discardOnHostAbort: true },
 					);
 					enteredBackoff();
 					await backoff;
@@ -101,7 +101,7 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 		expect(harness.session.isIdle).toBe(true);
 	});
 
-	it("discards extension notes queued while the abort is settling", async () => {
+	it("preserves custom messages queued while the abort is settling", async () => {
 		const { harness, waitForBackoff, releaseBackoff, api } = await createReissueHarness();
 		harnesses.push(harness);
 		harness.setResponses([fauxAssistantMessage("stalled"), fauxAssistantMessage("re-issued")]);
@@ -113,8 +113,102 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 		releaseBackoff();
 		await Promise.all([abortPromise, promptPromise]);
 
-		expect(customTypes(harness)).toEqual([]);
+		expect(harness.session.agent.hasQueuedMessages()).toBe(true);
 		expect(harness.getPendingResponseCount()).toBe(1);
+	});
+
+	it("preserves inbound custom messages for the next prompt after a host abort", async () => {
+		const { harness, waitForBackoff, releaseBackoff, api } = await createReissueHarness();
+		harnesses.push(harness);
+		let receivedSubagentResult = false;
+		harness.setResponses([
+			fauxAssistantMessage("stalled"),
+			fauxAssistantMessage("next prompt response"),
+			(context) => {
+				receivedSubagentResult = context.messages.some(
+					(message) =>
+						message.role === "user" &&
+						typeof message.content !== "string" &&
+						message.content.some((part) => part.type === "text" && part.text === "subagent finished"),
+				);
+				return fauxAssistantMessage("processed subagent result");
+			},
+		]);
+
+		const promptPromise = harness.session.prompt("start");
+		await waitForBackoff;
+		const abortPromise = harness.session.abort();
+		api().sendMessage(
+			{ customType: "subagent-result", content: "subagent finished", display: false },
+			{ deliverAs: "followUp" },
+		);
+		releaseBackoff();
+		await Promise.all([abortPromise, promptPromise]);
+
+		await harness.session.prompt("next");
+
+		expect(customTypes(harness)).toContain("subagent-result");
+		expect(harness.faux.state.callCount).toBe(3);
+		expect(receivedSubagentResult).toBe(true);
+		expect(getAssistantTexts(harness)).toContain("processed subagent result");
+	});
+
+	it("defers triggerTurn custom messages from agent_settled until the next prompt during host abort", async () => {
+		let releaseMessageEnd: () => void = () => {};
+		const messageEndGate = new Promise<void>((resolve) => {
+			releaseMessageEnd = resolve;
+		});
+		let enteredMessageEnd: () => void = () => {};
+		const inMessageEnd = new Promise<void>((resolve) => {
+			enteredMessageEnd = resolve;
+		});
+		let gated = false;
+		let sentFromSettled = false;
+		let receivedOnNextPrompt = false;
+		const harness = await createHarness({
+			extensionFactories: [
+				(pi) => {
+					pi.on("message_end", async (event) => {
+						if (gated || event.message.role !== "assistant") return;
+						gated = true;
+						enteredMessageEnd();
+						await messageEndGate;
+					});
+					pi.on("agent_settled", () => {
+						if (sentFromSettled) return;
+						sentFromSettled = true;
+						pi.sendMessage(
+							{ customType: "settled-message", content: "settled result", display: false },
+							{ triggerTurn: true },
+						);
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.setResponses([
+			fauxAssistantMessage("initial response"),
+			(context) => {
+				receivedOnNextPrompt = context.messages.some(
+					(message) =>
+						message.role === "user" &&
+						typeof message.content !== "string" &&
+						message.content.some((part) => part.type === "text" && part.text === "settled result"),
+				);
+				return fauxAssistantMessage("next prompt response");
+			},
+		]);
+
+		const promptPromise = harness.session.prompt("start");
+		await inMessageEnd;
+		const abortPromise = harness.session.abort();
+		releaseMessageEnd();
+		await Promise.all([abortPromise, promptPromise]);
+
+		expect(harness.faux.state.callCount).toBe(1);
+		await harness.session.prompt("next");
+		expect(customTypes(harness)).toContain("settled-message");
+		expect(receivedOnNextPrompt).toBe(true);
 	});
 
 	it("keeps user-queued steering queued, without resuming the run, and delivers it with the next prompt", async () => {
@@ -225,7 +319,7 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 			expect(harness.session.isIdle).toBe(true);
 		});
 
-		it("starts no fallback run and discards late extension notes when aborted during fallback preparation", async () => {
+		it("restores the pre-fallback model and preserves late custom messages when aborted during fallback preparation", async () => {
 			let releaseModelSelect: () => void = () => {};
 			const modelSelectGate = new Promise<void>((resolve) => {
 				releaseModelSelect = resolve;
@@ -274,9 +368,50 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 			expect(harness.getPendingResponseCount()).toBe(1);
 			expect(harness.faux.state.callCount).toBe(1);
 			expect(harness.session.getSteeringMessages()).toEqual(["user typed this"]);
+			expect(harness.session.model?.id).toBe("primary");
 			expect(harness.session.agent.hasQueuedMessages()).toBe(true);
 			expect(customTypes(harness)).toEqual([]);
 			expect(harness.session.isIdle).toBe(true);
+		});
+
+		it("keeps a later explicit model selection when abort interrupts fallback preparation", async () => {
+			let releaseModelSelect: () => void = () => {};
+			const modelSelectGate = new Promise<void>((resolve) => {
+				releaseModelSelect = resolve;
+			});
+			let enteredModelSelect: () => void = () => {};
+			const inModelSelect = new Promise<void>((resolve) => {
+				enteredModelSelect = resolve;
+			});
+			let gated = false;
+			const harness = await createHarness({
+				models: [{ id: "primary" }, { id: "backup" }, { id: "user-choice" }],
+				settings: {
+					retry: { enabled: false },
+					errorFallback: { enabled: true, sticky: true, chain: ["faux/primary", "faux/backup"] },
+				},
+				extensionFactories: [
+					(pi) => {
+						pi.on("model_select", async () => {
+							if (gated) return;
+							gated = true;
+							enteredModelSelect();
+							await modelSelectGate;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: PROVIDER_DOWN_ERROR })]);
+
+			const promptPromise = harness.session.prompt("start");
+			await inModelSelect;
+			const abortPromise = harness.session.abort();
+			await harness.session.setModel(harness.getModel("user-choice")!, { persist: false });
+			releaseModelSelect();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(harness.session.model?.id).toBe("user-choice");
 		});
 	});
 });

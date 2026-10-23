@@ -129,7 +129,7 @@ Abort the current agent operation.
 {"type": "abort"}
 ```
 
-The aborted run does not resume. Messages that extensions queued with `pi.sendMessage()` (`deliverAs: "steer"` or `"followUp"`) are discarded, including any queued while the abort settles, and no automatic retry, model fallback, or queued-message continuation starts. Messages you queued with `steer` / `follow_up` (or `prompt` with `streamingBehavior`) stay queued, as before: they remain in `queue_update` / `get_state` and are delivered with your next `prompt`. The interactive TUI instead moves them back into the editor on Esc; RPC keeps them so a host never loses user input. Extension messages never appear in `queue_update`, so nothing a host displays changes. The response is unchanged.
+The aborted run does not resume, and no automatic retry, model fallback, or queued-message continuation starts. Messages extensions queued with `pi.sendMessage()` (`deliverAs: "steer"` or `"followUp"`) remain queued for the next `prompt` by default. An extension can pass `discardOnHostAbort: true` to discard a message when the host aborts; use this for retry instructions that should not outlive the run they retry. User-queued messages stay queued, as before: they remain in `queue_update` / `get_state` and are delivered with your next `prompt`. The interactive TUI instead moves user-queued messages back into the editor on Esc. Extension messages never appear in `queue_update`, so nothing a host displays changes. The RPC command and response are unchanged.
 
 Response:
 ```json

@@ -505,7 +505,7 @@ export class AgentSession {
 	/** Prompts admitted to start a run that has not started yet; later prompts treat them as streaming. */
 	private _promptsStarting = 0;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
-	private _pendingNextTurnMessages: CustomMessage[] = [];
+	private _pendingNextTurnMessages: Array<{ message: CustomMessage; discardOnHostAbort: boolean }> = [];
 	/** Provider-bound inputs waiting until request preparation can no longer add a context boundary. */
 	private _pendingProviderMessages: AgentMessage[] = [];
 
@@ -560,6 +560,8 @@ export class AgentSession {
 	private _errorTriedRefs = new Set<string>();
 	/** Model to restore when `errorFallback.sticky` is false and the rerouted run finishes. */
 	private _errorRestoreModel: Model<any> | undefined = undefined;
+	/** Sticky fallback model to restore only if host abort interrupts its preparation. */
+	private _errorAbortRestoreModel: Model<any> | undefined = undefined;
 	/** Set once the chain is exhausted, so repeat failures in the same run stay quiet. */
 	private _errorFallbackExhausted = false;
 
@@ -1766,15 +1768,15 @@ export class AgentSession {
 	}
 
 	/**
-	 * Whether a host abort is settling. If so, drop what extensions queued while it
-	 * settled and the per-run continuation state; the caller must not continue (no
-	 * retry, fallback, or queued-message run). User-queued messages stay queued.
+	 * Whether a host abort is settling. If so, drop messages explicitly marked for
+	 * host-abort discard and the per-run continuation state; the caller must not
+	 * continue (no retry, fallback, or queued-message run). Other queued messages stay queued.
 	 * Checked before post-run handling, after every awaited step in it, and before
 	 * its result can start a continuation: the abort can land during any of them.
 	 */
 	private _hostAbortSettling(): boolean {
 		if (this._hostAbortsPending === 0) return false;
-		this._discardExtensionQueuedMessages();
+		this._discardHostAbortMessages();
 		this._lastAssistantMessage = undefined;
 		this._pendingNewContext = undefined;
 		if (this._retryAttempt > 0) {
@@ -2022,8 +2024,8 @@ export class AgentSession {
 			});
 
 			// Inject any pending "nextTurn" messages as context alongside the user message
-			for (const msg of this._pendingNextTurnMessages) {
-				messages.push(msg);
+			for (const { message } of this._pendingNextTurnMessages) {
+				messages.push(message);
 			}
 			this._pendingNextTurnMessages = [];
 
@@ -2276,10 +2278,15 @@ export class AgentSession {
 	 * @param message Custom message with customType, content, display, details
 	 * @param options.triggerTurn If true and not streaming, triggers a new LLM turn
 	 * @param options.deliverAs Delivery mode: "steer", "followUp", or "nextTurn"
+	 * @param options.discardOnHostAbort If true, drops this queued message on a host abort
 	 */
 	async sendCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "ephemeral">,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn";
+			discardOnHostAbort?: boolean;
+		},
 	): Promise<void> {
 		const appMessage = {
 			role: "custom" as const,
@@ -2291,13 +2298,22 @@ export class AgentSession {
 			...(message.ephemeral ? { ephemeral: true } : {}),
 			timestamp: Date.now(),
 		} satisfies CustomMessage<T>;
+		if (this._hostAbortsPending > 0 && options?.discardOnHostAbort) return;
 		if (options?.deliverAs === "nextTurn") {
-			this._pendingNextTurnMessages.push(appMessage);
+			this._pendingNextTurnMessages.push({
+				message: appMessage,
+				discardOnHostAbort: options.discardOnHostAbort ?? false,
+			});
+		} else if (this._hostAbortsPending > 0 && options?.triggerTurn) {
+			if (!options.discardOnHostAbort) {
+				this._pendingNextTurnMessages.push({ message: appMessage, discardOnHostAbort: false });
+			}
 		} else if (this.isStreaming) {
+			const queueOptions = { discardOnHostAbort: options?.discardOnHostAbort ?? false };
 			if (options?.deliverAs === "followUp") {
-				this.agent.followUp(appMessage);
+				this.agent.followUp(appMessage, queueOptions);
 			} else {
-				this.agent.steer(appMessage);
+				this.agent.steer(appMessage, queueOptions);
 			}
 		} else if (options?.triggerTurn) {
 			if (this.isCompacting) {
@@ -2400,36 +2416,40 @@ export class AgentSession {
 	/**
 	 * Abort current operation and wait for agent to become idle.
 	 *
-	 * By default this is a host (user) abort: it also discards messages extensions queued
-	 * with `sendMessage` (steer/followUp) and stops the post-run continuation (retry,
-	 * fallback, queued messages) so nothing resumes the cancelled run. User-queued
-	 * `steer`/`followUp` messages stay queued, as before, and are delivered with the next
-	 * prompt. `allowContinuation: true` keeps the old behaviour; an extension's own
-	 * `ctx.abort()` uses it so it can abort a call and queue its own re-issue.
+	 * By default this is a host (user) abort: it stops the post-run continuation (retry,
+	 * fallback, queued messages) so nothing resumes the cancelled run. Queued messages
+	 * survive unless `sendCustomMessage` marked them with `discardOnHostAbort`; those are
+	 * dropped, including messages queued while the abort settles. `allowContinuation: true`
+	 * keeps the old behavior; an extension's own `ctx.abort()` uses it so it can abort a
+	 * call and queue its own re-issue.
 	 */
 	async abort(options?: { allowContinuation?: boolean }): Promise<void> {
 		this.abortRetry();
-		this.agent.abort();
 		if (options?.allowContinuation) {
+			this.agent.abort();
 			await this.waitForIdle();
 			return;
 		}
-		this._discardExtensionQueuedMessages();
-		if (this.isIdle) return;
 		this._hostAbortsPending++;
+		this.agent.setQueueDeliverySuspended(true);
+		this.agent.abort();
+		this._discardHostAbortMessages();
 		try {
 			await this.waitForIdle();
 		} finally {
 			this._hostAbortsPending--;
+			if (this._hostAbortsPending === 0) {
+				this.agent.setQueueDeliverySuspended(false);
+			}
 		}
 	}
 
-	/**
-	 * Drop queued custom messages (extension `sendMessage` steer/followUp). User messages
-	 * (role "user", tracked in the visible steering/follow-up queues) are kept.
-	 */
-	private _discardExtensionQueuedMessages(): void {
-		this.agent.removeQueuedMessages((message) => message.role !== "user");
+	/** Drop only queued custom messages explicitly marked for host-abort discard. */
+	private _discardHostAbortMessages(): void {
+		this.agent.removeQueuedMessagesForHostAbort();
+		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
+			({ discardOnHostAbort }) => !discardOnHostAbort,
+		);
 	}
 
 	async waitForIdle(): Promise<void> {
@@ -4477,6 +4497,9 @@ export class AgentSession {
 		if (!settings.sticky && !this._errorRestoreModel && currentModel) {
 			this._errorRestoreModel = currentModel;
 		}
+		if (settings.sticky && currentModel) {
+			this._errorAbortRestoreModel = currentModel;
+		}
 		this._errorTriedRefs.add(next.ref);
 
 		// Drop the failed message from agent state (kept in session for history).
@@ -4486,6 +4509,9 @@ export class AgentSession {
 		}
 
 		const thinkingLevel = await this._applyEscalatedModel(next.model);
+		if (this._hostAbortsPending === 0) {
+			this._errorAbortRestoreModel = undefined;
+		}
 
 		this._emit({
 			type: "error_fallback",
@@ -4515,6 +4541,7 @@ export class AgentSession {
 	 */
 	private _forgetErrorFallbackRestore(): void {
 		this._errorRestoreModel = undefined;
+		this._errorAbortRestoreModel = undefined;
 	}
 
 	/**
@@ -4525,8 +4552,10 @@ export class AgentSession {
 	private async _finishErrorFallback(): Promise<void> {
 		this._errorTriedRefs.clear();
 		this._errorFallbackExhausted = false;
-		const restore = this._errorRestoreModel;
+		const restore =
+			this._errorRestoreModel ?? (this._hostAbortsPending > 0 ? this._errorAbortRestoreModel : undefined);
 		this._errorRestoreModel = undefined;
+		this._errorAbortRestoreModel = undefined;
 		if (!restore || modelsAreEqual(restore, this.model)) return;
 		const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(restore);
 		const thinkingLevel = await this._applyEscalatedModel(restore);

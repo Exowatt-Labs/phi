@@ -105,9 +105,10 @@ interface AgentSession {
   compact(customInstructions?: string): Promise<CompactionResult>;
   abortCompaction(): void;
 
-  // Abort current operation. Discards extension-queued sendMessage() steer/followUp messages and
-  // stops retries/fallbacks/queued continuations; user-queued steer/followUp stay queued.
-  // allowContinuation: true keeps them (used by an extension's own ctx.abort()).
+  // Abort current operation. Discards only sendMessage() steer/followUp messages marked
+  // discardOnHostAbort; other extension messages and user-queued steer/followUp stay queued.
+  // Stops retries/fallbacks/queued continuations. allowContinuation: true keeps queued messages
+  // (used by an extension's own ctx.abort()).
   abort(options?: { allowContinuation?: boolean }): Promise<void>;
 
   // Cleanup

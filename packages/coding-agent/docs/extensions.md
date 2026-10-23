@@ -1031,7 +1031,7 @@ pi.on("tool_result", async (event, ctx) => {
 
 Control flow helpers. `ctx.isIdle()` is false while Pi is processing an agent run, automatic retry, auto-compaction retry, or queued continuation.
 
-`ctx.abort()` aborts the current call but lets the run continue with messages the extension queues afterwards (for example a re-issue note via `pi.sendMessage(..., { deliverAs: "steer" })`). In the interactive TUI it also clears the queues and restores user-queued messages to the editor, like Esc. A user abort discards extension-queued `steer`/`followUp` messages so the cancelled run does not resume: Esc in the TUI clears every queue, and RPC `abort` / SDK `session.abort()` drop extension messages (including ones queued while the abort settles) while keeping user-queued messages.
+`ctx.abort()` aborts the current call but lets the run continue with messages the extension queues afterwards (for example a re-issue note via `pi.sendMessage(..., { deliverAs: "steer" })`). In the interactive TUI it also clears the queues and restores user-queued messages to the editor, like Esc. A host abort through RPC `abort` or SDK `session.abort()` stops retries, fallback, and queued continuations. It preserves extension-queued messages by default, including messages queued while the abort settles; pass `discardOnHostAbort: true` for a retry instruction that must not outlive the cancelled run. User-queued messages remain queued for the next prompt. Esc in the TUI clears every queue.
 
 ### ctx.shutdown()
 
@@ -1463,7 +1463,8 @@ pi.sendMessage({
   - `"steer"` (default) - Queues the message while streaming. Delivered after the current assistant turn finishes executing its tool calls, before the next LLM call.
   - `"followUp"` - Waits for agent to finish. Delivered only when agent has no more tool calls.
   - `"nextTurn"` - Queued for next user prompt. Does not interrupt or trigger anything.
-- `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`).
+- `triggerTurn: true` - If agent is idle, trigger an LLM response immediately. Only applies to `"steer"` and `"followUp"` modes (ignored for `"nextTurn"`). If called from `agent_settled` while a host abort is settling, an unmarked message waits for the next prompt instead of starting a run; a message marked `discardOnHostAbort` is dropped.
+- `discardOnHostAbort: true` - Drop this queued message when a host aborts. Defaults to `false`, so custom messages such as subagent results and questions survive for the next prompt. Use this only for retry instructions that should be discarded with the run they would re-issue.
 
 Set `ephemeral: true` on the message to keep it in the session for display and forensics while excluding it from LLM context after the next assistant message exists. Without `ephemeral`, custom messages remain in context for the rest of the session.
 
