@@ -2046,7 +2046,8 @@ export class AgentSession {
 			});
 
 			// Inject any pending "nextTurn" messages as context alongside the user message
-			for (const { message } of this._pendingNextTurnMessages) {
+			for (const { message, discardOnHostAbort } of this._pendingNextTurnMessages) {
+				if (discardOnHostAbort) this._hostAbortDiscardMessages.add(message);
 				messages.push(message);
 			}
 			this._pendingNextTurnMessages = [];
