@@ -168,8 +168,12 @@ class PendingMessageQueue {
 	}
 
 	remove(predicate: (message: AgentMessage) => boolean): AgentMessage[] {
-		const removed = this.messages.filter(({ message }) => predicate(message)).map(({ message }) => message);
-		if (removed.length > 0) this.messages = this.messages.filter(({ message }) => !predicate(message));
+		const removed: AgentMessage[] = [];
+		this.messages = this.messages.filter(({ message }) => {
+			if (!predicate(message)) return true;
+			removed.push(message);
+			return false;
+		});
 		return removed;
 	}
 
