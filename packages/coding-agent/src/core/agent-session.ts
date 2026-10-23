@@ -226,7 +226,7 @@ export type AgentSessionEvent =
 			tried: string[];
 	  }
 	| {
-			/** Non-sticky mode only: the chain head was restored after an escalated run. */
+			/** The original model was restored after a non-sticky run or an uncommitted sticky host abort. */
 			type: "refusal_fallback_restored";
 			to: string;
 	  }
@@ -557,6 +557,8 @@ export class AgentSession {
 	private _refusalTriedRefs = new Set<string>();
 	/** Model to restore when `refusalFallback.sticky` is false and the escalated run finishes. */
 	private _refusalRestoreModel: Model<any> | undefined = undefined;
+	/** Sticky refusal model to restore only if host abort interrupts an uncommitted escalation. */
+	private _refusalAbortRestoreModel: AgentState["model"] | undefined = undefined;
 	/** Remaining synthetic refusals for PI_DEBUG_FORCE_REFUSAL; see _takeForcedRefusal. */
 	private _forcedRefusalsRemaining = Number.parseInt(process.env.PI_DEBUG_FORCE_REFUSAL ?? "0", 10) || 0;
 
@@ -1271,6 +1273,7 @@ export class AgentSession {
 					assistantMsg.stopReason !== "aborted" &&
 					!isRefusalAssistantError(assistantMsg)
 				) {
+					this._refusalAbortRestoreModel = undefined;
 					this._errorAbortRestoreModel = undefined;
 				}
 
@@ -2520,7 +2523,7 @@ export class AgentSession {
 
 		const persist = options?.persist ?? true;
 		const previousModel = this.model;
-		this._forgetErrorFallbackRestore();
+		this._forgetFallbackRestore();
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
@@ -2571,7 +2574,7 @@ export class AgentSession {
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(next.thinkingLevel);
 
 		// Apply model
-		this._forgetErrorFallbackRestore();
+		this._forgetFallbackRestore();
 		this.agent.state.model = next.model;
 		this.sessionManager.appendModelChange(next.model.provider, next.model.id);
 		this.settingsManager.setDefaultModelAndProvider(next.model.provider, next.model.id);
@@ -2604,7 +2607,7 @@ export class AgentSession {
 		const nextModel = availableModels[nextIndex];
 
 		const thinkingLevel = this._getThinkingLevelForModelSwitch();
-		this._forgetErrorFallbackRestore();
+		this._forgetFallbackRestore();
 		this.agent.state.model = nextModel;
 		this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
 		this.settingsManager.setDefaultModelAndProvider(nextModel.provider, nextModel.id);
@@ -4362,6 +4365,7 @@ export class AgentSession {
 	 * @returns true if the caller should continue the agent on a new model
 	 */
 	private async _prepareRefusalFallback(message: AssistantMessage): Promise<boolean> {
+		const run = this._run;
 		const settings = this.settingsManager.getRefusalFallbackSettings();
 		const currentModel = this.model;
 		const details = getRefusalDetails(message);
@@ -4369,6 +4373,7 @@ export class AgentSession {
 		if (!settings.enabled || settings.chain.length === 0) return false;
 
 		const chain = await this._resolveFallbackChain(settings.chain);
+		if (run?.hostAborted || this._run !== run) return false;
 		// The model that just declined never gets another turn in this escalation, and
 		// neither does anything already tried since the last answered turn.
 		this._refusalTriedRefs.add(from);
@@ -4391,6 +4396,9 @@ export class AgentSession {
 		if (!settings.sticky && !this._refusalRestoreModel && currentModel) {
 			this._refusalRestoreModel = currentModel;
 		}
+		if (settings.sticky && !this._refusalAbortRestoreModel && currentModel) {
+			this._refusalAbortRestoreModel = currentModel;
+		}
 		this._refusalTriedRefs.add(next.ref);
 
 		// Drop the declined message from agent state (kept in session for history).
@@ -4400,6 +4408,7 @@ export class AgentSession {
 		}
 
 		await this._applyEscalatedModel(next.model);
+		if (run?.hostAborted || this._run !== run) return false;
 
 		this._emit({
 			type: "refusal_fallback",
@@ -4450,13 +4459,15 @@ export class AgentSession {
 
 	/**
 	 * End-of-run bookkeeping for the ladder: clear the per-escalation memory and,
-	 * when `refusalFallback.sticky` is false, put the chain head back so the next
-	 * turn starts from the preferred model again.
+	 * when non-sticky or host-aborted before a sticky rung answered, restore the
+	 * pre-escalation model.
 	 */
 	private async _finishRefusalFallback(): Promise<void> {
 		this._refusalTriedRefs.clear();
-		const restore = this._refusalRestoreModel;
+		const restore =
+			this._refusalRestoreModel ?? (this._run?.hostAborted ? this._refusalAbortRestoreModel : undefined);
 		this._refusalRestoreModel = undefined;
+		this._refusalAbortRestoreModel = undefined;
 		if (!restore || modelsAreEqual(restore, this.model)) return;
 		await this._applyEscalatedModel(restore);
 		this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(restore) });
@@ -4552,7 +4563,7 @@ export class AgentSession {
 	}
 
 	/**
-	 * Drop the model a non-sticky reroute was going to restore.
+	 * Drop error-fallback restores and the uncommitted sticky refusal restore.
 	 *
 	 * Called from every explicit model change — `setModel` (the user, an extension,
 	 * or an RPC host) and both cycle paths — because the restore is a promise to
@@ -4562,10 +4573,12 @@ export class AgentSession {
 	 * the user had just made. Whoever changes the model deliberately owns it from
 	 * that point.
 	 *
-	 * Deliberately does not touch `_errorTriedRefs`: which rungs this run has
+	 * The non-sticky refusal restore is separate and remains an end-of-run obligation.
+	 * Deliberately does not touch the tried refs: which rungs this run has
 	 * already burned stays true regardless of who is driving.
 	 */
-	private _forgetErrorFallbackRestore(): void {
+	private _forgetFallbackRestore(): void {
+		this._refusalAbortRestoreModel = undefined;
 		this._errorRestoreModel = undefined;
 		this._errorAbortRestoreModel = undefined;
 	}
