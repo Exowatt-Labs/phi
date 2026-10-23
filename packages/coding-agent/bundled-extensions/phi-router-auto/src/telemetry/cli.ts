@@ -18,7 +18,7 @@ export const CLI_USAGE = `usage: phir-telemetry <command>
   login [--no-browser]   log in with your Exowatt browser session (device code); needed once per install
   status                 login, consent, unsent events, and your counts on the server
   logout                 revoke this install's token; uploads stop (unsent events stay local)
-  delete [--yes]         delete every event you uploaded, and the unsent ones on this machine`;
+  delete [--yes]         delete every event you uploaded, and the unsent ones on this machine (requires login)`;
 
 export interface CliIo {
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -59,7 +59,7 @@ export async function runCli(args: readonly string[], io: CliIo): Promise<number
         }
         const { token: _t, email: _e, ...keep } = c;
         writeTelemetryConfig(configPath, keep);
-        io.out("phir-telemetry: logged out; uploads stop. Unsent events stay in the local spool (phir-telemetry delete removes them).");
+        io.out("phir-telemetry: logged out; uploads stop. Unsent events stay in the local spool; to delete them and your server copy, run phir-telemetry login, then phir-telemetry delete.");
         return 0;
       }
       case "delete": return await del(rest, io, f, configPath, cfg());

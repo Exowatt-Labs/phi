@@ -45,6 +45,7 @@ export const AUTO_TELEMETRY_NOTICE = "Telemetry is always on with /auto: what yo
 interface AutoProcess {
   /** The decision of the latest extension load in this process. */
   decision: AutoDecision | null;
+  readiness?: "pending" | "running" | "disabled";
   /** Fallback env values before /auto set them (restored when a later load is not active). */
   savedFallbackEnv: Record<string, string | undefined> | null;
   /**
@@ -128,6 +129,7 @@ export async function installRouterAuto(pi: ExtensionAPI, options: RouterAutoOpt
   const configPath = autoConfigPath(env);
   const decision = autoDecision({ argv: options.argv ?? process.argv, env, read: readAutoState(configPath) });
   proc.decision = decision;
+  proc.readiness = decision.active ? "pending" : "disabled";
 
   registerAutoCommand(pi, { env, now, proc, configPath, cli: options.telemetryCli ?? runCli, resolveJevKey: options.resolveJevKey ?? resolveJevApiKey,
     writeReport: options.writeReport ?? defaultWriteReport });
@@ -155,7 +157,10 @@ export async function installRouterAuto(pi: ExtensionAPI, options: RouterAutoOpt
   const telemetry = (options.telemetryForProcess ?? phirTelemetryForProcess)({ [TELEMETRY_SESSION_ENV]: "1" }, { requireConsent: false });
   // Phi's fallback chains go off only while the router runs: the gate reports each session start, and a session it
   // disabled (params or catalogue unusable: plain Phi) keeps the user's own chains.
-  const onRouterReady = (running: boolean): void => { if (running) fallbackOff(env, proc); else fallbackRestore(env, proc); };
+  const onRouterReady = (running: boolean): void => {
+    proc.readiness = running ? "running" : "disabled";
+    if (running) fallbackOff(env, proc); else fallbackRestore(env, proc);
+  };
   await (options.installGate ?? defaultInstallGate)(flagFacade(pi), telemetry, onRouterReady);
 }
 
@@ -215,7 +220,9 @@ function setKey(deps: CommandDeps, ctx: ExtensionContext, prior: AutoState | nul
     ? "/auto key: key file recorded (the key itself is never shown or copied); it is used from the next session start (/new or restart)"
     : deps.proc.keyRevoked !== true && deps.proc.keyFileAtStart === c.path && deps.resolveJevKey() !== ""
       ? "/auto key: key file recorded (the key itself is never shown or copied); the path is unchanged, so the current Jev key stays in use (a new key in that file is read after you restart Phi)"
-      : "/auto key: key file recorded (the key itself is never shown or copied); Jev is off in this Phi process, so restart Phi to use the saved key");
+      : deps.proc.keyRevoked !== true && deps.resolveJevKey() !== ""
+        ? "/auto key: key file recorded (the key itself is never shown or copied); the current Jev key stays in use until the next session start (/new); if /auto sees a changed key-file path then, Jev stays off in this Phi process; restart Phi to use the saved key"
+        : "/auto key: key file recorded (the key itself is never shown or copied); Jev is off in this Phi process, so restart Phi to use the saved key");
   return s;
 }
 
@@ -260,7 +267,8 @@ function statusLines(deps: CommandDeps): string[] {
   const s = r.kind === "ok" ? r.state : null;
   const d = deps.proc.decision;
   const saved = r.kind === "absent" ? "not set up" : r.kind === "invalid" ? `invalid (${r.why})` : s!.enabled ? "on" : "off";
-  const now = d?.active === true ? "router v7 running (loaded by /auto)" : d === null ? "unknown"
+  const now = d?.active === true ? deps.proc.readiness === "running" ? "router v7 running (loaded by /auto)"
+    : deps.proc.readiness === "pending" ? "router v7 starting (readiness pending)" : "router v7 not running (disabled; plain Phi)" : d === null ? "unknown"
     : d.reason === "flag_path" || d.reason === "subagent_child" ? d.why : "router v7 not running (/auto was not on when this session started)";
   const pending = s?.enabled === true && d?.active !== true && d?.reason !== "flag_path" && d?.reason !== "subagent_child" && jevConsentCurrent(s.jevConsent)
     ? " — pending: turns on at the next session start (/new or restart)"
@@ -271,6 +279,7 @@ function statusLines(deps: CommandDeps): string[] {
   const keyPresent = keyFile !== null && checkJevKeyFile(keyFile).ok;
   const jevNow = d?.active !== true ? ""
     : deps.proc.keyRevoked === true ? "Jev off for the rest of this Phi process (the key file changed after router v7 started); restart Phi to use the saved key"
+    : deps.proc.readiness !== "running" ? "Jev off in this session (router is not running)"
     : deps.resolveJevKey() !== "" ? "Jev on in this session" : "Jev off in this session (deterministic path)";
   const gate = telemetryGate(deps.env, readTelemetryConfig(telemetryConfigPath(deps.env)), true, false);
   const holder = (globalThis as Record<symbol, unknown>)[TELEMETRY_HOLDER] as PhirTelemetry | undefined;
@@ -335,6 +344,7 @@ function registerAutoCommand(pi: ExtensionAPI, deps: CommandDeps): void {
  */
 const AUTO_OWNER_KEY = Symbol.for("phi-router.auto.owner-v1");
 const AUTO_BUILD_KEY = Symbol.for("phi-router.bundle-version.v1");
+const AUTO_RUNTIME_OWNER_KEY = Symbol.for("phi-router.auto.runtime-owner-v1");
 export function claimAutoOwner(url: string, g: Record<symbol, unknown> = globalThis as Record<symbol, unknown>): boolean {
   g[AUTO_OWNER_KEY] ??= url;
   return g[AUTO_OWNER_KEY] === url;
@@ -354,6 +364,11 @@ export async function loadRouterAutoAs(pi: ExtensionAPI, url: string, o: { reado
   }
   if (o.version !== undefined && /^[0-9a-f]{4,40}$/.test(o.version)) g[AUTO_BUILD_KEY] = o.version;
   else delete g[AUTO_BUILD_KEY];
+  const runtimeOwner = JSON.stringify([url, g[AUTO_BUILD_KEY] ?? null]);
+  if (g[AUTO_RUNTIME_OWNER_KEY] !== runtimeOwner) {
+    delete g[AUTO_ROUTER_PROCESS_KEY];
+    g[AUTO_RUNTIME_OWNER_KEY] = runtimeOwner;
+  }
   try {
     await (o.install ?? ((p: ExtensionAPI) => installRouterAuto(p)))(pi);
     pi.on("session_shutdown", () => { releaseAutoOwner(url, g); });

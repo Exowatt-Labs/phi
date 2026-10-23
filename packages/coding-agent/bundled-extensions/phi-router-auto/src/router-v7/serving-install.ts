@@ -28,6 +28,7 @@ import { v7Tools } from "../router-v41/v7-live.ts";
 import { parseTokenRatioParams, type TokenRatioParams } from "../router-v41/token-ratio.ts";
 import type { DecisionLogRecord, DegradedCheck } from "../router-v41/types.ts";
 import { currentAction } from "./phi-action.ts";
+import { usageTotal } from "./host-shared.ts";
 import type { RouterV41RequestCore, RouterV7HostOptions, RouterV7Runtime, RouterV7State } from "./state-types.ts";
 
 /** The cold-point token-ratio table (catalogue), used when the arm declares no params.v6.ev.tokenRatio. */
@@ -57,7 +58,7 @@ export interface RouterServingDeps {
   readonly options: RouterV7HostOptions;
   readonly processState: {
     readonly routerV41?: RouterV41RequestCore & { readonly errorSignals?: { readonly pending?: unknown }; readonly trajectory?: { readonly pending?: unknown } };
-    readonly routerV7?: Pick<RouterV7State, "servingKey" | "servingRefusalKey" | "servingStart" | "usage" | "lastPrompt">;
+    readonly routerV7?: Pick<RouterV7State, "servingKey" | "servingRefusalKey" | "servingStart" | "usage">;
   };
   readonly shadowSource: () => unknown;
   readonly shadow: { readonly task: () => { readonly atMs: number } | null };
@@ -80,6 +81,24 @@ export interface RouterServingDeps {
 export function installRouterServing(pi: ExtensionAPI, d: RouterServingDeps): ServingHandle {
   const { options, processState, shadowSource, shadow, setterCause, mutationToken, gateCause, boundary, runtime, record, degrade, v41Now, v41Log, v41RecordId, obsAction } = d;
   const v6on = (): boolean => d.v6 !== undefined && d.v6.on();
+  let pendingPromptTokens = 0;
+  let unservedPromptTokens = 0;
+  pi.on("before_agent_start", (event) => { pendingPromptTokens = Math.ceil(event.prompt.length / 4); });
+  const clearPendingPrompt = () => { pendingPromptTokens = 0; };
+  const clearPromptEstimates = () => { pendingPromptTokens = 0; unservedPromptTokens = 0; };
+  pi.on("message_end", (event) => {
+    if (event.message.role === "user") {
+      unservedPromptTokens = trailingTokensEstimate([{ type: "message", message: event.message }]);
+      clearPendingPrompt();
+    } else if (event.message.role === "assistant" && event.message.stopReason !== "error" && event.message.stopReason !== "aborted" && (usageTotal(event.message) ?? 0) > 0) {
+      clearPromptEstimates();
+    }
+  });
+  pi.on("before_provider_request", clearPendingPrompt);
+  pi.on("agent_end", clearPendingPrompt);
+  pi.on("agent_settled", clearPendingPrompt);
+  pi.on("session_start", clearPromptEstimates);
+  pi.on("session_shutdown", clearPromptEstimates);
   const v7WindowGate = (ctx: ExtensionContext): TargetWindowGate | undefined => {
     const live = runtime()?.routerV41;
     const v7 = live?.v7;
@@ -88,8 +107,11 @@ export function installRouterServing(pi: ExtensionAPI, d: RouterServingDeps): Se
     if (v7 == null || state === undefined || pool === undefined) return undefined;
     const context = state.usage.lastContext();
     let trailingTokens = 0;
-    try { trailingTokens = trailingTokensEstimate(ctx.sessionManager?.getBranch?.() ?? []); } catch { /* same unreadable-branch fallback as the turn engine */ }
-    trailingTokens += Math.ceil(state.lastPrompt.length / 4);
+    try {
+      const branch = ctx.sessionManager?.getBranch?.();
+      trailingTokens = branch === undefined ? unservedPromptTokens : trailingTokensEstimate(branch);
+    } catch { trailingTokens = unservedPromptTokens; }
+    trailingTokens += pendingPromptTokens;
     const registry = ctx.modelRegistry as { find?: (provider: string, model: string) => unknown } | undefined;
     return v7Tools(v7.params, v7.tables, pool, {
       registryFind: typeof registry?.find === "function" ? (provider, model) => registry.find!(provider, model) : null,

@@ -221,10 +221,11 @@ export class PhirTelemetry {
     } catch { /* never reaches Phi */ }
   }
 
-  /** Re-read the config (a logout or a new login in another shell) and say whether an event may be spooled now. */
-  private canSpool(): boolean {
-    this.refresh();
-    return this.gate.active && this.session !== null && this.authStoppedToken === null;
+  /** Re-read the config and bind event admission to the ready spool generation (null = not admitted). */
+  private canSpool(): number | null {
+    if (!this.refresh().active || this.session === null || this.authStoppedToken !== null) return null;
+    const status = this.spool.gateStatus();
+    return status.kind === "ready" ? status.generation : null;
   }
 
   /**
@@ -233,15 +234,14 @@ export class PhirTelemetry {
    */
   prompt(p: { readonly turnId: string; readonly text: string; readonly route: TelemetryRoute; readonly withheld?: string }): void {
     try {
-      if (!this.canSpool()) return;
+      const generation = this.canSpool();
+      if (generation === null) return;
       this.finalize();
       const text = typeof p.text === "string" ? p.text : "";
       const prepared: Promise<TelemetryText> = p.withheld !== undefined
         ? Promise.resolve({ text: p.withheld, redaction: { applied: false, replacements: 0 }, truncated: 0, withheld: true })
         : new Promise<void>((r) => setImmediate(r)).then(() => this.redact(text, PROMPT_MAX_CHARS));
       prepared.catch(() => undefined);
-      const generation = this.spool.readGenerationSync();
-      if (generation === null) return;
       const pending: Pending = { base: { kind: "prompt", event_id: this.uuid(), ts: new Date(this.now()).toISOString(), session_id: this.session!, turn_id: p.turnId },
         route: p.route, generation, prepared, served: undefined };
       this.pending = pending;
@@ -271,10 +271,9 @@ export class PhirTelemetry {
   /** A /rf or /router good|bad: one event tied to the last prompt of this session (redacted and spooled in order). */
   async feedback(f: { readonly rating: "good" | "bad" | null; readonly text: string }): Promise<{ readonly sent: boolean; readonly why: string }> {
     try {
-      if (!this.canSpool()) return { sent: false, why: this.authStoppedToken !== null ? "the collector rejected this login; run /auto telemetry login" : this.session === null ? "telemetry session has not started" : this.gate.why };
+      const generation = this.canSpool();
+      if (generation === null) return { sent: false, why: this.authStoppedToken !== null ? "the collector rejected this login; run /auto telemetry login" : this.session === null ? "telemetry session has not started" : this.gate.why };
       this.finalize();
-      const generation = this.spool.readGenerationSync();
-      if (generation === null) return { sent: false, why: "telemetry delete generation is unreadable" };
       const base = { kind: "feedback" as const, event_id: this.uuid(), ts: new Date(this.now()).toISOString(), session_id: this.session!, turn_id: this.lastTurn,
         rating: f.rating === "good" || f.rating === "bad" ? f.rating : null };
       const text = typeof f.text === "string" ? f.text : "";
