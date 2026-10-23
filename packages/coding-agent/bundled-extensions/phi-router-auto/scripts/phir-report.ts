@@ -2,10 +2,12 @@
 /**
  * Report for router v7: reads the user's LOCAL decision log and writes an aggregates-only JSON plus a short human summary.
  * The user decides whether to send the file (docs/guides/auto.md). Read-only on the log, $0, no network. Users run it as
- * `/auto report` (extensions/router-auto.ts, writePhirReport); from a shell:
+ * `/auto report` (extensions/router-auto.ts, writePhirReport); from a shell, with this file's path in the copy you run
+ * (a phi-router checkout: scripts/phir-report.ts; Phi's built-in copy:
+ * <phi>/packages/coding-agent/bundled-extensions/phi-router-auto/scripts/phir-report.ts):
  *
  *   node scripts/phir-report.ts [--log <decisions.jsonl>] [--out <report.json>]
- *   npm run phir-report -- [--log …] [--out …]
+ *   npm run phir-report -- [--log …] [--out …]     (phi-router checkout only; Phi has no such npm script)
  *
  * Defaults: --log ~/.local/state/phi-router/v7/decisions.jsonl, --out ~/.local/state/phi-router/v7/reports/
  * phir-report-<day>.json (mode 0600).
@@ -613,6 +615,6 @@ function main(argv: readonly string[]): void {
   console.log("It holds counts only (no message text, names, paths or ids). Look it over, then send the file to Andrew over internal channels.");
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(`phir-report: ${(error as Error).message}`); process.exit(1); }
 }

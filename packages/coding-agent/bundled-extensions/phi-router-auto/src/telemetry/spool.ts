@@ -9,11 +9,45 @@
  * deleted and counted (stats.json). Nothing here throws to the caller of append(); I/O errors are counted.
  */
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { renameSync } from "node:fs";
+import { appendFile, chmod, link, mkdir, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { readFileSync, renameSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 
 export const SPOOL_CAP_BYTES = 50 * 1024 * 1024;
+export const DELETE_LEASE_WAIT_MS = 15_000;
+
+export type SpoolAcceptance = { readonly accepted: true; readonly why: "queued locally" } | { readonly accepted: false; readonly why: string };
+export type CoordinationStatus =
+  | { readonly kind: "ready"; readonly generation: number }
+  | { readonly kind: "blocked"; readonly why: string; readonly owner: "live" | "dead" | "unknown"; readonly generation: number | null };
+/** Hot-path gate: barrier presence and readable state only, never owner classification. */
+export type GateStatus = { readonly kind: "ready"; readonly generation: number } | { readonly kind: "blocked"; readonly why: string };
+
+/** A deletion that has rotated the generation under a barrier this object created. Only its holder can finish it. */
+export interface DeleteTransaction {
+  /** The epoch the deletion rotated to. */
+  readonly generation: number;
+  /** Throws unless the barrier still holds this transaction's exact bytes and the generation is still the rotated epoch. */
+  verify(): Promise<void>;
+  /** verify(), then remove the barrier. */
+  release(): Promise<void>;
+}
+
+/** The server copy a deletion erases. Held in memory only; the token is kept as a digest and never written. */
+export interface DeleteTarget { readonly url: string; readonly installId: string | null; readonly tokenDigest: string }
+
+/** Cached account labels cannot attest that a replacement credential erases the original target. */
+export const sameDeleteTarget = (a: DeleteTarget, b: DeleteTarget): boolean =>
+  a.url === b.url && a.installId === b.installId && a.tokenDigest === b.tokenDigest;
+
+/** A granted deletion attempt: complete() after confirmed local and remote deletion, fail() otherwise (barrier retained). */
+export interface DeleteAttempt {
+  /** Whether this live owner can retry a failed attempt in-process. */
+  readonly retryable: boolean;
+  complete(): Promise<void>;
+  fail(why: string): void;
+}
 
 export interface SpoolStats {
   droppedEvents: number;
@@ -34,6 +68,10 @@ export interface SpoolOptions {
   readonly pid?: number;
   /** Whether a process id is alive (default: process.kill(pid, 0); EPERM counts as alive). */
   readonly pidAlive?: (pid: number) => boolean;
+  /** Process start identity lookup. Only this spool's own immutable identity is cached. */
+  readonly processStart?: (pid: number) => string | null;
+  /** Maximum lease drain wait before deletion remains visibly blocked (default 15 s). */
+  readonly deleteLeaseWaitMs?: number;
   /** The append primitive (tests inject ENOSPC / EACCES); default fs/promises appendFile. */
   readonly appendFile?: (path: string, data: string) => Promise<void>;
 }
@@ -41,9 +79,42 @@ export interface SpoolOptions {
 export interface Claimed { readonly path: string; readonly readyName: string; readonly lines: string[] }
 
 const defaultAlive = (pid: number): boolean => {
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; }
 };
 const pad = (n: number): string => String(Math.max(0, Math.floor(n))).padStart(15, "0");
+const BARRIER = "delete.lock";
+const GENERATION = "delete.generation";
+const DRAIN_TIMEOUT = "telemetry delete timed out waiting for upload leases to finish";
+
+interface Owner { pid: number; start: string; token: string }
+
+function readProcessStart(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
+    return fields[19] ?? null; // /proc stat field 22 (starttime), after fields 1-2
+  } catch { /* macOS / non-proc platforms */ }
+  try { return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 1_000 }).trim() || null; }
+  catch { return null; }
+}
+
+
+let ownProcessStart: string | null | undefined;
+function processStart(pid: number): string | null {
+  if (pid !== process.pid) return readProcessStart(pid);
+  if (ownProcessStart === undefined) ownProcessStart = readProcessStart(pid);
+  return ownProcessStart;
+}
+
+function parseOwner(text: string): Owner | null {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (typeof value !== "object" || value === null || !("pid" in value) || !("start" in value) || !("token" in value)) return null;
+    const { pid, start, token } = value;
+    return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && typeof start === "string" && start.length > 0 && typeof token === "string" && token.length > 0
+      ? { pid, start, token } : null;
+  } catch { return null; }
+}
 
 export class Spool {
   readonly dir: string;
@@ -52,6 +123,9 @@ export class Spool {
   private readonly pid: number;
   private readonly tok: string;
   private readonly alive: (pid: number) => boolean;
+  private readonly lookupStart: (pid: number) => string | null;
+  private ownStart: string | null | undefined;
+  private readonly deleteLeaseWaitMs: number;
   private queue: Promise<void> = Promise.resolve();
   private seq = 0;
   private dirReady = false;
@@ -68,6 +142,9 @@ export class Spool {
     this.pid = o.pid ?? process.pid;
     this.tok = randomUUID().slice(0, 8);
     this.alive = o.pidAlive ?? defaultAlive;
+    this.lookupStart = o.processStart ?? processStart;
+    this.deleteLeaseWaitMs = o.deleteLeaseWaitMs ?? DELETE_LEASE_WAIT_MS;
+    if (!Number.isFinite(this.deleteLeaseWaitMs) || this.deleteLeaseWaitMs < 0) throw new Error("telemetry delete lease wait must be finite and nonnegative");
     this.appendFn = o.appendFile ?? ((p, d) => appendFile(p, d, { mode: 0o600 }));
   }
 
@@ -81,21 +158,204 @@ export class Spool {
     this.dirReady = true;
   }
 
-  /** Queue one event line (fire and forget). Over the size cap, the live file is sealed and the oldest files dropped first. */
-  append(event: object): void {
-    let line: string;
-    try { line = `${JSON.stringify(event)}\n`; } catch { return; }
-    this.unsealed += 1;
-    this.queue = this.queue.then(async () => {
-      await this.ensureDir();
-      if (this.approxBytes === null) this.approxBytes = await this.totalBytes();
-      if (this.approxBytes + line.length > this.capBytes) {
-        await this.sealNow();
-        await this.enforceCap();
+  /** Missing generation is the initial epoch; malformed/unreadable state fails closed. */
+  readGenerationSync(): number | null {
+    try {
+      const raw = readFileSync(join(this.dir, GENERATION), "utf8").trim();
+      return /^(0|[1-9][0-9]*)$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+    } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? 0 : null; }
+  }
+
+  private async publishExclusive(path: string, text: string): Promise<void> {
+    const tmp = join(this.dir, `.coord-${randomUUID()}.tmp`);
+    try {
+      await writeFile(tmp, text, { mode: 0o600, flag: "wx" });
+      await link(tmp, path); // atomic publication: readers never observe a partial owner record
+    } finally { await unlink(tmp).catch(() => undefined); }
+  }
+
+  private startOf(pid: number): string | null {
+    if (pid !== this.pid) return this.lookupStart(pid);
+    if (this.ownStart === undefined) this.ownStart = this.lookupStart(pid);
+    return this.ownStart;
+  }
+
+  private ownerState(owner: Owner): "live" | "dead" | "unknown" {
+    try {
+      if (!this.alive(owner.pid)) return "dead";
+      const start = this.startOf(owner.pid);
+      return start === null ? "unknown" : start === owner.start ? "live" : "dead";
+    } catch { return "unknown"; }
+  }
+
+  /** Whether a barrier is present; an unreadable directory counts as present (fail closed). */
+  barrierPresentSync(): boolean {
+    try { statSync(join(this.dir, BARRIER)); return true; }
+    catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; }
+  }
+
+  gateStatus(): GateStatus {
+    const generation = this.readGenerationSync();
+    try {
+      readFileSync(join(this.dir, BARRIER), "utf8");
+      return { kind: "blocked", why: "telemetry deletion is blocked by a retained barrier; no events are accepted or uploaded (/auto telemetry status shows its owner)" };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { kind: "blocked", why: "telemetry deletion barrier is unreadable; blocked fail-closed" };
+    }
+    if (generation === null) return { kind: "blocked", why: "telemetry delete generation is unreadable; blocked fail-closed" };
+    if (this.startOf(this.pid) === null) return { kind: "blocked", why: "telemetry coordination cannot identify this process; blocked fail-closed" };
+    return { kind: "ready", generation };
+  }
+
+  /** Read-only diagnostics. A dead owner never authorizes releasing an interrupted deletion. */
+  coordinationStatus(): CoordinationStatus {
+    const generation = this.readGenerationSync();
+    try {
+      const owner = parseOwner(readFileSync(join(this.dir, BARRIER), "utf8"));
+      const state = owner === null ? "unknown" : this.ownerState(owner);
+      return { kind: "blocked", why: `telemetry deletion is blocked by a retained barrier (owner ${state}); no events are accepted or uploaded`, owner: state, generation };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return { kind: "blocked", why: "telemetry deletion barrier is unreadable; blocked fail-closed", owner: "unknown", generation };
+    }
+    if (generation === null) return { kind: "blocked", why: "telemetry delete generation is unreadable; blocked fail-closed", owner: "unknown", generation };
+    if (this.startOf(this.pid) === null) return { kind: "blocked", why: "telemetry coordination cannot identify this process; blocked fail-closed", owner: "unknown", generation };
+    return { kind: "ready", generation };
+  }
+
+  private ownerRecord(): Owner {
+    const start = this.startOf(this.pid);
+    if (start === null) throw new Error("telemetry coordination cannot identify this process; failing closed");
+    return { pid: this.pid, start, token: randomUUID() };
+  }
+
+  private async acquireLease(expectedGeneration?: number): Promise<{ generation: number; release: () => Promise<void> } | null> {
+    await this.ensureDir();
+    if (await this.exists(BARRIER)) return null;
+    const generation = this.readGenerationSync();
+    if (generation === null || (expectedGeneration !== undefined && generation !== expectedGeneration)) return null;
+    const owner = this.ownerRecord();
+    const path = join(this.dir, `lease-${owner.pid}-${owner.token}.json`);
+    try { await this.publishExclusive(path, JSON.stringify(owner)); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") return null;
+      throw e;
+    }
+    let released = false;
+    const release = async () => { if (!released) { released = true; await unlink(path); } };
+    // Close the check/create race: if deletion won meanwhile, this lease must never perform work.
+    if (await this.exists(BARRIER) || this.readGenerationSync() !== generation) { await release(); return null; }
+    return { generation, release };
+  }
+
+  private async exists(name: string): Promise<boolean> {
+    try { await stat(join(this.dir, name)); return true; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; }
+  }
+
+  private async liveLeases(deadline: number): Promise<string[]> {
+    const leases = (await this.names()).filter((n) => n.startsWith("lease-") && n.endsWith(".json"));
+    const live: string[] = [];
+    for (const name of leases) {
+      if (performance.now() >= deadline) throw new Error(DRAIN_TIMEOUT);
+      let owner: Owner | null;
+      try { owner = parseOwner(await readFile(join(this.dir, name), "utf8")); }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") continue; // released after names() observed it
+        throw new Error("telemetry lease is unreadable; delete is blocked fail-closed");
       }
-      await this.appendFn(this.livePath, line);
-      this.approxBytes = (this.approxBytes ?? 0) + Buffer.byteLength(line, "utf8");
-    }).catch(() => { this.unsealed = Math.max(0, this.unsealed - 1); return this.bumpStats({ writeErrors: 1 }).catch(() => undefined); });
+      if (owner === null) throw new Error("telemetry lease is invalid; delete is blocked fail-closed");
+      if (this.ownerState(owner) === "dead") { await unlink(join(this.dir, name)).catch(() => undefined); continue; }
+      live.push(name); // unknown start identity is treated as live, never guessed stale
+    }
+    return live;
+  }
+
+  /**
+   * Atomically exclude new appends/uploads, drain granted leases, and advance the durable event epoch. A failure before
+   * the rotation withdraws this call's own barrier only when its bytes and the original generation are unchanged;
+   * anything else, and any failure from the rotation on, retains it.
+   */
+  async beginDelete(): Promise<DeleteTransaction> {
+    await this.ensureDir();
+    const owner = this.ownerRecord();
+    const lockPath = join(this.dir, BARRIER);
+    const generation = this.readGenerationSync();
+    const barrier = JSON.stringify({ ...owner, generation, nextGeneration: generation === null || generation >= Number.MAX_SAFE_INTEGER ? null : generation + 1 });
+    try { await this.publishExclusive(lockPath, barrier); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new Error("telemetry deletion is blocked by an existing barrier; retaining its original generation fail-closed");
+      throw e;
+    }
+    const ownsBarrier = async (): Promise<boolean> => (await readFile(lockPath, "utf8").catch(() => null)) === barrier;
+    try {
+      const deadline = performance.now() + this.deleteLeaseWaitMs;
+      while ((await this.liveLeases(deadline)).length > 0) {
+        if (performance.now() >= deadline) throw new Error(DRAIN_TIMEOUT);
+        await new Promise<void>((r) => setTimeout(r, Math.min(5, Math.max(0, deadline - performance.now()))));
+      }
+    } catch (e) {
+      // Nothing rotated, cleared or sent yet: withdraw only a barrier that is provably this call's, at the original epoch.
+      if (generation !== null && this.readGenerationSync() === generation && await ownsBarrier()) {
+        await unlink(lockPath);
+        throw new Error(`${(e as Error).message}; nothing was deleted and telemetry continues; run phir-telemetry delete to retry`);
+      }
+      throw new Error(`${(e as Error).message}; the barrier or generation changed meanwhile, so the barrier is retained fail-closed`);
+    }
+    if (!(await ownsBarrier())) throw new Error("telemetry delete barrier ownership changed before rotation; retaining it without erasure");
+    const current = this.readGenerationSync();
+    if (current === null || current >= Number.MAX_SAFE_INTEGER || current !== generation) throw new Error("telemetry delete generation is invalid or changed; the deletion barrier is retained fail-closed");
+    const next = current + 1;
+    const tmp = join(this.dir, `.generation-${owner.token}.tmp`);
+    await writeFile(tmp, `${next}\n`, { mode: 0o600 });
+    await rename(tmp, join(this.dir, GENERATION));
+    const verify = async (): Promise<void> => {
+      if (!(await ownsBarrier()) || this.readGenerationSync() !== next) throw new Error("telemetry delete barrier ownership or generation changed; not retrying, and the barrier is left as it is");
+    };
+    let released = false;
+    return {
+      generation: next,
+      verify,
+      release: async () => {
+        if (released) return;
+        await verify();
+        await unlink(lockPath);
+        released = true;
+      },
+    };
+  }
+
+  /** Queue an event without blocking its observer. Acceptance means the leased local append succeeded, not delivery. */
+  append(event: object, generation?: number | null): Promise<SpoolAcceptance> {
+    let line: string;
+    const epoch = generation === undefined ? this.readGenerationSync() : generation;
+    try {
+      if (epoch === null) return Promise.resolve({ accepted: false, why: "telemetry delete generation is unreadable" });
+      line = `${JSON.stringify({ ...event, _phir_generation: epoch })}\n`;
+    } catch { return Promise.resolve({ accepted: false, why: "telemetry event could not be serialized" }); }
+    this.unsealed += 1;
+    const result = this.queue.then(async (): Promise<SpoolAcceptance> => {
+      const lease = await this.acquireLease(epoch);
+      if (lease === null) {
+        this.unsealed = Math.max(0, this.unsealed - 1);
+        return { accepted: false, why: "telemetry deletion blocked acceptance or the event generation changed" };
+      }
+      try {
+        if (this.approxBytes === null) this.approxBytes = await this.totalBytes();
+        if (this.approxBytes + line.length > this.capBytes) {
+          await this.sealNow();
+          await this.enforceCap();
+        }
+        await this.appendFn(this.livePath, line);
+        this.approxBytes = (this.approxBytes ?? 0) + Buffer.byteLength(line, "utf8");
+        return { accepted: true, why: "queued locally" };
+      } finally { await lease.release(); }
+    }).catch(async (): Promise<SpoolAcceptance> => {
+      this.unsealed = Math.max(0, this.unsealed - 1);
+      await this.bumpStats({ writeErrors: 1 }).catch(() => undefined);
+      return { accepted: false, why: "telemetry local spool write failed" };
+    });
+    this.queue = result.then(() => undefined);
+    return result;
   }
 
   private async totalBytes(): Promise<number> {
@@ -128,7 +388,8 @@ export class Spool {
   }
 
   private async names(): Promise<string[]> {
-    try { return (await readdir(this.dir)).sort(); } catch { return []; }
+    try { return (await readdir(this.dir)).sort(); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
   }
 
   /** Adopt live / work files of dead processes back to ready. */
@@ -193,6 +454,26 @@ export class Spool {
     return out;
   }
 
+  /** Acquire a cross-process POST lease; null means a delete barrier won the race. Hold through claim, POST and finish. */
+  acquireUploadLease(): Promise<{ generation: number; release: () => Promise<void> } | null> { return this.acquireLease(); }
+
+  /** Remove lines from earlier delete epochs while retaining this claim's exclusive ownership. */
+  async discardStale(c: Claimed, generation: number): Promise<boolean> {
+    const current = c.lines.filter((line) => {
+      try {
+        const value = JSON.parse(line) as Record<string, unknown>;
+        const epoch = value._phir_generation === undefined ? 0 : value._phir_generation;
+        return epoch === generation;
+      } catch { return false; }
+    });
+    if (current.length !== c.lines.length) {
+      c.lines.splice(0, c.lines.length, ...current);
+      if (current.length === 0) { await unlink(c.path).catch(() => undefined); return false; }
+      await writeFile(c.path, `${current.join("\n")}\n`, { mode: 0o600 });
+    }
+    return current.length > 0;
+  }
+
   /** Done with a claimed file: delete it when nothing remains, else write the remaining lines back as ready. */
   async finish(c: Claimed, remaining: readonly string[]): Promise<void> {
     if (remaining.length === 0) { await unlink(c.path).catch(() => undefined); return; }
@@ -240,7 +521,11 @@ export class Spool {
     let n = 0;
     for (const f of await this.names()) {
       if (!/^(live|ready|work|held)-/.test(f)) continue;
-      try { n += (await readFile(join(this.dir, f), "utf8")).split("\n").filter((l) => l.trim() !== "").length; await unlink(join(this.dir, f)); } catch { /* gone */ }
+      try {
+        const count = (await readFile(join(this.dir, f), "utf8")).split("\n").filter((l) => l.trim() !== "").length;
+        await unlink(join(this.dir, f));
+        n += count;
+      } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
     }
     return n;
   }

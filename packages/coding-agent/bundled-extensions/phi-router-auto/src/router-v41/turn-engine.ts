@@ -584,7 +584,14 @@ function decideTurnInner(i: TurnInput, a: TurnAnswers, ladder: boolean): TurnDec
     const downTier = tierOfPick(down), target = down.taskAction!;
     const kept = counted({ ...t, oneTurn: null, ...taskCode });
     const keptFloor = withFloor(code, false, wouldFloorOf(p, code, t.tier));
+    // A refused down move (cooldown or held) leaves the task tier in force, so a pending one-turn action still returns to it.
+    const returnOf = (extra: Partial<TurnDecision>): TurnDecision | null => (oneTurnInForce && !served(p, i.current!, t.tierAction)
+      ? done({ ...rb, ...extra, kind: "turn_stay", reason: "one_turn_return", proposed: t.tierAction, apply: true, task: kept, codeFloor: keptFloor, note: noteFor(p, t.tierAction, null, "return", kept) })
+      : null);
     if (sinceUp === null || sinceUp <= REASSESS_DOWN_COOLDOWN) {
+      // reassess.cooldown is true only on the cooldown row (v7-rows); turnsSinceUp still shows why the down move was refused.
+      const ret = returnOf({ reassess: reassess(false)! });
+      if (ret !== null) return ret;
       return done({ ...rb, kind: "turn_stay", reason: "reassess_down_cooldown", pick: down, proposed: target, apply: false, task: kept, codeFloor: keptFloor, reassess: reassess(true)! });
     }
     const lowered: V7TaskState = counted({ ...t, tier: downTier, tierAction: target, oneTurn: null, ...taskCode });
@@ -594,6 +601,8 @@ function decideTurnInner(i: TurnInput, a: TurnAnswers, ladder: boolean): TurnDec
     const cmp = i.tools.compare(i.current, target);
     const sc = i.tools.switchCost(i.current, target);
     if (sc.verdict === "pass") return done({ ...base, reason: "jev_reassess_down", apply: true, task: lowered, costComparison: cmp, switchCost: sc, note: `router: ${short(target)} (${downTier}) for this task — ${PIN_HINT}` });
+    const ret = returnOf({ reassess: reassess(false)! });
+    if (ret !== null) return ret;
     return done({ ...base, reason: "reassess_down_held", apply: false, task: kept, costComparison: cmp, switchCost: sc, codeFloor: keptFloor });
   }
   const rf = reassess(false);

@@ -5,7 +5,7 @@
  * is returned as evidence. Any internal error → `unknown` (estimator_error); the estimator never throws.
  */
 
-import { CACHE_TTL_UNKNOWN_FAMILY_MS, familyOfBackend } from "./ev-switching.ts";
+import { CACHE_TTL_UNKNOWN_FAMILY_MS, familyOfBackend } from "./ev-shared.ts";
 import { V7_CACHE_FAMILIES, type V7CacheStateRevision, type V7Params } from "./v7-types.ts";
 
 export type CacheState = "warm" | "cold" | "unknown";

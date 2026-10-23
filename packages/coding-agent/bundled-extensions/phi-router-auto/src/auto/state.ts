@@ -16,9 +16,10 @@ import { JEV_DISCLOSURE_VERSION, jevDisclosureSha } from "../layers/jev/disclosu
 export const AUTO_SCHEMA = "phi-router-auto/v1";
 /** Relocates auto.json (tests and local smokes only). */
 export const AUTO_CONFIG_ENV = "PHI_ROUTER_AUTO_CONFIG";
-/** The CLI flag that marks the phir / harness path; when present, /auto never installs the router (the flag path wins). */
+/** The CLI flag that marks the router research path; when present, /auto never installs a second router. */
 export const AUTO_GATE_FLAG_ARG = "--router-continuity-boundary-gate";
 const GATE_EXTENSION_FILE = "experimental-continuation-gate.ts";
+const ROUTER_V7_EXTENSION_FILE = "router-v7.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -120,12 +121,17 @@ export type AutoDecision =
   | { readonly active: false; readonly reason: "flag_path" | "subagent_child" | "absent" | "off" | "invalid" | "consent_outdated"; readonly why: string };
 
 /**
- * Whether this Phi process runs router v7 through /auto. The phir / harness flag path always wins (the gate flag, or the
- * gate extension loaded with -e); a sub-agent child (PI_SUBAGENT_ID) never routes, as under phir; otherwise only a valid
- * auto.json with enabled true and a current Jev egress agreement turns it on.
+ * Whether this Phi process runs router v7 through /auto. An explicit router flag or extension loaded with -e takes
+ * precedence; a sub-agent child (PI_SUBAGENT_ID) never routes; otherwise only a valid auto.json with enabled true and a
+ * current Jev egress agreement turns it on.
  */
 export function autoDecision(input: { readonly argv: readonly string[]; readonly env: Env; readonly read: AutoRead }): AutoDecision {
-  const flagged = input.argv.some((a) => a === AUTO_GATE_FLAG_ARG || a.startsWith(`${AUTO_GATE_FLAG_ARG}=`) || a.endsWith(GATE_EXTENSION_FILE));
+  const flagged = input.argv.some((a, i) => {
+    const extension = a === "-e" || a === "--extension" ? input.argv[i + 1] ?? ""
+      : a.startsWith("-e=") ? a.slice(3) : a.startsWith("--extension=") ? a.slice(12) : "";
+    const isRouterV7Extension = extension === ROUTER_V7_EXTENSION_FILE || extension.endsWith(`/${ROUTER_V7_EXTENSION_FILE}`) || extension.endsWith(`\\${ROUTER_V7_EXTENSION_FILE}`);
+    return a === AUTO_GATE_FLAG_ARG || a.startsWith(`${AUTO_GATE_FLAG_ARG}=`) || a.endsWith(GATE_EXTENSION_FILE) || isRouterV7Extension;
+  });
   if (flagged) return { active: false, reason: "flag_path", why: "this Phi was started with the router flags (the retired phir alias or a harness); that path is in control and /auto does nothing here" };
   if ((input.env.PI_SUBAGENT_ID ?? "") !== "") return { active: false, reason: "subagent_child", why: "sub-agent child: the parent session routes it" };
   const r = input.read;

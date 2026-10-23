@@ -137,14 +137,17 @@ export function resolveModelRef(ref: string, t: AliasTable): ResolvedRef {
 
 // ---------------------------------------------------------------- mentions in user text
 
+export type MentionInterpretation = "positive" | "negative" | "unresolved_negation" | "non_directive";
+
 export interface ModelMention {
   /** One line = resolved; two or more = ambiguous alias (pin_unknown). */
   readonly lines: readonly string[];
   readonly effort: EffortLevel | null;
   readonly providerGiven: string | null;
-  /** Within three tokens after a directive word (use, with, on, via, always, switch to, stop using). */
+  readonly interpretation: MentionInterpretation;
+  /** A resolved positive or negative directive; unresolved negation grants neither polarity. */
   readonly directive: boolean;
-  /** A negator (don't, do not, not, never, stop using) within three tokens before. */
+  /** A known negative directive, never merely a nearby negator. */
   readonly negated: boolean;
   readonly messageIndex: number;
 }
@@ -152,7 +155,7 @@ export interface ModelMention {
 export type UntokenisableCause = "untokenisable_size" | "untokenisable_binary";
 export type MentionScan = { readonly kind: "ok"; readonly mentions: readonly ModelMention[] } | { readonly kind: "untokenisable"; readonly cause: UntokenisableCause };
 
-const DIRECTIVES = new Set(["use", "with", "on", "via", "always"]);
+const DIRECTIVES = new Set(["use", "with", "on", "via", "always", "run"]);
 const NEGATORS = new Set(["don't", "dont", "not", "never"]);
 const ARTICLES = new Set(["a", "an"]);
 const WINDOW = 3;
@@ -166,6 +169,17 @@ const QUESTION_OPENERS = new Set(["why", "how", "what", "when", "where", "which"
   "can", "could", "should", "would"]);
 /** Openers that make a question even without a question mark (chat often drops it). */
 const BARE_QUESTION_OPENERS = new Set(["why", "did", "was", "were"]);
+/** "can / could / will / would you [please] use | switch to | run …": a polite request, not a question about what ran. */
+const POLITE_OPENERS = new Set(["can", "could", "will", "would"]);
+const POLITE_FILLERS = new Set(["please", "kindly", "just", "jsut"]);
+const REQUEST_VERBS = new Set(["use", "switch", "run"]);
+function politeRequest(tok: readonly string[]): boolean {
+  if (!POLITE_OPENERS.has(tok[0]!) || tok[1] !== "you") return false;
+  let k = 2;
+  while (POLITE_FILLERS.has(tok[k]!)) k++;
+  if (tok[k] === "not") k++;
+  return REQUEST_VERBS.has(tok[k]!);
+}
 /** Tokens that continue a coordinated list of models ("opus, sonnet or fable"); commas are not tokens. */
 const LIST_JOINERS = new Set(["and", "or", "nor", "&", "plus"]);
 
@@ -208,6 +222,30 @@ function isDirectiveAt(tok: readonly string[], j: number): boolean {
   return false;
 }
 const isNegatorAt = (tok: readonly string[], j: number): boolean => NEGATORS.has(tok[j]!) || (tok[j] === "stop" && tok[j + 1] === "using");
+const DIRECT_NEGATION_GAPS = new Set([
+  "under any circumstances", "under any circumstance", "under any condition", "for any reason", "by any means",
+  "at all", "ever", "ever again", "please", "really", "absolutely",
+]);
+const POSITIVE_REVERSALS = new Set([
+  "forget to", "hesitate to", "be afraid to", "fail to", "neglect to", "wait", "wait to", "be shy", "hold back",
+  "overthink it", "ask me again", "bother asking", "worry", "worry about cost", "be cheap", "matter", "that it matters",
+]);
+
+function negationInterpretation(tok: readonly string[], negator: number, directive: number, mention: number, scopeStart: number): MentionInterpretation {
+  const gap = tok.slice(negator + 1, directive).join(" ");
+  if (tok.slice(negator + 1, mention).some((x) => SOFT_HEDGES.has(x)) || (tok[negator] === "not" && gap === "saying")) return "non_directive";
+  const start = Math.max(scopeStart, directive - NEG_REACH);
+  if (tok.slice(start, directive).some((_, k) => start + k !== negator && isNegatorAt(tok, start + k))) return "unresolved_negation";
+  if (gap === "" || DIRECT_NEGATION_GAPS.has(gap)
+    || /^(?:want|plan|intend) (?:(?:you|us|them) )?to$/.test(gap)
+    || /^let (?:(?:the|a|an) )?[a-z][a-z0-9_-]*$/.test(gap)
+    || /^(?:ask|permit) [a-z][a-z0-9_-]* to$/.test(gap)
+    || /^(?:you )?dare(?: to)?$/.test(gap)
+    || /^think (?:we|you|they|i|it) (?:should|must|can|could|would)$/.test(gap)
+    || gap === "bother to") return "negative";
+  if (POSITIVE_REVERSALS.has(gap) || (tok[negator] === "never" && gap === "mind")) return "positive";
+  return "unresolved_negation";
+}
 
 /** One mention at token i (longest phrase first); null when none starts there. */
 function mentionAt(tok: readonly string[], i: number, t: AliasTable): { lines: readonly string[]; effort: EffortLevel | null; providerGiven: string | null; len: number; bare: boolean } | null {
@@ -239,44 +277,69 @@ export function detectMentions(text: string, t: AliasTable, messageIndex: number
   if (text.includes("\u0000") || controls > Math.max(2, text.length / 100)) return { kind: "untokenisable", cause: "untokenisable_binary" };
   const out: ModelMention[] = [];
   for (const { tok, sep, question } of clauses(text)) {
-    const asks = tok.length > 0 && (BARE_QUESTION_OPENERS.has(tok[0]!) || (question && QUESTION_OPENERS.has(tok[0]!)));
-    let prev: { end: number; directive: boolean; negated: boolean } | null = null;
+    const asks = tok.length > 0 && (BARE_QUESTION_OPENERS.has(tok[0]!) || (question && QUESTION_OPENERS.has(tok[0]!) && !politeRequest(tok)));
+    let prev: { end: number; interpretation: MentionInterpretation } | null = null;
     for (let i = 0; i < tok.length; i++) {
       const m = mentionAt(tok, i, t);
       if (m === null) continue;
       if (m.bare && i > 0 && ARTICLES.has(tok[i - 1]!) && m.lines.every((l) => COMMON_NOUN_LINES.has(l))) { i += m.len - 1; continue; }
-      let directive = false, negated = false;
-      const between = prev === null ? null : tok.slice(prev.end, i);
-      const list = prev !== null && between!.length <= 2 && between!.every((x) => LIST_JOINERS.has(x));
-      // "<model> for <role> and <model> …": the next model of a role list
-      const roleList = prev !== null && between![0] === "for" && between!.length <= 5 && (LIST_JOINERS.has(between!.at(-1)!) || sep[i] === true);
-      if (list || roleList) {
-        // a coordinated list ("don't use opus or sonnet") shares its head's directive and negation
-        ({ directive, negated } = prev!);
+      let interpretation: MentionInterpretation = "non_directive";
+      const prevEnd: number = prev?.end ?? -1;
+      const between: readonly string[] = prev === null ? [] : tok.slice(prevEnd, i);
+      const list = prev !== null && between.length <= 2 && between.every((x) => LIST_JOINERS.has(x));
+      const roleList = prev !== null && between[0] === "for" && between.length <= 5 && (LIST_JOINERS.has(between.at(-1)!) || sep[i] === true);
+      if (prev !== null && (list || roleList)) {
+        interpretation = prev.interpretation;
       } else {
         let j = -1;
         for (let k = i - 1; k >= Math.max(0, i - WINDOW); k--) if (isDirectiveAt(tok, k)) { j = k; break; }
-        directive = j >= 0 || m.providerGiven !== null; // a fully-qualified provider/model ref is itself a directive
-        // a negator up to three tokens before the directive word (no separator in between), or between it and the mention
+        if (j >= 0 || m.providerGiven !== null) interpretation = "positive";
         const from = j >= 0 ? j : i;
-        for (let k = from - 1; k >= Math.max(0, from - NEG_REACH); k--) {
-          if (sep[k + 1] === true) break;
-          if (isNegatorAt(tok, k)) {
-            // "don't always / just / only use X" or "don't use only X" is a soft preference: neither an exclusion nor a pin
-            if (tok.slice(k + 1, i).some((x) => SOFT_HEDGES.has(x))) { directive = false; break; }
-            negated = true;
-            break;
+        let scopeStart = 0;
+        for (let k = Math.max(0, i - WINDOW - NEG_REACH); k < i; k++) {
+          if (sep[k + 1] === true || tok[k] === "but" || tok[k] === "instead") scopeStart = k + 1;
+        }
+        const continuesNegative = prev !== null && j >= prev.end && scopeStart <= prev.end
+          && between.length <= NEG_REACH && !sep.slice(prev.end, i + 1).some(Boolean)
+          && !between.some((_, k) => isNegatorAt(tok, prevEnd + k))
+          && (prev.interpretation === "negative" || prev.interpretation === "unresolved_negation");
+        if (prev !== null && continuesNegative) {
+          // Only an explicit alternative shares the prohibition; an unmarked new verb may be a new instruction.
+          interpretation = between[0] === "or" || between[0] === "nor" ? prev.interpretation : "unresolved_negation";
+        } else {
+          if (prev !== null && j >= prev.end) scopeStart = Math.max(scopeStart, prev.end);
+          let handled = false;
+          // The outer governing verb matters in "never run the swarm on fable", not just the nearer "on".
+          for (let candidate = Math.max(scopeStart, i - NEG_REACH); candidate < i && !handled; candidate++) {
+            if (!isDirectiveAt(tok, candidate) || (candidate < i - WINDOW && tok[candidate] !== "run")) continue;
+            for (let k = candidate - 1; k >= Math.max(scopeStart, candidate - NEG_REACH); k--) {
+              if (sep[k + 1] === true) break;
+              if (!isNegatorAt(tok, k)) continue;
+              interpretation = negationInterpretation(tok, k, candidate, i, scopeStart);
+              handled = true;
+              break;
+            }
+          }
+          if (!handled) {
+            for (let k = from - 1; k >= Math.max(scopeStart, from - NEG_REACH); k--) {
+              if (sep[k + 1] === true) break;
+              if (!isNegatorAt(tok, k)) continue;
+              if (interpretation !== "non_directive") interpretation = negationInterpretation(tok, k, from, i, scopeStart);
+              break;
+            }
+          }
+          for (let k = Math.max(from + 1, scopeStart); k < i && interpretation !== "non_directive"; k++) {
+            if (!isNegatorAt(tok, k)) continue;
+            interpretation = tok.slice(k + 1, i).some((x) => SOFT_HEDGES.has(x)) ? "non_directive"
+              : interpretation === "positive" ? "negative" : "unresolved_negation";
           }
         }
-        for (let k = Math.max(from + 1, 0); k < i && directive; k++) {
-          if (!isNegatorAt(tok, k)) continue;
-          if (tok.slice(k + 1, i).some((x) => SOFT_HEDGES.has(x))) { directive = false; negated = false; break; }
-          negated = true;
-        }
       }
-      if (asks) directive = false;
-      out.push(Object.freeze({ lines: m.lines, effort: m.effort, providerGiven: m.providerGiven, directive, negated, messageIndex }));
-      prev = { end: i + m.len, directive, negated };
+      if (asks) interpretation = "non_directive";
+      const directive = interpretation === "positive" || interpretation === "negative";
+      const negated = interpretation === "negative";
+      out.push(Object.freeze({ lines: m.lines, effort: m.effort, providerGiven: m.providerGiven, interpretation, directive, negated, messageIndex }));
+      prev = { end: i + m.len, interpretation };
       i += m.len - 1;
     }
   }
@@ -292,7 +355,7 @@ export interface PinScan {
   readonly pins: ReadonlyMap<string, UserPinEntry>;
   /** Negative pins (`user_excluded`): the router never applies these lines. */
   readonly excluded: ReadonlySet<string>;
-  readonly ambiguous: readonly { readonly lines: readonly string[]; readonly negated: boolean; readonly messageIndex: number }[];
+  readonly ambiguous: readonly { readonly lines: readonly string[]; readonly negated: boolean; readonly messageIndex: number; readonly cause?: "unresolved_negation" }[];
   readonly unknown: readonly { readonly cause: UntokenisableCause; readonly messageIndex: number }[];
   readonly messagesScanned: number;
   /** Jev detector (user-pin-jev.ts): a message named a model outside the alias table as a directive; absent = false. */
@@ -306,19 +369,27 @@ export interface UserMessageText { readonly text: string | null }
 export function scanUserMessages(messages: readonly UserMessageText[], t: AliasTable): PinScan {
   const pins = new Map<string, UserPinEntry>();
   const excluded = new Set<string>();
-  const ambiguous: PinScan["ambiguous"][number][] = [];
+  let ambiguous: PinScan["ambiguous"][number][] = [];
   const unknown: PinScan["unknown"][number][] = [];
   messages.forEach((m, i) => {
     if (m.text === null || m.text === "") return;
     const d = detectMentions(m.text, t, i);
     if (d.kind === "untokenisable") { unknown.push(Object.freeze({ cause: d.cause, messageIndex: i })); return; }
     for (const x of d.mentions) {
-      if (!x.directive) continue;
-      if (x.lines.length !== 1) { ambiguous.push(Object.freeze({ lines: x.lines, negated: x.negated, messageIndex: i })); continue; }
+      if (x.interpretation === "non_directive") continue;
+      const matches = (line: string) => x.lines.some((l) => baseLine(t, l) === baseLine(t, line));
+      for (const k of [...pins.keys(), ...excluded]) if (matches(k)) { pins.delete(k); excluded.delete(k); }
+      ambiguous = ambiguous.flatMap((a) => {
+        const lines = a.lines.filter((l) => !matches(l));
+        return lines.length === 0 ? [] : [Object.freeze({ ...a, lines: Object.freeze(lines) })];
+      });
+      if (x.interpretation === "unresolved_negation" || x.lines.length !== 1) {
+        ambiguous.push(Object.freeze({ lines: x.lines, negated: x.negated, messageIndex: i,
+          ...(x.interpretation === "unresolved_negation" ? { cause: "unresolved_negation" as const } : {}) }));
+        continue;
+      }
       const line = x.lines[0]!;
-      const key = [...pins.keys(), ...excluded].find((k) => baseLine(t, k) === baseLine(t, line));
-      if (key !== undefined) { pins.delete(key); excluded.delete(key); }
-      if (x.negated) excluded.add(line);
+      if (x.interpretation === "negative") excluded.add(line);
       else pins.set(line, Object.freeze({ line, effort: x.effort, providerGiven: x.providerGiven, messageIndex: i }));
     }
   });
@@ -327,7 +398,7 @@ export function scanUserMessages(messages: readonly UserMessageText[], t: AliasT
 
 // ---------------------------------------------------------------- per brief
 
-export type PinUnknownCause = UntokenisableCause | "ambiguous_alias" | "ambiguous_ref" | "registry_unavailable" | "jev_other_model";
+export type PinUnknownCause = UntokenisableCause | "ambiguous_alias" | "ambiguous_ref" | "registry_unavailable" | "jev_other_model" | "unresolved_negation";
 export type BriefPin =
   | { readonly kind: "pinned_by_command"; readonly ref: string }
   | { readonly kind: "pinned_by_user"; readonly ref: string; readonly line: string }
@@ -368,7 +439,13 @@ export function pinForBrief(briefModel: string | null, c: PinContext): BriefPin 
   if (pin !== undefined) {
     return { kind: "pinned_by_user", ref: refString(pin.providerGiven ?? r.providerId, r.modelId, pin.effort ?? r.effort), line: pin.line };
   }
-  if (c.scan.ambiguous.some((a) => a.lines.some((l) => baseLine(c.table, l) === base))) return { kind: "pin_unknown", cause: "ambiguous_alias" };
+  const ambiguous = c.scan.ambiguous.find((a) => a.lines.some((l) => baseLine(c.table, l) === base));
+  if (ambiguous?.cause === "unresolved_negation") {
+    const s = c.selection;
+    if (s !== null && baseLine(c.table, `${s.providerId}/${s.modelId}`) === base) return { kind: "pinned_by_selection", ref: refString(s.providerId, s.modelId, s.effort) };
+    return { kind: "pin_unknown", cause: "unresolved_negation" };
+  }
+  if (ambiguous !== undefined) return { kind: "pin_unknown", cause: "ambiguous_alias" };
   const ex = [...c.scan.excluded].find((l) => baseLine(c.table, l) === base);
   if (ex !== undefined) return { kind: "excluded", line: ex };
   const s = c.selection;

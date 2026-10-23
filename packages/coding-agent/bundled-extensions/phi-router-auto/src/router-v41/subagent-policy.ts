@@ -133,20 +133,70 @@ export const deriveRole = (f: Readonly<Record<SubagentFacet, FacetResolution>>):
 export type RefCheck = { readonly ok: true } | { readonly ok: false; readonly why: string };
 
 /**
- * validate-before-mutate (§v7.8.1): `hint` = Phi's own parse (a known registry model and a thinking-level name; an
- * unsupported level is clamped by Phi, not refused); `router` = what the router may write: full `provider/model:level`
- * with a level the registry supports, so applied = requested.
+ * Phi's `findExactModelReferenceMatch` (packages/coding-agent/src/core/model-resolver.ts): a canonical `provider/id`, then
+ * `provider` + `id` split at the first `/`, then a bare id unique across providers; case-insensitive.
+ */
+function exactModelMatch(ref: string, registry: readonly PhiModelLike[]): PhiModelLike | undefined {
+  const r = ref.trim();
+  if (r === "") return undefined;
+  const lc = r.toLowerCase();
+  const canonical = registry.filter((x) => `${x.provider}/${x.id}`.toLowerCase() === lc);
+  if (canonical.length > 0) return canonical.length === 1 ? canonical[0] : undefined;
+  const slash = r.indexOf("/");
+  if (slash !== -1) {
+    const provider = r.slice(0, slash).trim().toLowerCase(), id = r.slice(slash + 1).trim().toLowerCase();
+    if (provider !== "" && id !== "") {
+      const hits = registry.filter((x) => x.provider.toLowerCase() === provider && x.id.toLowerCase() === id);
+      if (hits.length > 0) return hits.length === 1 ? hits[0] : undefined;
+    }
+  }
+  const ids = registry.filter((x) => x.id.toLowerCase() === lc);
+  return ids.length === 1 ? ids[0] : undefined;
+}
+
+/** Phi's `tryMatchModel`: the exact match, else a partial id / name match preferring aliases (no `-YYYYMMDD` suffix). */
+function phiMatchModel(pattern: string, registry: readonly PhiModelLike[]): PhiModelLike | undefined {
+  const exact = exactModelMatch(pattern, registry);
+  if (exact !== undefined) return exact;
+  const q = pattern.toLowerCase();
+  const hits = registry.filter((x) => x.id.toLowerCase().includes(q) || (x.name?.toLowerCase().includes(q) ?? false));
+  if (hits.length === 0) return undefined;
+  const isAlias = (id: string) => id.endsWith("-latest") || !/-\d{8}$/.test(id);
+  const aliases = hits.filter((x) => isAlias(x.id));
+  return [...(aliases.length > 0 ? aliases : hits)].sort((a, b) => b.id.localeCompare(a.id))[0];
+}
+
+/**
+ * Phi's `parseModelPattern` in the strict mode its subagent tool uses (`allowInvalidThinkingLevelFallback: false`): the whole
+ * pattern as a model first (ids may hold `/` and `:`, e.g. OpenRouter's `:exacto`), else split at the last `:` while the
+ * suffix is a thinking level; an unknown suffix is part of the id. `exact` = matched by the exact reference rules only.
+ */
+function phiParseModel(pattern: string, registry: readonly PhiModelLike[], exact: boolean): { readonly model: PhiModelLike; readonly level: EffortLevel | undefined } | null {
+  const whole = exact ? exactModelMatch(pattern, registry) : phiMatchModel(pattern, registry);
+  if (whole !== undefined) return { model: whole, level: undefined };
+  const i = pattern.lastIndexOf(":");
+  if (i === -1) return null;
+  const suffix = pattern.slice(i + 1);
+  if (!(EFFORT_LEVELS as readonly string[]).includes(suffix)) return null;
+  const inner = phiParseModel(pattern.slice(0, i), registry, exact);
+  // as Phi: the outermost level wins (strict mode raises no inner warning that would drop it)
+  return inner === null ? null : { model: inner.model, level: suffix as EffortLevel };
+}
+
+/**
+ * validate-before-mutate (§v7.8.1): `hint` = Phi's own parse (`parseModelPattern`, strict: a registry model and an optional
+ * thinking-level name; an unsupported level is clamped by Phi, not refused); `router` = what the router may write: the
+ * canonical `provider/id:level` of a registry model with a level it supports, so applied = requested.
  */
 export function validateRef(ref: string, registry: readonly PhiModelLike[], mode: "hint" | "router"): RefCheck {
-  const m = /^(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+(?::[0-9]+)?)(?::([a-z]+))?$/.exec(ref.trim());
-  if (m === null) return { ok: false, why: "not provider/model[:level]" };
-  const [, provider, model, level] = m;
-  if (level !== undefined && !(EFFORT_LEVELS as readonly string[]).includes(level)) return { ok: false, why: `:${level} is not a thinking level` };
-  const hits = registry.filter((x) => x.id.toLowerCase() === model!.toLowerCase() && (provider === undefined || x.provider.toLowerCase() === provider.toLowerCase()));
-  if (hits.length === 0) return { ok: false, why: `${provider === undefined ? model : `${provider}/${model}`} is not in the live registry` };
+  const r = ref.trim();
+  if (r === "") return { ok: false, why: "empty model ref" };
+  const parsed = phiParseModel(r, registry, mode === "router");
+  if (parsed === null) return { ok: false, why: `${r} is not a model Phi resolves in the live registry` };
   if (mode === "router") {
-    if (provider === undefined || level === undefined) return { ok: false, why: "router refs are provider/model:level" };
-    if (!supportedEfforts(hits[0]!).includes(level as EffortLevel)) return { ok: false, why: `${level} is not a supported level of ${provider}/${model}` };
+    const { model, level } = parsed;
+    if (level === undefined || r.toLowerCase() !== `${model.provider}/${model.id}:${level}`.toLowerCase()) return { ok: false, why: "router refs are provider/model:level" };
+    if (!supportedEfforts(model).includes(level)) return { ok: false, why: `${level} is not a supported level of ${model.provider}/${model.id}` };
   }
   return { ok: true };
 }

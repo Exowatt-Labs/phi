@@ -145,7 +145,7 @@ const PLAIN_WRAPPERS: Readonly<Record<string, readonly string[]>> = Object.freez
 const DURATION_WRAPPERS = new Set(["timeout", "gtimeout"]);
 /** `<tool> <sub> …` wrappers that run the rest (`uv run pytest`, `bundle exec rspec`, `pnpm exec jest`), with their value options. */
 const RUN_WRAPPERS: Readonly<Record<string, { readonly subs: readonly string[]; readonly valueOptions: readonly string[] }>> = Object.freeze({
-  uv: { subs: ["run"], valueOptions: ["--with", "--with-requirements", "--with-editable", "--python", "-p", "--project", "--directory", "--package", "--group", "--extra", "--env-file", "--index", "--index-url", "--extra-index-url", "--only-group"] },
+  uv: { subs: ["run", "tool"], valueOptions: ["--with", "--with-requirements", "--with-editable", "--python", "-p", "--project", "--directory", "--package", "--group", "--extra", "--env-file", "--index", "--index-url", "--extra-index-url", "--only-group", "--from"] },
   poetry: { subs: ["run"], valueOptions: ["-C", "--directory", "-P", "--project"] }, pdm: { subs: ["run"], valueOptions: ["-p", "--project"] }, hatch: { subs: ["run"], valueOptions: ["-e", "--env"] },
   pipenv: { subs: ["run"], valueOptions: [] }, rye: { subs: ["run"], valueOptions: [] }, pixi: { subs: ["run"], valueOptions: ["-e", "--environment", "--manifest-path"] }, pipx: { subs: ["run"], valueOptions: ["--spec"] },
   conda: { subs: ["run"], valueOptions: ["-n", "--name", "-p", "--prefix"] }, mamba: { subs: ["run"], valueOptions: ["-n", "--name", "-p", "--prefix"] }, micromamba: { subs: ["run"], valueOptions: ["-n", "--name", "-p", "--prefix"] },
@@ -295,6 +295,18 @@ const testNamed = (name: string): boolean => { const w = nameWords(name); return
 const DOCKER_VALUE_OPTIONS = ["-e", "--env", "--env-file", "-w", "--workdir", "-v", "--volume", "-u", "--user", "--name", "-p", "--publish", "--entrypoint", "--network", "-l", "--label",
   "--platform", "--mount", "--profile", "-f", "--file", "--project-name"];
 
+const NODE_VALUE_OPTIONS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--input-type", "--title"]);
+const NODE_EVAL_OPTIONS = new Set(["-e", "--eval", "-p", "--print", "--test", "-"]);
+/** JS runner bins a `node_modules` package path can name (the js families of RUNNER_FAMILIES). */
+const JS_RUNNER_BINS = new Set(RUNNER_FAMILIES.filter((f) => f.ecosystem === "js" && f.id !== "pm-test" && f.id !== "node-test").flatMap((f) => f.bins));
+/** The runner a script path inside `node_modules` runs (`node_modules/.bin/jest`, `node_modules/vitest/dist/cli.js`, `node_modules/@playwright/test/cli.js`), or null. */
+function nodeModulesRunner(path: string): string | null {
+  const m = /(?:^|\/)node_modules\/(?:\.bin\/([^/]+)$|(?:@([^/]+)\/)?([^/.][^/]*)\/)/.exec(path);
+  if (m === null) return null;
+  const candidates = m[1] !== undefined ? [m[1].replace(/\.(c|m)?js$/, "")] : [m[3]!, ...(m[2] === undefined ? [] : [m[2]])];
+  return candidates.find((c) => JS_RUNNER_BINS.has(c)) ?? null;
+}
+
 function unwrap(words: readonly string[]): { argv: readonly string[]; nested: string | null; viaRunner: boolean } {
   let t = [...words];
   let viaRunner = false;
@@ -310,6 +322,11 @@ function unwrap(words: readonly string[]): { argv: readonly string[]; nested: st
       // options may come before the run subcommand (`uv --project x run pytest`)
       let k = 1;
       while (t[k] !== undefined && /^-/.test(t[k]!)) k += rw.valueOptions.includes(t[k]!) ? 2 : 1;
+      if (h === "uv" && t[k] === "tool") {
+        k += 1;
+        while (t[k] !== undefined && /^-/.test(t[k]!)) k += rw.valueOptions.includes(t[k]!) ? 2 : 1;
+        if (t[k] === "run") { t = t.slice(k + 1); skipOpts(rw.valueOptions); viaRunner = true; continue; }
+      }
       if (t[k] !== undefined && rw.subs.includes(t[k]!)) { t = t.slice(k + 1); skipOpts(rw.valueOptions); viaRunner = true; continue; }
     }
     // Containers: `docker compose run --rm app pytest`, `docker-compose exec -T web …`, `docker run img go test` → what runs inside.
@@ -336,6 +353,14 @@ function unwrap(words: readonly string[]): { argv: readonly string[]; nested: st
       if (t[k] === "-m" && t[k + 1] !== undefined) { t = t.slice(k + 1); continue; }
       // `python x.py args`: the script runs (manage.py test, runtests.py, setup.py test, test_x.py).
       if (t[k] !== undefined && t[k] !== "-c" && t[k] !== "-") { t = t.slice(k); continue; }
+      break;
+    }
+    // A runner's Node CLI entry point (`node ../../node_modules/vitest/dist/cli.js --run`, `node node_modules/.bin/jest`) → the runner.
+    if (h === "node") {
+      let k = 1;
+      while (t[k] !== undefined && t[k]!.startsWith("-") && !NODE_EVAL_OPTIONS.has(t[k]!)) k += NODE_VALUE_OPTIONS.has(t[k]!) ? 2 : 1;
+      const bin = t[k] === undefined ? null : nodeModulesRunner(t[k]!);
+      if (bin !== null) { t = [bin, ...t.slice(k + 1)]; continue; }
       break;
     }
     if (h === "coverage" && t[1] === "run") { t = t.slice(2); while (t[0] !== undefined && t[0].startsWith("-") && t[0] !== "-m") { const o = t.shift()!; if (["--rcfile", "--source", "--omit", "--include", "--data-file"].includes(o)) t.shift(); } if (t[0] === "-m") t.shift(); continue; }
@@ -458,6 +483,11 @@ function attribution(segs: readonly ShellSegment[], k: number): Attribution {
     if (c === "||") return { exit: "none" };
     if (c === "|") continue;
     break;
+  }
+  // A backgrounded test (`pytest && echo done &`): the shell reports the launch, never the chain's status.
+  for (let j = k; j < segs.length; j++) {
+    if (segs[j]!.after === "&") return { exit: "none" };
+    if (segs[j]!.after === ";" || segs[j]!.after === "nl") break;
   }
   let base: Attribution | null = null;
   if (k === segs.length - 1) base = { exit: "exit" };

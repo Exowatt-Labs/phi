@@ -10,14 +10,24 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { ExactAction } from "../contracts/core.ts";
 
 export const SUBAGENT_RESULTS_CUSTOM_TYPE = "subagent-results" as const;
 
-/** Phi's default agent dir (`getAgentDir()`): PI_CODING_AGENT_DIR or ~/.pi/agent. */
+/**
+ * Phi's agent dir as core's `getAgentDir()` resolves it (packages/coding-agent/src/config.ts): PHI_CODING_AGENT_DIR, then
+ * PI_CODING_AGENT_DIR (an empty value is unset), through `normalizePath` (a leading `~` expanded, a `file://` URL converted);
+ * else ~/.pi/agent.
+ */
 export function defaultPhiAgentDir(env: NodeJS.ProcessEnv = process.env): string {
-  return env.PI_CODING_AGENT_DIR !== undefined && env.PI_CODING_AGENT_DIR !== "" ? env.PI_CODING_AGENT_DIR : join(homedir(), ".pi", "agent");
+  const dir = env.PHI_CODING_AGENT_DIR || env.PI_CODING_AGENT_DIR;
+  if (!dir) return join(homedir(), ".pi", "agent");
+  if (dir === "~") return homedir();
+  if (dir.startsWith("~/") || (process.platform === "win32" && dir.startsWith("~\\"))) return join(homedir(), dir.slice(2));
+  if (/^file:\/\//.test(dir)) return fileURLToPath(dir);
+  return dir;
 }
 
 /** Minimal frontmatter reader (`---` block of `key: value` lines), as Phi's agent definitions use. */
