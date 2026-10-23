@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.ts";
 import { agentSessionRegistry } from "../src/core/agent-session-registry.ts";
 import { createEventBus } from "../src/core/event-bus.ts";
@@ -6,6 +6,11 @@ import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/ex
 import superviewFeedExtension from "../src/extensions/superview-feed.ts";
 import { SuperviewTransport } from "../src/extensions/superview-transport.ts";
 import { workspaceStateStore } from "../src/extensions/workspace-state/state.ts";
+import { isolateFeadsAgentDir } from "./feads-test-env.ts";
+
+beforeEach(() => {
+	isolateFeadsAgentDir();
+});
 
 type TestHostIdentity = {
 	hostname?: string;

@@ -10,6 +10,11 @@ import {
 	__testing as presenceTesting,
 } from "../src/extensions/feads-agent/presence-publisher.ts";
 import { feadsSessionState } from "../src/extensions/feads-agent/session-state.ts";
+import { isolateFeadsAgentDir } from "./feads-test-env.ts";
+
+beforeEach(() => {
+	isolateFeadsAgentDir();
+});
 
 const mainEvent = (overrides: Record<string, unknown> = {}, event = "subagent_update") => ({
 	v: 1,

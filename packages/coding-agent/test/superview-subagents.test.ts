@@ -1,9 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FeadsPresencePublisher } from "../src/extensions/feads-agent/presence-publisher.ts";
 import { SubagentStatusPublisher } from "../src/extensions/subagents/publisher.ts";
 import type { SubagentRunSnapshot } from "../src/extensions/subagents/types.ts";
 import { newUsageTotals } from "../src/extensions/subagents/types.ts";
 import { SuperviewTransport } from "../src/extensions/superview-transport.ts";
+import { isolateFeadsAgentDir } from "./feads-test-env.ts";
+
+beforeEach(() => {
+	isolateFeadsAgentDir();
+});
 
 function run(): SubagentRunSnapshot {
 	return {

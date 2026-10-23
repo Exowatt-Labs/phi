@@ -16,6 +16,11 @@ import {
 } from "../src/extensions/feads-agent/workspace-state-sink.ts";
 import { workspaceStateStore } from "../src/extensions/workspace-state/state.ts";
 import type { WorkspaceStateRecord } from "../src/extensions/workspace-state/types.ts";
+import { isolateFeadsAgentDir } from "./feads-test-env.ts";
+
+beforeEach(() => {
+	isolateFeadsAgentDir();
+});
 
 type Handlers = Map<string, Array<(event: unknown, ctx: unknown) => unknown>>;
 

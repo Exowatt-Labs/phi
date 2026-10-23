@@ -1,4 +1,7 @@
+import { type FeadsCredential, type FeadsCredentialSource, resolveFeadsCredential } from "./credential.ts";
 import { type FeadsSessionSnapshot, feadsSessionState } from "./session-state.ts";
+
+export type { FeadsCredentialSource } from "./credential.ts";
 
 const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
 export const FEADS_PRESENCE_DEBOUNCE_MS = 250;
@@ -9,8 +12,20 @@ export const FEADS_PRESENCE_RETRY_BASE_MS = 1_000;
 export const FEADS_PRESENCE_RETRY_MAX_MS = 30_000;
 const FEADS_PRESENCE_RETRY_JITTER_MAX_MS = 1_000;
 
-export type FeadsPresenceFailureCategory = "401" | "403" | "404" | "409" | "429" | "timeout" | "network" | "other";
-export type FeadsCredentialSource = "canonical" | "legacy" | "none";
+export type FeadsPresenceFailureCategory =
+	| "400"
+	| "401"
+	| "403"
+	| "404"
+	| "409"
+	| "429"
+	| "timeout"
+	| "network"
+	| "other";
+/** Rejections that will not fix themselves: alert on the first one. */
+const IMMEDIATE_ALERT_CATEGORIES = new Set<FeadsPresenceFailureCategory>(["400", "401", "403", "404", "409"]);
+/** Transient categories (timeout, network, 429, 5xx) alert only after this many consecutive failures. */
+export const FEADS_PRESENCE_ALERT_AFTER_FAILURES = 3;
 export type FeadsPresenceDisabledReason =
 	| "token-not-configured"
 	| "environment"
@@ -28,7 +43,21 @@ export interface FeadsPresenceStatus {
 	lastSuccessfulAcceptedCount: number | undefined;
 	lastSuccessfulAt: number | undefined;
 	lastFailure: FeadsPresenceFailureCategory | undefined;
+	/** HTTP status of the last failed response; undefined for transport failures. */
+	lastFailureStatusCode: number | undefined;
+	/** Failures since the last accepted request. */
+	consecutiveFailures: number;
 }
+
+/** One-line, user-facing warning that this session's heartbeats are failing. */
+export interface FeadsPresenceAlert {
+	category: FeadsPresenceFailureCategory;
+	statusCode: number | undefined;
+	consecutiveFailures: number;
+	message: string;
+}
+
+export type FeadsPresenceAlertListener = (alert: FeadsPresenceAlert) => void;
 
 export type SafeActivityPhase = "starting" | "thinking" | "done" | "failed" | "aborted";
 export type SafeActivity = SafeActivityPhase | { kind: "tool"; name: string };
@@ -68,13 +97,6 @@ type PresenceStatus = FeadsPresenceRow["status"];
 type PendingRequest = { controller: AbortController; suppressDiagnostic: boolean };
 type MutableFeadsPresenceStatus = FeadsPresenceStatus;
 
-interface FeadsCredential {
-	token: string | undefined;
-	source: FeadsCredentialSource;
-}
-
-type FeadsCredentialEnvironment = Partial<Pick<NodeJS.ProcessEnv, "FEADS_AGENT_TOKEN" | "FEADS_TOKEN">>;
-
 function usableToken(value: string | undefined): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const token = value.trim();
@@ -89,12 +111,8 @@ function resolvePresenceClient(environment: PresenceClientEnvironment = process.
 	return environment.TERM_PROGRAM === "Orca" ? "forca" : undefined;
 }
 
-function resolvePresenceCredential(environment: FeadsCredentialEnvironment = process.env): FeadsCredential {
-	const canonical = usableToken(environment.FEADS_AGENT_TOKEN);
-	if (canonical) return { token: canonical, source: "canonical" };
-	const legacy = usableToken(environment.FEADS_TOKEN);
-	if (legacy) return { token: legacy, source: "legacy" };
-	return { token: undefined, source: "none" };
+function resolvePresenceCredential(): FeadsCredential {
+	return resolveFeadsCredential({ includeLegacy: true });
 }
 
 function hasConfiguredToken(token: string | undefined): boolean {
@@ -139,6 +157,8 @@ function statusForConfig(
 		lastSuccessfulAcceptedCount: undefined,
 		lastSuccessfulAt: undefined,
 		lastFailure: undefined,
+		lastFailureStatusCode: undefined,
+		consecutiveFailures: 0,
 	};
 }
 
@@ -187,11 +207,51 @@ function recordSuccess(acceptedCount: number): void {
 		...presenceStatus,
 		lastSuccessfulAcceptedCount: acceptedCount,
 		lastSuccessfulAt: Date.now(),
+		consecutiveFailures: 0,
 	};
 }
 
-function recordFailure(category: FeadsPresenceFailureCategory): void {
-	presenceStatus = { ...presenceStatus, lastFailure: category };
+let alertListener: FeadsPresenceAlertListener | undefined;
+const alertedCategories = new Set<FeadsPresenceFailureCategory>();
+
+/**
+ * Route heartbeat-failure alerts to the current session's UI. The publisher has no
+ * extension context; the feads-agent extension registers one here per session. A
+ * later registration replaces an earlier one; the returned disposer clears only its own.
+ */
+export function setFeadsPresenceAlertListener(listener: FeadsPresenceAlertListener): () => void {
+	alertListener = listener;
+	return () => {
+		if (alertListener === listener) alertListener = undefined;
+	};
+}
+
+export function formatFeadsPresenceAlert(category: FeadsPresenceFailureCategory, statusCode?: number): string {
+	return `Feads Agentwatch heartbeats are failing (${statusCode ?? category}); this session won't show on Agentwatch. Run /feads-status for details.`;
+}
+
+function maybeAlert(category: FeadsPresenceFailureCategory, statusCode: number | undefined): void {
+	const listener = alertListener;
+	// Without a listener the alert is not spent, so the next failure can still surface it.
+	if (!listener || alertedCategories.has(category) || feadsSessionState.current.disabled) return;
+	const consecutiveFailures = presenceStatus.consecutiveFailures;
+	if (!IMMEDIATE_ALERT_CATEGORIES.has(category) && consecutiveFailures < FEADS_PRESENCE_ALERT_AFTER_FAILURES) return;
+	alertedCategories.add(category);
+	try {
+		listener({ category, statusCode, consecutiveFailures, message: formatFeadsPresenceAlert(category, statusCode) });
+	} catch {
+		// A UI failure must never affect presence publishing.
+	}
+}
+
+function recordFailure(category: FeadsPresenceFailureCategory, statusCode?: number): void {
+	presenceStatus = {
+		...presenceStatus,
+		lastFailure: category,
+		lastFailureStatusCode: statusCode,
+		consecutiveFailures: presenceStatus.consecutiveFailures + 1,
+	};
+	maybeAlert(category, statusCode);
 }
 
 async function acceptedCountFromResponse(response: Response, fallback: number): Promise<number> {
@@ -206,6 +266,7 @@ async function acceptedCountFromResponse(response: Response, fallback: number): 
 
 function failureCategoryForStatus(status: number): FeadsPresenceFailureCategory {
 	switch (status) {
+		case 400:
 		case 401:
 		case 403:
 		case 404:
@@ -264,6 +325,10 @@ export function getFeadsPresenceStatus(): FeadsPresenceStatus {
 	return { ...presenceStatus };
 }
 
+function formatCredentialSource(source: FeadsCredentialSource): string {
+	return source === "file" ? "file (phi.env)" : source;
+}
+
 function formatDisabledReason(reason: FeadsPresenceDisabledReason | undefined): string {
 	switch (reason) {
 		case "token-not-configured":
@@ -285,7 +350,7 @@ export function formatFeadsPresenceStatus(status: FeadsPresenceStatus = getFeads
 	return [
 		"Feads Agentwatch status",
 		`configured token: ${status.tokenConfigured ? "yes" : "no"}`,
-		`credential source: ${status.credentialSource}`,
+		`credential source: ${formatCredentialSource(status.credentialSource)}`,
 		...(status.credentialSource === "legacy"
 			? ["migration: rename FEADS_TOKEN to FEADS_AGENT_TOKEN and restart phi"]
 			: []),
@@ -296,6 +361,10 @@ export function formatFeadsPresenceStatus(status: FeadsPresenceStatus = getFeads
 		`last successful accepted count: ${status.lastSuccessfulAcceptedCount ?? "none"}`,
 		`last successful time: ${status.lastSuccessfulAt === undefined ? "never" : new Date(status.lastSuccessfulAt).toISOString()}`,
 		`last failure: ${status.lastFailure ?? "none"}`,
+		...(status.lastFailureStatusCode === undefined
+			? []
+			: [`last failure status code: ${status.lastFailureStatusCode}`]),
+		`consecutive failures: ${status.consecutiveFailures}`,
 	].join("\n");
 }
 
@@ -628,7 +697,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 				signal,
 			});
 			if (!response.ok) {
-				recordFailure(failureCategoryForStatus(response.status));
+				recordFailure(failureCategoryForStatus(response.status), response.status);
 				this.applyCooldown(retryAfterMs(response));
 				return false;
 			}
@@ -647,7 +716,7 @@ export class FeadsPresencePublisher implements PresencePublisher {
 				signal,
 			});
 			if (!response.ok) {
-				recordFailure(failureCategoryForStatus(response.status));
+				recordFailure(failureCategoryForStatus(response.status), response.status);
 				this.applyCooldown(retryAfterMs(response));
 				return false;
 			}
@@ -763,4 +832,8 @@ export const __testing = {
 	resolvePresenceCredential,
 	resolvePresenceClient,
 	resetPresenceStatus,
+	resetAlerts(): void {
+		alertListener = undefined;
+		alertedCategories.clear();
+	},
 };

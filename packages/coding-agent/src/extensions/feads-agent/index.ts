@@ -1,5 +1,12 @@
-import type { ExtensionAPI, SubagentSpawnEvent } from "../../core/extensions/types.ts";
-import { formatFeadsPresenceStatus, getFeadsPresenceStatus } from "./presence-publisher.ts";
+import { getAgentDir } from "../../config.ts";
+import type { ExtensionAPI, ExtensionContext, SubagentSpawnEvent } from "../../core/extensions/types.ts";
+import { loadBridgeConfig, type ServerManifestEntry } from "../mcp/config.ts";
+import { resolveFeadsCredential } from "./credential.ts";
+import {
+	formatFeadsPresenceStatus,
+	getFeadsPresenceStatus,
+	setFeadsPresenceAlertListener,
+} from "./presence-publisher.ts";
 import { feadsSessionState, __testing as sessionStateTesting } from "./session-state.ts";
 import { registerWorkspaceStateSink, __testing as sinkTesting } from "./workspace-state-sink.ts";
 
@@ -7,6 +14,11 @@ const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
 const HEARTBEAT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2_500;
 const NO_FEADS_INPUT = /^\/(?:skill:)?no-feads(?:\s|$)/;
+const MISSING_TOKEN_WARNING =
+	"Feads Agentwatch can't see this session: no FEADS_AGENT_TOKEN in phi's environment or ~/.pi/agent/phi.env. Run /feads-status.";
+
+/** Once per process: a /new or resume must not repeat the startup warning. */
+let missingTokenWarned = false;
 
 type Flare = { board_id: string; issue_id: string };
 
@@ -78,8 +90,52 @@ function delegate(event: SubagentSpawnEvent, token: string): void {
 		.finally(() => clearTimeout(timeout));
 }
 
+/** A feads server is one named `feads` or one whose HTTP URL host contains `feads.`. */
+function isFeadsServer(entry: ServerManifestEntry): boolean {
+	if (!entry.enabled) return false;
+	if (entry.name.toLowerCase() === "feads") return true;
+	const config = entry.entry?.config;
+	if (config?.type !== "http") return false;
+	try {
+		return new URL(config.url).hostname.toLowerCase().includes("feads.");
+	} catch {
+		return false;
+	}
+}
+
+/** Effective MCP config, loaded the same way the mcp extension does (user + trusted project). */
+async function hasFeadsMcpServer(ctx: ExtensionContext): Promise<boolean> {
+	try {
+		const config = await loadBridgeConfig(getAgentDir(), { cwd: ctx.cwd, trusted: ctx.isProjectTrusted() });
+		return config.manifest.some(isFeadsServer);
+	} catch {
+		return false;
+	}
+}
+
+/** Warnings reach the TUI and RPC hosts (as a `notify` UI request); headless modes get stderr. */
+function warn(ctx: ExtensionContext, message: string): void {
+	try {
+		if (ctx.hasUI) ctx.ui.notify(message, "warning");
+		else console.error(message);
+	} catch {
+		// A stale ctx (session replaced) or a closed UI must never affect the session.
+	}
+}
+
+async function warnIfTokenMissing(ctx: ExtensionContext): Promise<void> {
+	if (missingTokenWarned || process.env.PI_SUBAGENT_ID || feadsSessionState.current.disabled) return;
+	if (resolveFeadsCredential({ includeLegacy: true }).token) return;
+	if (!(await hasFeadsMcpServer(ctx))) return;
+	if (missingTokenWarned || feadsSessionState.current.disabled) return;
+	missingTokenWarned = true;
+	warn(ctx, MISSING_TOKEN_WARNING);
+}
+
 export default function feadsAgentExtension(pi: ExtensionAPI): void {
-	const parentToken = process.env.FEADS_AGENT_TOKEN;
+	// Delegation and flares stay canonical-only: FEADS_AGENT_TOKEN from the environment, else phi.env.
+	const parentToken = resolveFeadsCredential({ includeLegacy: false }).token;
+	let releaseAlertListener: (() => void) | undefined;
 	const flares = new Map<string, Flare>();
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 
@@ -145,8 +201,21 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (event, ctx) => {
 		feadsSessionState.startSession(ctx.sessionManager.getSessionId(), event);
 		clear(false);
+		releaseAlertListener?.();
+		releaseAlertListener = undefined;
+		// Nested subagents publish nothing themselves (the parent owns their rows) and must stay quiet.
+		if (process.env.PI_SUBAGENT_ID) return;
+		releaseAlertListener = setFeadsPresenceAlertListener((alert) => {
+			if (!feadsSessionState.current.disabled) warn(ctx, alert.message);
+		});
+		// Fire and forget: the MCP config read must not delay session start.
+		void warnIfTokenMissing(ctx).catch(() => undefined);
 	});
-	pi.on("session_shutdown", () => clear(true));
+	pi.on("session_shutdown", () => {
+		releaseAlertListener?.();
+		releaseAlertListener = undefined;
+		clear(true);
+	});
 
 	// workspace-state contract v1 sink: awaiting-human goes to the epic as a comment plus
 	// status `blocked`, restored on the next turn. Store-driven rather than `agent_settled`
@@ -186,4 +255,9 @@ export const __testing = {
 	sink: sinkTesting,
 	NO_FEADS_ENV: sessionStateTesting.NO_FEADS_ENV,
 	NO_FEADS_INPUT,
+	MISSING_TOKEN_WARNING,
+	isFeadsServer,
+	resetMissingTokenWarning(): void {
+		missingTokenWarned = false;
+	},
 };

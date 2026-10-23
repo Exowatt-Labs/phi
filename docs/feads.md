@@ -94,11 +94,29 @@ authentication. phi reads the selected token when the process starts; adding or 
 requires restarting phi and starting any new child process. Missing or blank values create no
 presence timers or requests.
 
+When neither variable is set in phi's environment (phi launched without a login shell:
+Copper, other GUI launchers, some remote or VM servers), phi reads `phi.env` in the agent
+directory (`~/.pi/agent/phi.env`, honoring `PI_CODING_AGENT_DIR`) once per session start.
+Only `FEADS_AGENT_TOKEN=...` or `export FEADS_AGENT_TOKEN=...` lines count (then
+`FEADS_TOKEN`, presence only), with optional matching quotes; a value must be a literal
+`fdsa_` token, so unrendered `op://` references, `$VAR`/backtick expansions, and values with
+whitespace are ignored. phi never writes the file or logs the value; `/feads-status` shows
+the source as `file (phi.env)`. Delegation and flares use the same resolver, canonical-only.
+
+phi warns once, in the TUI or as an RPC `notify` request (P3 Code), when this session will be
+invisible on Agentwatch: at session start when a Feads MCP server is configured (named
+`feads`, or a URL host containing `feads.`) but no token resolves, and when heartbeats fail
+(at once for `400`, `401`, `403`, `404`, `409`; after three consecutive timeouts, network
+errors, `429`s, or `5xx`s). Each failure category warns at most once per process; recovery
+is silent. Print and JSON modes write the warning to stderr. Nested subagents and sessions
+with `PI_NO_FEADS=1` or `/no-feads` never warn.
+
 Run `/feads-status` to diagnose enrollment without making a network request. It reports only
-whether a token is configured, whether the credential source is `canonical`, `legacy`, or
-`none`, the parsed effective host, whether presence is enabled and why it is disabled,
-whether the publisher started, the last successful accepted row count and time, and the last
-failure category (`401`, `403`, `404`, `409`, `429`, `timeout`, `network`, or `other`). A
+whether a token is configured, whether the credential source is `canonical`, `legacy`,
+`file (phi.env)`, or `none`, the parsed effective host, whether presence is enabled and why it is disabled,
+whether the publisher started, the last successful accepted row count and time, the last
+failure category (`400`, `401`, `403`, `404`, `409`, `429`, `timeout`, `network`, or `other`)
+with its HTTP status code, and the number of consecutive failures. A
 legacy source includes a migration instruction to set `FEADS_AGENT_TOKEN` and restart phi.
 It never prints token values, request bodies, task or prompt text,
 paths, or raw server error bodies. Timeouts, authentication errors, old-server 404s,

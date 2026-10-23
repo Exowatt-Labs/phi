@@ -1,8 +1,13 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import feadsAgentExtension, { __testing } from "../src/extensions/feads-agent/index.ts";
 import { __testing as presenceTesting } from "../src/extensions/feads-agent/presence-publisher.ts";
+import { isolateFeadsAgentDir } from "./feads-test-env.ts";
+
+beforeEach(() => {
+	isolateFeadsAgentDir();
+});
 
 const context = { cwd: "/tmp", sessionManager: { getSessionId: () => "s" } } as never;
 const invokeHandlers = async (
