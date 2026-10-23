@@ -1266,7 +1266,11 @@ export class AgentSession {
 					this._overflowRecoveryAttempted = false;
 				}
 				// A sticky fallback model that answered is committed; a later host abort keeps it.
-				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "aborted") {
+				if (
+					assistantMsg.stopReason !== "error" &&
+					assistantMsg.stopReason !== "aborted" &&
+					!isRefusalAssistantError(assistantMsg)
+				) {
 					this._errorAbortRestoreModel = undefined;
 				}
 

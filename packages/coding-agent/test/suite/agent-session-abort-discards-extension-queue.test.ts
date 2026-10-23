@@ -604,6 +604,42 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 			).toEqual(["error_fallback", "error_fallback_restored"]);
 		});
 
+		it("does not commit a sticky error rung whose stop response is a refusal", async () => {
+			const providerRequest = gate();
+			let calls = 0;
+			const harness = await createHarness({
+				models: [{ id: "primary" }, { id: "backup" }, { id: "refusal-backup" }],
+				settings: {
+					retry: { enabled: false },
+					errorFallback: { enabled: true, sticky: true, chain: ["faux/primary", "faux/backup"] },
+					refusalFallback: { enabled: true, sticky: false, chain: ["faux/backup", "faux/refusal-backup"] },
+				},
+				extensionFactories: [
+					(pi) => {
+						pi.on("context", async () => {
+							if (++calls !== 3) return undefined;
+							providerRequest.enter();
+							await providerRequest.wait;
+							return undefined;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: PROVIDER_DOWN_ERROR }),
+				fauxAssistantMessage("declined", { refusal: { category: "synthetic", explanation: "declined" } }),
+				fauxAssistantMessage("should not run"),
+			]);
+			const promptPromise = harness.session.prompt("start");
+			await providerRequest.entered;
+			const abortPromise = harness.session.abort();
+			providerRequest.release();
+			await Promise.all([abortPromise, promptPromise]);
+			expect(harness.session.model?.id).toBe("primary");
+			expect(getAssistantTexts(harness)).not.toContain("should not run");
+		});
+
 		it("keeps the sticky fallback model once it has served a response", async () => {
 			const harness = await createHarness({
 				models: [{ id: "primary" }, { id: "backup" }],
