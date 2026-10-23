@@ -1,7 +1,9 @@
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
-import { createHarness, getAssistantTexts, getUserTexts, type Harness } from "./harness.ts";
+import { createHarness, getAssistantTexts, getMessageText, getUserTexts, type Harness } from "./harness.ts";
 
 /**
  * An extension (the phi-router serving layer) aborts a stalled call with ctx.abort(), queues a
@@ -412,6 +414,403 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 			await Promise.all([abortPromise, promptPromise]);
 
 			expect(harness.session.model?.id).toBe("user-choice");
+		});
+	});
+
+	describe("host abort scope and commit boundaries", () => {
+		const TRANSIENT_ERROR = "500: internal server error";
+		const PROVIDER_DOWN_ERROR =
+			'500: {"message":"litellm.APIConnectionError: <html><head><title>503 Service Temporarily Unavailable</title></head></html>"}';
+
+		function gate(): { entered: Promise<void>; enter: () => void; wait: Promise<void>; release: () => void } {
+			let enter: () => void = () => {};
+			let release: () => void = () => {};
+			const entered = new Promise<void>((resolve) => {
+				enter = resolve;
+			});
+			const wait = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			return { entered, enter, wait, release };
+		}
+
+		function persistedCustomTypes(harness: Harness): string[] {
+			return harness.sessionManager
+				.getEntries()
+				.flatMap((entry) => (entry.type === "custom_message" ? [entry.customType] : []));
+		}
+
+		it("does not extend a host abort to a replacement run started from agent_settled", async () => {
+			const messageEnd = gate();
+			let gated = false;
+			let replaced = false;
+			const harness = await createHarness({
+				settings: { retry: { enabled: true, maxRetries: 2, baseDelayMs: 1 }, errorFallback: { enabled: false } },
+				extensionFactories: [
+					(pi) => {
+						pi.on("message_end", async (event) => {
+							if (gated || event.message.role !== "assistant") return;
+							gated = true;
+							messageEnd.enter();
+							await messageEnd.wait;
+						});
+						pi.on("agent_settled", async () => {
+							if (replaced) return;
+							replaced = true;
+							const started = new Promise<void>((resolve) => pi.on("agent_start", () => resolve()));
+							pi.sendUserMessage("replacement");
+							await started;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("aborted run"),
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: TRANSIENT_ERROR }),
+				fauxAssistantMessage("replacement retried"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await messageEnd.entered;
+			const abortPromise = harness.session.abort();
+			messageEnd.release();
+			await Promise.all([abortPromise, promptPromise]);
+			await harness.session.waitForIdle();
+
+			expect(getUserTexts(harness)).toEqual(["start", "replacement"]);
+			expect(getAssistantTexts(harness)).toContain("replacement retried");
+			expect(harness.getPendingResponseCount()).toBe(0);
+		});
+
+		it("delivers steering into a replacement run started from agent_settled", async () => {
+			const messageEnd = gate();
+			const replacementTool = gate();
+			let gated = false;
+			let replaced = false;
+			const waitTool: AgentTool = {
+				name: "wait",
+				label: "Wait",
+				description: "Wait for release",
+				parameters: Type.Object({}),
+				execute: async () => {
+					replacementTool.enter();
+					await replacementTool.wait;
+					return { content: [{ type: "text", text: "released" }], details: {} };
+				},
+			};
+			const harness = await createHarness({
+				tools: [waitTool],
+				extensionFactories: [
+					(pi) => {
+						pi.on("message_end", async (event) => {
+							if (gated || event.message.role !== "assistant") return;
+							gated = true;
+							messageEnd.enter();
+							await messageEnd.wait;
+						});
+						pi.on("agent_settled", async () => {
+							if (replaced) return;
+							replaced = true;
+							const started = new Promise<void>((resolve) => pi.on("agent_start", () => resolve()));
+							pi.sendUserMessage("replacement");
+							await started;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("aborted run"),
+				fauxAssistantMessage([fauxToolCall("wait", {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage("saw steering"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await messageEnd.entered;
+			const abortPromise = harness.session.abort();
+			messageEnd.release();
+			await replacementTool.entered;
+			await harness.session.steer("steer the replacement");
+			replacementTool.release();
+			await Promise.all([abortPromise, promptPromise]);
+			await harness.session.waitForIdle();
+
+			expect(getUserTexts(harness)).toEqual(["start", "replacement", "steer the replacement"]);
+			expect(getAssistantTexts(harness)).toContain("saw steering");
+			expect(harness.session.getSteeringMessages()).toEqual([]);
+		});
+
+		it("settles two concurrent host aborts without continuing the run", async () => {
+			const { harness, waitForBackoff, releaseBackoff } = await createReissueHarness();
+			harnesses.push(harness);
+			harness.setResponses([fauxAssistantMessage("stalled"), fauxAssistantMessage("re-issued")]);
+
+			const promptPromise = harness.session.prompt("start");
+			await waitForBackoff;
+			const first = harness.session.abort();
+			const second = harness.session.abort();
+			releaseBackoff();
+			await Promise.all([first, second, promptPromise]);
+
+			expect(harness.getPendingResponseCount()).toBe(1);
+			expect(customTypes(harness)).toEqual([]);
+			expect(harness.session.isIdle).toBe(true);
+
+			harness.setResponses([fauxAssistantMessage("later")]);
+			await harness.session.prompt("later");
+			expect(getAssistantTexts(harness)).toContain("later");
+		});
+
+		it("restores the pre-fallback model when a host abort lands before the sticky fallback serves", async () => {
+			const providerRequest = gate();
+			let calls = 0;
+			const harness = await createHarness({
+				models: [{ id: "primary" }, { id: "backup" }],
+				settings: {
+					retry: { enabled: false },
+					errorFallback: { enabled: true, sticky: true, chain: ["faux/primary", "faux/backup"] },
+				},
+				extensionFactories: [
+					(pi) => {
+						pi.on("context", async () => {
+							calls++;
+							if (calls !== 2) return undefined;
+							providerRequest.enter();
+							await providerRequest.wait;
+							return undefined;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: PROVIDER_DOWN_ERROR }),
+				fauxAssistantMessage("backup answer"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await providerRequest.entered;
+			const abortPromise = harness.session.abort();
+			providerRequest.release();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(getAssistantTexts(harness)).not.toContain("backup answer");
+			expect(harness.session.model?.id).toBe("primary");
+			expect(
+				harness.events.flatMap((event) =>
+					event.type === "error_fallback" || event.type === "error_fallback_restored" ? [event.type] : [],
+				),
+			).toEqual(["error_fallback", "error_fallback_restored"]);
+		});
+
+		it("keeps the sticky fallback model once it has served a response", async () => {
+			const harness = await createHarness({
+				models: [{ id: "primary" }, { id: "backup" }],
+				settings: {
+					retry: { enabled: false },
+					errorFallback: { enabled: true, sticky: true, chain: ["faux/primary", "faux/backup"] },
+				},
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: PROVIDER_DOWN_ERROR }),
+				fauxAssistantMessage("backup answer"),
+			]);
+
+			await harness.session.prompt("start");
+
+			expect(getAssistantTexts(harness)).toContain("backup answer");
+			expect(harness.session.model?.id).toBe("backup");
+			expect(harness.eventsOfType("error_fallback_restored")).toEqual([]);
+		});
+
+		it("drops a marked steer drained before a host abort if it never reached a provider request", async () => {
+			const turnStart = gate();
+			let turns = 0;
+			let extensionApi: ExtensionAPI | undefined;
+			const noteTool: AgentTool = {
+				name: "note",
+				label: "Note",
+				description: "Queue a re-issue note",
+				parameters: Type.Object({}),
+				execute: async () => {
+					extensionApi?.sendMessage(
+						{ customType: "router-reissue", content: "re-issue", display: false },
+						{ deliverAs: "steer", discardOnHostAbort: true },
+					);
+					return { content: [{ type: "text", text: "queued" }], details: {} };
+				},
+			};
+			const harness = await createHarness({
+				tools: [noteTool],
+				extensionFactories: [
+					(pi) => {
+						extensionApi = pi;
+						pi.on("turn_start", async () => {
+							turns++;
+							if (turns !== 2) return;
+							turnStart.enter();
+							await turnStart.wait;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("note", {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage("should not run"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await turnStart.entered;
+			const abortPromise = harness.session.abort();
+			turnStart.release();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(customTypes(harness)).toEqual([]);
+			expect(persistedCustomTypes(harness)).toEqual([]);
+			expect(getAssistantTexts(harness)).not.toContain("should not run");
+		});
+
+		it("keeps a marked steer that reached the provider request before the host abort", async () => {
+			const providerRequest = gate();
+			let calls = 0;
+			let extensionApi: ExtensionAPI | undefined;
+			const noteTool: AgentTool = {
+				name: "note",
+				label: "Note",
+				description: "Queue a re-issue note",
+				parameters: Type.Object({}),
+				execute: async () => {
+					extensionApi?.sendMessage(
+						{ customType: "router-reissue", content: "re-issue", display: false },
+						{ deliverAs: "steer", discardOnHostAbort: true },
+					);
+					return { content: [{ type: "text", text: "queued" }], details: {} };
+				},
+			};
+			const harness = await createHarness({
+				tools: [noteTool],
+				extensionFactories: [
+					(pi) => {
+						extensionApi = pi;
+						pi.on("context", async () => {
+							calls++;
+							if (calls !== 2) return undefined;
+							providerRequest.enter();
+							await providerRequest.wait;
+							return undefined;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("note", {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage("should not run"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await providerRequest.entered;
+			const abortPromise = harness.session.abort();
+			providerRequest.release();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(customTypes(harness)).toEqual(["router-reissue"]);
+			expect(persistedCustomTypes(harness)).toEqual(["router-reissue"]);
+		});
+
+		it("keeps an unmarked triggerTurn steer queued as steering across a host abort", async () => {
+			const messageEnd = gate();
+			let gated = false;
+			let extensionApi: ExtensionAPI | undefined;
+			const harness = await createHarness({
+				extensionFactories: [
+					(pi) => {
+						extensionApi = pi;
+						pi.on("message_end", async (event) => {
+							if (gated || event.message.role !== "assistant") return;
+							gated = true;
+							messageEnd.enter();
+							await messageEnd.wait;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("first"),
+				fauxAssistantMessage("next answer"),
+				fauxAssistantMessage("steer answer"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await messageEnd.entered;
+			const abortPromise = harness.session.abort();
+			extensionApi?.sendMessage(
+				{ customType: "subagent-result", content: "result", display: false },
+				{ deliverAs: "steer", triggerTurn: true },
+			);
+			messageEnd.release();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(harness.session.agent.hasQueuedMessages()).toBe(true);
+			expect(harness.getPendingResponseCount()).toBe(2);
+
+			await harness.session.prompt("next");
+			const order = harness.session.messages.flatMap((message) =>
+				message.role === "custom" ? [message.customType] : message.role === "user" ? [getMessageText(message)] : [],
+			);
+			expect(order).toEqual(["start", "next", "subagent-result"]);
+		});
+
+		it("discards a marked triggerTurn message queued during idle compaction on host abort", async () => {
+			const compaction = gate();
+			let extensionApi: ExtensionAPI | undefined;
+			const harness = await createHarness({
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) => {
+						extensionApi = pi;
+						pi.on("session_before_compact", async (event) => {
+							compaction.enter();
+							await compaction.wait;
+							return {
+								compaction: {
+									summary: "summary",
+									firstKeptEntryId: event.preparation.firstKeptEntryId,
+									tokensBefore: event.preparation.tokensBefore,
+									details: {},
+								},
+							};
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				fauxAssistantMessage("one"),
+				fauxAssistantMessage("two"),
+				fauxAssistantMessage("re-issued"),
+			]);
+			await harness.session.prompt("one");
+			await harness.session.prompt("two");
+
+			const compactPromise = harness.session.compact();
+			await compaction.entered;
+			extensionApi?.sendMessage(
+				{ customType: "router-reissue", content: "re-issue", display: false },
+				{ triggerTurn: true, discardOnHostAbort: true },
+			);
+			await harness.session.abort();
+			compaction.release();
+			await compactPromise;
+			await harness.session.waitForIdle();
+
+			expect(harness.session.agent.hasQueuedMessages()).toBe(false);
+			expect(getAssistantTexts(harness)).not.toContain("re-issued");
+			expect(harness.getPendingResponseCount()).toBe(1);
 		});
 	});
 });

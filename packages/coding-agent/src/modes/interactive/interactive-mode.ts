@@ -2794,7 +2794,7 @@ export class InteractiveMode {
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
 			if (this.session.isStreaming) {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+				this.abortFromEscape();
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
 			} else if (this.isBashMode) {
@@ -3404,7 +3404,7 @@ export class InteractiveMode {
 				// Set up escape to abort retry
 				this.retryEscapeHandler = this.defaultEditor.onEscape;
 				this.defaultEditor.onEscape = () => {
-					this.session.abortRetry();
+					this.abortFromEscape();
 				};
 				this.showStatusIndicator(
 					new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs),
@@ -4089,7 +4089,7 @@ export class InteractiveMode {
 			// closes the panel as normal.
 			onEscape: () => {
 				if (this.session.isStreaming) {
-					this.restoreQueuedMessagesToEditor({ abort: true });
+					this.abortFromEscape();
 				} else {
 					this.closeBtwPanel();
 				}
@@ -4757,6 +4757,15 @@ export class InteractiveMode {
 			const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
 			this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
 		}
+	}
+
+	/**
+	 * Esc is a host abort: unlike an extension's ctx.abort(), nothing may resume the run
+	 * (retry, fallback, or queued continuation). Queued input goes back to the editor first.
+	 */
+	private abortFromEscape(): void {
+		this.restoreQueuedMessagesToEditor();
+		void this.session.abort();
 	}
 
 	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {

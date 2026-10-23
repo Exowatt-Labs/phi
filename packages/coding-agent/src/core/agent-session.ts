@@ -490,8 +490,13 @@ export class AgentSession {
 	private _unsubscribeAgent?: () => void;
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
-	/** Host aborts (see abort()) waiting for the run to settle; while > 0 the run must not continue. */
-	private _hostAbortsPending = 0;
+	/**
+	 * The run in progress, kept through its agent_settled emission. A host abort (see abort())
+	 * marks only this run, so a run started from agent_settled is not cancelled with it.
+	 */
+	private _run: { hostAborted: boolean } | undefined;
+	/** Queued custom messages marked discardOnHostAbort, tracked until they are provider-bound. */
+	private _hostAbortDiscardMessages = new WeakSet<AgentMessage>();
 	private _idleWaitPromise: Promise<void> | undefined;
 	private _resolveIdleWait: (() => void) | undefined;
 
@@ -1094,6 +1099,7 @@ export class AgentSession {
 	}
 
 	private _flushPendingProviderMessages(): void {
+		if (this._run?.hostAborted) this._discardHostAbortMessages();
 		while (this._pendingProviderMessages.length > 0) {
 			// SessionManager updates its tree before I/O; an I/O error must not append the input twice.
 			this._persistMessage(this._pendingProviderMessages.shift()!);
@@ -1169,11 +1175,14 @@ export class AgentSession {
 	}
 
 	private async _emitAgentSettled(): Promise<void> {
+		const run = this._run;
 		this._isAgentRunActive = false;
+		if (run?.hostAborted) this.agent.setQueueDeliverySuspended(false);
 		try {
 			await this._extensionRunner.emit({ type: "agent_settled" });
 			this._emit({ type: "agent_settled" });
 		} finally {
+			if (this._run === run) this._run = undefined;
 			this._resolveIdleWaitIfIdle();
 		}
 	}
@@ -1255,6 +1264,10 @@ export class AgentSession {
 				const assistantMsg = event.message as AssistantMessage;
 				if (assistantMsg.stopReason !== "error") {
 					this._overflowRecoveryAttempted = false;
+				}
+				// A sticky fallback model that answered is committed; a later host abort keeps it.
+				if (assistantMsg.stopReason !== "error" && assistantMsg.stopReason !== "aborted") {
+					this._errorAbortRestoreModel = undefined;
 				}
 
 				// Reset retry counter immediately on successful assistant response
@@ -1696,6 +1709,7 @@ export class AgentSession {
 
 	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
 		this._isAgentRunActive = true;
+		this._run = { hostAborted: false };
 		this._skipNextProviderRequestPreflight = this.agent.state.messages.length === 0;
 		try {
 			await this.agent.prompt(messages);
@@ -1730,6 +1744,7 @@ export class AgentSession {
 
 	private async _runQueuedContinuation(): Promise<void> {
 		this._isAgentRunActive = true;
+		this._run = { hostAborted: false };
 		this._refreshSystemPrompt();
 		try {
 			await this.agent.continue();
@@ -1775,7 +1790,7 @@ export class AgentSession {
 	 * its result can start a continuation: the abort can land during any of them.
 	 */
 	private _hostAbortSettling(): boolean {
-		if (this._hostAbortsPending === 0) return false;
+		if (!this._run?.hostAborted) return false;
 		this._discardHostAbortMessages();
 		this._lastAssistantMessage = undefined;
 		this._pendingNewContext = undefined;
@@ -2298,30 +2313,27 @@ export class AgentSession {
 			...(message.ephemeral ? { ephemeral: true } : {}),
 			timestamp: Date.now(),
 		} satisfies CustomMessage<T>;
-		if (this._hostAbortsPending > 0 && options?.discardOnHostAbort) return;
+		const hostAborted = this._run?.hostAborted === true;
+		const discardOnHostAbort = options?.discardOnHostAbort ?? false;
+		if (hostAborted && discardOnHostAbort) return;
 		if (options?.deliverAs === "nextTurn") {
-			this._pendingNextTurnMessages.push({
-				message: appMessage,
-				discardOnHostAbort: options.discardOnHostAbort ?? false,
-			});
-		} else if (this._hostAbortsPending > 0 && options?.triggerTurn) {
-			if (!options.discardOnHostAbort) {
-				this._pendingNextTurnMessages.push({ message: appMessage, discardOnHostAbort: false });
-			}
+			this._pendingNextTurnMessages.push({ message: appMessage, discardOnHostAbort });
 		} else if (this.isStreaming) {
-			const queueOptions = { discardOnHostAbort: options?.discardOnHostAbort ?? false };
-			if (options?.deliverAs === "followUp") {
-				this.agent.followUp(appMessage, queueOptions);
-			} else {
-				this.agent.steer(appMessage, queueOptions);
-			}
+			this._queueCustomMessage(
+				appMessage,
+				options?.deliverAs === "followUp" ? "followUp" : "steer",
+				discardOnHostAbort,
+			);
+		} else if (hostAborted && options?.triggerTurn) {
+			// agent_settled of a host-aborted run: do not start a run, keep it for the next prompt.
+			this._pendingNextTurnMessages.push({ message: appMessage, discardOnHostAbort: false });
 		} else if (options?.triggerTurn) {
 			if (this.isCompacting) {
 				// An idle-time compaction is rewriting agent state. Starting a turn now
 				// would race it: the compaction's context rebuild clobbers the run and
 				// the message can be dropped with an "already processing" error. Queue
 				// it; the session flushes the queue when compaction ends.
-				this.agent.followUp(appMessage);
+				this._queueCustomMessage(appMessage, "followUp", discardOnHostAbort);
 			} else {
 				await this._runAgentPrompt([appMessage, ...(await this._prepareAgentStart(""))]);
 			}
@@ -2419,7 +2431,9 @@ export class AgentSession {
 	 * By default this is a host (user) abort: it stops the post-run continuation (retry,
 	 * fallback, queued messages) so nothing resumes the cancelled run. Queued messages
 	 * survive unless `sendCustomMessage` marked them with `discardOnHostAbort`; those are
-	 * dropped, including messages queued while the abort settles. `allowContinuation: true`
+	 * dropped, including messages queued while the abort settles. The abort applies to the run
+	 * active when it is called; a run an extension starts from agent_settled continues normally,
+	 * although this still waits for it. `allowContinuation: true`
 	 * keeps the old behavior; an extension's own `ctx.abort()` uses it so it can abort a
 	 * call and queue its own re-issue.
 	 */
@@ -2430,26 +2444,37 @@ export class AgentSession {
 			await this.waitForIdle();
 			return;
 		}
-		this._hostAbortsPending++;
-		this.agent.setQueueDeliverySuspended(true);
+		if (this._isAgentRunActive && this._run) {
+			this._run.hostAborted = true;
+			this.agent.setQueueDeliverySuspended(true);
+		}
 		this.agent.abort();
 		this._discardHostAbortMessages();
-		try {
-			await this.waitForIdle();
-		} finally {
-			this._hostAbortsPending--;
-			if (this._hostAbortsPending === 0) {
-				this.agent.setQueueDeliverySuspended(false);
-			}
+		await this.waitForIdle();
+	}
+
+	private _queueCustomMessage(message: CustomMessage, mode: "steer" | "followUp", discardOnHostAbort: boolean): void {
+		if (discardOnHostAbort) this._hostAbortDiscardMessages.add(message);
+		if (mode === "followUp") {
+			this.agent.followUp(message, { discardOnHostAbort });
+		} else {
+			this.agent.steer(message, { discardOnHostAbort });
 		}
 	}
 
-	/** Drop only queued custom messages explicitly marked for host-abort discard. */
+	/**
+	 * Drop only custom messages explicitly marked for host-abort discard: queued ones, and ones the
+	 * loop already drained that have not been sent with a provider request yet.
+	 */
 	private _discardHostAbortMessages(): void {
 		this.agent.removeQueuedMessagesForHostAbort();
 		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
 			({ discardOnHostAbort }) => !discardOnHostAbort,
 		);
+		const drained = this._pendingProviderMessages.filter((message) => this._hostAbortDiscardMessages.has(message));
+		if (drained.length === 0) return;
+		this._pendingProviderMessages = this._pendingProviderMessages.filter((message) => !drained.includes(message));
+		this.agent.state.messages = this.agent.state.messages.filter((message) => !drained.includes(message));
 	}
 
 	async waitForIdle(): Promise<void> {
@@ -4464,7 +4489,7 @@ export class AgentSession {
 		const settings = this.settingsManager.getErrorFallbackSettings();
 		if (!settings.enabled || settings.chain.length === 0) return false;
 		const chain = await this._resolveFallbackChain(settings.chain);
-		if (chain.length === 0) return false;
+		if (chain.length === 0 || this._run?.hostAborted) return false;
 
 		const currentModel = this.model;
 		const from = currentModel ? AgentSession._modelRef(currentModel) : `${message.provider}/${message.model}`;
@@ -4497,7 +4522,7 @@ export class AgentSession {
 		if (!settings.sticky && !this._errorRestoreModel && currentModel) {
 			this._errorRestoreModel = currentModel;
 		}
-		if (settings.sticky && currentModel) {
+		if (settings.sticky && !this._errorAbortRestoreModel && currentModel) {
 			this._errorAbortRestoreModel = currentModel;
 		}
 		this._errorTriedRefs.add(next.ref);
@@ -4509,9 +4534,6 @@ export class AgentSession {
 		}
 
 		const thinkingLevel = await this._applyEscalatedModel(next.model);
-		if (this._hostAbortsPending === 0) {
-			this._errorAbortRestoreModel = undefined;
-		}
 
 		this._emit({
 			type: "error_fallback",
@@ -4552,8 +4574,7 @@ export class AgentSession {
 	private async _finishErrorFallback(): Promise<void> {
 		this._errorTriedRefs.clear();
 		this._errorFallbackExhausted = false;
-		const restore =
-			this._errorRestoreModel ?? (this._hostAbortsPending > 0 ? this._errorAbortRestoreModel : undefined);
+		const restore = this._errorRestoreModel ?? (this._run?.hostAborted ? this._errorAbortRestoreModel : undefined);
 		this._errorRestoreModel = undefined;
 		this._errorAbortRestoreModel = undefined;
 		if (!restore || modelsAreEqual(restore, this.model)) return;
