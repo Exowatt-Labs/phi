@@ -458,6 +458,12 @@ function compactionStats(messages: AgentMessage[]): { toolResultsElided: number;
 	};
 }
 
+/** A model a fallback ladder owes back, with the order it was captured in across both ladders. */
+interface FallbackRestore {
+	model: Model<any>;
+	capturedAt: number;
+}
+
 type AutoCompactionReason = "overflow" | "threshold" | "manual" | "checkpoint";
 type CompactionEventReason = "manual" | "threshold" | "overflow";
 
@@ -556,9 +562,11 @@ export class AgentSession {
 	/** Chain refs already declined/skipped during the current escalation, so the ladder never revisits a rung. */
 	private _refusalTriedRefs = new Set<string>();
 	/** Model to restore when `refusalFallback.sticky` is false and the escalated run finishes. */
-	private _refusalRestoreModel: Model<any> | undefined = undefined;
+	private _refusalRestore: FallbackRestore | undefined = undefined;
 	/** Sticky refusal model to restore only if host abort interrupts an uncommitted escalation. */
-	private _refusalAbortRestoreModel: AgentState["model"] | undefined = undefined;
+	private _refusalAbortRestore: FallbackRestore | undefined = undefined;
+	/** Capture counter shared by both ladders' restores. */
+	private _fallbackRestoreCaptures = 0;
 	/** Remaining synthetic refusals for PI_DEBUG_FORCE_REFUSAL; see _takeForcedRefusal. */
 	private _forcedRefusalsRemaining = Number.parseInt(process.env.PI_DEBUG_FORCE_REFUSAL ?? "0", 10) || 0;
 
@@ -566,9 +574,9 @@ export class AgentSession {
 	/** Chain refs already tried during the current reroute, so the ladder never revisits a rung. */
 	private _errorTriedRefs = new Set<string>();
 	/** Model to restore when `errorFallback.sticky` is false and the rerouted run finishes. */
-	private _errorRestoreModel: Model<any> | undefined = undefined;
+	private _errorRestore: FallbackRestore | undefined = undefined;
 	/** Sticky fallback model to restore only if host abort interrupts its preparation. */
-	private _errorAbortRestoreModel: Model<any> | undefined = undefined;
+	private _errorAbortRestore: FallbackRestore | undefined = undefined;
 	/** Set once the chain is exhausted, so repeat failures in the same run stay quiet. */
 	private _errorFallbackExhausted = false;
 
@@ -1273,8 +1281,8 @@ export class AgentSession {
 					assistantMsg.stopReason !== "aborted" &&
 					!isRefusalAssistantError(assistantMsg)
 				) {
-					this._refusalAbortRestoreModel = undefined;
-					this._errorAbortRestoreModel = undefined;
+					this._refusalAbortRestore = undefined;
+					this._errorAbortRestore = undefined;
 				}
 
 				// Reset retry counter immediately on successful assistant response
@@ -1728,8 +1736,7 @@ export class AgentSession {
 			this._systemPromptOverride = undefined;
 			this._flushPendingProviderMessages();
 			this._flushPendingBashMessages();
-			await this._finishRefusalFallback();
-			await this._finishErrorFallback();
+			await this._finishFallbacks();
 			await this._emitAgentSettled();
 		}
 	}
@@ -1761,8 +1768,7 @@ export class AgentSession {
 		} finally {
 			this._systemPromptOverride = undefined;
 			this._flushPendingBashMessages();
-			await this._finishRefusalFallback();
-			await this._finishErrorFallback();
+			await this._finishFallbacks();
 			await this._emitAgentSettled();
 		}
 	}
@@ -4394,11 +4400,11 @@ export class AgentSession {
 		}
 
 		// Remember where to come back to before the first switch of this run.
-		if (!settings.sticky && !this._refusalRestoreModel && currentModel) {
-			this._refusalRestoreModel = currentModel;
+		if (!settings.sticky && !this._refusalRestore && currentModel) {
+			this._refusalRestore = { model: currentModel, capturedAt: ++this._fallbackRestoreCaptures };
 		}
-		if (settings.sticky && !this._refusalAbortRestoreModel && currentModel) {
-			this._refusalAbortRestoreModel = currentModel;
+		if (settings.sticky && !this._refusalAbortRestore && currentModel) {
+			this._refusalAbortRestore = { model: currentModel, capturedAt: ++this._fallbackRestoreCaptures };
 		}
 		this._refusalTriedRefs.add(next.ref);
 
@@ -4456,22 +4462,6 @@ export class AgentSession {
 		const thinkingLevel = this._applyThinkingLevel(clampThinkingLevel(model, requestedLevel) as ThinkingLevel);
 		await this._emitModelSelect(model, previousModel, "set");
 		return thinkingLevel;
-	}
-
-	/**
-	 * End-of-run bookkeeping for the ladder: clear the per-escalation memory and,
-	 * when non-sticky or host-aborted before a sticky rung answered, restore the
-	 * pre-escalation model.
-	 */
-	private async _finishRefusalFallback(): Promise<void> {
-		this._refusalTriedRefs.clear();
-		const restore =
-			this._refusalRestoreModel ?? (this._run?.hostAborted ? this._refusalAbortRestoreModel : undefined);
-		this._refusalRestoreModel = undefined;
-		this._refusalAbortRestoreModel = undefined;
-		if (!restore || modelsAreEqual(restore, this.model)) return;
-		await this._applyEscalatedModel(restore);
-		this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(restore) });
 	}
 
 	// =========================================================================
@@ -4535,11 +4525,11 @@ export class AgentSession {
 		}
 
 		// Remember where to come back to before the first switch of this run.
-		if (!settings.sticky && !this._errorRestoreModel && currentModel) {
-			this._errorRestoreModel = currentModel;
+		if (!settings.sticky && !this._errorRestore && currentModel) {
+			this._errorRestore = { model: currentModel, capturedAt: ++this._fallbackRestoreCaptures };
 		}
-		if (settings.sticky && !this._errorAbortRestoreModel && currentModel) {
-			this._errorAbortRestoreModel = currentModel;
+		if (settings.sticky && !this._errorAbortRestore && currentModel) {
+			this._errorAbortRestore = { model: currentModel, capturedAt: ++this._fallbackRestoreCaptures };
 		}
 		this._errorTriedRefs.add(next.ref);
 
@@ -4579,29 +4569,43 @@ export class AgentSession {
 	 * already burned stays true regardless of who is driving.
 	 */
 	private _forgetFallbackRestore(): void {
-		this._refusalAbortRestoreModel = undefined;
-		this._errorRestoreModel = undefined;
-		this._errorAbortRestoreModel = undefined;
+		this._refusalAbortRestore = undefined;
+		this._errorRestore = undefined;
+		this._errorAbortRestore = undefined;
 	}
 
 	/**
-	 * End-of-run bookkeeping for the reroute ladder: clear the per-run memory and,
-	 * when `errorFallback.sticky` is false, put the original model back so the
-	 * next turn starts from the preferred model again.
+	 * End-of-run bookkeeping for both ladders: clear the per-run memory and restore
+	 * what is still owed. Non-sticky restores are always owed; sticky ones only when
+	 * a host abort interrupted a rung that never answered. When both ladders owe a
+	 * model, the earlier capture wins: restoring it undoes every later switch, and
+	 * applying the later one as well would resurrect a rung the earlier one undoes.
 	 */
-	private async _finishErrorFallback(): Promise<void> {
+	private async _finishFallbacks(): Promise<void> {
+		const hostAborted = this._run?.hostAborted === true;
+		const refusal = this._refusalRestore ?? (hostAborted ? this._refusalAbortRestore : undefined);
+		const error = this._errorRestore ?? (hostAborted ? this._errorAbortRestore : undefined);
+		this._refusalTriedRefs.clear();
 		this._errorTriedRefs.clear();
 		this._errorFallbackExhausted = false;
-		const restore = this._errorRestoreModel ?? (this._run?.hostAborted ? this._errorAbortRestoreModel : undefined);
-		this._errorRestoreModel = undefined;
-		this._errorAbortRestoreModel = undefined;
-		if (!restore || modelsAreEqual(restore, this.model)) return;
-		const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(restore);
-		const thinkingLevel = await this._applyEscalatedModel(restore);
+		this._refusalRestore = undefined;
+		this._refusalAbortRestore = undefined;
+		this._errorRestore = undefined;
+		this._errorAbortRestore = undefined;
+
+		if (refusal && (!error || refusal.capturedAt < error.capturedAt)) {
+			if (modelsAreEqual(refusal.model, this.model)) return;
+			await this._applyEscalatedModel(refusal.model);
+			this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(refusal.model) });
+			return;
+		}
+		if (!error || modelsAreEqual(error.model, this.model)) return;
+		const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(error.model);
+		const thinkingLevel = await this._applyEscalatedModel(error.model);
 		this._emit({
 			type: "error_fallback_restored",
 			from,
-			to: AgentSession._modelRef(restore),
+			to: AgentSession._modelRef(error.model),
 			thinkingLevel,
 		});
 	}

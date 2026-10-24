@@ -260,6 +260,131 @@ describe("sticky refusal fallback host abort", () => {
 		expect(harness.getPendingResponseCount()).toBe(0);
 	});
 
+	describe("refusal rung followed by an error reroute", () => {
+		const DOWN = "503: Service Temporarily Unavailable";
+		const models = [{ id: "primary" }, { id: "backup" }, { id: "third" }, { id: "user-choice" }];
+		function ladder(errorSticky: boolean) {
+			return {
+				retry: { enabled: false },
+				refusalFallback: { enabled: true, sticky: true, chain: ["faux/primary", "faux/backup"] },
+				errorFallback: { enabled: true, sticky: errorSticky, chain: ["faux/backup", "faux/third"] },
+			};
+		}
+		function restores(harness: Harness): string[] {
+			return harness.events.flatMap((event) =>
+				event.type === "refusal_fallback_restored" || event.type === "error_fallback_restored"
+					? [`${event.type}:${event.to}`]
+					: [],
+			);
+		}
+		async function abortBeforeThirdAnswers(
+			errorSticky: boolean,
+			beforeRelease?: (harness: Harness) => Promise<void>,
+		) {
+			const context = gate();
+			let requests = 0;
+			const harness = await createHarness({
+				models,
+				settings: ladder(errorSticky),
+				extensionFactories: [
+					(pi) => {
+						pi.on("context", async () => {
+							if (++requests !== 3) return;
+							context.enter();
+							await context.wait;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				refusal,
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: DOWN }),
+				fauxAssistantMessage("should not run"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await context.entered;
+			expect(harness.session.model?.id).toBe("third");
+			const abortPromise = harness.session.abort();
+			await beforeRelease?.(harness);
+			context.release();
+			await Promise.all([abortPromise, promptPromise]);
+			expect(getAssistantTexts(harness)).not.toContain("should not run");
+			return harness;
+		}
+
+		for (const errorSticky of [false, true]) {
+			it(`restores the pre-run model, not the unserved refusal rung, on host abort (error sticky ${errorSticky})`, async () => {
+				const harness = await abortBeforeThirdAnswers(errorSticky);
+
+				expect(harness.session.model?.id).toBe("primary");
+				expect(restores(harness)).toEqual(["refusal_fallback_restored:faux/primary"]);
+				expect(modelChanges(harness)).toEqual(["backup", "third", "primary"]);
+			});
+
+			it(`keeps an explicit selection made while that abort settles (error sticky ${errorSticky})`, async () => {
+				const harness = await abortBeforeThirdAnswers(errorSticky, async (h) => {
+					await h.session.setModel(h.getModel("user-choice")!, { persist: false });
+				});
+
+				expect(harness.session.model?.id).toBe("user-choice");
+				expect(restores(harness)).toEqual([]);
+			});
+		}
+
+		it("keeps the committed refusal rung as the non-sticky error restore target once third answers", async () => {
+			const harness = await createHarness({ models, settings: ladder(false) });
+			harnesses.push(harness);
+			harness.setResponses([
+				refusal,
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: DOWN }),
+				fauxAssistantMessage("third answer"),
+			]);
+
+			await harness.session.prompt("start");
+
+			expect(getAssistantTexts(harness)).toContain("third answer");
+			expect(harness.session.model?.id).toBe("backup");
+			expect(restores(harness)).toEqual(["error_fallback_restored:faux/backup"]);
+		});
+
+		it("returns to the pre-run model when both ladders are non-sticky", async () => {
+			const settings = ladder(false);
+			const harness = await createHarness({
+				models,
+				settings: { ...settings, refusalFallback: { ...settings.refusalFallback, sticky: false } },
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				refusal,
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: DOWN }),
+				fauxAssistantMessage("third answer"),
+			]);
+
+			await harness.session.prompt("start");
+
+			expect(getAssistantTexts(harness)).toContain("third answer");
+			expect(harness.session.model?.id).toBe("primary");
+			expect(restores(harness)).toEqual(["refusal_fallback_restored:faux/primary"]);
+		});
+
+		it("keeps both committed sticky rungs once third answers", async () => {
+			const harness = await createHarness({ models, settings: ladder(true) });
+			harnesses.push(harness);
+			harness.setResponses([
+				refusal,
+				fauxAssistantMessage("", { stopReason: "error", errorMessage: DOWN }),
+				fauxAssistantMessage("third answer"),
+			]);
+
+			await harness.session.prompt("start");
+
+			expect(harness.session.model?.id).toBe("third");
+			expect(restores(harness)).toEqual([]);
+		});
+	});
+
 	it("keeps non-sticky error restoration separate from a committed sticky refusal rung", async () => {
 		const turnEnd = gate();
 		const harness = await createHarness({
