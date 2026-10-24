@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added inherited `ui_prompt_start` and `ui_prompt_end` extension events (ported from upstream `ccfe79ed2`) so host integrations can distinguish active agent work from waiting on user-facing `ctx.ui` prompts. They fire around every extension `ctx.ui.select()`, `confirm()`, `input()`, `editor()`, and `custom()` dialog, including phi's built-in MCP elicitation, `/hub`, and `/loop` dialogs; nested prompts coalesce into one span and handlers never delay the prompt. Forca's pi titlebar and status extensions use them to show an agent waiting on you (`π !`), which phi sessions never reached before. See [Extensions](docs/extensions.md#ui_prompt_start--ui_prompt_end) ([#5329](https://github.com/earendil-works/pi/issues/5329)).
 - The system prompt now ends with the current local date and time and the selected model with its thinking level and speed (`Current model: provider/id (thinking: high, speed: fast)`). It is refreshed at the start of each run and when the model, thinking level, or service tier changes, not per tool step, so the prefix stays cacheable within a run; each new user prompt starts a fresh prompt-cache write.
 
 ### Fixed
