@@ -166,12 +166,15 @@ describe("nextTurn host-abort discard metadata", () => {
 		expect(persistedCustomTypes(harness)).toEqual(["discard-note", "keep-note"]);
 	});
 
-	it("keeps a marked nextTurn note once request context admission has persisted it", async () => {
+	it("drops only the marked nextTurn note when abort lands in the context hook before dispatch", async () => {
 		const context = gate();
+		let gated = false;
 		const harness = await createHarness({
 			extensionFactories: [
 				(pi) => {
 					pi.on("context", async () => {
+						if (gated) return;
+						gated = true;
 						context.enter();
 						await context.wait;
 					});
@@ -180,13 +183,49 @@ describe("nextTurn host-abort discard metadata", () => {
 		});
 		harnesses.push(harness);
 		await queueNextTurnNotes(harness);
-		harness.setResponses([fauxAssistantMessage("should not run")]);
+		let nextRequestUsers: string[] = [];
+		harness.setResponses([
+			fauxAssistantMessage("should not run"),
+			(context) => {
+				nextRequestUsers = context.messages.filter((message) => message.role === "user").map(getMessageText);
+				return fauxAssistantMessage("next answer");
+			},
+		]);
 
 		const promptPromise = harness.session.prompt("start");
 		await context.entered;
-		expect(persistedCustomTypes(harness)).toEqual(["discard-note", "keep-note"]);
+		expect(persistedCustomTypes(harness)).toEqual([]);
 		const abortPromise = harness.session.abort();
 		context.release();
+		await Promise.all([abortPromise, promptPromise]);
+
+		expect(lifecycle(harness)).toEqual(expectedLifecycle("aborted"));
+		expect(customTypes(harness)).toEqual(["keep-note"]);
+		expect(persistedCustomTypes(harness)).toEqual(["keep-note"]);
+
+		await harness.session.prompt("next");
+		expect(nextRequestUsers).toEqual(["start", "keep this note", "next"]);
+		expect(persistedCustomTypes(harness)).toEqual(["keep-note"]);
+	});
+
+	it("keeps a marked nextTurn note once the provider request was dispatched", async () => {
+		const provider = gate();
+		const harness = await createHarness();
+		harnesses.push(harness);
+		await queueNextTurnNotes(harness);
+		harness.setResponses([
+			async () => {
+				provider.enter();
+				await provider.wait;
+				return fauxAssistantMessage("should not run");
+			},
+		]);
+
+		const promptPromise = harness.session.prompt("start");
+		await provider.entered;
+		expect(persistedCustomTypes(harness)).toEqual(["discard-note", "keep-note"]);
+		const abortPromise = harness.session.abort();
+		provider.release();
 		await Promise.all([abortPromise, promptPromise]);
 
 		expect(lifecycle(harness)).toEqual(expectedLifecycle("aborted"));

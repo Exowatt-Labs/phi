@@ -709,9 +709,7 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 			expect(getAssistantTexts(harness)).not.toContain("should not run");
 		});
 
-		it("keeps a marked steer that reached the provider request before the host abort", async () => {
-			const providerRequest = gate();
-			let calls = 0;
+		async function createMarkedSteerHarness(gateRequest: (pi: ExtensionAPI) => void): Promise<Harness> {
 			let extensionApi: ExtensionAPI | undefined;
 			const noteTool: AgentTool = {
 				name: "note",
@@ -731,30 +729,117 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 				extensionFactories: [
 					(pi) => {
 						extensionApi = pi;
-						pi.on("context", async () => {
-							calls++;
-							if (calls !== 2) return undefined;
-							providerRequest.enter();
-							await providerRequest.wait;
-							return undefined;
-						});
+						gateRequest(pi);
 					},
 				],
 			});
 			harnesses.push(harness);
+			return harness;
+		}
+
+		function nextRequestTexts(harness: Harness, seen: string[][]): void {
+			harness.appendResponses([
+				(context) => {
+					seen.push(
+						context.messages.flatMap((message) =>
+							message.role !== "user"
+								? []
+								: typeof message.content === "string"
+									? [message.content]
+									: message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])),
+						),
+					);
+					return fauxAssistantMessage("next answer");
+				},
+			]);
+		}
+
+		it("drops a marked steer when the host abort lands in the context hook before dispatch", async () => {
+			const contextHook = gate();
+			let calls = 0;
+			const harness = await createMarkedSteerHarness((pi) => {
+				pi.on("context", async () => {
+					if (++calls !== 2) return undefined;
+					contextHook.enter();
+					await contextHook.wait;
+					return undefined;
+				});
+			});
 			harness.setResponses([
 				fauxAssistantMessage([fauxToolCall("note", {})], { stopReason: "toolUse" }),
 				fauxAssistantMessage("should not run"),
 			]);
 
 			const promptPromise = harness.session.prompt("start");
-			await providerRequest.entered;
+			await contextHook.entered;
 			const abortPromise = harness.session.abort();
-			providerRequest.release();
+			contextHook.release();
 			await Promise.all([abortPromise, promptPromise]);
 
+			expect(customTypes(harness)).toEqual([]);
+			expect(persistedCustomTypes(harness)).toEqual([]);
+			const seen: string[][] = [];
+			nextRequestTexts(harness, seen);
+			await harness.session.prompt("next");
+			expect(seen).toEqual([["start", "next"]]);
+		});
+
+		it("drops a marked steer when the host abort lands during API key lookup before dispatch", async () => {
+			const keyLookup = gate();
+			const harness = await createMarkedSteerHarness(() => {});
+			const getApiKey = harness.session.agent.getApiKey;
+			let lookups = 0;
+			harness.session.agent.getApiKey = async (provider) => {
+				if (++lookups === 2) {
+					keyLookup.enter();
+					await keyLookup.wait;
+				}
+				return getApiKey?.(provider);
+			};
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("note", {})], { stopReason: "toolUse" }),
+				fauxAssistantMessage("should not run"),
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await keyLookup.entered;
+			const abortPromise = harness.session.abort();
+			keyLookup.release();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(customTypes(harness)).toEqual([]);
+			expect(persistedCustomTypes(harness)).toEqual([]);
+			const seen: string[][] = [];
+			nextRequestTexts(harness, seen);
+			await harness.session.prompt("next");
+			expect(seen).toEqual([["start", "next"]]);
+		});
+
+		it("keeps a marked steer that was dispatched with a provider request before the host abort", async () => {
+			const provider = gate();
+			const harness = await createMarkedSteerHarness(() => {});
+			harness.setResponses([
+				fauxAssistantMessage([fauxToolCall("note", {})], { stopReason: "toolUse" }),
+				async () => {
+					provider.enter();
+					await provider.wait;
+					return fauxAssistantMessage("should not run");
+				},
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await provider.entered;
+			const abortPromise = harness.session.abort();
+			provider.release();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(getAssistantTexts(harness)).not.toContain("should not run");
 			expect(customTypes(harness)).toEqual(["router-reissue"]);
 			expect(persistedCustomTypes(harness)).toEqual(["router-reissue"]);
+			const seen: string[][] = [];
+			nextRequestTexts(harness, seen);
+			await harness.session.prompt("next");
+			expect(seen).toEqual([["start", "re-issue", "next"]]);
 		});
 
 		it("keeps an unmarked triggerTurn steer queued as steering across a host abort", async () => {

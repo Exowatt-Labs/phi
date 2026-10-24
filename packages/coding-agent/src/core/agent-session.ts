@@ -24,6 +24,7 @@ import type {
 	AgentTool,
 	NewContextRequest,
 	PrepareNextTurnContext,
+	StreamFn,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import { contentText, getOpenAIResponsesFastServiceTier, isBedrockOpenAIEndpoint } from "@earendil-works/pi-ai";
@@ -517,8 +518,10 @@ export class AgentSession {
 	private _promptsStarting = 0;
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	private _pendingNextTurnMessages: Array<{ message: CustomMessage; discardOnHostAbort: boolean }> = [];
-	/** Provider-bound inputs waiting until request preparation can no longer add a context boundary. */
+	/** Provider-bound inputs waiting until the agent loop dispatches the provider request that carries them. */
 	private _pendingProviderMessages: AgentMessage[] = [];
+	/** The agent's stream function and the dispatch wrapper installed over it. */
+	private _dispatchStream: { wrapper: StreamFn; inner: StreamFn } | undefined = undefined;
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
@@ -654,7 +657,7 @@ export class AgentSession {
 		this._installAgentToolResolver();
 		this._installAgentNextTurnRefresh();
 		this._installAgentRequestPreflight();
-		this._installAgentContextPersistence();
+		this._installAgentDispatchPersistence();
 
 		this._buildRuntime({
 			activeToolNames: this._initialActiveToolNames,
@@ -706,7 +709,7 @@ export class AgentSession {
 		headers?: Record<string, string>;
 		env?: Record<string, string>;
 	}> {
-		if (this.agent.streamFunction === streamSimple) {
+		if (this._usesDefaultStreamFunction()) {
 			return this._getRequiredRequestAuth(model);
 		}
 
@@ -1138,12 +1141,25 @@ export class AgentSession {
 		};
 	}
 
-	private _installAgentContextPersistence(): void {
-		const previousTransform = this.agent.transformContext;
-		this.agent.transformContext = async (messages, signal) => {
-			this._flushPendingProviderMessages();
-			return previousTransform ? await previousTransform(messages, signal) : messages;
+	/**
+	 * Persist drained input when the agent loop dispatches the provider request, after the
+	 * context hook and API key lookup. Until then a host abort can still discard marked messages.
+	 */
+	private _installAgentDispatchPersistence(): void {
+		const inner = this.agent.streamFunction;
+		const wrapper: StreamFn = (model, context, options) => {
+			// Only the agent loop dispatches with the run signal; compaction and summaries use their own.
+			const signal = options?.signal;
+			if (signal && signal === this.agent.signal && !signal.aborted) this._flushPendingProviderMessages();
+			return inner(model, context, options);
 		};
+		this._dispatchStream = { wrapper, inner };
+		this.agent.streamFunction = wrapper;
+	}
+
+	private _usesDefaultStreamFunction(): boolean {
+		const current = this.agent.streamFunction;
+		return (current === this._dispatchStream?.wrapper ? this._dispatchStream.inner : current) === streamSimple;
 	}
 
 	// =========================================================================
@@ -3204,7 +3220,7 @@ export class AgentSession {
 			let apiKey: string | undefined;
 			let headers: Record<string, string> | undefined;
 			let env: Record<string, string> | undefined;
-			if (this.agent.streamFunction === streamSimple) {
+			if (this._usesDefaultStreamFunction()) {
 				({ apiKey, headers, env } = await this._getRequiredRequestAuth(summarizer.model));
 			} else {
 				({ apiKey, headers, env } = await this._getSummarizationRequestAuth(summarizer.model));
@@ -3576,10 +3592,9 @@ export class AgentSession {
 					({ summary, firstKeptEntryId, tokensBefore, usage, details } = extensionCompaction);
 				} else {
 					const summarizer = this._resolveSummarizationModel();
-					const { apiKey, headers, env } =
-						this.agent.streamFunction === streamSimple
-							? await this._getRequiredRequestAuth(summarizer.model)
-							: await this._getSummarizationRequestAuth(summarizer.model);
+					const { apiKey, headers, env } = this._usesDefaultStreamFunction()
+						? await this._getRequiredRequestAuth(summarizer.model)
+						: await this._getSummarizationRequestAuth(summarizer.model);
 					const compactResult = await compact(
 						preparation,
 						summarizer.model,
