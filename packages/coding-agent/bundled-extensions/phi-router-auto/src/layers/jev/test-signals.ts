@@ -297,6 +297,7 @@ const DOCKER_VALUE_OPTIONS = ["-e", "--env", "--env-file", "-w", "--workdir", "-
 
 const NODE_VALUE_OPTIONS = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--input-type", "--title"]);
 const NODE_EVAL_OPTIONS = new Set(["-e", "--eval", "-p", "--print", "--test", "-"]);
+const NODE_INFO_OPTIONS = new Set(["--help", "-h", "--version", "-v"]);
 /** JS runner bins a `node_modules` package path can name (the js families of RUNNER_FAMILIES). */
 const JS_RUNNER_BINS = new Set(RUNNER_FAMILIES.filter((f) => f.ecosystem === "js" && f.id !== "pm-test" && f.id !== "node-test").flatMap((f) => f.bins));
 /** The runner a script path inside `node_modules` runs (`node_modules/.bin/jest`, `node_modules/vitest/dist/cli.js`, `node_modules/@playwright/test/cli.js`), or null. */
@@ -358,7 +359,10 @@ function unwrap(words: readonly string[]): { argv: readonly string[]; nested: st
     // A runner's Node CLI entry point (`node ../../node_modules/vitest/dist/cli.js --run`, `node node_modules/.bin/jest`) → the runner.
     if (h === "node") {
       let k = 1;
-      while (t[k] !== undefined && t[k]!.startsWith("-") && !NODE_EVAL_OPTIONS.has(t[k]!)) k += NODE_VALUE_OPTIONS.has(t[k]!) ? 2 : 1;
+      while (t[k] !== undefined && t[k]!.startsWith("-") && !NODE_EVAL_OPTIONS.has(t[k]!)) {
+        if (NODE_INFO_OPTIONS.has(t[k]!)) return { argv: [], nested: null, viaRunner };
+        k += NODE_VALUE_OPTIONS.has(t[k]!) ? 2 : 1;
+      }
       const bin = t[k] === undefined ? null : nodeModulesRunner(t[k]!);
       if (bin !== null) { t = [bin, ...t.slice(k + 1)]; continue; }
       break;

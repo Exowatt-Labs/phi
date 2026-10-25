@@ -362,7 +362,12 @@ export function decideBrief(b: V7Brief, jev: BriefJevAnswers, c: SubagentPolicyC
   const role = deriveRole(facets);
   const writer = facets.writes_code.value === "yes";
   const collapsed = (a: Pick<CostRef, "providerId" | "modelId">) => P.effortCollapse.groups.some((g) => g.providerId === a.providerId.replace(/-1m$/, "") && g.modelId === a.modelId);
-  const excluded = (spec: string) => [...c.pins.scan.excluded].some((l) => baseLine(c.aliases, l) === baseLine(c.aliases, lineOf(spec)));
+  const excludedLine = (line: string) => {
+    const base = baseLine(c.aliases, line);
+    return [...c.pins.scan.excluded].some((l) => baseLine(c.aliases, l) === base)
+      || c.pins.scan.ambiguous.some((a) => a.cause === "unresolved_negation" && a.lines.some((l) => baseLine(c.aliases, l) === base));
+  };
+  const excluded = (spec: string) => excludedLine(lineOf(spec));
 
   // step 2: the tier answer; step 5: Jev tier floor → writer rung → explore cap → reviewer floor and effort floor
   let tier: V7Tier, tierSource: BriefDecision["tierSource"];
@@ -525,7 +530,7 @@ export function decideBrief(b: V7Brief, jev: BriefJevAnswers, c: SubagentPolicyC
   if (H === null) return done("routed_unnamed", routerRef);
   // the hint as the brief should carry it: as written, or (unnamed) the preference ref written in; an agent model stays Phi's
   const keepHint = written !== null || hint.source === "agent_model" ? null : hint.ref;
-  if ([...c.pins.scan.excluded].some((l) => baseLine(c.aliases, l) === baseLine(c.aliases, H.line))) return done("user_excluded", routerRef, "user_excluded");
+  if (excludedLine(H.line)) return done("user_excluded", routerRef, "user_excluded");
 
   const nr = { prices: c.prices, tokenRatio: c.tokenRatio, collapse: P.effortCollapse, parentEffort: c.parent.action?.effort ?? null, tierOf: (a: CostRef) => tierOfAction(c.tierOfAction, a).tier };
   const R = costRef(routerRef)!;

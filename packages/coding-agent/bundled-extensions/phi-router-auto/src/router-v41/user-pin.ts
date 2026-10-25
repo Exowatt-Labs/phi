@@ -378,7 +378,10 @@ export function scanUserMessages(messages: readonly UserMessageText[], t: AliasT
     for (const x of d.mentions) {
       if (x.interpretation === "non_directive") continue;
       const matches = (line: string) => x.lines.some((l) => baseLine(t, l) === baseLine(t, line));
-      for (const k of [...pins.keys(), ...excluded]) if (matches(k)) { pins.delete(k); excluded.delete(k); }
+      for (const k of [...pins.keys()]) if (matches(k)) pins.delete(k);
+      if (x.lines.length === 1 && (x.interpretation === "positive" || x.interpretation === "negative")) {
+        for (const k of [...excluded]) if (matches(k)) excluded.delete(k);
+      }
       ambiguous = ambiguous.flatMap((a) => {
         const lines = a.lines.filter((l) => !matches(l));
         return lines.length === 0 ? [] : [Object.freeze({ ...a, lines: Object.freeze(lines) })];

@@ -275,7 +275,7 @@ export function sessionPinScan(messages: readonly (MessagePin & { readonly textl
       return lines.length === 0 ? [] : [Object.freeze({ ...a, lines: Object.freeze(lines) })];
     });
     for (const line of m.ambiguous) {
-      for (const k of [...pins.keys(), ...excluded]) if (same(k, line)) { pins.delete(k); excluded.delete(k); }
+      for (const k of [...pins.keys()]) if (same(k, line)) pins.delete(k);
       ambiguous.push(Object.freeze({ lines: Object.freeze([line]), negated: false, messageIndex: m.messageIndex,
         ...(m.unresolvedNegation?.some((l) => same(l, line)) === true ? { cause: "unresolved_negation" as const } : {}) }));
     }
