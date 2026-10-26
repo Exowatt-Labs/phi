@@ -24,7 +24,6 @@ import type {
 	AgentTool,
 	NewContextRequest,
 	PrepareNextTurnContext,
-	StreamFn,
 	ThinkingLevel,
 } from "@earendil-works/pi-agent-core";
 import { contentText, getOpenAIResponsesFastServiceTier, isBedrockOpenAIEndpoint } from "@earendil-works/pi-ai";
@@ -520,8 +519,6 @@ export class AgentSession {
 	private _pendingNextTurnMessages: Array<{ message: CustomMessage; discardOnHostAbort: boolean }> = [];
 	/** Provider-bound inputs waiting until the agent loop dispatches the provider request that carries them. */
 	private _pendingProviderMessages: AgentMessage[] = [];
-	/** The agent's stream function and the dispatch wrapper installed over it. */
-	private _dispatchStream: { wrapper: StreamFn; inner: StreamFn } | undefined = undefined;
 
 	// Compaction state
 	private _compactionAbortController: AbortController | undefined = undefined;
@@ -1146,34 +1143,15 @@ export class AgentSession {
 	 * context hook and API key lookup. Until then a host abort can still discard marked messages.
 	 */
 	private _installAgentDispatchPersistence(): void {
-		const inners = new WeakMap<StreamFn, StreamFn>();
-		const wrap = (stream: StreamFn) => {
-			const inner = inners.get(stream) ?? stream;
-			const wrapper: StreamFn = (model, context, options) => {
-				// Only the agent loop dispatches with the run signal; compaction and summaries use their own.
-				const signal = options?.signal;
-				if (signal && signal === this.agent.signal && !signal.aborted) this._flushPendingProviderMessages();
-				return inner(model, context, options);
-			};
-			inners.set(wrapper, inner);
-			return { wrapper, inner };
+		const previousDispatch = this.agent.onProviderDispatch;
+		this.agent.onProviderDispatch = (context, signal) => {
+			previousDispatch?.(context, signal);
+			if (!signal?.aborted) this._flushPendingProviderMessages();
 		};
-		let dispatchStream = wrap(this.agent.streamFunction);
-		this._dispatchStream = dispatchStream;
-		Object.defineProperty(this.agent, "streamFunction", {
-			configurable: true,
-			enumerable: true,
-			get: () => dispatchStream.wrapper,
-			set: (stream: StreamFn) => {
-				dispatchStream = wrap(stream);
-				this._dispatchStream = dispatchStream;
-			},
-		});
 	}
 
 	private _usesDefaultStreamFunction(): boolean {
-		const current = this.agent.streamFunction;
-		return (current === this._dispatchStream?.wrapper ? this._dispatchStream.inner : current) === streamSimple;
+		return (this.agent.streamFunction ?? streamSimple) === streamSimple;
 	}
 
 	// =========================================================================

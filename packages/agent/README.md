@@ -207,6 +207,9 @@ const agent = new Agent({
   // Dynamic API key resolution (for expiring OAuth tokens)
   getApiKey: async (provider) => refreshToken(),
 
+  // Synchronous hook immediately before each agent-loop provider stream call
+  onProviderDispatch: (context, signal) => recordDispatch(context, signal),
+
   // Tool execution mode: "parallel" (default) or "sequential"
   toolExecution: "parallel",
 
@@ -236,6 +239,8 @@ const agent = new Agent({
   },
 });
 ```
+
+`onProviderDispatch(context, signal)` runs synchronously immediately before each agent-loop stream call, after context transformation, LLM message conversion, and API-key resolution. It receives the provider-ready `Context` and the loop's optional abort signal. `AgentLoopConfig` also supports this hook. Direct stream calls do not invoke it, and it does not guarantee that the provider accepts or completes the request.
 
 ## Agent State
 

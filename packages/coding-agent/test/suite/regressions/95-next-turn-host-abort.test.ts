@@ -241,12 +241,41 @@ describe("nextTurn host-abort discard metadata", () => {
 		expect(harness.getPendingResponseCount()).toBe(0);
 	});
 
+	it("dispatches through the default when streamFunction is undefined", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		Object.assign(harness.session.agent, { streamFunction: undefined });
+		await queueNextTurnNotes(harness);
+		harness.setResponses([fauxAssistantMessage("default answer")]);
+
+		await harness.session.prompt("start");
+
+		expect(harness.session.state.errorMessage).toBeUndefined();
+		expect(harness.session.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "stop",
+			content: [{ type: "text", text: "default answer" }],
+		});
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(persistedCustomTypes(harness)).toEqual(["discard-note", "keep-note"]);
+		expect(lifecycle(harness)).toEqual(expectedLifecycle("stop"));
+	});
+
 	it("requires provider auth when a saved default streamFunction is restored", async () => {
 		const harness = await createHarness({ withConfiguredAuth: false });
 		harnesses.push(harness);
 		const original = harness.session.agent.streamFunction;
 		harness.session.agent.streamFunction = (model, context, options) => streamSimple(model, context, options);
 		harness.session.agent.streamFunction = original;
+
+		await expect(harness.session.compact()).rejects.toThrow(`No API key found for ${harness.getModel().provider}.`);
+		expect(harness.faux.state.callCount).toBe(0);
+	});
+
+	it("requires provider auth when streamFunction is undefined", async () => {
+		const harness = await createHarness({ withConfiguredAuth: false });
+		harnesses.push(harness);
+		Object.assign(harness.session.agent, { streamFunction: undefined });
 
 		await expect(harness.session.compact()).rejects.toThrow(`No API key found for ${harness.getModel().provider}.`);
 		expect(harness.faux.state.callCount).toBe(0);

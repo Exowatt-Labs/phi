@@ -101,6 +101,7 @@ export interface AgentOptions {
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	streamFn: StreamFn;
 	getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
+	onProviderDispatch?: AgentLoopConfig["onProviderDispatch"];
 	resolveToolCall?: AgentLoopConfig["resolveToolCall"];
 	onPayload?: SimpleStreamOptions["onPayload"];
 	onResponse?: SimpleStreamOptions["onResponse"];
@@ -208,6 +209,7 @@ export class Agent {
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	public streamFunction: StreamFn;
 	public getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
+	public onProviderDispatch?: AgentLoopConfig["onProviderDispatch"];
 	public resolveToolCall?: AgentLoopConfig["resolveToolCall"];
 	public onPayload?: SimpleStreamOptions["onPayload"];
 	public onResponse?: SimpleStreamOptions["onResponse"];
@@ -255,6 +257,7 @@ export class Agent {
 		this.transformContext = runtimeOptions.transformContext;
 		this.streamFunction = runtimeOptions.streamFn ?? getDefaultStreamFn();
 		this.getApiKey = runtimeOptions.getApiKey;
+		this.onProviderDispatch = runtimeOptions.onProviderDispatch;
 		this.resolveToolCall = runtimeOptions.resolveToolCall;
 		this.onPayload = runtimeOptions.onPayload;
 		this.onResponse = runtimeOptions.onResponse;
@@ -522,6 +525,7 @@ export class Agent {
 			convertToLlm: this.convertToLlm,
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
+			onProviderDispatch: this.onProviderDispatch,
 			getSteeringMessages: async () => {
 				if (this.queueDeliverySuspended) return [];
 				if (steeringPollsToSkip > 0) {
