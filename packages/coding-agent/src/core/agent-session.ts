@@ -4597,32 +4597,43 @@ export class AgentSession {
 	 * applying the later one as well would resurrect a rung the earlier one undoes.
 	 */
 	private async _finishFallbacks(): Promise<void> {
-		const hostAborted = this._run?.hostAborted === true;
-		const refusal = this._refusalRestore ?? (hostAborted ? this._refusalAbortRestore : undefined);
-		const error = this._errorRestore ?? (hostAborted ? this._errorAbortRestore : undefined);
 		this._refusalTriedRefs.clear();
 		this._errorTriedRefs.clear();
 		this._errorFallbackExhausted = false;
-		this._refusalRestore = undefined;
-		this._refusalAbortRestore = undefined;
-		this._errorRestore = undefined;
-		this._errorAbortRestore = undefined;
 
-		if (refusal && (!error || refusal.capturedAt < error.capturedAt)) {
-			if (modelsAreEqual(refusal.model, this.model)) return;
-			await this._applyEscalatedModel(refusal.model);
-			this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(refusal.model) });
-			return;
+		while (true) {
+			const hostAborted = this._run?.hostAborted === true;
+			const refusal = this._refusalRestore ?? (hostAborted ? this._refusalAbortRestore : undefined);
+			const error = this._errorRestore ?? (hostAborted ? this._errorAbortRestore : undefined);
+			const restore = refusal && (!error || refusal.capturedAt < error.capturedAt) ? refusal : error;
+			if (!restore) break;
+
+			// This restore undoes later captures, but an earlier sticky rollback can become owed during model_select.
+			for (const key of [
+				"_refusalRestore",
+				"_refusalAbortRestore",
+				"_errorRestore",
+				"_errorAbortRestore",
+			] as const) {
+				if (this[key] && this[key].capturedAt >= restore.capturedAt) this[key] = undefined;
+			}
+			if (modelsAreEqual(restore.model, this.model)) continue;
+
+			const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(restore.model);
+			const thinkingLevel = await this._applyEscalatedModel(restore.model);
+			if (restore === refusal) {
+				this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(restore.model) });
+			} else {
+				this._emit({
+					type: "error_fallback_restored",
+					from,
+					to: AgentSession._modelRef(restore.model),
+					thinkingLevel,
+				});
+			}
 		}
-		if (!error || modelsAreEqual(error.model, this.model)) return;
-		const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(error.model);
-		const thinkingLevel = await this._applyEscalatedModel(error.model);
-		this._emit({
-			type: "error_fallback_restored",
-			from,
-			to: AgentSession._modelRef(error.model),
-			thinkingLevel,
-		});
+		this._refusalAbortRestore = undefined;
+		this._errorAbortRestore = undefined;
 	}
 
 	/** Whether auto-retry is currently in progress */

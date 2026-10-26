@@ -333,6 +333,58 @@ describe("sticky refusal fallback host abort", () => {
 			});
 		}
 
+		for (const explicitSelection of [false, true]) {
+			it(`rechecks host abort during final restoration without overwriting an explicit selection (${explicitSelection})`, async () => {
+				const modelSelect = gate();
+				let selections = 0;
+				const harness = await createHarness({
+					models,
+					settings: ladder(false),
+					extensionFactories: [
+						(pi) => {
+							pi.on("model_select", async () => {
+								if (++selections !== 3) return;
+								modelSelect.enter();
+								await modelSelect.wait;
+							});
+						},
+					],
+				});
+				harnesses.push(harness);
+				harness.setResponses([
+					refusal,
+					fauxAssistantMessage("", { stopReason: "error", errorMessage: DOWN }),
+					fauxAssistantMessage("", { stopReason: "error", errorMessage: DOWN }),
+				]);
+				let settledModel: string | undefined;
+				harness.session.subscribe((event) => {
+					if (event.type === "agent_settled") settledModel = harness.session.model?.id;
+				});
+
+				const promptPromise = harness.session.prompt("start");
+				await modelSelect.entered;
+				expect(harness.session.model?.id).toBe("backup");
+				expect(harness.session.isStreaming).toBe(true);
+				expect(harness.faux.state.callCount).toBe(3);
+				const abortPromise = harness.session.abort();
+				if (explicitSelection) {
+					await harness.session.setModel(harness.getModel("user-choice")!, { persist: false });
+				}
+				modelSelect.release();
+				await Promise.all([abortPromise, promptPromise]);
+
+				const expectedModel = explicitSelection ? "user-choice" : "primary";
+				expect(harness.session.model?.id).toBe(expectedModel);
+				expect(settledModel).toBe(expectedModel);
+				expect(restores(harness)).toEqual([
+					"error_fallback_restored:faux/backup",
+					...(explicitSelection ? [] : ["refusal_fallback_restored:faux/primary"]),
+				]);
+				expect(modelChanges(harness)).toEqual(["backup", "third", "backup", expectedModel]);
+				expect(harness.session.isIdle).toBe(true);
+			});
+		}
+
 		it("keeps the committed refusal rung as the non-sticky error restore target once third answers", async () => {
 			const harness = await createHarness({ models, settings: ladder(false) });
 			harnesses.push(harness);
