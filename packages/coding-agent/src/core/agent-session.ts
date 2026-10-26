@@ -1744,8 +1744,11 @@ export class AgentSession {
 			this._systemPromptOverride = undefined;
 			this._flushPendingProviderMessages();
 			this._flushPendingBashMessages();
-			await this._finishFallbacks();
-			await this._emitAgentSettled();
+			try {
+				await this._finishFallbacks();
+			} finally {
+				await this._emitAgentSettled();
+			}
 		}
 	}
 
@@ -1776,8 +1779,11 @@ export class AgentSession {
 		} finally {
 			this._systemPromptOverride = undefined;
 			this._flushPendingBashMessages();
-			await this._finishFallbacks();
-			await this._emitAgentSettled();
+			try {
+				await this._finishFallbacks();
+			} finally {
+				await this._emitAgentSettled();
+			}
 		}
 	}
 
@@ -4593,39 +4599,42 @@ export class AgentSession {
 		this._errorTriedRefs.clear();
 		this._errorFallbackExhausted = false;
 
-		while (true) {
-			const hostAborted = this._run?.hostAborted === true;
-			const refusal = this._refusalRestore ?? (hostAborted ? this._refusalAbortRestore : undefined);
-			const error = this._errorRestore ?? (hostAborted ? this._errorAbortRestore : undefined);
-			const restore = refusal && (!error || refusal.capturedAt < error.capturedAt) ? refusal : error;
-			if (!restore) break;
+		try {
+			while (true) {
+				const hostAborted = this._run?.hostAborted === true;
+				const refusal = this._refusalRestore ?? (hostAborted ? this._refusalAbortRestore : undefined);
+				const error = this._errorRestore ?? (hostAborted ? this._errorAbortRestore : undefined);
+				const restore = refusal && (!error || refusal.capturedAt < error.capturedAt) ? refusal : error;
+				if (!restore) break;
 
-			// This restore undoes later captures, but an earlier sticky rollback can become owed during model_select.
-			for (const key of [
-				"_refusalRestore",
-				"_refusalAbortRestore",
-				"_errorRestore",
-				"_errorAbortRestore",
-			] as const) {
-				if (this[key] && this[key].capturedAt >= restore.capturedAt) this[key] = undefined;
-			}
-			if (modelsAreEqual(restore.model, this.model)) continue;
+				// This restore undoes later captures, but an earlier sticky rollback can become owed during model_select.
+				for (const key of [
+					"_refusalRestore",
+					"_refusalAbortRestore",
+					"_errorRestore",
+					"_errorAbortRestore",
+				] as const) {
+					if (this[key] && this[key].capturedAt >= restore.capturedAt) this[key] = undefined;
+				}
+				if (modelsAreEqual(restore.model, this.model)) continue;
 
-			const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(restore.model);
-			const thinkingLevel = await this._applyEscalatedModel(restore.model);
-			if (restore === refusal) {
-				this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(restore.model) });
-			} else {
-				this._emit({
-					type: "error_fallback_restored",
-					from,
-					to: AgentSession._modelRef(restore.model),
-					thinkingLevel,
-				});
+				const from = this.model ? AgentSession._modelRef(this.model) : AgentSession._modelRef(restore.model);
+				const thinkingLevel = await this._applyEscalatedModel(restore.model);
+				if (restore === refusal) {
+					this._emit({ type: "refusal_fallback_restored", to: AgentSession._modelRef(restore.model) });
+				} else {
+					this._emit({
+						type: "error_fallback_restored",
+						from,
+						to: AgentSession._modelRef(restore.model),
+						thinkingLevel,
+					});
+				}
 			}
+		} finally {
+			this._refusalAbortRestore = undefined;
+			this._errorAbortRestore = undefined;
 		}
-		this._refusalAbortRestore = undefined;
-		this._errorAbortRestore = undefined;
 	}
 
 	/** Whether auto-retry is currently in progress */

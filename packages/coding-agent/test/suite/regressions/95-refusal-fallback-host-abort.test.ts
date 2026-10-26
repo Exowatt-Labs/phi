@@ -437,6 +437,71 @@ describe("sticky refusal fallback host abort", () => {
 		});
 	});
 
+	for (const stickyLadder of ["refusal", "error"] as const) {
+		it(`does not leak a sticky ${stickyLadder} rollback after a restoration write fails`, async () => {
+			const provider = gate();
+			const down = fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: "503: Service Temporarily Unavailable",
+			});
+			const stickyRefusal = stickyLadder === "refusal";
+			const harness = await createHarness({
+				models: [{ id: "primary" }, { id: "backup" }, { id: "third" }],
+				settings: {
+					retry: { enabled: false },
+					refusalFallback: {
+						enabled: true,
+						sticky: stickyRefusal,
+						chain: stickyRefusal ? ["faux/primary", "faux/backup"] : ["faux/backup", "faux/third"],
+					},
+					errorFallback: {
+						enabled: true,
+						sticky: !stickyRefusal,
+						chain: stickyRefusal ? ["faux/backup", "faux/third"] : ["faux/primary", "faux/backup"],
+					},
+				},
+			});
+			harnesses.push(harness);
+			harness.setResponses([
+				stickyRefusal ? refusal : down,
+				stickyRefusal ? down : refusal,
+				stickyRefusal ? down : refusal,
+				async () => {
+					provider.enter();
+					await provider.wait;
+					return fauxAssistantMessage("should not answer");
+				},
+			]);
+			const appendModelChange = harness.sessionManager.appendModelChange.bind(harness.sessionManager);
+			const writeError = new Error("restoration write failed");
+			let changes = 0;
+			vi.spyOn(harness.sessionManager, "appendModelChange").mockImplementation((provider, modelId) => {
+				if (++changes === 3) throw writeError;
+				return appendModelChange(provider, modelId);
+			});
+
+			await expect(harness.session.prompt("start")).rejects.toBe(writeError);
+
+			expect(harness.session.isIdle).toBe(true);
+			expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+			expect(harness.session.model?.id).toBe("backup");
+			const laterPrompt = harness.session.prompt("later");
+			await provider.entered;
+			const abort = harness.session.abort();
+			provider.release();
+			await Promise.all([laterPrompt, abort]);
+
+			expect(harness.session.model?.id).toBe("backup");
+			expect(modelChanges(harness)).toEqual(["backup", "third"]);
+			expect(harness.eventsOfType("refusal_fallback_restored")).toEqual([]);
+			expect(harness.eventsOfType("error_fallback_restored")).toEqual([]);
+			expect(harness.eventsOfType("agent_settled")).toHaveLength(2);
+			expect(harness.faux.state.callCount).toBe(4);
+			expect(harness.session.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "aborted" });
+			expect(harness.session.isIdle).toBe(true);
+		});
+	}
+
 	it("keeps non-sticky error restoration separate from a committed sticky refusal rung", async () => {
 		const turnEnd = gate();
 		const harness = await createHarness({
