@@ -1146,15 +1146,29 @@ export class AgentSession {
 	 * context hook and API key lookup. Until then a host abort can still discard marked messages.
 	 */
 	private _installAgentDispatchPersistence(): void {
-		const inner = this.agent.streamFunction;
-		const wrapper: StreamFn = (model, context, options) => {
-			// Only the agent loop dispatches with the run signal; compaction and summaries use their own.
-			const signal = options?.signal;
-			if (signal && signal === this.agent.signal && !signal.aborted) this._flushPendingProviderMessages();
-			return inner(model, context, options);
+		const inners = new WeakMap<StreamFn, StreamFn>();
+		const wrap = (stream: StreamFn) => {
+			const inner = inners.get(stream) ?? stream;
+			const wrapper: StreamFn = (model, context, options) => {
+				// Only the agent loop dispatches with the run signal; compaction and summaries use their own.
+				const signal = options?.signal;
+				if (signal && signal === this.agent.signal && !signal.aborted) this._flushPendingProviderMessages();
+				return inner(model, context, options);
+			};
+			inners.set(wrapper, inner);
+			return { wrapper, inner };
 		};
-		this._dispatchStream = { wrapper, inner };
-		this.agent.streamFunction = wrapper;
+		let dispatchStream = wrap(this.agent.streamFunction);
+		this._dispatchStream = dispatchStream;
+		Object.defineProperty(this.agent, "streamFunction", {
+			configurable: true,
+			enumerable: true,
+			get: () => dispatchStream.wrapper,
+			set: (stream: StreamFn) => {
+				dispatchStream = wrap(stream);
+				this._dispatchStream = dispatchStream;
+			},
+		});
 	}
 
 	private _usesDefaultStreamFunction(): boolean {

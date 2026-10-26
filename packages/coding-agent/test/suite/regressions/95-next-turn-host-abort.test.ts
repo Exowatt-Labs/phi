@@ -1,4 +1,5 @@
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
@@ -206,6 +207,49 @@ describe("nextTurn host-abort discard metadata", () => {
 		await harness.session.prompt("next");
 		expect(nextRequestUsers).toEqual(["start", "keep this note", "next"]);
 		expect(persistedCustomTypes(harness)).toEqual(["keep-note"]);
+	});
+
+	it("keeps a dispatched marked note when streamFunction is replaced after construction", async () => {
+		const provider = gate();
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.session.agent.streamFunction = (model, context, options) => streamSimple(model, context, options);
+		await queueNextTurnNotes(harness);
+		let requestUsers: string[] = [];
+		harness.setResponses([
+			async (context) => {
+				requestUsers = context.messages.filter((message) => message.role === "user").map(getMessageText);
+				provider.enter();
+				await provider.wait;
+				return fauxAssistantMessage("should not run");
+			},
+		]);
+
+		const promptPromise = harness.session.prompt("start");
+		await provider.entered;
+		const persistedAtDispatch = persistedCustomTypes(harness);
+		const abortPromise = harness.session.abort();
+		provider.release();
+		await Promise.all([abortPromise, promptPromise]);
+
+		expect(requestUsers).toEqual(["start", "drop this note", "keep this note"]);
+		expect(persistedCustomTypes(harness)).toEqual(["discard-note", "keep-note"]);
+		expect(persistedAtDispatch).toEqual(["discard-note", "keep-note"]);
+		expect(customTypes(harness)).toEqual(["discard-note", "keep-note"]);
+		expect(lifecycle(harness)).toEqual(expectedLifecycle("aborted"));
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.getPendingResponseCount()).toBe(0);
+	});
+
+	it("requires provider auth when a saved default streamFunction is restored", async () => {
+		const harness = await createHarness({ withConfiguredAuth: false });
+		harnesses.push(harness);
+		const original = harness.session.agent.streamFunction;
+		harness.session.agent.streamFunction = (model, context, options) => streamSimple(model, context, options);
+		harness.session.agent.streamFunction = original;
+
+		await expect(harness.session.compact()).rejects.toThrow(`No API key found for ${harness.getModel().provider}.`);
+		expect(harness.faux.state.callCount).toBe(0);
 	});
 
 	it("keeps a marked nextTurn note once the provider request was dispatched", async () => {
