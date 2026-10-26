@@ -445,7 +445,8 @@ export function pinForBrief(briefModel: string | null, c: PinContext): BriefPin 
   const ambiguous = c.scan.ambiguous.find((a) => a.lines.some((l) => baseLine(c.table, l) === base));
   if (ambiguous?.cause === "unresolved_negation") {
     const s = c.selection;
-    if (s !== null && baseLine(c.table, `${s.providerId}/${s.modelId}`) === base) return { kind: "pinned_by_selection", ref: refString(s.providerId, s.modelId, s.effort) };
+    if (s !== null && baseLine(c.table, `${s.providerId}/${s.modelId}`) === base
+      && ![...c.scan.excluded].some((line) => baseLine(c.table, line) === base)) return { kind: "pinned_by_selection", ref: refString(s.providerId, s.modelId, s.effort) };
     return { kind: "pin_unknown", cause: "unresolved_negation" };
   }
   if (ambiguous !== undefined) return { kind: "pin_unknown", cause: "ambiguous_alias" };

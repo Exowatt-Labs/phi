@@ -1,6 +1,6 @@
 # phi-router-auto (generated, do not edit)
 
-Router v7 (`/auto`), vendored from the phi-router repository at commit `82c2eb8d09eae2e04ad6140d684a052cfb01ccdf`. Phi's built-in
+Router v7 (`/auto`), vendored from the phi-router repository at commit `b5588ecfac780e540adab39d734de2938ca7a213`. Phi's built-in
 `phi-router-auto` extension (`src/extensions/phi-router-auto.ts`) loads `index.ts` from here. It does nothing until
 the user runs `/auto on`.
 

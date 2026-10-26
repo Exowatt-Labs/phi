@@ -1449,8 +1449,10 @@ export function installRouterV7Hooks<RT extends RouterV7HostRuntime>(pi: Extensi
   pi.on("session_start", async (event, ctx) => {
     const v = v7rt();
     if (v === null || boundary().status.kind === "disabled") return;
-    const pin = processState.routerV7?.hold?.kind === "user_pin" ? processState.routerV7.hold : null;
-    const pinSubagents = pin === null ? null : processState.routerV7?.pinSubagents ?? null;
+    const controls = processState.routerV7 ?? processState.routerV7OperatorControls;
+    const pin = controls?.hold?.kind === "user_pin" ? controls.hold : null;
+    const pinSubagents = pin === null ? null : controls?.pinSubagents ?? null;
+    delete processState.routerV7OperatorControls;
     await v7ChannelInvalidate(ctx, "session_start");
     // An invalid userChannel section disables only the channel: say so once per process, not only in the install summary.
     const uc = v.params.userChannel;

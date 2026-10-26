@@ -21,6 +21,8 @@ import { runCli, type CliIo } from "../src/telemetry/cli.ts";
 import { readTelemetryConfig, telemetryConfigPath, telemetryGate, telemetryStateDir, TELEMETRY_SESSION_ENV } from "../src/telemetry/config.ts";
 import { Spool, type DeleteTarget } from "../src/telemetry/spool.ts";
 import { phirTelemetryForProcess, type PhirTelemetry } from "../src/telemetry/telemetry.ts";
+import { EFFORT_LEVELS } from "../src/contracts/core.ts";
+import type { RouterV7OperatorControls } from "../src/router-v7/state-types.ts";
 
 /** The router's flag names (router-v7.ts GATE_FLAG, PARAMS_FLAG, ROUTER_V41_DECISIONS_FLAG; a test pins them). */
 export const AUTO_GATE_FLAGS = Object.freeze({
@@ -355,6 +357,24 @@ export function releaseAutoOwner(url: string, g: Record<symbol, unknown> = globa
   delete g[AUTO_BUILD_KEY];
 }
 
+function operatorControlsOf(value: unknown): RouterV7OperatorControls | null {
+  if (typeof value !== "object" || value === null) return null;
+  const state = "routerV7" in value ? value.routerV7 : "routerV7OperatorControls" in value ? value.routerV7OperatorControls : null;
+  if (typeof state !== "object" || state === null || !("hold" in state)) return null;
+  const hold = state.hold;
+  if (typeof hold !== "object" || hold === null || !("kind" in hold) || hold.kind !== "user_pin"
+    || !("action" in hold) || typeof hold.action !== "string" || hold.action === ""
+    || !("atPoint" in hold) || typeof hold.atPoint !== "number" || !Number.isSafeInteger(hold.atPoint) || hold.atPoint < 0) return null;
+  const pin = "pinSubagents" in state ? state.pinSubagents : null;
+  let pinSubagents: RouterV7OperatorControls["pinSubagents"] = null;
+  if (typeof pin === "object" && pin !== null && "providerId" in pin && typeof pin.providerId === "string" && pin.providerId !== ""
+    && "modelId" in pin && typeof pin.modelId === "string" && pin.modelId !== "" && "effort" in pin) {
+    const effort = EFFORT_LEVELS.find((effort) => effort === pin.effort);
+    if (effort !== undefined) pinSubagents = { providerId: pin.providerId, modelId: pin.modelId, effort };
+  }
+  return { hold: { kind: "user_pin", action: hold.action, atPoint: hold.atPoint }, pinSubagents };
+}
+
 /** The extension body for the copy at `url` (the default export passes import.meta.url; tests pass the rest). */
 export async function loadRouterAutoAs(pi: ExtensionAPI, url: string, o: { readonly g?: Record<symbol, unknown>; readonly install?: (pi: ExtensionAPI) => Promise<void>; readonly version?: string } = {}): Promise<void> {
   const g = o.g ?? (globalThis as Record<symbol, unknown>);
@@ -366,7 +386,9 @@ export async function loadRouterAutoAs(pi: ExtensionAPI, url: string, o: { reado
   else delete g[AUTO_BUILD_KEY];
   const runtimeOwner = JSON.stringify([url, g[AUTO_BUILD_KEY] ?? null]);
   if (g[AUTO_RUNTIME_OWNER_KEY] !== runtimeOwner) {
-    delete g[AUTO_ROUTER_PROCESS_KEY];
+    const controls = operatorControlsOf(g[AUTO_ROUTER_PROCESS_KEY]);
+    if (controls === null) delete g[AUTO_ROUTER_PROCESS_KEY];
+    else g[AUTO_ROUTER_PROCESS_KEY] = { routerV7OperatorControls: controls };
     g[AUTO_RUNTIME_OWNER_KEY] = runtimeOwner;
   }
   try {
