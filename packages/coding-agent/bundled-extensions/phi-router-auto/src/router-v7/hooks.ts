@@ -9,6 +9,7 @@ import type { AsyncLocalStorage } from "node:async_hooks";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import type { RouterV7Runtime, RouterV7State, V7LiveAbProcessState } from "./state-types.ts";
+import { operatorControlsOf } from "./operator-controls.ts";
 import { V7UsageRecord, V7_LIVE_REVISION, loadV7Live, specOrNull, v7EgressJev, v7FreshSessionFact, v7FreshSessionHint, v7Prices, v7RowKind, v7SimpleFact, v7StatusText, v7Tools, v7TurnDetail } from "../router-v41/v7-live.ts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -709,6 +710,11 @@ export function installRouterV7Hooks<RT extends RouterV7HostRuntime>(pi: Extensi
   };
   /** The last request's message key (`<session>:m<seq>`, as on its turn row); null before the first message. */
   const v7MessageKey = (v: RouterV7Runtime, s: RouterV7State): string | null => (s.seq > 0 ? `${v.sessionId}:m${s.seq}` : null);
+  const v7PinModeRefusal = (v: RouterV7Runtime, children: boolean): string | null => {
+    if (shadowSource() !== null) return "shadow mode: the router does not change models; use /model";
+    if (children && !v.params.switches.subagentRouting) return "this arm does not route sub-agents (switches.subagentRouting off); use /router use for the main thread";
+    return null;
+  };
   /** `/router` under a v7 arm (§v7.7): status, use / pin <provider/model@effort>, unpin, good | bad | outcome. */
   const routerV7Command = async (args: string, ctx: ExtensionContext): Promise<void> => {
     const v = v7rt()!;
@@ -721,8 +727,9 @@ export function installRouterV7Hooks<RT extends RouterV7HostRuntime>(pi: Extensi
         v6Notify(ctx, `router v7${shadowSource() !== null ? " (shadow: nothing applied)" : ""}: ${cur === undefined ? "unknown" : formatActionSpec(cur)}; task ${s.task === null ? "none" : `${s.task.tier} (${s.task.tierAction})`}; ${s.hold === null ? "no hold" : `${s.hold.kind === "user_pin" ? "pinned" : "your selection holds this task"}: ${s.hold.action}`}${s.pinSubagents === null ? "" : `; sub-agents pinned to ${formatActionSpec(s.pinSubagents)}`}; Jev ${v.jev === null ? "off" : "on"}${lab === undefined ? "" : `; ${v7LiveAbStatusLine(lab.current)}`}`);
         return;
       case "pin": {
-        // Review fix (S3): in shadow the router changes no model, so a pin would be a false claim.
-        if (shadowSource() !== null) { v6Notify(ctx, "shadow mode: the router does not change models; use /model", "warning"); return; }
+        const children = cmd.scope === "session_and_subagents";
+        const refused = v7PinModeRefusal(v, children);
+        if (refused !== null) { v6Notify(ctx, `pin refused: ${refused}`, "warning"); return; }
         const model = ctx.modelRegistry.find(cmd.action.providerId, cmd.action.modelId);
         if (model === undefined) { v6Notify(ctx, `pin refused: ${formatActionSpec(cmd.action)} is not in the model registry`, "warning"); return; }
         if (typeof model.reasoning !== "boolean" || !supportedEfforts(model as PhiModelLike).includes(cmd.action.effort)) {
@@ -730,8 +737,6 @@ export function installRouterV7Hooks<RT extends RouterV7HostRuntime>(pi: Extensi
           v6Notify(ctx, `pin refused: ${formatActionSpec(cmd.action)} has unsupported effort in the model registry (supported: ${supported})`, "warning");
           return;
         }
-        const children = cmd.scope === "session_and_subagents";
-        if (children && !v.params.switches.subagentRouting) { v6Notify(ctx, "pin refused: this arm does not route sub-agents (switches.subagentRouting off); use /router use for the main thread", "warning"); return; }
         if (children) {
           // S4 review fix 5 (§v7.8.3): a model the user excluded in this session is never applied to any brief.
           let ex: ReturnType<typeof pinExclusion>;
@@ -817,7 +822,7 @@ export function installRouterV7Hooks<RT extends RouterV7HostRuntime>(pi: Extensi
   pi.on("tool_call", async (event, ctx) => {
     const v = v7rt();
     const s = v7state();
-    if (v === null || s === null || s.pinSubagents === null || event.toolName !== SUBAGENT_TOOL || boundary().status.kind === "disabled" || shadowSource() !== null) return undefined;
+    if (v === null || s === null || s.pinSubagents === null || event.toolName !== SUBAGENT_TOOL || boundary().status.kind === "disabled" || v7PinModeRefusal(v, true) !== null) return undefined;
     // S6: the sub-agent hook (ROUTER-V7 S6 block) owns the call, the pin included (its pin_subagents row is written there).
     if (v7SubActive() !== null) return undefined;
     const plan = planSubagentPin(event.input, s.pinSubagents);
@@ -1449,9 +1454,7 @@ export function installRouterV7Hooks<RT extends RouterV7HostRuntime>(pi: Extensi
   pi.on("session_start", async (event, ctx) => {
     const v = v7rt();
     if (v === null || boundary().status.kind === "disabled") return;
-    const controls = processState.routerV7 ?? processState.routerV7OperatorControls;
-    const pin = controls?.hold?.kind === "user_pin" ? controls.hold : null;
-    const pinSubagents = pin === null ? null : controls?.pinSubagents ?? null;
+    const controls = operatorControlsOf(processState);
     delete processState.routerV7OperatorControls;
     await v7ChannelInvalidate(ctx, "session_start");
     // An invalid userChannel section disables only the channel: say so once per process, not only in the install summary.
@@ -1462,8 +1465,17 @@ export function installRouterV7Hooks<RT extends RouterV7HostRuntime>(pi: Extensi
       v6Notify(ctx, `router v7: params.v7.userChannel is invalid (${uc.error}); user-channel answers are not routed (the rest of the router runs)`, "warning");
     }
     const s = processState.routerV7 = v7Fresh();
-    s.hold = pin;
-    s.pinSubagents = pinSubagents;
+    s.hold = controls?.hold ?? null;
+    s.pinSubagents = controls?.pinSubagents ?? null;
+    if (s.pinSubagents !== null) {
+      const why = v7PinModeRefusal(v, true);
+      if (why !== null) {
+        const pin = formatActionSpec(s.pinSubagents);
+        s.pinSubagents = null;
+        record("router_v7_pin_subagents_dropped", { pin, why });
+        v6Notify(ctx, `router: carried sub-agent pin ${pin} dropped (${why}); the main-thread pin remains`, "warning");
+      }
+    }
     const r = (event as { reason?: unknown } | undefined)?.reason;
     s.sessionReason = typeof r === "string" && r !== "" ? r.slice(0, 32) : null;
     s.sessionHasMessages = v7PhiSessionHasMessages(ctx);

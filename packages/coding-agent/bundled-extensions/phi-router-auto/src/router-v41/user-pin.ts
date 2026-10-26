@@ -442,17 +442,16 @@ export function pinForBrief(briefModel: string | null, c: PinContext): BriefPin 
   if (pin !== undefined) {
     return { kind: "pinned_by_user", ref: refString(pin.providerGiven ?? r.providerId, r.modelId, pin.effort ?? r.effort), line: pin.line };
   }
+  const ex = [...c.scan.excluded].find((l) => baseLine(c.table, l) === base);
+  const s = c.selection;
+  const selectionRef = s !== null && baseLine(c.table, `${s.providerId}/${s.modelId}`) === base ? refString(s.providerId, s.modelId, s.effort) : null;
   const ambiguous = c.scan.ambiguous.find((a) => a.lines.some((l) => baseLine(c.table, l) === base));
   if (ambiguous?.cause === "unresolved_negation") {
-    const s = c.selection;
-    if (s !== null && baseLine(c.table, `${s.providerId}/${s.modelId}`) === base
-      && ![...c.scan.excluded].some((line) => baseLine(c.table, line) === base)) return { kind: "pinned_by_selection", ref: refString(s.providerId, s.modelId, s.effort) };
+    if (selectionRef !== null && ex === undefined) return { kind: "pinned_by_selection", ref: selectionRef };
     return { kind: "pin_unknown", cause: "unresolved_negation" };
   }
   if (ambiguous !== undefined) return { kind: "pin_unknown", cause: "ambiguous_alias" };
-  const ex = [...c.scan.excluded].find((l) => baseLine(c.table, l) === base);
   if (ex !== undefined) return { kind: "excluded", line: ex };
-  const s = c.selection;
-  if (s !== null && baseLine(c.table, `${s.providerId}/${s.modelId}`) === base) return { kind: "pinned_by_selection", ref: refString(s.providerId, s.modelId, s.effort) };
+  if (selectionRef !== null) return { kind: "pinned_by_selection", ref: selectionRef };
   return { kind: "hint" };
 }
