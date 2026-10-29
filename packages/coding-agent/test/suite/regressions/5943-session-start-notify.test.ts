@@ -45,6 +45,7 @@ type RebindContext = {
 	registerBuiltinBtwRenderer: (runner: unknown) => void;
 	unsubscribe?: () => void;
 	applyRuntimeSettings: () => void;
+	programStatus: { reset(): void };
 	renderCurrentSessionState: () => void;
 	bindCurrentSessionExtensions: () => Promise<void>;
 	subscribeToAgent: () => void;
@@ -258,6 +259,7 @@ describe("regression #5943: session_start transient UI", () => {
 				session: harness.session,
 				registerBuiltinBtwRenderer: () => {},
 				applyRuntimeSettings: () => events.push("apply"),
+				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
 				bindCurrentSessionExtensions: async () => {
 					events.push("bind");
@@ -301,6 +303,7 @@ describe("regression #5943: session_start transient UI", () => {
 				session: harness.session,
 				registerBuiltinBtwRenderer: () => {},
 				applyRuntimeSettings: () => {},
+				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
 				bindCurrentSessionExtensions: async () => {
 					events.push("bind");
@@ -355,6 +358,7 @@ describe("regression #5943: session_start transient UI", () => {
 				session: harness.session,
 				registerBuiltinBtwRenderer: () => {},
 				applyRuntimeSettings: () => {},
+				programStatus: { reset: () => {} },
 				renderCurrentSessionState: () => events.push("render"),
 				bindCurrentSessionExtensions: async () => {
 					events.push("bind");

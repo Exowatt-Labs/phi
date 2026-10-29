@@ -16,6 +16,8 @@ const CLIENT_ID = decode("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl");
 const AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
 const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 const CALLBACK_HOST = getProviderEnvValue("PI_OAUTH_CALLBACK_HOST") || "127.0.0.1";
+// Preferred so the port can be forwarded into containers or over SSH. Anthropic accepts any loopback port,
+// so login falls back to a free port when this one cannot be bound (#10571).
 const CALLBACK_PORT = 53692;
 const CALLBACK_PATH = "/callback";
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`;
@@ -28,7 +30,7 @@ const SCOPES =
 
 type ParsedAuthorizationInput = { code?: string; state?: string; redirectUri: string };
 
-function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
+function parseAuthorizationInput(input: string, localRedirectUri = REDIRECT_URI): ParsedAuthorizationInput {
 	// Codes and URLs never contain whitespace; a URL copied out of a wrapped terminal line does.
 	const value = input.replace(/\s+/g, "");
 	if (!value) return { redirectUri: COPY_CODE_REDIRECT_URI };
@@ -39,7 +41,7 @@ function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 		return {
 			code: url.searchParams.get("code") ?? undefined,
 			state: url.searchParams.get("state") ?? undefined,
-			redirectUri: isLocalCallback ? REDIRECT_URI : COPY_CODE_REDIRECT_URI,
+			redirectUri: isLocalCallback ? localRedirectUri : COPY_CODE_REDIRECT_URI,
 		};
 	} catch {
 		// not a URL
@@ -196,17 +198,23 @@ async function exchangeAuthorizationCode(
 
 async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
-	// The callback server only makes the same-machine browser path automatic. If the port is taken
-	// (another login in flight), fall back to the paste-the-code flow instead of failing.
-	const callback = await startOAuthCallbackServer({
-		providerName: "Anthropic",
-		host: CALLBACK_HOST,
-		port: CALLBACK_PORT,
-		path: CALLBACK_PATH,
-		state: verifier,
-		complete: async (code) => code,
-		signal: interaction.signal,
-	}).catch(() => undefined);
+	const startCallbackServer = (port: number) =>
+		startOAuthCallbackServer({
+			providerName: "Anthropic",
+			host: CALLBACK_HOST,
+			port,
+			path: CALLBACK_PATH,
+			redirectHost: "localhost",
+			state: verifier,
+			complete: async (code) => code,
+			signal: interaction.signal,
+		});
+	// The callback server only makes the same-machine browser path automatic. If the preferred port is
+	// taken, a free loopback port is used; without any callback server, login continues with the pasted code.
+	const callback = await startCallbackServer(CALLBACK_PORT)
+		.catch(() => startCallbackServer(0))
+		.catch(() => undefined);
+	const localRedirectUri = callback?.redirectUri ?? REDIRECT_URI;
 
 	const buildAuthUrl = (redirect: string) =>
 		`${AUTHORIZE_URL}?${new URLSearchParams({
@@ -224,7 +232,7 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 		const manualUrl = buildAuthUrl(COPY_CODE_REDIRECT_URI);
 		interaction.notify({
 			type: "auth_url",
-			url: callback ? buildAuthUrl(REDIRECT_URI) : manualUrl,
+			url: callback ? buildAuthUrl(localRedirectUri) : manualUrl,
 			copyUrl: manualUrl,
 			instructions: "Finish login in the browser. If it shows a code, paste it below.",
 		});
@@ -235,12 +243,12 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 		});
 		let code: string | undefined;
 		let state = verifier;
-		let redirectUri = REDIRECT_URI;
+		let redirectUri = localRedirectUri;
 		if (result.type === "callback") {
 			// The callback server already checked `state` against the verifier.
 			code = result.value;
 		} else {
-			const parsed = parseAuthorizationInput(result.input);
+			const parsed = parseAuthorizationInput(result.input, localRedirectUri);
 			if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
 			code = parsed.code;
 			state = parsed.state ?? verifier;

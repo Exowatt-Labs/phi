@@ -95,6 +95,13 @@ describe("provider retry classification", () => {
 	it.each(["400 Bad Request", "HTTP 400"])("does not retry a bare 400 response: %s", (errorMessage) => {
 		expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(false);
 	});
+	it.each(["The pending stream has been canceled", "The pending stream has been canceled (caused by: socket closed)"])(
+		"matches HTTP/2 pending stream cancellation: %s",
+		(errorMessage) => {
+			// Regression for #10379.
+			expect(isRetryableAssistantError(fauxAssistantMessage("", { stopReason: "error", errorMessage }))).toBe(true);
+		},
+	);
 
 	it("matches OpenAI Responses streams that end before terminal events", () => {
 		expect(

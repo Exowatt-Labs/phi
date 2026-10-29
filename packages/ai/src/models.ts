@@ -1,7 +1,12 @@
 import { lazyStream } from "./api/lazy.ts";
 import { defaultProviderAuthContext as defaultAuthContext } from "./auth/context.ts";
 import { InMemoryCredentialStore } from "./auth/credential-store.ts";
-import { type AuthResolutionOverrides, ModelsError, refreshStoredOAuth, resolveProviderAuth } from "./auth/resolve.ts";
+import {
+	type AuthResolutionOverrides,
+	ModelsError,
+	refreshStoredOAuthCredential,
+	resolveProviderAuth,
+} from "./auth/resolve.ts";
 import type {
 	AuthCheck,
 	AuthContext,
@@ -53,6 +58,7 @@ import type {
 import { operationSignal, raceWithAbortSignal } from "./utils/abort.ts";
 import {
 	assertChatModel,
+	assertClassifierInputSupported,
 	assertClassifierModel,
 	assertImageModel,
 	classifierErrorResult,
@@ -619,13 +625,16 @@ class ModelsImpl implements MutableModels {
 			if (!oauth) return undefined;
 			if (Date.now() < stored.expires) return stored;
 			if (signal.aborted) return undefined;
-			// Process-local singleflight (phi): concurrent catalog refreshes share one
-			// rotation of the stored token instead of racing the credential store.
-			const post = await raceWithAbortSignal(
-				refreshStoredOAuth(this.credentials, provider.id, oauth, (credential) => Date.now() >= credential.expires),
+			// A refresh that has started survives cancellation or a superseding model refresh, so a
+			// rotated refresh token is always persisted. A newer refresh then sees the fresh credential.
+			// Concurrent catalog refreshes share one rotation of the stored token (process-local singleflight).
+			return refreshStoredOAuthCredential(
+				this.credentials,
+				provider.id,
+				oauth,
+				(current) => Date.now() >= current.expires,
 				signal,
 			);
-			return post?.type === "oauth" ? post : undefined;
 		}
 
 		const apiKey = provider.auth.apiKey;
@@ -976,6 +985,7 @@ class ModelsImpl implements MutableModels {
 	): Promise<ClassifierResult> {
 		try {
 			assertClassifierModel(model);
+			assertClassifierInputSupported(model, context);
 			const provider = this.requireProvider(model);
 			if (!provider.classify) {
 				throw new ModelsError("provider", `Provider ${model.provider} does not support classification`);

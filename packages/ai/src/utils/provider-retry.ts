@@ -6,6 +6,8 @@ interface ProviderRetryOptions {
 	signal?: AbortSignal;
 	/** Optional predicate for retry loops that also wrap stream processing. */
 	shouldRetry?: (error: unknown) => boolean;
+	/** HTTP statuses that fail at once although the default policy would retry them. */
+	noRetryStatuses?: readonly number[];
 }
 
 interface ProviderError extends Error {
@@ -119,6 +121,7 @@ export async function retryProviderRequestOnce<T>(
 	if (options.signal?.aborted) throw createAbortError();
 	const retryable = options.shouldRetry ? options.shouldRetry(error) : isRetryableProviderError(error);
 	if (!retryable || !isProviderError(error)) throw error;
+	if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
 	await abortableSleep(getRetryDelayMs(error, 0, options.maxRetryDelayMs), options.signal);
 	return request();
 }
@@ -138,6 +141,7 @@ export async function retryProviderRequest<T>(
 			if (options.signal?.aborted) throw createAbortError();
 			const retryable = options.shouldRetry ? options.shouldRetry(error) : isRetryableProviderError(error);
 			if (retriesRemaining <= 0 || !retryable || !isProviderError(error)) throw error;
+			if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
 
 			const retryIndex = maxRetries - retriesRemaining;
 			retriesRemaining--;

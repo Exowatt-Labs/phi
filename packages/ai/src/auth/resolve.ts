@@ -123,15 +123,42 @@ function authRequiredError(providerId: string, credentialInvalidated: boolean): 
 const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 15_000;
 
 /**
- * Share one refresh result per store/provider inside a process. Caller abort
- * signals are intentionally not forwarded: one waiter must not cancel the
- * credential rotation for unrelated concurrent waiters.
+ * Refresh a stored OAuth credential under the credential-store lock and persist
+ * the result before the lock is released. `needsRefresh` is re-checked under
+ * the lock, so concurrent callers and processes refresh only once.
+ *
+ * Inside a process, concurrent callers for the same store and provider share
+ * one refresh (singleflight). `signal` only stops this caller's wait: it is
+ * never forwarded to the shared refresh, so one cancelled waiter cannot cancel
+ * the rotation for unrelated waiters, and a refresh that has started always
+ * persists the rotated token (the provider may already have rotated the refresh
+ * token). The refresh is bounded only by a timeout.
+ *
+ * A structural `invalid_grant` answer removes the credential under the lock and
+ * rejects with an `auth_required` ModelsError. Other refresh failures keep only
+ * the typed failure category, never the untrusted provider error.
+ *
+ * Resolves with the stored OAuth credential after the operation, or undefined
+ * when the provider no longer has an OAuth credential.
  */
-export function refreshStoredOAuth(
+export async function refreshStoredOAuthCredential(
 	credentials: CredentialStore,
 	providerId: string,
 	oauth: OAuthAuth,
-	expiresSoon: (credential: OAuthCredential) => boolean,
+	needsRefresh: (credential: OAuthCredential) => boolean,
+	signal: AbortSignal,
+): Promise<OAuthCredential | undefined> {
+	signal.throwIfAborted();
+	const post = await raceWithAbortSignal(sharedOAuthRefresh(credentials, providerId, oauth, needsRefresh), signal);
+	return post?.type === "oauth" ? post : undefined;
+}
+
+/** One refresh result per store/provider inside a process; never sees a caller's signal. */
+function sharedOAuthRefresh(
+	credentials: CredentialStore,
+	providerId: string,
+	oauth: OAuthAuth,
+	needsRefresh: (credential: OAuthCredential) => boolean,
 ): Promise<Credential | undefined> {
 	let flights = oauthRefreshFlights.get(credentials);
 	if (!flights) {
@@ -147,7 +174,7 @@ export function refreshStoredOAuth(
 		try {
 			post = await credentials.modify(providerId, async (current) => {
 				if (current?.type !== "oauth") return undefined; // logged out meanwhile
-				if (!expiresSoon(current)) return undefined; // another process/request refreshed
+				if (!needsRefresh(current)) return undefined; // another process/request refreshed
 				try {
 					// Per-flight timeout only: a caller's own abort must not cancel the shared rotation.
 					return await oauth.refresh(current, AbortSignal.timeout(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS));
@@ -181,8 +208,9 @@ export function refreshStoredOAuth(
 
 /**
  * OAuth resolution with process-local singleflight plus store locking: tokens
- * with less than five minutes remaining re-check expiry under the store lock,
- * refresh once globally, and persist the rotated credential before release.
+ * with less than five minutes remaining are refreshed through
+ * `refreshStoredOAuthCredential`, which re-checks expiry under the store lock,
+ * refreshes once globally, and persists the rotated credential before release.
  */
 async function resolveStoredOAuth(
 	credentials: CredentialStore,
@@ -197,8 +225,9 @@ async function resolveStoredOAuth(
 	let credential = stored;
 
 	if (expiresSoon(credential)) {
-		const post = await raceWithAbortSignal(refreshStoredOAuth(credentials, providerId, oauth, expiresSoon), signal);
-		if (post?.type !== "oauth") {
+		// Optimistic check said expired; the authoritative check runs under the lock.
+		const post = await refreshStoredOAuthCredential(credentials, providerId, oauth, expiresSoon, signal);
+		if (!post) {
 			const current = await readCredential(credentials, providerId, signal);
 			if (!current) throw authRequiredError(providerId, false);
 			return undefined; // credential type changed meanwhile; let the caller retry

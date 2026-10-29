@@ -135,9 +135,11 @@ function buildEditCallComponent(
 	cwd: string,
 	display: ToolCollapsedDisplay,
 	expanded: boolean,
+	outputPad: number,
 ): EditCallRenderComponent {
 	const preview = component.preview;
 	component.setBgFn(getEditHeaderBg(preview, component.settledError, theme));
+	component.setPaddingX(outputPad);
 	component.clear();
 
 	const previewIsError = preview !== undefined && "error" in preview;
@@ -219,6 +221,7 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 			context.cwd,
 			context.display,
 			context.expanded,
+			context.outputPad,
 		);
 	},
 	renderResult(result, _options, theme, context) {
@@ -249,6 +252,7 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 					context.cwd,
 					context.display,
 					context.expanded,
+					context.outputPad,
 				);
 			}
 		}
@@ -266,7 +270,7 @@ export const editRenderers: Pick<ToolDefinition<any, any>, "renderCall" | "rende
 			return component;
 		}
 		component.addChild(new Spacer(1));
-		component.addChild(new Text(output, 1, 0));
+		component.addChild(new Text(output, context.outputPad, 0));
 		return component;
 	},
 };
