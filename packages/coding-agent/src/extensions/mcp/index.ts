@@ -163,7 +163,8 @@ export class McpManager implements McpFinderRuntime {
 				loadedToolCount: loadedNames.size,
 				identity: state?.identity?.serverName,
 				protocolVersion: state?.identity?.protocolVersion,
-				error: manifest.error ?? (state?.error ? safeMcpError(state.error, state.entry.config) : undefined),
+				// state.error was sanitized when it was set; re-running it would blank every OAuth reason.
+				error: manifest.error ?? state?.error,
 				tools: tools.map((tool) => ({
 					name: tool.name,
 					description: tool.description ?? "",
@@ -535,7 +536,7 @@ export class McpManager implements McpFinderRuntime {
 			);
 			if (!state.entry.injectInstructions && identity?.instructions)
 				lines.push("    instructions withheld (injectInstructions: false)");
-			if (state.error) lines.push(`    error: ${safeMcpError(state.error, state.entry.config)}`);
+			if (state.error) lines.push(`    error: ${state.error}`);
 			const listed = tools.filter((tool) => active.has(tool.name));
 			lines.push(listed.length > 0 ? `    ${listed.map((tool) => tool.name).join(", ")}` : "    (none loaded yet)");
 		}

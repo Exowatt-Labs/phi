@@ -193,6 +193,16 @@ class OAuthAuthorizer implements McpAuthorizer {
 			return true;
 		}
 
+		// The refresh token may only exist on disk, when a token this session never
+		// held was written by another one.
+		const refreshToken = this.tokens?.refresh_token ?? (this.isUsable(stored) ? stored.refresh_token : undefined);
+		// Nothing to refresh and nobody to sign in: fail before discovery, the login
+		// lock, or a callback socket, so a headless session answers at once.
+		if (!refreshToken && !allowInteractive) {
+			this.failure = this.loginRequired();
+			return false;
+		}
+
 		let discovery: Discovery;
 		try {
 			discovery = await this.ensureDiscovery(challenge, options);
@@ -202,9 +212,6 @@ class OAuthAuthorizer implements McpAuthorizer {
 		}
 
 		const client = this.client ?? (await this.ensureClient(store));
-		// The refresh token may only exist on disk, when a token this session never
-		// held was written by another one.
-		const refreshToken = this.tokens?.refresh_token ?? (this.isUsable(stored) ? stored.refresh_token : undefined);
 		if (refreshToken && client) {
 			// A rotating server deletes the old refresh token the moment one process
 			// uses it, so two processes refreshing at once means the loser presents a
@@ -268,16 +275,21 @@ class OAuthAuthorizer implements McpAuthorizer {
 		}
 
 		if (!allowInteractive) {
-			// The reason is either an explicit `auth.browser: false` or a headless run;
-			// both have the same remedy, so name that instead of guessing which it was.
-			this.failure =
-				this.failure ??
-				`${this.options.serverName} needs an OAuth login and this session cannot open a browser. ` +
-					`Start phi interactively once to sign in — the stored login then refreshes silently, ` +
-					`including in headless runs.`;
+			// A rejected refresh token lands here too; its remedy is the same sign-in.
+			this.failure = this.loginRequired();
 			return false;
 		}
 		return this.login(store, discovery, options);
+	}
+
+	/**
+	 * The reason is either an explicit `auth.browser: false` or a headless run;
+	 * both have the same remedy, so name that instead of guessing which it was.
+	 * A login from a terminal is stored and then refreshes silently here too.
+	 */
+	private loginRequired(): string {
+		const name = this.options.serverName;
+		return `MCP server "${name}" needs a sign-in and this session cannot open a browser: run \`phi mcp login ${name}\` in a terminal`;
 	}
 
 	/**
