@@ -1,13 +1,14 @@
 import { zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamSimple } from "../src/api/openai-codex-responses.ts";
-import type { Context, Model, ServiceTier } from "../src/types.ts";
+import type { Model, ServiceTier } from "../src/types.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 const tokenPayload = Buffer.from(
 	JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "test" } }),
 ).toString("base64");
 const apiKey = `header.${tokenPayload}.signature`;
-const context: Context = { messages: [{ role: "user", content: "Hi", timestamp: 1 }] };
+const context = normalizeContext({ messages: [{ role: "user", content: "Hi", timestamp: 1 }] });
 
 function model(id = "gpt-6.1-sol"): Model<"openai-codex-responses"> {
 	return {

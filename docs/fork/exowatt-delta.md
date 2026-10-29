@@ -8,6 +8,8 @@ should be offered upstream instead of growing private divergence.
 
 | Change | Commit / PR | Why |
 |---|---|---|
+| Headless MCP OAuth fails fast instead of holding the login lock: `PHI_MCP_BROWSER_AUTH` is honoured on Linux only when `DISPLAY`/`WAYLAND_DISPLAY` is set, servers whose sign-in fails are negative-cached in `mcp_find_tools`, and a server without a token reports "needs a sign-in… `phi mcp login`" (`extensions/mcp/{config,finder,index,runtime}.ts`, `oauth/provider.ts`, `docs/mcp.md`) | [#105](https://github.com/Exowatt-Labs/phi/pull/105) | P3 and `-p` runs on VMs cannot complete a browser login; a stuck login held `~/.mcp-auth` locks for every later phi process. Merged into the 1.4.0 sync as the last `origin/main` merge; behaviour verified in the P3 matrix (row m). |
+| phi remote: `phi remote` hub (`src/remote/**`), `remote` built-in extension (`src/extensions/remote/**`), docs `remote.md` / `remote-protocol.md`, so every phi session on a machine can be seen and driven from the phi iPhone app | [#108](https://github.com/Exowatt-Labs/phi/pull/108) | Exowatt-only product surface; merged into the 1.4.0 sync tree unchanged (its suites pass on upstream 1.4.0 APIs). |
 | Native Windows installer (`installer/windows/`): versioned machine setup, per-user LiteLLM wizard and Credential Manager, bundled Git/fd/ripgrep, silent MDM commands and detection | this repo | Windows machines can install Phi without WSL and connect an individually minted key. Unsigned candidates are explicitly excluded from production rollout pending signing, lifecycle validation and an MDM pilot. |
 | Refreshed-catalog build compatibility: OpenCode Go registers the Google API already emitted by its generator; provider tests use available Sonnet entries and an explicit retired-model effort fixture | this repo | A fresh model-data hydration otherwise fails both package compilation and root type checks, blocking the native Windows build. |
 | Scoped RPC model discovery and service-tier controls (`get_available_models`, `scope: "all"`, `serviceTiers`, `set_service_tier`) plus Codex Fast forwarding in `streamSimple()` | this repo | P3 and other hosts now see the configured Phi shortlist instead of every authenticated catalog model. Supported Claude and Codex models advertise Fast capability; a host can change it per session without changing global settings. Codex Fast reaches both transports, and speed/cost reflect the served tier. |
@@ -208,3 +210,288 @@ Tracked as proposals and feads beads (forca board):
 - Where an upstream file must be changed, keep the change minimal and note it in the table above.
 - Native MCP is a binary capability, not a hub package: ship runtime changes in phi, but keep `mcp.json` and credentials machine-local. A user-visible MCP change is shipped only when the updated phi binary reaches the Forca feed.
 - Never remove this page's history: it is the fork's audit trail.
+
+## Upstream 1.x merge decisions
+
+Sync of 2026-10-29 (`sync/upstream-2026-10-29`, PR title `sync: upstream 2026-10-29 (pi v1.4.0, …)`): upstream
+moved from pi v0.83.0 to v1.4.0 in ten tag-by-tag merge commits (v0.84.0, v0.85.0, v0.86.0, v0.87.1, v0.99.0,
+v1.0.0, v1.1.0, v1.2.0, v1.3.0, v1.4.0). Where both sides had built the same feature, the rule was: keep phi's
+behaviour wherever this page names it; adopt upstream's version when it is a strict superset and say so here.
+"adopted" below means phi's version was dropped for upstream's; "kept phi" means phi's behaviour now sits on top
+of upstream's new structure. The per-tag merge commits carry the same notes in short form.
+
+Headline outcomes:
+
+- **One MCP surface.** Upstream now ships a built-in MCP runtime in the same directory as phi's native one
+  (`packages/coding-agent/src/extensions/mcp/`). phi's runtime, `phi mcp` CLI, OAuth bridge and tests stay; upstream's
+  MCP files, its MCP SDK example and its MCP test suite are not shipped. Upstream's `registerMcpServer` core API and
+  `mcp_servers_change` event come in (P3's extension template feature-detects them); phi's runtime does not consume
+  `registerMcpServer` declarations yet. Codemode and `tool_search` ship as upstream does and see MCP tools through
+  phi's normal tool registry.
+- **Transcript-carried system prompt and canonical projection.** Upstream's prompt sections, tool declarations on
+  system messages, `buildSessionProjection()`, `ContextEditEntry` and `prepareRequest`/`finishTurn` are adopted
+  whole. phi's compaction ladder, request-time preflight compaction, pending-input persistence, `context_window`
+  entries, prune markers, checkpoints and pinned context now run on top of them. phi's own `prepareProviderRequest`
+  agent-core hook and `shouldStopAfterTurn` are retired in favour of upstream's equivalents.
+- **Run start.** Upstream's `_startRun`/`_prepareRun` (before_agent_start for user and `triggerTurn` custom runs,
+  busy while starting) replace phi's `_prepareAgentStart`; phi keeps the early RPC `started` ack, image-path
+  auto-attach, command forwarding and queue-while-compacting.
+- **Model/thinking mutations** default to session-only (`ModelMutationOptions`); RPC `set_model` keeps phi's
+  `persist` default of `true`. phi's `_preferredThinkingLevel` survives a hop through a non-reasoning model.
+- **Branding and hardening unchanged:** `APP_NAME` header (no pi logo), telemetry/version check/catalog overlay off
+  by default (OpenRouter's per-key catalog personalization is behind the same gate), `/share` off unless
+  `PHI_ENABLE_SHARE=1`, upstream GitHub workflows deleted at every tag, fullscreen is the default TUI mode as upstream
+  (`uiMode` legacy key still read).
+
+Per-tag decisions:
+
+### v0.84.0
+- Session model: upstream's lane-based Session/SessionStorage/SessionRepo comes in whole. `packages/agent/src/harness`
+  (experimental harness) is taken verbatim from upstream at every tag; it is deleted upstream at v1.0.0. phi's only
+  harness change that matters, the `ephemeral` field mirror on the harness `CustomMessage`, is kept as a one-line
+  type field so both `custom` role declarations stay identical. phi's harness ephemeral unit test went with the harness.
+- Model-catalog refresh: adopted upstream's generation-guarded `context.stored`/`context.publish()` publication and
+  per-provider refresh controllers. phi's createProvider singleflight + waiter race (one cancelled waiter must not
+  abort the shared fetch) is superseded; its two tests were removed. Kept phi: process-local OAuth refresh
+  singleflight with structural `invalid_grant` recovery (`OAuthTokenError`, `auth_required`, credential removed under
+  the store lock), now with upstream's 15 s per-flight refresh timeout and `raceWithAbortSignal` so a caller's own
+  abort stops its wait without cancelling the shared rotation.
+- Credential store: `modify()` keeps phi's `null` return (remove under lock) and gains upstream's `AuthOperationOptions`
+  signal on every operation.
+- Fullscreen TUI: phi's early port was named `uiMode`/`--ui-mode`; upstream's final name `tuiMode`/`--tui-mode` is
+  adopted everywhere. `uiMode` in settings.json is still read as a fallback. phi's `fullscreenWheelScrollLines`
+  setting and the alt-screen scroll-region fast path are kept on top of upstream's kitty-image redraw path.
+- Fireworks GLM: phi's "every GLM model/router uses the OpenAI-compatible API" rule ported into upstream's new
+  `processFireworksModels()`.
+- RPC: `set_model` keeps phi's `persist` validation on upstream's synchronous `getAvailableSnapshot()`; scoped
+  `get_available_models` and `set_service_tier` kept.
+- Compaction: upstream's `_getSummarizationRequestAuth()` now returns the request model; phi's
+  `_resolveSummarizationModel()` (sonnet:low summarizer) feeds it. Upstream removed the agent disconnect during manual
+  compaction, so phi's `_reconnectToAgent()` is gone; phi's post-compaction `_maybeStartQueuedRun()` stays.
+- Generated files (package-lock, npm-shrinkwrap, install-lock) taken from upstream per tag, regenerated once at the end.
+
+### v0.85.0
+- Model/thinking mutations: adopted upstream's `ModelMutationOptions` and its new default (`persist` is session-only
+  unless `true`); `ModelChangeOptions` remains as a deprecated alias. Kept phi: `_preferredThinkingLevel` (a
+  session-only hop through a non-reasoning model returns to the session's own level, not another process's persisted
+  default) and `_applyThinkingLevel()` so a capability clamp never becomes a preference. Upstream's per-model thinking
+  defaults (`getModelThinkingLevel`) take priority on a model switch, then the session preference.
+- Custom messages during a run: adopted upstream's deferral (`_pendingCustomMessages`, flushed after the turn's tool
+  results) on top of phi's compaction-aware `triggerTurn` queueing and `ephemeral` messages.
+- Compaction: upstream's shared `_runDefaultCompaction()` adopted with an extra `thinkingLevel` parameter so the
+  phi summarizer model's level (not the session's) is used; phi's ladder (`prepareNextTurnWithContext`, prune →
+  background summary → checkpoint apply, `effectiveContextWindow`, soft ceiling) kept whole. Upstream's
+  `<conversation>` XML summarization prompt adopted.
+- Agent loop: kept phi's `consecutiveTruncatedToolCallResponses` guard and `shouldStopAfterTurn` short-circuit for
+  tool-result `newContext`/`compaction` requests.
+- packages/protocol, packages/server, packages/client: taken from upstream wholesale (all three are deleted upstream
+  at v1.2.0). phi's additions there (model `compaction.softCeilingTokens` and `authRequired` wire schemas, the
+  server-side field accounting comments) are dropped with them.
+- Tests: phi's `prepareBranchEntries` test appended to upstream's new `branch-summarization.test.ts`.
+- Anthropic Messages (pi-ai): adopted upstream's beta Messages API (`betas` request field, per-turn effort
+  `supportsMidConvoEffort`, `input_transformations` diagnostics, `getJsonSchemaToolParameters`, User-Agent). Kept phi:
+  fast mode (+ standard-speed retry and cooldown), refusal mapping, `attributeProviderError`, effort omitted when a
+  level maps to `null`, `claudeCodeVersion` 2.1.280, stream-activity hook, `model` = requested / `responseModel` =
+  served, mid-stream handoff instead of upstream's "unsupported fallback" error. Server-side fallback resolution is
+  one function: `options.fallbacks` > `PI_ANTHROPIC_FALLBACKS` > upstream's catalog `compat.allowedFallbackModels` >
+  `"default"`; it stays OFF on OAuth and injected clients (phi rule; upstream sends it on OAuth), per-turn-effort
+  models with no allow-list get no implicit `"default"`, and a turn served by a fallback model is billed at that
+  model's catalog price. Consequence: Fable 5 on an API key now defaults to upstream's allow-list instead of
+  Anthropic's `"default"` routing (`PI_ANTHROPIC_FALLBACKS=default` restores it).
+- Tool renderers: upstream moved them to `core/tools/renderers/*.ts`; phi's minimal-display and `collapsedLines`
+  tweaks were ported there (straight port, same base).
+- Tests rewritten for the new persist semantics (`agent-session-model-extension.test.ts`): explicit selections pass
+  `{ persist: true }`; "applies per-model thinking level override" expects the session's level on switch-back.
+  `anthropic-sse-parsing.test.ts`'s "unsupported mid-output fallback" case now asserts phi's mid-stream handoff.
+  phi's fast-mode/server-side-fallback tests mock `beta.messages.create` and read the `betas` field.
+
+### v0.86.0
+- System prompt in the transcript (upstream): adopted whole. The prompt is built from named sections
+  (`buildSystemPromptSections`/`diffSystemPromptSections`); the leading system message declares them and later
+  system messages patch sections and declare tool additions/removals (`declareToolChanges` in the agent loop).
+  `AgentState.systemPrompt` is read-only (replayed); `AgentContext` has no `systemPrompt`/`tools` for providers
+  (`TranscriptContext`). phi's `_baseSystemPrompt` string, `_systemPromptOverride` and `_lastSentSystemPrompt`
+  are gone; phi's runtime line (date/time, model, thinking, speed) is a `runtime` section that is refreshed at
+  run start and goes out as a section patch when it changes. `_prepareAgentStart()` stays the single run-start
+  entry point (prompt() and sendCustomMessage(triggerTurn)) and now applies upstream's loadout flow.
+- Request preflight (phi) kept on top: the agent loop still calls `prepareProviderRequest` after
+  `declareToolChanges`, compaction-at-request-time, pending-provider-message restore and the usage-prefix
+  tracking read the prompt with `getCurrentSystemPrompt(messages)`. System messages are persisted like other
+  transcript messages; user/custom messages during a run are still deferred until the request goes out.
+- Compaction: upstream's per-model budgets (`getCompactionSettings(model)`, `compaction.modelOverrides`) adopted
+  alongside phi's per-model `softCeilingTokens`; phi's adaptive `keepRecentTokens` kept (unset = adaptive, no
+  fixed 20000). Compaction entries carry upstream's `systemMessage` snapshot and it is replayed ahead of phi's
+  summary + pinned context; system messages before the cut are dropped from rebuilt context. phi's
+  `context_window` entries and prune markers kept; upstream's `usage` entries (cache warming) added.
+  `_runAutoCompaction` uses one abort controller, phi's summarizer auth (with the signal), `cancelledByExtension`.
+- Agent loop: kept phi's `prepareProviderRequest` + steering re-poll, phi's tool-result `newContext`/`compaction`
+  requests; dropped `AgentToolResult.addedToolNames` (upstream declares tool changes from `context.tools`).
+- Retry: upstream's `_finishCancelledRetry`/abort-aware post-run handling composed with phi's refusal and error
+  fallback ladders. steer()/followUp(): upstream's `_queueUserInput` with the `input` extension event, plus
+  phi's image-path auto-attach and call ordering.
+- SDK: upstream's `buildRequestOptions` + prompt cache warming (`CacheWarmer`) adopted; phi's service tier
+  override and stream idle timeout ride inside `buildRequestOptions`.
+- pi-ai TranscriptContext: adopted (see pi-ai resolver report in the PR).
+- TUI/settings (resolver report): cache warming, `/bug`, `retry.maxAgentDelayMs` added; phi's startup progress,
+  jump-to-bottom pill, scroll fast path, service-tier row kept; `main.ts` drops the experimental client/server
+  imports (upstream moved them to `experimental/cli.ts`); models.json schema drops `supportsToolSearch` /
+  `supportsAdditionalTools` as upstream did.
+- Tests: `settings-manager-compaction.test.ts` (new upstream) adjusted for phi's `softCeilingTokens` and adaptive
+  keep-recent; `system-prompt.test.ts` asserts `APP_NAME`; "does not recognize the old uiMode setting" became
+  "reads the legacy uiMode setting as a fallback"; `agent-session-system-prompt-runtime.test.ts` rewritten for
+  the sections model (runtime line is a section patch, not a rebuilt base prompt).
+
+### v0.87.1
+- Canonical session context (upstream): `buildSessionProjection()` / `ProjectedSessionEntry` / `ContextEditEntry`
+  adopted; the projection is installed before every request through upstream's `prepareRequest`. phi's own
+  `prepareProviderRequest` hook (agent-core) and its steering re-poll loop are RETIRED: upstream's loop re-polls
+  steering after `prepareNextTurn` itself, and phi's request preflight (compaction at request time, pending-input
+  restore, usage-prefix tracking) now wraps `agent.prepareRequest` on top of upstream's projection install.
+- `finishTurn` replaces `shouldStopAfterTurn` (upstream); the loop still continues when a tool result requested
+  `newContext`/`compaction` even if the turn would end. Upstream's turn_end boundary hooks
+  (`_installAgentBoundaryHooks`, `_entryIdsByMessage`, `_lastAssistantToolResults`) adopted; phi's deferred
+  persistence records entry ids when it flushes.
+- `prepareCompaction()` re-expressed on projected entries: prune markers (empty projection) never count as the
+  previous summary compaction; checkpoint notes/keep, pinned first-user text and the adaptive keep-recent budget
+  are computed over the projected entries; `estimateProjectedContextTokens` is the tokensBefore source.
+- `_checkCompaction()` keeps phi's prelude (no stacking, queued /compact, background apply at the window boundary)
+  and phi's reported-usage estimate; upstream's `toolResults` parameter is accepted for the boundary path.
+- Kept phi: `_prepareAgentStart()` run-start flow and image-path auto-attach instead of upstream's
+  `_normalizePromptImages` hints; `sendCustomMessage(triggerTurn)` honours both phi's compaction queueing and
+  upstream's settled-deferral. `getContextUsage()` keeps phi's effective-window + reported-usage logic.
+- pi-agent-core tests: phi tests written against `prepareProviderRequest`/`shouldStopAfterTurn` need rewriting
+  onto `prepareRequest`/`finishTurn` (green phase).
+
+### v0.99.0
+- Built-in MCP: upstream's `extensions/mcp/*` (cli.lazy, log, oauth, resources, runtime.lazy and its versions of
+  index/config/runtime/tools/ui/cli) is NOT shipped; phi's native MCP directory is kept wholesale, so there is
+  exactly one `mcp_*`/`/mcp`/`phi mcp` surface. phi's registration keeps upstream's `replaceable`/`builtin` flags.
+  Upstream's MCP test suite (mcp-command, mcp-extension, mcp-oauth-refresh, agent-session-mcp*, mcp-oauth-server)
+  is dropped with it; phi's `mcp-native-extension` / `mcp-oauth` tests stay. Upstream's `core/mcp-servers.ts` /
+  `registerMcpServer` extension API and `mcp_servers_change` event come in (P3's extension template feature-detects
+  them); phi's runtime does not consume `registerMcpServer` declarations (noted as a follow-up).
+- Codemode and tool-search come in as upstream ships them (`replaceable`, `builtin`); they import nothing from the
+  MCP directory, and MCP tools reach them through phi's normal tool registry.
+- Virtual models (extension routing): adopted; compaction-threshold checks skip virtual selections and run in
+  `prepareRequest` against the routed model; `_runDefaultCompaction` resolves the request (routing-aware) itself,
+  with phi's summarizer thinking level winning over the routed level.
+- Nested tool calls (`ctx.executeTool`, `parentToolCallId`) and the failed-response omission on retry
+  (`_failedResponse`) adopted on top of phi's post-run ladder.
+- prompt(): upstream's `PromptDisposition` ack ("handled" | "queued" | "started") adopted on phi's prompt flow
+  (command forwarding, image-path auto-attach, queue-during-compaction); RPC `prompt` responds with `{ disposition }`.
+- Resource loader: upstream's built-in final-pass loading + package manifest warnings adopted; phi's legacy
+  `mcp-bridge` suppression re-applied on both passes.
+- Provider composer: upstream's `ProviderModelConfig` union (chat/image/classifier) adopted; phi's `inputLimits`
+  and per-model `compaction` live on the chat config; phi's Exowatt gateway alias compatibility applies to chat
+  models only.
+- Branding: system prompt keeps `APP_NAME`; the startup header keeps phi's name (TUI resolver).
+
+### v1.0.0
+- `packages/agent/src/harness` is gone upstream; phi's harness mirror (and its tests) went with it as planned.
+- MCP: upstream's modified `extensions/mcp/oauth.ts`, its MCP SDK example and its MCP test suite are dropped again;
+  phi's MCP directory stays wholesale (same rule as v0.99.0).
+- Fullscreen is the default TUI mode now (`tuiMode: "regular"` / `--tui-mode regular` to opt out); phi's `uiMode`
+  fallback still applies. `quietStartup: "header"` adopted. The startup header keeps `APP_NAME`.
+- Anthropic login: upstream's method picker ("Browser login" / "Copy code login (headless)") and its copy-code
+  option come in whole, but "Browser login" runs phi's flow (auto-opened localhost link, `copyUrl` with the
+  code-showing link, pasted `code#state` accepted in parallel, redirect chosen from the paste, port-taken
+  fallback) because upstream's browser option has no copyable code link. `/login anthropic` now asks for the
+  method first; "press c to copy" works on both. phi's `MANUAL_REDIRECT_URI` took upstream's name
+  `COPY_CODE_REDIRECT_URI`. Five phi OAuth tests answer the new method prompt; nothing dropped.
+- Test harness keeps phi's injectable `settingsManager`/`sessionManager` options.
+
+### v1.1.0
+- MCP: same rule as v0.99/v1.0 (phi's directory wholesale; upstream's oauth/resources files and MCP tests dropped).
+- Upstream's `createToolNameMatcher`/`isMcpToolName` (core/mcp-servers) and `applyToolModifiers` (`--tools +name/-name`)
+  come into agent-session; phi's side-question wiring stays. Extension runner: phi's `registerBuiltinEntryRenderer`
+  and upstream's `resolveToolRenderers` both kept. Provider chat config: upstream's `samplingParamsByThinkingLevel`
+  next to phi's `inputLimits`/`compaction`. Image resize core: phi's Claude-native limits + upstream's tagged worker
+  replies. `agent-session-concurrent` test uses upstream's `waitForStreaming()` helper.
+- package.json: upstream's file with phi's `piConfig.name`, `phi` bin and bundled-extensions re-applied.
+- TUI (resolver): OSC 7501 program status adopted whole (reported after phi's startup progress mounts; dialog hides clear
+  the blocked state then restore phi's editor container); `outputPad` on tool/compaction renderers next to phi's
+  minimal display + `collapsedLines`; login dialog uses upstream's `AuthUrlComponent` built from phi's `copyUrl`
+  with phi's "c to copy" key kept; upstream's pi logo + click animation not used (`APP_NAME` header).
+  `local-release.mjs`: upstream's artifact-set structure in phi's order (check → build/test on committed data →
+  generate models → offline build/pack, `phi-*` names). ci.yml gains upstream's pi-env daemon build step only.
+  Upstream workflows env.yml / env-daemons.yml / nix.yml deleted again. Tests: program-status uses `APP_NAME`;
+  the upstream MCP sign-in copy case is dropped (phi's MCP has no `McpManagerView`); pill shortcut is `ctrl+end`.
+- pi-ai (resolver): phi's OAuth refresh singleflight kept under upstream's `refreshStoredOAuthCredential` name and
+  signature (15 s timeout, invalid_grant removal under the lock, `authRequiredError`); upstream's free-port callback
+  fallback (53692 → port 0) runs under phi's browser flow, so phi's "paste-only when the port is taken" path is now
+  only used when no callback server can start; `provider-retry` keeps phi's `shouldRetry` and gains upstream's
+  `noRetryStatuses`; `lazy.ts` keeps `authRequired`. Tests: phi's port-taken OAuth test rewritten to "still accepts a
+  pasted code when the preferred port is taken"; models-runtime invalid_grant test adjusted to the two-phase refresh.
+
+### v1.2.0
+- Run start: upstream's `_startRun(trigger)` / `_prepareRun(trigger)` (before_agent_start as a `messageType` union
+  for user prompts and `triggerTurn` custom messages; session busy while a run starts; abort during start honoured)
+  replace phi's `_prepareAgentStart`/`_runAgentPrompt`. phi additions ride inside: runtime-section refresh at run
+  start, `ephemeral` handler messages, images already fitted/path-attached by phi's prompt flow (no
+  `_normalizePromptImages`), `_skipNextProviderRequestPreflight`, pending-provider-message flush and the refusal/error
+  fallback finishers in the run's finally. phi's prompt() keeps command forwarding, `_inCallOrder` image prep,
+  queue-while-compacting, `_promptsStarting` and the EARLY RPC ack (`"started"` is sent before compaction and
+  before_agent_start, not after `_prepareRun` as upstream does), and `sendCustomMessage(triggerTurn)` keeps
+  queueing behind an idle-time compaction.
+- Model catalog overlay: upstream's OpenRouter per-key personalization rides on the remote-catalog path and is
+  therefore also gated behind an explicitly configured catalog URL (hardening: no pi.dev traffic by default).
+- `src/experimental`, `src/cli/experimental`, packages/server|client|protocol and `@earendil-works/chord` removed
+  upstream; nothing phi-authored lived there. MCP: same rule (phi's directory wholesale, upstream's resources.ts and
+  MCP tests dropped).
+- pi-ai (resolver): upstream's strict-tools retry (rebuild without strict mode when Anthropic rejects large/many
+  strict schemas) adopted with phi's fast mode running inside each attempt (no `speed` re-added after a refusal);
+  compat/model types moved to upstream's generated schema files, phi's compat fields (`sendReasoningEffortOff`,
+  `supportsExplicitPromptCacheBreakpoints`, `fastServiceTier`, `fastServiceTierCostMultiplier`, `sortToolSchemaKeys`,
+  `supportsFastMode`, `fastModeCostMultiplier`) re-added on the exported types and documented in
+  `providers/compat-schema.ts` so the published models schema lists them.
+
+### v1.3.0
+- Resumed sessions keep their active tools with `--tools +name/-name` modifiers applied (upstream); phi's
+  `agentSessionRegistry.created()` stays next to it. `sessionShareDestination` (auto/gist/radius) comes in but
+  `/share` remains off unless `PHI_ENABLE_SHARE=1` (hardening gate wraps upstream's `shareSession`).
+  `phi auth token` keeps `APP_NAME` wording with upstream's `resolveModelReference`.
+- pi-ai (resolver): `providerThinkingLevel` recorded from what was sent (absent when thinking is off); "off" sends
+  `thinking: disabled`; clean model switching (thinking from a different model dropped on switch) adopted, keyed on
+  the requested `model` so fallback-served turns keep their reasoning; `supportsMidConvoEffort` on Responses compat
+  next to phi's fields; Kimi Code on Chat Completions (upstream's Anthropic-payload Kimi test removed as obsolete);
+  OpenRouter Sonnet test id follows upstream's `claude-sonnet-4.5`.
+
+### v1.4.0
+- Summaries without a fixed output cap (upstream): `generateSummary*` ignore `reserveTokens`; phi's turn-prefix
+  summary drops its `0.5 × reserveTokens` cap too and keeps the ephemeral-message filter; `reserveTokens` only
+  decides when compaction starts (docs updated, phi's `softCeilingTokens`/`model`/adaptive `keepRecentTokens` rows
+  kept). `_checkCompaction` is back to upstream's two-argument signature; phi's prelude (no stacking, queued
+  `/compact`, background apply at the window boundary) stays.
+- models.json schema: upstream's described fields plus phi's `api` override and per-model `compaction` ceiling.
+- Default models follow upstream (GitHub Copilot `gpt-6.1-sol`, NVIDIA nemotron-3.5-super, Xiaomi mimo-v2.6-pro).
+
+### After the merge (phase 2–4 fixes)
+- phi's built-in `mcp` extension is **not** `replaceable`. Upstream marks its MCP/codemode/tool-search built-ins
+  replaceable so a user extension that registers `/mcp` replaces them; with phi that rule unloaded the whole native
+  MCP runtime whenever the hub's `agent-cli-compat` bundle (Claude Code `/mcp` alias) was installed. Command-name
+  overlap is not a load conflict (only tools and flags are), so both keep loading as in 0.83.
+- `prepareRequest` projection: inputs that land during a run are persisted only when the request goes out (phi's
+  deferral, so they never end up inside a preflight summary). The canonical request context appends them to the
+  session projection, otherwise the virtual-model router saw every prompt as a continuation and the threshold check
+  undercounted the request.
+- `context_window` entries carry the current system message and replay it ahead of the window marker, as
+  compaction entries do, so a rollover keeps the prompt and tool declarations in the transcript-carried model.
+- `estimateContextTokens` counts the prompt and tools once (options or transcript system message, not both); the
+  context breakdown keeps phi's "prompt as last sent" between runs; the estimate counts the session prompt before
+  the first request declares it.
+- Compaction preparation on projected entries: a trailing prune does not hide the cut point (keep-recent is measured
+  on the full tool results the prune shortened), the first user request comes from the session path (a message kept
+  by the previous compaction is not re-pinned), checkpoint/pinned scans run in path order.
+- `Agent.continue()` follows upstream (queued steering/follow-ups drain only from an assistant tail; a custom tail
+  runs a continuation and keeps queued follow-ups deferred until it would stop — upstream's actionable boundaries
+  rely on it). phi's rollover continuity is kept through `continue({ queuedInputFirst: true })`, which the session
+  passes only when the tail is its `context-window` marker, so a queued follow-up still opens the new window.
+- `_checkCompaction` case 3 follows upstream's shape: edited projections re-estimate from the projection, the
+  error/zero-usage fallback estimates the transcript as the model saw it (`declaredOnly`), and usage captured
+  before a later context edit or compaction is not trusted; phi's prefix rules and effective window stay.
+  Summaries routed through a virtual model use the route's thinking level. Deferred in-run input is flushed
+  before a summary so it forms the cut's newest turn. Image fitting moved after `before_agent_start` (upstream
+  order: the selected model's limits apply), phi's path-attached images included.
+- Tests: upstream-only tests of upstream's MCP runtime (conformance suite, OAuth store, manager view, #10285
+  renderers) were deleted; every phi test that referenced a retired API was rewritten onto the new one (list in the
+  sync PR). `scripts/check-entry-graphs.mjs` budgets allow phi's stream idle guard and OAuth error module.

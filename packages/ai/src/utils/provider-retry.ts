@@ -6,6 +6,8 @@ interface ProviderRetryOptions {
 	signal?: AbortSignal;
 	/** Optional predicate for retry loops that also wrap stream processing. */
 	shouldRetry?: (error: unknown) => boolean;
+	/** HTTP statuses that fail at once although the default policy would retry them. */
+	noRetryStatuses?: readonly number[];
 }
 
 interface ProviderError extends Error {
@@ -61,14 +63,14 @@ function getRetryDelayMs(error: ProviderError, retryIndex: number, maxRetryDelay
 	const retryAfterMs = error.headers?.get("retry-after-ms");
 	if (retryAfterMs) {
 		const value = Number.parseFloat(retryAfterMs);
-		if (!Number.isNaN(value)) return validateServerRetryDelayMs(value, maxRetryDelayMs, error.message);
+		if (Number.isFinite(value)) return validateServerRetryDelayMs(value, maxRetryDelayMs, error.message);
 	}
 
 	const retryAfter = error.headers?.get("retry-after");
 	if (retryAfter) {
 		const seconds = Number.parseFloat(retryAfter);
 		const delayMs = Number.isNaN(seconds) ? Date.parse(retryAfter) - Date.now() : seconds * 1000;
-		return validateServerRetryDelayMs(delayMs, maxRetryDelayMs, error.message);
+		if (Number.isFinite(delayMs)) return validateServerRetryDelayMs(delayMs, maxRetryDelayMs, error.message);
 	}
 
 	const exponentialDelay = Math.min(0.5 * 2 ** retryIndex, 8) * 1000;
@@ -119,6 +121,7 @@ export async function retryProviderRequestOnce<T>(
 	if (options.signal?.aborted) throw createAbortError();
 	const retryable = options.shouldRetry ? options.shouldRetry(error) : isRetryableProviderError(error);
 	if (!retryable || !isProviderError(error)) throw error;
+	if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
 	await abortableSleep(getRetryDelayMs(error, 0, options.maxRetryDelayMs), options.signal);
 	return request();
 }
@@ -138,6 +141,7 @@ export async function retryProviderRequest<T>(
 			if (options.signal?.aborted) throw createAbortError();
 			const retryable = options.shouldRetry ? options.shouldRetry(error) : isRetryableProviderError(error);
 			if (retriesRemaining <= 0 || !retryable || !isProviderError(error)) throw error;
+			if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
 
 			const retryIndex = maxRetries - retriesRemaining;
 			retriesRemaining--;

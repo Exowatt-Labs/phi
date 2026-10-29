@@ -58,7 +58,9 @@ import type {
 	SimpleStreamOptions,
 	StreamFunction,
 	StreamOptions,
+	TranscriptContext,
 } from "./types.ts";
+import { normalizeContext } from "./utils/transcript.ts";
 
 /** @deprecated Static catalog read. Use `getBuiltinModel` from "@earendil-works/pi-ai/providers/all" or `Models.getModel()`. */
 export const getModel = getBuiltinModel;
@@ -71,13 +73,13 @@ export const getProviders = getBuiltinProviders;
 
 export type ApiStreamFunction = (
 	model: Model<Api>,
-	context: Context,
+	context: TranscriptContext,
 	options?: StreamOptions,
 ) => AssistantMessageEventStream;
 
 export type ApiStreamSimpleFunction = (
 	model: Model<Api>,
-	context: Context,
+	context: TranscriptContext,
 	options?: SimpleStreamOptions,
 ) => AssistantMessageEventStream;
 
@@ -253,16 +255,21 @@ export function stream<TApi extends Api>(
 	context: Context,
 	options?: ProviderStreamOptions,
 ): AssistantMessageEventStream {
+	const transcript = normalizeContext(context);
 	return withStreamIdleGuard(model, options, (guardedOptions) => {
 		const builtinProvider = getBuiltinProviderForModel(model);
 		if (builtinProvider) {
 			if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(guardedOptions)) {
-				return compatModels.stream(model, context, guardedOptions as ModelsApiStreamOptions<TApi> | undefined);
+				return compatModels.stream(model, transcript, guardedOptions as ModelsApiStreamOptions<TApi> | undefined);
 			}
-			return builtinProvider.stream(model, context, withEnvApiKey(model, guardedOptions) as ApiStreamOptions<TApi>);
+			return builtinProvider.stream(
+				model,
+				transcript,
+				withEnvApiKey(model, guardedOptions) as ApiStreamOptions<TApi>,
+			);
 		}
 		const provider = resolveApiProvider(model.api);
-		return provider.stream(model, context, withEnvApiKey(model, guardedOptions) as StreamOptions);
+		return provider.stream(model, transcript, withEnvApiKey(model, guardedOptions) as StreamOptions);
 	});
 }
 
@@ -280,16 +287,17 @@ export function streamSimple<TApi extends Api>(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
+	const transcript = normalizeContext(context);
 	return withStreamIdleGuard(model, options, (guardedOptions) => {
 		const builtinProvider = getBuiltinProviderForModel(model);
 		if (builtinProvider) {
 			if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(guardedOptions)) {
-				return compatModels.streamSimple(model, context, guardedOptions);
+				return compatModels.streamSimple(model, transcript, guardedOptions);
 			}
-			return builtinProvider.streamSimple(model, context, withEnvApiKey(model, guardedOptions));
+			return builtinProvider.streamSimple(model, transcript, withEnvApiKey(model, guardedOptions));
 		}
 		const provider = resolveApiProvider(model.api);
-		return provider.streamSimple(model, context, withEnvApiKey(model, guardedOptions));
+		return provider.streamSimple(model, transcript, withEnvApiKey(model, guardedOptions));
 	});
 }
 

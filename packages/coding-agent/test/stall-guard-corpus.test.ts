@@ -1,11 +1,11 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, JsonObject } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { detectStall } from "../src/extensions/stall-guard/index.ts";
 import corpus from "./fixtures/stall-guard-corpus.json" with { type: "json" };
 
 interface CorpusToolCall {
 	name: string;
-	arguments: Record<string, unknown>;
+	arguments: JsonObject;
 }
 
 interface CorpusEntry {

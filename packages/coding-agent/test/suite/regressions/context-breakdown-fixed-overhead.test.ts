@@ -1,4 +1,4 @@
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { estimateSystemPromptTokens, estimateToolDefinitionTokens } from "../../../src/core/compaction/index.ts";
 import type { ExtensionFactory } from "../../../src/index.ts";
@@ -50,8 +50,9 @@ describe("context breakdown fixed overhead", () => {
 			let sentTools: Parameters<typeof estimateToolDefinitionTokens>[0] = [];
 			harness.setResponses([
 				(context) => {
-					sentPrompt = context.systemPrompt ?? "";
-					sentTools = context.tools ?? [];
+					// The prompt and tool declarations travel in the transcript's system messages.
+					sentPrompt = getCurrentSystemPrompt(context.messages);
+					sentTools = getCurrentTools(context.messages);
 					return fauxAssistantMessage("done");
 				},
 			]);

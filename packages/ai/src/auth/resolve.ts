@@ -1,6 +1,10 @@
 import type { ProviderEnv } from "../types.ts";
-import { formatThrownValue } from "../utils/diagnostics.ts";
-import { type AuthRequiredDetails, isInvalidGrantError } from "./errors.ts";
+import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
+import { ModelsError } from "../utils/models-error.ts";
+import { isInvalidGrantError } from "./errors.ts";
+
+export { ModelsError, type ModelsErrorCode } from "../utils/models-error.ts";
+
 import type {
 	ApiKeyAuth,
 	ApiKeyCredential,
@@ -13,69 +17,58 @@ import type {
 	ProviderAuth,
 } from "./types.ts";
 
-export type ModelsErrorCode =
-	| "model_source"
-	| "model_validation"
-	| "provider"
-	| "stream"
-	| "auth"
-	| "oauth"
-	| "auth_required";
-
 export interface AuthResolutionOverrides {
 	apiKey?: string;
 	env?: ProviderEnv;
 	/** Require this much remaining OAuth-token validity; defaults to five minutes. */
 	minOAuthValidityMs?: number;
-}
-
-export class ModelsError extends Error {
-	readonly code: ModelsErrorCode;
-	readonly authRequired?: AuthRequiredDetails;
-
-	constructor(
-		code: ModelsErrorCode,
-		message: string,
-		options?: { cause?: unknown; authRequired?: AuthRequiredDetails; includeCauseInMessage?: boolean },
-	) {
-		super(options?.includeCauseInMessage === false ? message : withCauseDetail(message, options?.cause), options);
-		this.name = "ModelsError";
-		this.code = code;
-		this.authRequired = options?.authRequired;
-	}
-}
-
-/** Callers surface `error.message` only, so keep the underlying reason in it. */
-function withCauseDetail(message: string, cause: unknown): string {
-	if (cause === undefined || cause === null) return message;
-	const detail = formatThrownValue(cause).trim();
-	if (!detail || message.includes(detail)) return message;
-	return `${message}: ${detail}`;
+	signal?: AbortSignal;
 }
 
 /**
- * Auth resolution shared by the `Models` and `ImagesModels` collections.
+ * Auth resolution shared by all operations in a `Models` collection.
  * A stored credential owns the provider: ambient/env is consulted only when
  * nothing is stored. No silent env fallback after a failed refresh or for a
  * credential type without a matching handler.
  */
-export async function resolveProviderAuth(
+export function resolveProviderAuth(
 	provider: { id: string; auth: ProviderAuth },
 	credentials: CredentialStore,
 	authContext: AuthContext,
 	overrides?: AuthResolutionOverrides,
 ): Promise<AuthResult | undefined> {
+	const signal = operationSignal(overrides?.signal);
+	return raceWithAbortSignal(
+		resolveProviderAuthWithSignal(provider, credentials, authContext, overrides, signal),
+		signal,
+	);
+}
+
+async function resolveProviderAuthWithSignal(
+	provider: { id: string; auth: ProviderAuth },
+	credentials: CredentialStore,
+	authContext: AuthContext,
+	overrides: AuthResolutionOverrides | undefined,
+	signal: AbortSignal,
+): Promise<AuthResult | undefined> {
+	signal.throwIfAborted();
 	const requestAuthContext = overrides?.env ? overlayEnvAuthContext(authContext, overrides.env) : authContext;
 
 	if (overrides?.apiKey !== undefined && provider.auth.apiKey) {
-		return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, {
-			type: "api_key",
-			key: overrides.apiKey,
-			env: overrides.env,
-		});
+		return resolveApiKey(
+			requestAuthContext,
+			provider.auth.apiKey,
+			provider.id,
+			{
+				type: "api_key",
+				key: overrides.apiKey,
+				env: overrides.env,
+			},
+			signal,
+		);
 	}
 
-	const stored = await readCredential(credentials, provider.id);
+	const stored = await readCredential(credentials, provider.id, signal);
 	if (stored) {
 		if (stored.type === "oauth" && provider.auth.oauth) {
 			return resolveStoredOAuth(
@@ -83,19 +76,20 @@ export async function resolveProviderAuth(
 				provider.id,
 				provider.auth.oauth,
 				stored,
+				signal,
 				overrides?.minOAuthValidityMs,
 			);
 		}
 		if (stored.type === "api_key" && provider.auth.apiKey) {
 			const credential = overrides?.env ? { ...stored, env: { ...stored.env, ...overrides.env } } : stored;
-			return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, credential);
+			return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, credential, signal);
 		}
 		return undefined;
 	}
 
 	// Ambient (env vars, AWS profiles, ADC files).
 	return provider.auth.apiKey
-		? resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, undefined)
+		? resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, undefined, signal)
 		: undefined;
 }
 
@@ -126,17 +120,45 @@ function authRequiredError(providerId: string, credentialInvalidated: boolean): 
 		},
 	);
 }
+const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 15_000;
 
 /**
- * Share one refresh result per store/provider inside a process. Caller abort
- * signals are intentionally not forwarded: one waiter must not cancel the
- * credential rotation for unrelated concurrent waiters.
+ * Refresh a stored OAuth credential under the credential-store lock and persist
+ * the result before the lock is released. `needsRefresh` is re-checked under
+ * the lock, so concurrent callers and processes refresh only once.
+ *
+ * Inside a process, concurrent callers for the same store and provider share
+ * one refresh (singleflight). `signal` only stops this caller's wait: it is
+ * never forwarded to the shared refresh, so one cancelled waiter cannot cancel
+ * the rotation for unrelated waiters, and a refresh that has started always
+ * persists the rotated token (the provider may already have rotated the refresh
+ * token). The refresh is bounded only by a timeout.
+ *
+ * A structural `invalid_grant` answer removes the credential under the lock and
+ * rejects with an `auth_required` ModelsError. Other refresh failures keep only
+ * the typed failure category, never the untrusted provider error.
+ *
+ * Resolves with the stored OAuth credential after the operation, or undefined
+ * when the provider no longer has an OAuth credential.
  */
-export function refreshStoredOAuth(
+export async function refreshStoredOAuthCredential(
 	credentials: CredentialStore,
 	providerId: string,
 	oauth: OAuthAuth,
-	expiresSoon: (credential: OAuthCredential) => boolean,
+	needsRefresh: (credential: OAuthCredential) => boolean,
+	signal: AbortSignal,
+): Promise<OAuthCredential | undefined> {
+	signal.throwIfAborted();
+	const post = await raceWithAbortSignal(sharedOAuthRefresh(credentials, providerId, oauth, needsRefresh), signal);
+	return post?.type === "oauth" ? post : undefined;
+}
+
+/** One refresh result per store/provider inside a process; never sees a caller's signal. */
+function sharedOAuthRefresh(
+	credentials: CredentialStore,
+	providerId: string,
+	oauth: OAuthAuth,
+	needsRefresh: (credential: OAuthCredential) => boolean,
 ): Promise<Credential | undefined> {
 	let flights = oauthRefreshFlights.get(credentials);
 	if (!flights) {
@@ -152,9 +174,10 @@ export function refreshStoredOAuth(
 		try {
 			post = await credentials.modify(providerId, async (current) => {
 				if (current?.type !== "oauth") return undefined; // logged out meanwhile
-				if (!expiresSoon(current)) return undefined; // another process/request refreshed
+				if (!needsRefresh(current)) return undefined; // another process/request refreshed
 				try {
-					return await oauth.refresh(current);
+					// Per-flight timeout only: a caller's own abort must not cancel the shared rotation.
+					return await oauth.refresh(current, AbortSignal.timeout(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS));
 				} catch (error) {
 					if (isInvalidGrantError(error)) {
 						invalidGrant = error;
@@ -185,14 +208,16 @@ export function refreshStoredOAuth(
 
 /**
  * OAuth resolution with process-local singleflight plus store locking: tokens
- * with less than five minutes remaining re-check expiry under the store lock,
- * refresh once globally, and persist the rotated credential before release.
+ * with less than five minutes remaining are refreshed through
+ * `refreshStoredOAuthCredential`, which re-checks expiry under the store lock,
+ * refreshes once globally, and persists the rotated credential before release.
  */
 async function resolveStoredOAuth(
 	credentials: CredentialStore,
 	providerId: string,
 	oauth: OAuthAuth,
 	stored: OAuthCredential,
+	signal: AbortSignal,
 	minOAuthValidityMs?: number,
 ): Promise<AuthResult | undefined> {
 	const minimumValidityMs = Math.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS, minOAuthValidityMs ?? 0);
@@ -200,9 +225,10 @@ async function resolveStoredOAuth(
 	let credential = stored;
 
 	if (expiresSoon(credential)) {
-		const post = await refreshStoredOAuth(credentials, providerId, oauth, expiresSoon);
-		if (post?.type !== "oauth") {
-			const current = await readCredential(credentials, providerId);
+		// Optimistic check said expired; the authoritative check runs under the lock.
+		const post = await refreshStoredOAuthCredential(credentials, providerId, oauth, expiresSoon, signal);
+		if (!post) {
+			const current = await readCredential(credentials, providerId, signal);
 			if (!current) throw authRequiredError(providerId, false);
 			return undefined; // credential type changed meanwhile; let the caller retry
 		}
@@ -227,17 +253,22 @@ async function resolveApiKey(
 	apiKey: ApiKeyAuth,
 	providerId: string,
 	credential: ApiKeyCredential | undefined,
+	signal: AbortSignal,
 ): Promise<AuthResult | undefined> {
 	try {
-		return await apiKey.resolve({ ctx: authContext, credential });
+		return await apiKey.resolve({ ctx: authContext, credential, signal });
 	} catch (error) {
 		throw new ModelsError("auth", `API key auth failed for provider ${providerId}`, { cause: error });
 	}
 }
 
-async function readCredential(credentials: CredentialStore, providerId: string): Promise<Credential | undefined> {
+async function readCredential(
+	credentials: CredentialStore,
+	providerId: string,
+	signal: AbortSignal,
+): Promise<Credential | undefined> {
 	try {
-		return await credentials.read(providerId);
+		return await credentials.read(providerId, { signal });
 	} catch (error) {
 		throw new ModelsError("auth", `Credential store read failed for ${providerId}`, { cause: error });
 	}

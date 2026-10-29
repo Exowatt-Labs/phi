@@ -1,13 +1,14 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { type AssistantMessage, getModel, streamSimple } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { ToolDefinition } from "../src/core/extensions/types.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
@@ -158,15 +159,35 @@ describe("AgentSession mid-run compaction", () => {
 	});
 
 	it("keeps an active deferred tool across compaction and later turns", async () => {
-		const deferredTool: AgentTool = {
+		const deferredTool: ToolDefinition = {
 			name: "mcp_demo_ping",
 			label: "Demo Ping",
 			description: "Deferred MCP test tool",
+			exposure: "deferred",
 			autoActivateOnCall: true,
 			parameters: Type.Object({}),
 			execute: async () => ({ content: [{ type: "text", text: "pong" }], details: {} }),
 		};
-		session.agent.state.tools = [deferredTool];
+		// Every turn re-applies the tool loadout from the session's registry (upstream 1.x), so the deferred
+		// tool must be registered, then activated the way a model call activates it: through the resolver.
+		const model = session.model!;
+		session.dispose();
+		session = new AgentSession({
+			agent: new Agent({ streamFn: streamSimple, initialState: { model, systemPrompt: "Test", tools: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settingsManager,
+			cwd: tempDir,
+			modelRuntime: getModelRuntime(
+				await createModelRegistry(AuthStorage.create(join(tempDir, "auth.json")), tempDir),
+			),
+			resourceLoader: createTestResourceLoader(),
+			baseToolsOverride: {},
+			customTools: [deferredTool],
+		});
+		expect(session.getActiveToolNames()).toEqual([]);
+		const resolved = await session.agent.resolveToolCall?.("mcp_demo_ping", { messages: [] });
+		expect(resolved?.name).toBe("mcp_demo_ping");
+		expect(session.getActiveToolNames()).toEqual(["mcp_demo_ping"]);
 		spyOnAutoCompaction(async () => {
 			session.agent.state.messages = [
 				{ role: "user", content: [{ type: "text", text: "summary" }], timestamp: Date.now() },

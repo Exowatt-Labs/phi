@@ -50,6 +50,9 @@ jobs:
       - name: Check
         run: npm run check
 
+      - name: Build the pi-env daemon
+        run: npm run build:daemon --workspace packages/env
+
       # Deliberately ./test.sh rather than a bare `npm test`: it runs the suite
       # in an empty environment with an isolated HOME, so the credential-gated
       # e2e tests stay skipped instead of reaching live provider APIs. Running

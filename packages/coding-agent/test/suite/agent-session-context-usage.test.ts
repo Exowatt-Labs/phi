@@ -33,7 +33,8 @@ describe("AgentSession context usage estimate", () => {
 		const harness = await createHarness({ tools: [tool] });
 		harnesses.push(harness);
 
-		const systemPromptChars = harness.session.agent.state.systemPrompt.length;
+		// The prompt is declared into the transcript on the first request, so read the session's effective prompt.
+		const systemPromptChars = harness.session.systemPrompt.length;
 		expect(systemPromptChars).toBeGreaterThan(1000);
 		const before = harness.session.getContextUsage();
 		// System prompt plus at least the 800 padded description characters of the tool schema.

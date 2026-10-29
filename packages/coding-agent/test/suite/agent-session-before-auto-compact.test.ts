@@ -1,5 +1,5 @@
-import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall, type Usage } from "@earendil-works/pi-ai";
+import type { AgentRequestUpdate, AgentTool } from "@earendil-works/pi-agent-core";
+import { fauxAssistantMessage, fauxToolCall, getCurrentTools, type Usage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
@@ -57,8 +57,17 @@ function replacementTools(onRollover: () => void) {
 	};
 }
 
+/** Request message texts without the system messages that carry the prompt and tool declarations. */
+function conversationTexts(messages: ReadonlyArray<{ role: string }>): string[] {
+	return messages.filter((message) => message.role !== "system").map(getMessageText);
+}
+
+/** Branch entry types, leaving out the system message entries that declare the prompt and tools. */
 function entryTypes(harness: Harness): string[] {
-	return harness.sessionManager.getBranch().map((entry) => entry.type);
+	return harness.sessionManager
+		.getBranch()
+		.filter((entry) => !(entry.type === "message" && entry.message.role === "system"))
+		.map((entry) => entry.type);
 }
 
 function countType(harness: Harness, type: string): number {
@@ -102,7 +111,7 @@ describe("session_before_auto_compact", () => {
 		harness.setResponses([
 			overflowResponse(),
 			(context) => {
-				retryTexts = context.messages.map(getMessageText);
+				retryTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("continued in a fresh window");
 			},
 		]);
@@ -114,11 +123,12 @@ describe("session_before_auto_compact", () => {
 		expect(countType(harness, "context_window")).toBe(1);
 		expect(countType(harness, "compaction")).toBe(0);
 		expect(retryTexts).toEqual([expect.stringContaining("handoff after overflow")]);
-		expect(harness.session.messages.map((m) => m.role)).toEqual(["custom", "assistant"]);
+		// The new window replays the prompt/tool state ahead of its marker.
+		expect(harness.session.messages.map((m) => m.role)).toEqual(["system", "custom", "assistant"]);
 		expect(harness.getPendingResponseCount()).toBe(0);
 	});
 
-	it("keeps the first-request overflow exemption across repeated preparation", async () => {
+	it("keeps the first-request overflow exemption when input arrives during preparation", async () => {
 		const seen: Array<{ reason: string; willRetry: boolean }> = [];
 		const harness = await createHarness({
 			models: [{ id: "small", contextWindow: 20_000, maxTokens: 1000 }],
@@ -126,10 +136,11 @@ describe("session_before_auto_compact", () => {
 			extensionFactories: [claimRollover(seen)],
 		});
 		harnesses.push(harness);
-		const prepare = harness.session.agent.prepareProviderRequest!;
+		// phi's request preflight rides on upstream's prepareRequest hook.
+		const prepare = harness.session.agent.prepareRequest!;
 		let queued = false;
-		harness.session.agent.prepareProviderRequest = async (context, signal) => {
-			const prepared = await prepare(context, signal);
+		harness.session.agent.prepareRequest = async (request, signal): Promise<AgentRequestUpdate | undefined> => {
+			const prepared = (await prepare(request, signal)) ?? undefined;
 			if (!queued) {
 				queued = true;
 				await harness.session.steer("late steering");
@@ -138,18 +149,26 @@ describe("session_before_auto_compact", () => {
 		};
 		let hookCallsAtRequest = -1;
 		let requestTexts: string[] = [];
+		let steeredTexts: string[] = [];
 		harness.setResponses([
 			(context) => {
 				hookCallsAtRequest = seen.length;
-				requestTexts = context.messages.map(getMessageText);
+				requestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("done");
+			},
+			(context) => {
+				steeredTexts = conversationTexts(context.messages);
+				return fauxAssistantMessage("steered");
 			},
 		]);
 
 		await harness.session.prompt("p".repeat(60_000));
 
+		// The oversized first request goes out unchanged. Upstream's loop polls steering after the
+		// response, so input queued during preparation is delivered on the next request, not lost.
 		expect(hookCallsAtRequest).toBe(0);
-		expect(requestTexts).toEqual(["p".repeat(60_000), "late steering"]);
+		expect(requestTexts).toEqual(["p".repeat(60_000)]);
+		expect(steeredTexts).toContain("late steering");
 	});
 
 	it("rolls over when an oversized tool result crosses the threshold before the next response", async () => {
@@ -168,7 +187,7 @@ describe("session_before_auto_compact", () => {
 		harness.setResponses([
 			fauxAssistantMessage(fauxToolCall("dump", {}), { stopReason: "toolUse" }),
 			(context) => {
-				secondTexts = context.messages.map(getMessageText);
+				secondTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -208,7 +227,7 @@ describe("session_before_auto_compact", () => {
 			fauxAssistantMessage("w".repeat(40_000)),
 			fauxAssistantMessage(fauxToolCall("dump", {}), { stopReason: "toolUse" }),
 			(context) => {
-				secondTexts = context.messages.map(getMessageText);
+				secondTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -242,7 +261,7 @@ describe("session_before_auto_compact", () => {
 			fauxAssistantMessage(fauxToolCall("loader", {}), { stopReason: "toolUse" }),
 			(context) => {
 				hookCallsAtSecondRequest = hookCalls;
-				expect(context.tools?.map((tool) => tool.name)).toEqual(["huge"]);
+				expect(getCurrentTools(context.messages).map((tool) => tool.name)).toEqual(["huge"]);
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -266,8 +285,8 @@ describe("session_before_auto_compact", () => {
 			fauxAssistantMessage("first done"),
 			(context) => {
 				expect(hookCalls).toBe(1);
-				expect(context.tools?.map((tool) => tool.name)).toEqual(["huge"]);
-				expect(context.messages.map(getMessageText)).toContain("p".repeat(28_000));
+				expect(getCurrentTools(context.messages).map((tool) => tool.name)).toEqual(["huge"]);
+				expect(conversationTexts(context.messages)).toContain("p".repeat(28_000));
 				return fauxAssistantMessage("second done");
 			},
 		]);
@@ -306,7 +325,7 @@ describe("session_before_auto_compact", () => {
 		harness.setResponses([
 			fauxAssistantMessage("short"),
 			(context) => {
-				requestTexts = context.messages.map(getMessageText);
+				requestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -338,8 +357,15 @@ describe("session_before_auto_compact", () => {
 	it("does not append a pending input twice when persistence throws after updating the tree", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: false } } });
 		harnesses.push(harness);
-		vi.spyOn(harness.sessionManager, "_persist").mockImplementationOnce(() => {
-			throw new Error("disk full");
+		// System messages (prompt/tool declarations) persist first now; fail the input's write.
+		const persist = harness.sessionManager._persist.bind(harness.sessionManager);
+		let failed = false;
+		vi.spyOn(harness.sessionManager, "_persist").mockImplementation((entry) => {
+			if (!failed && entry.type === "message" && entry.message.role === "user") {
+				failed = true;
+				throw new Error("disk full");
+			}
+			persist(entry);
 		});
 
 		await harness.session.prompt("keep this input once");
@@ -368,7 +394,7 @@ describe("session_before_auto_compact", () => {
 			},
 			(context) => {
 				hookCallsAtSecondRequest = seen.length;
-				requestTexts = context.messages.map(getMessageText);
+				requestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("second done");
 			},
 		]);
@@ -395,7 +421,7 @@ describe("session_before_auto_compact", () => {
 		harness.setResponses([
 			(context) => {
 				hookCallsAtSecondRequest = seen.length;
-				requestTexts = context.messages.map(getMessageText);
+				requestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("second done");
 			},
 		]);
@@ -473,7 +499,7 @@ describe("session_before_auto_compact", () => {
 		let requestTexts: string[] = [];
 		harness.setResponses([
 			(context) => {
-				requestTexts = context.messages.map(getMessageText);
+				requestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("done");
 			},
 		]);
@@ -518,7 +544,7 @@ describe("session_before_auto_compact", () => {
 		harnesses.push(harness);
 		harness.setResponses([
 			(context) => {
-				expect(context.tools).toEqual([]);
+				expect(getCurrentTools(context.messages)).toEqual([]);
 				return fauxAssistantMessage("first done");
 			},
 			() => {

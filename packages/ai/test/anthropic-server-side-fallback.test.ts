@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
-import type { Context, Model, TextContent, ThinkingContent } from "../src/types.ts";
+import type { Model, TextContent, ThinkingContent } from "../src/types.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 const mockState = vi.hoisted(() => ({
 	constructorOpts: undefined as Record<string, unknown> | undefined,
@@ -31,26 +32,29 @@ vi.mock("@anthropic-ai/sdk", () => {
 		constructor(opts: Record<string, unknown>) {
 			mockState.constructorOpts = opts;
 		}
-		messages = {
-			create: (params: Record<string, unknown>) => {
-				mockState.createParams = params;
-				return {
-					asResponse: async () =>
-						new Response(mockState.sseBody ?? plainCompletionSse(), {
-							status: 200,
-							headers: { "content-type": "text/event-stream" },
-						}),
-				};
+		// Requests go through the beta Messages API, which carries betas as a `betas` parameter.
+		beta = {
+			messages: {
+				create: (params: Record<string, unknown>) => {
+					mockState.createParams = params;
+					return {
+						asResponse: async () =>
+							new Response(mockState.sseBody ?? plainCompletionSse(), {
+								status: 200,
+								headers: { "content-type": "text/event-stream" },
+							}),
+					};
+				},
 			},
 		};
 	}
 	return { default: FakeAnthropic };
 });
 
-const context: Context = {
+const context = normalizeContext({
 	systemPrompt: "System prompt.",
 	messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
-};
+});
 
 const anthropicModel: Model<"anthropic-messages"> = {
 	id: "claude-test",
@@ -65,7 +69,10 @@ const anthropicModel: Model<"anthropic-messages"> = {
 	maxTokens: 4096,
 };
 
+/** The betas the request asked for (the SDK sends them as the anthropic-beta header). */
 function constructorBetaHeader(): string {
+	const betas = mockState.createParams?.betas;
+	if (Array.isArray(betas)) return betas.join(",");
 	const headers = (mockState.constructorOpts?.defaultHeaders ?? {}) as Record<string, string>;
 	return headers["anthropic-beta"] ?? "";
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { stream } from "../src/api/openai-completions.ts";
-import { streamSimple } from "../src/compat.ts";
+import { normalizeContext, streamSimple } from "../src/compat.ts";
 import type { Model } from "../src/types.ts";
 
 // With thinking off, phi used to send `reasoning_effort: <thinkingLevelMap.off>`
@@ -107,17 +107,13 @@ async function rawPayloadFor(
 	reasoningEffort: "medium",
 ): Promise<Record<string, unknown>> {
 	let payload: unknown;
-	await stream(
-		model,
-		{ messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-		{
-			apiKey: "test",
-			reasoningEffort,
-			onPayload: (params: unknown) => {
-				payload = params;
-			},
+	await stream(model, normalizeContext({ messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] }), {
+		apiKey: "test",
+		reasoningEffort,
+		onPayload: (params: unknown) => {
+			payload = params;
 		},
-	).result();
+	}).result();
 	return payload as Record<string, unknown>;
 }
 

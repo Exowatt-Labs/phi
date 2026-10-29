@@ -1,5 +1,10 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+	fauxAssistantMessage,
+	fauxToolCall,
+	getCurrentSystemPrompt,
+	type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHarness, type Harness } from "./harness.ts";
@@ -29,8 +34,10 @@ describe("AgentSession system prompt runtime context", () => {
 		});
 		harnesses.push(harness);
 		const sent: string[] = [];
-		const record = (text: string) => (context: { systemPrompt?: string }) => {
-			sent.push(context.systemPrompt ?? "");
+		// The prompt the provider sees is replayed from the transcript's system messages (pi ≥ 0.86);
+		// phi's runtime line is a `runtime` section patched in place when it changes.
+		const record = (text: string) => (context: TranscriptContext) => {
+			sent.push(getCurrentSystemPrompt(context.messages));
 			return text === "tool"
 				? fauxAssistantMessage(fauxToolCall("noop", {}), { stopReason: "toolUse" })
 				: fauxAssistantMessage(text);

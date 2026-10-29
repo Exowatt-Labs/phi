@@ -5,7 +5,8 @@ import {
 	streamSimple as streamSimpleAnthropic,
 } from "../src/api/anthropic-messages.ts";
 import { supportsFastMode } from "../src/models.ts";
-import type { AssistantMessage, Context, Model } from "../src/types.ts";
+import type { AssistantMessage, Model } from "../src/types.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 interface CreateCall {
 	params: Record<string, unknown>;
@@ -56,31 +57,37 @@ vi.mock("@anthropic-ai/sdk", () => {
 		constructor(opts: { defaultHeaders?: Record<string, string> }) {
 			this.betaHeader = opts.defaultHeaders?.["anthropic-beta"] ?? "";
 		}
-		messages = {
-			create: (params: Record<string, unknown>) => {
-				mockState.calls.push({ params: { ...params }, betaHeader: this.betaHeader });
-				const behavior = mockState.behaviors.shift() ?? { status: 200 as const };
-				return {
-					asResponse: async () => {
-						if (behavior.message !== undefined) {
-							throw new FakeApiError(behavior.status, behavior.message, behavior.headers);
-						}
-						return new Response(completionSse(behavior.usageSpeed), {
-							status: 200,
-							headers: { "content-type": "text/event-stream" },
-						});
-					},
-				};
+		// Betas travel as the `betas` request parameter on the beta Messages API
+		// (the SDK turns them into the anthropic-beta header).
+		beta = {
+			messages: {
+				create: (params: Record<string, unknown>) => this.create(params),
 			},
 		};
+		private create(params: Record<string, unknown>) {
+			const betas = Array.isArray(params.betas) ? (params.betas as string[]).join(",") : this.betaHeader;
+			mockState.calls.push({ params: { ...params }, betaHeader: betas });
+			const behavior = mockState.behaviors.shift() ?? { status: 200 as const };
+			return {
+				asResponse: async () => {
+					if (behavior.message !== undefined) {
+						throw new FakeApiError(behavior.status, behavior.message, behavior.headers);
+					}
+					return new Response(completionSse(behavior.usageSpeed), {
+						status: 200,
+						headers: { "content-type": "text/event-stream" },
+					});
+				},
+			};
+		}
 	}
 	return { default: FakeAnthropic };
 });
 
-const context: Context = {
+const context = normalizeContext({
 	systemPrompt: "System prompt.",
 	messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
-};
+});
 
 function model(id: string, overrides: Partial<Model<"anthropic-messages">> = {}): Model<"anthropic-messages"> {
 	return {

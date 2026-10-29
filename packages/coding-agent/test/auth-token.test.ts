@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import lockfile from "proper-lockfile";
 import { afterEach, describe, expect, test } from "vitest";
 import {
@@ -24,7 +25,7 @@ import {
 import { ENV_AGENT_DIR } from "../src/config.ts";
 
 const cliPath = resolve(__dirname, "../src/cli.ts");
-const tsxPath = resolve(__dirname, "../../../node_modules/tsx/dist/cli.mjs");
+const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
 const subprocessTempDirs: string[] = [];
 
 afterEach(() => {
@@ -66,12 +67,11 @@ async function runRealCli(options: {
 	const env = {
 		...process.env,
 		[ENV_AGENT_DIR]: agentDir,
-		TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json"),
 	};
 	delete env.PI_CODING_AGENT_DIR;
 
 	return await new Promise((resolvePromise, reject) => {
-		const child = spawn(process.execPath, [tsxPath, cliPath, ...options.args], {
+		const child = spawn(process.execPath, ["--import", sourceResolverUrl, cliPath, ...options.args], {
 			cwd: root,
 			env,
 			stdio: ["pipe", "pipe", "pipe"],

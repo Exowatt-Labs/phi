@@ -1,366 +1,158 @@
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import {
-	DEFAULT_STREAM_IDLE_TIMEOUT_MS,
-	MAX_STREAM_IDLE_TIMEOUT_MS,
-	type ServiceTier,
-	type Transport,
-} from "@earendil-works/pi-ai";
-import type { ScrollViewScrollbar } from "@earendil-works/pi-tui";
+import { MAX_STREAM_IDLE_TIMEOUT_MS, type Model, type ServiceTier } from "@earendil-works/pi-ai";
+import type { ScrollViewScrollbar, TerminalCapabilities, WheelScrollLines } from "@earendil-works/pi-tui";
 import { randomUUID } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { stripBom } from "../utils/text.ts";
 import { contextAwareCompactionEnabled, softCeilingTokensFromEnv } from "./context-aware-compaction.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
+import { PHI_SETTINGS_DEFAULTS, SETTINGS_DEFAULTS } from "./settings-defaults.ts";
+import type {
+	CacheWarmingMode,
+	CompactionModelOverride,
+	DefaultProjectTrust,
+	FullscreenExitOutput,
+	MermaidRenderingMode,
+	PackageSource,
+	QuietStartup,
+	SessionShareDestination,
+	SessionStateSettings,
+	Settings,
+	SubagentsSettings,
+	ThinkingBudgetsSettings,
+	ToolDisplayMode,
+	TransportSetting,
+	TuiMode,
+	WarningSettings,
+} from "./settings-schema.ts";
 
-export interface CompactionSettings {
-	enabled?: boolean; // default: true
-	reserveTokens?: number; // default: 16384
-	keepRecentTokens?: number; // default: adaptive — max(20000, 10% of the effective context window)
-	softCeilingTokens?: number; // default: 300000; caps the window compaction thresholds use (0 = raw window)
-	model?: string; // default: session model; "provider/modelId[:thinkingLevel]" to summarize on
+export type {
+	AgentMailSettings,
+	BranchSummarySettings,
+	BtwSettings,
+	CacheWarmingMode,
+	CodemodeMode,
+	CodemodeSettings,
+	CompactionModelOverride,
+	CompactionSettings,
+	DefaultProjectTrust,
+	ErrorFallbackSettings,
+	FullscreenExitOutput,
+	ImageSettings,
+	LoopSettings,
+	MarkdownSettings,
+	MermaidRenderingMode,
+	PackageSource,
+	ProviderRetrySettings,
+	QuietStartup,
+	RefusalFallbackSettings,
+	RetrySettings,
+	SessionShareDestination,
+	SessionStateSettings,
+	Settings,
+	SubagentsSettings,
+	TerminalSettings,
+	ThinkingBudgetsSettings,
+	ToolDisplayMode,
+	TransportSetting,
+	TuiMode,
+	WarningSettings,
+} from "./settings-schema.ts";
+/** Legacy spelling from phi 0.83 (early port of fullscreen mode); `tuiMode` is the upstream name. */
+export type UiMode = TuiMode;
+/** Cache-warming profile. "idle" also warms between agent runs. */
+export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const satisfies readonly CacheWarmingMode[];
+
+function isMergeableObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export interface BranchSummarySettings {
-	reserveTokens?: number; // default: 16384 (tokens reserved for prompt + LLM response)
-	skipPrompt?: boolean; // default: false - when true, skips "Summarize branch?" prompt and defaults to no summary
-}
+function deepMergeObjects(base: Record<string, unknown>, overrides: Record<string, unknown>): Record<string, unknown> {
+	const result = { ...base };
 
-export interface ProviderRetrySettings {
-	timeoutMs?: number; // SDK/provider request timeout in milliseconds
-	maxRetries?: number; // SDK/provider retry attempts
-	maxRetryDelayMs?: number; // default: 60000 (max server-requested delay before failing)
-}
-
-export interface RetrySettings {
-	enabled?: boolean; // default: true
-	maxRetries?: number; // default: 3
-	baseDelayMs?: number; // default: 2000 (exponential backoff: 2s, 4s, 8s)
-	provider?: ProviderRetrySettings;
-}
-
-export interface AgentMailSettings {
-	/** Join other local UI sessions and offer agent_list/agent_message. Default: true. */
-	enabled?: boolean;
-}
-
-/**
- * Liveness watchdog + budgets for subagent child processes (the `subagent`
- * tool). All thresholds are minutes; see `extensions/subagents/watchdog.ts`
- * for the resolved defaults and semantics.
- */
-export interface SubagentsSettings {
-	/** Enable semantic liveness supervision. false disables all watchdog/default-budget kills. Default: true. */
-	watchdogEnabled?: boolean;
-	/** Minutes of parsed-event silence while awaiting model output before a run is flagged. Default: 5. */
-	stallSoftMinutes?: number;
-	/** Stream hard fuse in minutes; it is floored by max(15m, 3x streamIdleTimeoutMs), or soft-only when that guard is off. */
-	stallHardMinutes?: number;
-	/** Parsed-event silence threshold while a tool execution is outstanding (quiet builds are legitimate). Default: 20. */
-	toolStallSoftMinutes?: number;
-	/** Hard kill threshold while a tool execution is outstanding. Default: 60. */
-	toolStallHardMinutes?: number;
-	/** Default wall-clock budget per subagent run, minutes. Soft: only idle children are killed; 0 disables. Default: 120. */
-	maxRunMinutes?: number;
-	/**
-	 * Wall-clock ceiling for a single tool call inside a subagent, minutes. The child is killed when one tool
-	 * execution has been outstanding this long even if it keeps streaming output. Floored at toolStallHardMinutes;
-	 * 0 disables. Default: 90.
-	 */
-	toolMaxMinutes?: number;
-	/**
-	 * Absolute wall-clock ceiling for a subagent run without an explicit timeoutSeconds, minutes. Kills even a
-	 * producing child; floored at maxRunMinutes; 0 disables. Default: 360.
-	 */
-	maxHardRunMinutes?: number;
-	/**
-	 * Run each child in its own `systemd-run --user --scope` cgroup (Linux only) so a
-	 * runaway fan-out inside a subagent cannot OOM the parent's pane. "auto" (default)
-	 * uses it whenever the host can; "off" always spawns children directly.
-	 * See `extensions/subagents/isolation.ts`.
-	 */
-	childIsolation?: "auto" | "off";
-	/**
-	 * `MemoryMax` for each child's cgroup: bytes, `"8G"`, `"512M"`, or a share of host
-	 * RAM like `"25%"`. `0`/`"off"` removes the ceiling. Default: 30% of RAM, clamped to
-	 * [2 GiB, 16 GiB].
-	 */
-	childMemoryMax?: string | number;
-	/**
-	 * Whole CPUs each child's cgroup may use (`CPUQuota`). Node's
-	 * `os.availableParallelism()` honours it, so jest/vitest size their worker pools
-	 * from the quota instead of the host. Also exported to the child as
-	 * VITEST_MAX_THREADS / PYTEST_XDIST_AUTO_NUM_WORKERS. `0`/`"off"` removes it.
-	 * Default: max(4, CPUs / 6).
-	 */
-	childCpuCores?: number | "off";
-}
-
-/**
- * Model escalation for safety-classifier refusals.
- *
- * A refusal is deterministic in the request, so the same-model retry budget
- * (`retry`) cannot clear it — only a different model can. `chain` is an ordered
- * ladder of `"provider/modelId"` refs; on a decline the session advances past the
- * model that declined and replays the turn on the next usable rung.
- *
- * Unlike Anthropic's server-side `fallbacks` beta, this is client-side, so it
- * crosses providers (an Anthropic rung can fall through to a gateway model) and
- * works on OAuth (subscription) auth, which the beta does not cover.
- */
-export interface RefusalFallbackSettings {
-	enabled?: boolean; // default: true (inert until `chain` has at least two usable rungs)
-	/** Ordered "provider/modelId" refs, best model first. */
-	chain?: string[];
-	/**
-	 * default: true — stay on the model that answered for the rest of the session.
-	 * The declined content is still in the context, so returning to the head of the
-	 * chain on the next turn spends a guaranteed refusal per turn. `false` restores
-	 * the head after each escalated turn.
-	 */
-	sticky?: boolean;
-}
-
-/**
- * Model rerouting for provider outages — the availability sibling of
- * {@link RefusalFallbackSettings}.
- *
- * When a turn fails because the provider cannot serve anyone (upstream 502/503,
- * connection refused, gateway `APIConnectionError`, account quota exhausted),
- * the same-model retry budget just re-asks a dead endpoint. The session instead
- * reroutes through `chain` immediately and replays the turn on the next usable
- * rung; the chain is also tried as a last resort when the retry budget
- * exhausts on any other transient error.
- *
- * The default chain routes to the Anthropic API directly, NOT through the
- * Exowatt gateway. Rungs that do not resolve on this machine — unknown model,
- * provider without auth — are skipped, so each rung is inert where its
- * provider is not configured.
- */
-export interface ErrorFallbackSettings {
-	/**
-	 * default: true, but false when a host UI owns model selection (RPC mode) —
-	 * see {@link SettingsManager.setHostManagedModelSelection}.
-	 */
-	enabled?: boolean;
-	/** Ordered "provider/modelId" refs, best model first. Default: Anthropic-direct Fable/Opus, then gateway Opus. */
-	chain?: string[];
-	/**
-	 * default: false — the reroute covers the turn that failed, and the next turn
-	 * starts from the model the user actually selected. Sticky was the default
-	 * until it was found to move whole sessions onto another provider's billing
-	 * and capabilities, under the original model's label, long after the outage
-	 * that caused the reroute had passed.
-	 */
-	sticky?: boolean;
-}
-
-/**
- * Where a session lands when its provider goes down and no `errorFallback.chain`
- * is configured. Anthropic-direct rungs come first: the 2026-08-26 Bedrock
- * Opus 5 outage showed the old gateway-only default shares fate with the
- * gateway — most sessions' primary IS the gateway, so falling back to another
- * gateway model group re-asks the same sick litellm/Bedrock path. api.anthropic.com
- * is an independent serving path. The gateway rungs stay as the tail for
- * machines with no Anthropic auth (they resolve to nothing elsewhere and are
- * skipped).
- */
-const DEFAULT_ERROR_FALLBACK_CHAIN = [
-	"anthropic/claude-fable-5",
-	"anthropic/claude-opus-5",
-	"exowatt/claude-opus-5",
-	"exowatt/opus",
-];
-
-export type UiMode = "regular" | "fullscreen";
-
-/**
- * Settings for the /btw side-question feature.
- */
-export interface BtwSettings {
-	/**
-	 * Model for side queries. Format: "provider/modelId" or "provider/modelId:thinking".
-	 * Default: the current main-session model (CC parity).
-	 */
-	model?: string;
-	/**
-	 * Append completed answers to the TUI transcript as non-context entries.
-	 * Default: true.
-	 */
-	persist?: boolean;
-	/**
-	 * Maximum Q&A pairs kept in the in-memory side thread. Oldest pairs are dropped
-	 * when the cap is reached. Default: 20.
-	 */
-	maxHistory?: number;
-}
-
-export interface LoopSettings {
-	maxIterations?: number;
-	maxWallTimeMs?: number;
-	maxCostUsd?: number;
-	checkTimeoutMs?: number;
-	evaluatorModel?: string;
-	evaluatorConfidence?: number;
-	maxCheckOutputBytes?: number;
-}
-
-/**
- * Settings for the workspace-state emitter (contract v1).
- * See https://dev-tools.docs.exowatt.com/proposals/workspace-state-contract/
- */
-export interface SessionStateSettings {
-	/**
-	 * How the end state is classified. "llm" (default) spends an isolated side-question
-	 * call; "heuristic" inspects the final message locally and handles side-call failures.
-	 */
-	classifier?: "heuristic" | "llm";
-	/** Model for the "llm" classifier. Format: "provider/modelId". Default: exowatt/luna. */
-	model?: string;
-}
-
-export interface TerminalSettings {
-	showImages?: boolean; // default: true (only relevant if terminal supports images)
-	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
-	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
-	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
-}
-
-export interface ImageSettings {
-	autoResize?: boolean; // default: true (fit images to Claude's native resolution, 2576px long edge, before sending)
-	blockImages?: boolean; // default: false - when true, prevents all images from being sent to LLM providers
-}
-
-export interface ThinkingBudgetsSettings {
-	minimal?: number;
-	low?: number;
-	medium?: number;
-	high?: number;
-}
-
-export interface MarkdownSettings {
-	codeBlockIndent?: string; // default: "  "
-}
-
-export interface WarningSettings {
-	anthropicExtraUsage?: boolean; // default: true
-}
-
-export type DefaultProjectTrust = "ask" | "always" | "never";
-
-export type TransportSetting = Transport;
-
-/**
- * Package source for npm/git packages.
- * - String form: load all resources from the package
- * - Object form: filter which resources to load
- * - autoload=false: start empty and only apply explicit resource patterns
- */
-export type PackageSource =
-	| string
-	| {
-			source: string;
-			autoload?: boolean;
-			extensions?: string[];
-			skills?: string[];
-			prompts?: string[];
-			themes?: string[];
-	  };
-
-export interface Settings {
-	lastChangelogVersion?: string;
-	defaultProvider?: string;
-	defaultModel?: string;
-	defaultThinkingLevel?: ThinkingLevel;
-	serviceTier?: ServiceTier; // default: "default"
-	transport?: TransportSetting; // default: "auto"
-	steeringMode?: "all" | "one-at-a-time";
-	followUpMode?: "all" | "one-at-a-time";
-	theme?: string;
-	compaction?: CompactionSettings;
-	branchSummary?: BranchSummarySettings;
-	retry?: RetrySettings;
-	subagents?: SubagentsSettings;
-	agentMail?: AgentMailSettings;
-	refusalFallback?: RefusalFallbackSettings;
-	errorFallback?: ErrorFallbackSettings;
-	hideThinkingBlock?: boolean;
-	showCacheMissNotices?: boolean; // default: false - show transcript notices for significant prompt-cache misses
-	externalEditor?: string; // Command for Ctrl+G external editor; takes precedence over VISUAL/EDITOR
-	shellPath?: string; // Custom shell path (e.g., for Cygwin users on Windows); supports leading ~ expansion
-	quietStartup?: boolean;
-	defaultProjectTrust?: DefaultProjectTrust; // default: "ask"; global setting only
-	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
-	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
-	collapseChangelog?: boolean; // Show condensed changelog after update (use /changelog for full)
-	enableInstallTelemetry?: boolean; // default: false on the Exowatt fork (upstream: true) - anonymous version/update ping to pi.dev
-	enableAnalytics?: boolean; // default: false - opt-in analytics data sharing
-	trackingId?: string; // analytics tracking identifier, generated when analytics is enabled
-	packages?: PackageSource[]; // Array of npm/git package sources (string or object with filtering)
-	extensions?: string[]; // Array of local extension file paths or directories
-	skills?: string[]; // Array of local skill file paths or directories
-	prompts?: string[]; // Array of local prompt template paths or directories
-	themes?: string[]; // Array of local theme file paths or directories
-	enableSkillCommands?: boolean; // default: true - register skills as /skill:name commands
-	terminal?: TerminalSettings;
-	images?: ImageSettings;
-	enabledModels?: string[]; // Model patterns for cycling (same format as --models CLI flag)
-	doubleEscapeAction?: "fork" | "tree" | "none"; // Action for double-escape with empty editor (default: "tree")
-	treeFilterMode?: "default" | "no-tools" | "user-only" | "labeled-only" | "all"; // Default filter when opening /tree
-	thinkingBudgets?: ThinkingBudgetsSettings; // Custom token budgets for thinking levels
-	editorPaddingX?: number; // Horizontal padding for input editor (default: 0)
-	outputPad?: 0 | 1; // Horizontal padding for chat message output (default: 1)
-	toolOutputLines?: number; // Output lines shown per tool result while collapsed (default: 5, 0 hides it, ctrl+o always expands)
-	toolDisplay?: "minimal" | "compact" | "full"; // default: "minimal" — how much of a tool call/result is shown while collapsed
-	autocompleteMaxVisible?: number; // Max visible items in autocomplete dropdown (default: 5)
-	showHardwareCursor?: boolean; // Show terminal cursor while still positioning it for IME
-	markdown?: MarkdownSettings;
-	warnings?: WarningSettings;
-	sessionDir?: string; // Custom session storage directory (same format as --session-dir CLI flag)
-	httpProxy?: string; // Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients
-	httpIdleTimeoutMs?: number; // HTTP header/body idle timeout in milliseconds; 0 disables it
-	streamIdleTimeoutMs?: number; // model-stream raw-data inactivity timeout in milliseconds; default 420000; 0 disables it
-	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
-	uiMode?: UiMode; // default: "regular"
-	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular UI mode
-	/** Number of transcript lines moved per mouse-wheel event; default: 3; no effect in regular UI mode. */
-	fullscreenWheelScrollLines?: number;
-	btw?: BtwSettings; // Settings for /btw side-question feature
-	loop?: LoopSettings;
-	sessionState?: SessionStateSettings; // Settings for the workspace-state emitter
-}
-
-/** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
-function deepMergeSettings(base: Settings, overrides: Settings): Settings {
-	const result: Settings = { ...base };
-
-	for (const key of Object.keys(overrides) as (keyof Settings)[]) {
+	for (const key of Object.keys(overrides)) {
 		const overrideValue = overrides[key];
-		const baseValue = base[key];
-
 		if (overrideValue === undefined) {
 			continue;
 		}
 
-		// For nested objects, merge recursively
-		if (
-			typeof overrideValue === "object" &&
-			overrideValue !== null &&
-			!Array.isArray(overrideValue) &&
-			typeof baseValue === "object" &&
-			baseValue !== null &&
-			!Array.isArray(baseValue)
-		) {
-			(result as Record<string, unknown>)[key] = { ...baseValue, ...overrideValue };
-		} else {
-			// For primitives and arrays, override value wins
-			(result as Record<string, unknown>)[key] = overrideValue;
-		}
+		const baseValue = base[key];
+		result[key] =
+			isMergeableObject(baseValue) && isMergeableObject(overrideValue)
+				? deepMergeObjects(baseValue, overrideValue)
+				: overrideValue;
 	}
 
 	return result;
+}
+
+/** Tools enabled at startup when `defaultTools` does not change them. */
+export const DEFAULT_TOOL_NAMES: readonly string[] = ["read", "bash", "edit", "write"];
+
+/** Whether a tool selection entry is a `+name` or `-name` modifier. */
+export function isToolModifier(entry: unknown): boolean {
+	return typeof entry === "string" && (entry.startsWith("+") || entry.startsWith("-"));
+}
+
+/**
+ * Validate a tool list from `--tools` or the SDK `tools` option. It is either an allowlist of plain
+ * names and patterns or a list of only `+name`/`-name` entries with exact names. Returns the
+ * problem, or undefined when the list is valid.
+ */
+export function getToolListError(entries: readonly string[]): string | undefined {
+	const modifiers = entries.filter(isToolModifier);
+	if (modifiers.length === 0) return undefined;
+	if (modifiers.length < entries.length) return "tool names cannot be mixed with +name or -name entries";
+	const pattern = modifiers.find((entry) => entry.includes("*"));
+	if (pattern) return `+name and -name entries take exact tool names, not patterns: ${pattern}`;
+	return undefined;
+}
+
+/**
+ * Apply the `+name` and `-name` entries of `entries` to `base` in order: `+name` adds a tool and
+ * `-name` removes one. Other entries are ignored.
+ */
+export function applyToolModifiers(base: readonly string[], entries: readonly string[]): string[] {
+	const tools = [...base];
+	for (const entry of entries) {
+		if (!isToolModifier(entry)) continue;
+		const name = entry.slice(1);
+		const index = tools.indexOf(name);
+		if (entry.startsWith("+") && index === -1 && name) tools.push(name);
+		else if (entry.startsWith("-") && index !== -1) tools.splice(index, 1);
+	}
+	return tools;
+}
+
+/**
+ * Merge `defaultTools` of two settings layers. A list with plain tool names replaces the inherited
+ * one; a list of only `+name`/`-name` entries is appended, so it modifies the inherited selection.
+ */
+function mergeDefaultTools(base: string[] | undefined, overrides: string[] | undefined): string[] | undefined {
+	if (overrides === undefined) return base;
+	// Settings files are not validated; a malformed value replaces instead of throwing here.
+	if (!Array.isArray(base) || !Array.isArray(overrides) || !overrides.every(isToolModifier)) return overrides;
+	return [...base, ...overrides];
+}
+
+/**
+ * Resolve a merged `defaultTools` list: plain names replace `DEFAULT_TOOL_NAMES`, then `+name` adds
+ * and `-name` removes a tool, in list order.
+ */
+function resolveDefaultTools(entries: string[]): string[] {
+	const plain = entries.filter((entry) => !isToolModifier(entry));
+	return applyToolModifiers(plain.length > 0 || entries.length === 0 ? plain : DEFAULT_TOOL_NAMES, entries);
+}
+
+/** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
+function deepMergeSettings(base: Settings, overrides: Settings): Settings {
+	const merged = deepMergeObjects(base as Record<string, unknown>, overrides as Record<string, unknown>) as Settings;
+	const defaultTools = mergeDefaultTools(base.defaultTools, overrides.defaultTools);
+	return defaultTools === undefined ? merged : { ...merged, defaultTools };
 }
 
 function parseTimeoutSetting(value: unknown, settingName: string, max = Number.MAX_SAFE_INTEGER): number | undefined {
@@ -389,7 +181,18 @@ export interface SettingsStorage {
 
 export interface SettingsError {
 	scope: SettingsScope;
+	path?: string;
 	error: Error;
+}
+
+type SettingsPaths = Partial<Record<SettingsScope, string>>;
+
+function toSettingsError(scope: SettingsScope, error: unknown, path?: string): SettingsError {
+	return {
+		scope,
+		...(path ? { path } : {}),
+		error: error instanceof Error ? error : new Error(String(error)),
+	};
 }
 
 export class FileSettingsStorage implements SettingsStorage {
@@ -494,6 +297,7 @@ export class SettingsManager {
 	private projectSettingsLoadError: Error | null = null; // Track if project settings file had parse errors
 	private writeQueue: Promise<void> = Promise.resolve();
 	private errors: SettingsError[];
+	private settingsPaths: SettingsPaths;
 
 	private constructor(
 		storage: SettingsStorage,
@@ -503,6 +307,7 @@ export class SettingsManager {
 		projectLoadError: Error | null = null,
 		initialErrors: SettingsError[] = [],
 		projectTrusted = true,
+		settingsPaths: SettingsPaths = {},
 	) {
 		this.storage = storage;
 		this.globalSettings = initialGlobal;
@@ -511,6 +316,7 @@ export class SettingsManager {
 		this.globalSettingsLoadError = globalLoadError;
 		this.projectSettingsLoadError = projectLoadError;
 		this.errors = [...initialErrors];
+		this.settingsPaths = settingsPaths;
 		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
 	}
 
@@ -520,21 +326,35 @@ export class SettingsManager {
 		agentDir: string = getAgentDir(),
 		options: SettingsManagerCreateOptions = {},
 	): SettingsManager {
-		const storage = new FileSettingsStorage(cwd, agentDir);
-		return SettingsManager.fromStorage(storage, options);
+		const resolvedCwd = resolvePath(cwd);
+		const resolvedAgentDir = resolvePath(agentDir);
+		const storage = new FileSettingsStorage(resolvedCwd, resolvedAgentDir);
+		return SettingsManager.fromStorageWithPaths(storage, options, {
+			global: join(resolvedAgentDir, "settings.json"),
+			project: join(resolvedCwd, CONFIG_DIR_NAME, "settings.json"),
+		});
 	}
 
 	/** Create a SettingsManager from an arbitrary storage backend */
 	static fromStorage(storage: SettingsStorage, options: SettingsManagerCreateOptions = {}): SettingsManager {
+		return SettingsManager.fromStorageWithPaths(storage, options);
+	}
+
+	/** Create a manager while retaining optional file paths for reported storage errors. */
+	private static fromStorageWithPaths(
+		storage: SettingsStorage,
+		options: SettingsManagerCreateOptions,
+		settingsPaths: SettingsPaths = {},
+	): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
 		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
 		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", projectTrusted);
 		const initialErrors: SettingsError[] = [];
 		if (globalLoad.error) {
-			initialErrors.push({ scope: "global", error: globalLoad.error });
+			initialErrors.push(toSettingsError("global", globalLoad.error, settingsPaths.global));
 		}
 		if (projectLoad.error) {
-			initialErrors.push({ scope: "project", error: projectLoad.error });
+			initialErrors.push(toSettingsError("project", projectLoad.error, settingsPaths.project));
 		}
 
 		return new SettingsManager(
@@ -545,6 +365,7 @@ export class SettingsManager {
 			projectLoad.error,
 			initialErrors,
 			projectTrusted,
+			settingsPaths,
 		);
 	}
 
@@ -570,7 +391,7 @@ export class SettingsManager {
 		if (!content) {
 			return {};
 		}
-		const settings = JSON.parse(content);
+		const settings = JSON.parse(stripBom(content));
 		return SettingsManager.migrateSettings(settings);
 	}
 
@@ -646,6 +467,11 @@ export class SettingsManager {
 		}
 
 		return settings as Settings;
+	}
+
+	/** A copy of the effective settings: global and project settings merged, with overrides. */
+	getSettings(): Settings {
+		return structuredClone(this.settings);
 	}
 
 	getGlobalSettings(): Settings {
@@ -747,8 +573,7 @@ export class SettingsManager {
 	}
 
 	private recordError(scope: SettingsScope, error: unknown): void {
-		const normalizedError = error instanceof Error ? error : new Error(String(error));
-		this.errors.push({ scope, error: normalizedError });
+		this.errors.push(toSettingsError(scope, error, this.settingsPaths[scope]));
 	}
 
 	private clearModifiedScope(scope: SettingsScope): void {
@@ -792,7 +617,7 @@ export class SettingsManager {
 	): void {
 		this.storage.withLock(scope, (current) => {
 			const currentFileSettings = current
-				? SettingsManager.migrateSettings(JSON.parse(current) as Record<string, unknown>)
+				? SettingsManager.migrateSettings(JSON.parse(stripBom(current)) as Record<string, unknown>)
 				: {};
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {
@@ -910,7 +735,7 @@ export class SettingsManager {
 	}
 
 	getSteeringMode(): "all" | "one-at-a-time" {
-		return this.settings.steeringMode || "one-at-a-time";
+		return this.settings.steeringMode || SETTINGS_DEFAULTS.steeringMode;
 	}
 
 	setSteeringMode(mode: "all" | "one-at-a-time"): void {
@@ -920,7 +745,7 @@ export class SettingsManager {
 	}
 
 	getFollowUpMode(): "all" | "one-at-a-time" {
-		return this.settings.followUpMode || "one-at-a-time";
+		return this.settings.followUpMode || SETTINGS_DEFAULTS.followUpMode;
 	}
 
 	setFollowUpMode(mode: "all" | "one-at-a-time"): void {
@@ -958,7 +783,7 @@ export class SettingsManager {
 
 	getServiceTier(): ServiceTier {
 		const tier = this.settings.serviceTier;
-		return tier === "fast" || tier === "flex" || tier === "ultrafast" ? tier : "default";
+		return tier === "fast" || tier === "flex" || tier === "ultrafast" ? tier : PHI_SETTINGS_DEFAULTS.serviceTier;
 	}
 
 	getServiceTierForModel(modelId: string | undefined): ServiceTier {
@@ -972,8 +797,35 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getModelThinkingLevel(provider: string, modelId: string): ThinkingLevel | undefined {
+		return this.settings.modelThinkingLevels?.[`${provider}/${modelId}`];
+	}
+
+	getAllModelThinkingLevels(): Record<string, ThinkingLevel> {
+		return { ...(this.settings.modelThinkingLevels ?? {}) };
+	}
+
+	setModelThinkingLevel(provider: string, modelId: string, level: ThinkingLevel): void {
+		if (!this.globalSettings.modelThinkingLevels) {
+			this.globalSettings.modelThinkingLevels = {};
+		}
+		this.globalSettings.modelThinkingLevels[`${provider}/${modelId}`] = level;
+		this.markModified("modelThinkingLevels");
+		this.save();
+	}
+
+	removeModelThinkingLevel(provider: string, modelId: string): void {
+		if (!this.globalSettings.modelThinkingLevels) return;
+		delete this.globalSettings.modelThinkingLevels[`${provider}/${modelId}`];
+		if (Object.keys(this.globalSettings.modelThinkingLevels).length === 0) {
+			delete this.globalSettings.modelThinkingLevels;
+		}
+		this.markModified("modelThinkingLevels");
+		this.save();
+	}
+
 	getTransport(): TransportSetting {
-		return this.settings.transport ?? "auto";
+		return this.settings.transport ?? SETTINGS_DEFAULTS.transport;
 	}
 
 	setTransport(transport: TransportSetting): void {
@@ -982,8 +834,21 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getSessionShareDestination(): SessionShareDestination {
+		const destination = this.settings.sessionShareDestination;
+		return destination === "gist" || destination === "radius"
+			? destination
+			: SETTINGS_DEFAULTS.sessionShareDestination;
+	}
+
+	setSessionShareDestination(destination: SessionShareDestination): void {
+		this.globalSettings.sessionShareDestination = destination;
+		this.markModified("sessionShareDestination");
+		this.save();
+	}
+
 	getCompactionEnabled(): boolean {
-		return this.settings.compaction?.enabled ?? true;
+		return this.settings.compaction?.enabled ?? SETTINGS_DEFAULTS.compaction.enabled;
 	}
 
 	setCompactionEnabled(enabled: boolean): void {
@@ -995,18 +860,53 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getCompactionReserveTokens(): number {
-		return this.settings.compaction?.reserveTokens ?? 16384;
+	private getCompactionTokenSetting(
+		field: keyof CompactionModelOverride,
+		model?: Pick<Model<string>, "provider" | "id">,
+	): number | undefined {
+		const compaction = this.settings.compaction;
+		const ordinary = compaction?.[field];
+		if (ordinary !== undefined && (typeof ordinary !== "number" || !Number.isSafeInteger(ordinary) || ordinary < 0)) {
+			throw new Error(
+				`Invalid compaction.${field} setting: ${String(ordinary)}. Expected a non-negative safe integer.`,
+			);
+		}
+
+		const modelKey = model ? `${model.provider}/${model.id}` : undefined;
+		const entry = modelKey !== undefined ? compaction?.modelOverrides?.[modelKey] : undefined;
+		if (entry !== undefined && !isMergeableObject(entry)) {
+			throw new Error(
+				`Invalid compaction.modelOverrides["${modelKey}"] setting: ${String(entry)}. Expected an object.`,
+			);
+		}
+		const override = entry?.[field];
+		if (override !== undefined && (typeof override !== "number" || !Number.isSafeInteger(override) || override < 0)) {
+			throw new Error(
+				`Invalid compaction.modelOverrides["${modelKey}"].${field} setting: ${String(override)}. Expected a non-negative safe integer.`,
+			);
+		}
+		return override ?? ordinary;
 	}
 
-	/** Explicit keep-recent override; undefined = adaptive (10% of the effective window, min 20k). */
-	getCompactionKeepRecentTokens(): number | undefined {
-		return this.settings.compaction?.keepRecentTokens;
+	getCompactionReserveTokens(model?: Pick<Model<string>, "provider" | "id">): number {
+		return this.getCompactionTokenSetting("reserveTokens", model) ?? SETTINGS_DEFAULTS.compaction.reserveTokens;
+	}
+
+	/**
+	 * Explicit keep-recent override, per model then global; undefined = adaptive
+	 * (10% of the effective window, min 20k).
+	 */
+	getCompactionKeepRecentTokens(model?: Pick<Model<string>, "provider" | "id">): number | undefined {
+		return this.getCompactionTokenSetting("keepRecentTokens", model);
 	}
 
 	/** Soft ceiling for compaction thresholds; 0 disables. Settings, then PI_COMPACTION_SOFT_CEILING_TOKENS, then 300k. */
 	getCompactionSoftCeilingTokens(): number {
-		return this.settings.compaction?.softCeilingTokens ?? softCeilingTokensFromEnv() ?? 300_000;
+		return (
+			this.settings.compaction?.softCeilingTokens ??
+			softCeilingTokensFromEnv() ??
+			PHI_SETTINGS_DEFAULTS.compaction.softCeilingTokens
+		);
 	}
 
 	/** Model override for summarization requests, as "provider/modelId[:thinkingLevel]". */
@@ -1017,7 +917,8 @@ export class SettingsManager {
 		return sessionModelProvider === "anthropic" ? "anthropic/claude-sonnet-5:low" : "exowatt/sonnet:low";
 	}
 
-	getCompactionSettings(): {
+	/** Resolve each token setting through model override, ordinary setting, then built-in default (adaptive keep-recent). */
+	getCompactionSettings(model?: Pick<Model<string>, "provider" | "id">): {
 		enabled: boolean;
 		reserveTokens: number;
 		keepRecentTokens?: number;
@@ -1026,8 +927,8 @@ export class SettingsManager {
 	} {
 		return {
 			enabled: this.getCompactionEnabled(),
-			reserveTokens: this.getCompactionReserveTokens(),
-			keepRecentTokens: this.getCompactionKeepRecentTokens(),
+			reserveTokens: this.getCompactionReserveTokens(model),
+			keepRecentTokens: this.getCompactionKeepRecentTokens(model),
 			softCeilingTokens: this.getCompactionSoftCeilingTokens(),
 			model: this.getCompactionModel(),
 		};
@@ -1035,17 +936,17 @@ export class SettingsManager {
 
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
 		return {
-			reserveTokens: this.settings.branchSummary?.reserveTokens ?? 16384,
-			skipPrompt: this.settings.branchSummary?.skipPrompt ?? false,
+			reserveTokens: this.settings.branchSummary?.reserveTokens ?? SETTINGS_DEFAULTS.branchSummary.reserveTokens,
+			skipPrompt: this.settings.branchSummary?.skipPrompt ?? SETTINGS_DEFAULTS.branchSummary.skipPrompt,
 		};
 	}
 
 	getBranchSummarySkipPrompt(): boolean {
-		return this.settings.branchSummary?.skipPrompt ?? false;
+		return this.settings.branchSummary?.skipPrompt ?? SETTINGS_DEFAULTS.branchSummary.skipPrompt;
 	}
 
 	getRetryEnabled(): boolean {
-		return this.settings.retry?.enabled ?? true;
+		return this.settings.retry?.enabled ?? SETTINGS_DEFAULTS.retry.enabled;
 	}
 
 	setRetryEnabled(enabled: boolean): void {
@@ -1057,11 +958,12 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number } {
+	getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number } {
 		return {
 			enabled: this.getRetryEnabled(),
-			maxRetries: this.settings.retry?.maxRetries ?? 3,
-			baseDelayMs: this.settings.retry?.baseDelayMs ?? 2000,
+			maxRetries: this.settings.retry?.maxRetries ?? SETTINGS_DEFAULTS.retry.maxRetries,
+			baseDelayMs: this.settings.retry?.baseDelayMs ?? SETTINGS_DEFAULTS.retry.baseDelayMs,
+			maxAgentDelayMs: this.settings.retry?.maxAgentDelayMs ?? SETTINGS_DEFAULTS.retry.maxAgentDelayMs,
 		};
 	}
 
@@ -1069,7 +971,7 @@ export class SettingsManager {
 	getStreamIdleTimeoutMs(): number {
 		return (
 			parseTimeoutSetting(this.settings.streamIdleTimeoutMs, "streamIdleTimeoutMs", MAX_STREAM_IDLE_TIMEOUT_MS) ??
-			DEFAULT_STREAM_IDLE_TIMEOUT_MS
+			PHI_SETTINGS_DEFAULTS.streamIdleTimeoutMs
 		);
 	}
 
@@ -1084,7 +986,7 @@ export class SettingsManager {
 
 	/** Resolved workspace-state classifier settings. */
 	getSessionStateSettings(): SessionStateSettings {
-		return { classifier: "llm", model: "exowatt/luna", ...this.settings.sessionState };
+		return { ...PHI_SETTINGS_DEFAULTS.sessionState, ...this.settings.sessionState };
 	}
 
 	/**
@@ -1096,7 +998,11 @@ export class SettingsManager {
 		const configured = this.settings.refusalFallback;
 		const envChain = process.env.PI_REFUSAL_FALLBACK_CHAIN?.trim();
 		if (envChain === "off" || envChain === "none") {
-			return { enabled: false, chain: [], sticky: configured?.sticky ?? true };
+			return {
+				enabled: false,
+				chain: [],
+				sticky: configured?.sticky ?? PHI_SETTINGS_DEFAULTS.refusalFallback.sticky,
+			};
 		}
 		const chain =
 			envChain && envChain.length > 0
@@ -1106,9 +1012,9 @@ export class SettingsManager {
 						.filter((ref) => ref.length > 0)
 				: (configured?.chain ?? []);
 		return {
-			enabled: configured?.enabled ?? true,
+			enabled: configured?.enabled ?? PHI_SETTINGS_DEFAULTS.refusalFallback.enabled,
 			chain,
-			sticky: configured?.sticky ?? true,
+			sticky: configured?.sticky ?? PHI_SETTINGS_DEFAULTS.refusalFallback.sticky,
 		};
 	}
 
@@ -1116,13 +1022,13 @@ export class SettingsManager {
 	 * Resolved provider-outage rerouting config. `PI_ERROR_FALLBACK_CHAIN`
 	 * overrides the settings chain for one run (`"off"`/`"none"` disables
 	 * rerouting entirely), mirroring `PI_REFUSAL_FALLBACK_CHAIN`. An unset chain
-	 * falls back to {@link DEFAULT_ERROR_FALLBACK_CHAIN}.
+	 * falls back to `PHI_SETTINGS_DEFAULTS.errorFallback.chain` (settings-defaults.ts).
 	 */
 	getErrorFallbackSettings(): { enabled: boolean; chain: string[]; sticky: boolean } {
 		const configured = this.settings.errorFallback;
 		const envChain = process.env.PI_ERROR_FALLBACK_CHAIN?.trim();
 		if (envChain === "off" || envChain === "none") {
-			return { enabled: false, chain: [], sticky: configured?.sticky ?? false };
+			return { enabled: false, chain: [], sticky: configured?.sticky ?? PHI_SETTINGS_DEFAULTS.errorFallback.sticky };
 		}
 		const envRefs =
 			envChain && envChain.length > 0
@@ -1131,7 +1037,8 @@ export class SettingsManager {
 						.map((ref) => ref.trim())
 						.filter((ref) => ref.length > 0)
 				: [];
-		const chain = envRefs.length > 0 ? envRefs : (configured?.chain ?? DEFAULT_ERROR_FALLBACK_CHAIN);
+		const chain =
+			envRefs.length > 0 ? envRefs : (configured?.chain ?? [...PHI_SETTINGS_DEFAULTS.errorFallback.chain]);
 		// Setting a chain in the environment is as explicit as writing one in
 		// settings.json: the same variable spells "off"/"none" to disable, so naming
 		// rungs means asking for them. Without this, an RPC host that exported
@@ -1141,7 +1048,7 @@ export class SettingsManager {
 		return {
 			enabled,
 			chain,
-			sticky: configured?.sticky ?? false,
+			sticky: configured?.sticky ?? PHI_SETTINGS_DEFAULTS.errorFallback.sticky,
 		};
 	}
 
@@ -1176,11 +1083,24 @@ export class SettingsManager {
 		this.save();
 	}
 
+	/** Read from global settings only because warming costs money. */
+	getCacheWarmingMode(): CacheWarmingMode {
+		const mode = this.globalSettings.cacheWarming;
+		return mode !== undefined && CACHE_WARMING_MODES.includes(mode) ? mode : SETTINGS_DEFAULTS.cacheWarming;
+	}
+
+	setCacheWarmingMode(mode: CacheWarmingMode): void {
+		this.globalSettings.cacheWarming = mode;
+		this.markModified("cacheWarming");
+		this.save();
+	}
+
 	getProviderRetrySettings(): { timeoutMs?: number; maxRetries?: number; maxRetryDelayMs: number } {
 		return {
 			timeoutMs: this.settings.retry?.provider?.timeoutMs,
 			maxRetries: this.settings.retry?.provider?.maxRetries,
-			maxRetryDelayMs: this.settings.retry?.provider?.maxRetryDelayMs ?? 60000,
+			maxRetryDelayMs:
+				this.settings.retry?.provider?.maxRetryDelayMs ?? SETTINGS_DEFAULTS.retry.provider.maxRetryDelayMs,
 		};
 	}
 
@@ -1189,11 +1109,11 @@ export class SettingsManager {
 	}
 
 	getHideThinkingBlock(): boolean {
-		return this.settings.hideThinkingBlock ?? false;
+		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
 	}
 
 	getShowCacheMissNotices(): boolean {
-		return this.settings.showCacheMissNotices ?? false;
+		return this.settings.showCacheMissNotices ?? SETTINGS_DEFAULTS.showCacheMissNotices;
 	}
 
 	getExternalEditorCommand(): string {
@@ -1231,11 +1151,12 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getQuietStartup(): boolean {
-		return this.settings.quietStartup ?? false;
+	getQuietStartup(): QuietStartup {
+		const value = this.settings.quietStartup;
+		return value === true || value === "header" ? value : SETTINGS_DEFAULTS.quietStartup;
 	}
 
-	setQuietStartup(quiet: boolean): void {
+	setQuietStartup(quiet: QuietStartup): void {
 		this.globalSettings.quietStartup = quiet;
 		this.markModified("quietStartup");
 		this.save();
@@ -1243,7 +1164,7 @@ export class SettingsManager {
 
 	getDefaultProjectTrust(): DefaultProjectTrust {
 		const value = this.globalSettings.defaultProjectTrust;
-		return value === "always" || value === "never" ? value : "ask";
+		return value === "always" || value === "never" ? value : SETTINGS_DEFAULTS.defaultProjectTrust;
 	}
 
 	setDefaultProjectTrust(defaultProjectTrust: DefaultProjectTrust): void {
@@ -1273,7 +1194,7 @@ export class SettingsManager {
 	}
 
 	getCollapseChangelog(): boolean {
-		return this.settings.collapseChangelog ?? false;
+		return this.settings.collapseChangelog ?? SETTINGS_DEFAULTS.collapseChangelog;
 	}
 
 	setCollapseChangelog(collapse: boolean): void {
@@ -1283,9 +1204,9 @@ export class SettingsManager {
 	}
 
 	getEnableInstallTelemetry(): boolean {
-		// Exowatt fork: defaults to false (upstream defaults to true). The ping
+		// Exowatt fork: SETTINGS_DEFAULTS.enableInstallTelemetry is false (upstream: true). The ping
 		// goes to pi.dev; PI_TELEMETRY=1 still opts in. See core/exowatt-hardening.ts.
-		return this.settings.enableInstallTelemetry ?? false;
+		return this.settings.enableInstallTelemetry ?? SETTINGS_DEFAULTS.enableInstallTelemetry;
 	}
 
 	setEnableInstallTelemetry(enabled: boolean): void {
@@ -1295,7 +1216,7 @@ export class SettingsManager {
 	}
 
 	getEnableAnalytics(): boolean {
-		return this.settings.enableAnalytics ?? false;
+		return this.settings.enableAnalytics ?? SETTINGS_DEFAULTS.enableAnalytics;
 	}
 
 	getTrackingId(): string | undefined {
@@ -1311,6 +1232,20 @@ export class SettingsManager {
 			this.markModified("trackingId");
 		}
 		this.save();
+	}
+
+	/**
+	 * Stable ID of this installation, e.g. sent to OpenAI as its agent host ID.
+	 * Created on first use. Project settings are ignored so a committed project
+	 * settings file cannot give every clone the same ID.
+	 */
+	getOrCreateDeviceId(): string {
+		if (!this.globalSettings.deviceId) {
+			this.globalSettings.deviceId = randomUUID();
+			this.markModified("deviceId");
+			this.save();
+		}
+		return this.globalSettings.deviceId;
 	}
 
 	getPackages(): PackageSource[] {
@@ -1394,7 +1329,7 @@ export class SettingsManager {
 	}
 
 	getEnableSkillCommands(): boolean {
-		return this.settings.enableSkillCommands ?? true;
+		return this.settings.enableSkillCommands ?? SETTINGS_DEFAULTS.enableSkillCommands;
 	}
 
 	setEnableSkillCommands(enabled: boolean): void {
@@ -1407,8 +1342,18 @@ export class SettingsManager {
 		return this.settings.thinkingBudgets;
 	}
 
+	getTerminalCapabilityOverrides(): Partial<TerminalCapabilities> {
+		const terminal = this.settings.terminal;
+		const images = terminal?.images;
+		return {
+			...(images === "kitty" || images === "iterm2" ? { images } : images === false ? { images: null } : {}),
+			...(typeof terminal?.trueColor === "boolean" ? { trueColor: terminal.trueColor } : {}),
+			...(typeof terminal?.hyperlinks === "boolean" ? { hyperlinks: terminal.hyperlinks } : {}),
+		};
+	}
+
 	getShowImages(): boolean {
-		return this.settings.terminal?.showImages ?? true;
+		return this.settings.terminal?.showImages ?? SETTINGS_DEFAULTS.terminal.showImages;
 	}
 
 	setShowImages(show: boolean): void {
@@ -1423,7 +1368,7 @@ export class SettingsManager {
 	getImageWidthCells(): number {
 		const width = this.settings.terminal?.imageWidthCells;
 		if (typeof width !== "number" || !Number.isFinite(width)) {
-			return 60;
+			return SETTINGS_DEFAULTS.terminal.imageWidthCells;
 		}
 		return Math.max(1, Math.floor(width));
 	}
@@ -1442,7 +1387,8 @@ export class SettingsManager {
 		if (this.settings.terminal?.clearOnShrink !== undefined) {
 			return this.settings.terminal.clearOnShrink;
 		}
-		return process.env.PI_CLEAR_ON_SHRINK === "1";
+		if (process.env.PI_CLEAR_ON_SHRINK === "1") return true;
+		return SETTINGS_DEFAULTS.terminal.clearOnShrink;
 	}
 
 	setClearOnShrink(enabled: boolean): void {
@@ -1455,7 +1401,7 @@ export class SettingsManager {
 	}
 
 	getShowTerminalProgress(): boolean {
-		return this.settings.terminal?.showTerminalProgress ?? false;
+		return this.settings.terminal?.showTerminalProgress ?? SETTINGS_DEFAULTS.terminal.showTerminalProgress;
 	}
 
 	setShowTerminalProgress(enabled: boolean): void {
@@ -1467,19 +1413,33 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getUiMode(): UiMode {
-		return this.settings.uiMode === "fullscreen" ? "fullscreen" : "regular";
+	getTuiMode(): TuiMode {
+		// `uiMode` is the phi ≤ 0.83 spelling of this key (early port of fullscreen mode).
+		const mode = this.settings.tuiMode ?? this.settings.uiMode;
+		return mode === "regular" ? "regular" : SETTINGS_DEFAULTS.tuiMode;
 	}
 
-	setUiMode(mode: UiMode): void {
-		this.globalSettings.uiMode = mode;
-		this.markModified("uiMode");
+	setTuiMode(mode: TuiMode): void {
+		this.globalSettings.tuiMode = mode;
+		this.markModified("tuiMode");
+		this.save();
+	}
+
+	getFullscreenExitOutput(): FullscreenExitOutput {
+		return this.settings.fullscreenExitOutput === "resume-hint"
+			? "resume-hint"
+			: SETTINGS_DEFAULTS.fullscreenExitOutput;
+	}
+
+	setFullscreenExitOutput(output: FullscreenExitOutput): void {
+		this.globalSettings.fullscreenExitOutput = output;
+		this.markModified("fullscreenExitOutput");
 		this.save();
 	}
 
 	getFullscreenScrollbar(): ScrollViewScrollbar {
 		const mode = this.settings.fullscreenScrollbar;
-		return mode === "always" || mode === "hidden" ? mode : "auto";
+		return mode === "always" || mode === "hidden" ? mode : SETTINGS_DEFAULTS.fullscreenScrollbar;
 	}
 
 	setFullscreenScrollbar(mode: ScrollViewScrollbar): void {
@@ -1488,21 +1448,32 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getFullscreenWheelScrollLines(): number {
-		const lines = this.settings.fullscreenWheelScrollLines;
-		if (lines === undefined || !Number.isFinite(lines)) return 3;
-		return Math.max(1, Math.min(20, Math.floor(lines)));
+	getFullscreenCopyOnSelect(): boolean {
+		return this.settings.fullscreenCopyOnSelect ?? SETTINGS_DEFAULTS.fullscreenCopyOnSelect;
 	}
 
-	setFullscreenWheelScrollLines(lines: number): void {
-		const value = Number.isFinite(lines) ? Math.max(1, Math.min(20, Math.floor(lines))) : 3;
-		this.globalSettings.fullscreenWheelScrollLines = value;
+	setFullscreenCopyOnSelect(enabled: boolean): void {
+		this.globalSettings.fullscreenCopyOnSelect = enabled;
+		this.markModified("fullscreenCopyOnSelect");
+		this.save();
+	}
+
+	getFullscreenWheelScrollLines(): WheelScrollLines {
+		const lines = this.settings.fullscreenWheelScrollLines;
+		return typeof lines === "number" && Number.isFinite(lines)
+			? Math.max(1, Math.min(100, Math.floor(lines)))
+			: SETTINGS_DEFAULTS.fullscreenWheelScrollLines;
+	}
+
+	setFullscreenWheelScrollLines(lines: WheelScrollLines): void {
+		this.globalSettings.fullscreenWheelScrollLines =
+			lines === "auto" ? lines : Math.max(1, Math.min(100, Math.floor(lines)));
 		this.markModified("fullscreenWheelScrollLines");
 		this.save();
 	}
 
 	getImageAutoResize(): boolean {
-		return this.settings.images?.autoResize ?? true;
+		return this.settings.images?.autoResize ?? SETTINGS_DEFAULTS.images.autoResize;
 	}
 
 	setImageAutoResize(enabled: boolean): void {
@@ -1515,7 +1486,7 @@ export class SettingsManager {
 	}
 
 	getBlockImages(): boolean {
-		return this.settings.images?.blockImages ?? false;
+		return this.settings.images?.blockImages ?? SETTINGS_DEFAULTS.images.blockImages;
 	}
 
 	setBlockImages(blocked: boolean): void {
@@ -1531,6 +1502,13 @@ export class SettingsManager {
 		return this.settings.enabledModels;
 	}
 
+	/** The resolved `defaultTools` selection, or undefined when no settings layer sets it. */
+	getDefaultTools(): string[] | undefined {
+		const tools = this.settings.defaultTools;
+		if (tools === undefined) return undefined;
+		return resolveDefaultTools(Array.isArray(tools) ? tools.filter((tool) => typeof tool === "string") : []);
+	}
+
 	setEnabledModels(patterns: string[] | undefined): void {
 		this.globalSettings.enabledModels = patterns;
 		this.markModified("enabledModels");
@@ -1538,7 +1516,7 @@ export class SettingsManager {
 	}
 
 	getDoubleEscapeAction(): "fork" | "tree" | "none" {
-		return this.settings.doubleEscapeAction ?? "tree";
+		return this.settings.doubleEscapeAction ?? SETTINGS_DEFAULTS.doubleEscapeAction;
 	}
 
 	setDoubleEscapeAction(action: "fork" | "tree" | "none"): void {
@@ -1550,7 +1528,7 @@ export class SettingsManager {
 	getTreeFilterMode(): "default" | "no-tools" | "user-only" | "labeled-only" | "all" {
 		const mode = this.settings.treeFilterMode;
 		const valid = ["default", "no-tools", "user-only", "labeled-only", "all"];
-		return mode && valid.includes(mode) ? mode : "default";
+		return mode && valid.includes(mode) ? mode : SETTINGS_DEFAULTS.treeFilterMode;
 	}
 
 	setTreeFilterMode(mode: "default" | "no-tools" | "user-only" | "labeled-only" | "all"): void {
@@ -1570,7 +1548,7 @@ export class SettingsManager {
 	}
 
 	getEditorPaddingX(): number {
-		return this.settings.editorPaddingX ?? 0;
+		return this.settings.editorPaddingX ?? SETTINGS_DEFAULTS.editorPaddingX;
 	}
 
 	setEditorPaddingX(padding: number): void {
@@ -1580,7 +1558,7 @@ export class SettingsManager {
 	}
 
 	getOutputPad(): 0 | 1 {
-		return this.settings.outputPad === 0 ? 0 : 1;
+		return this.settings.outputPad === 0 ? 0 : SETTINGS_DEFAULTS.outputPad;
 	}
 
 	/**
@@ -1593,7 +1571,7 @@ export class SettingsManager {
 	 */
 	getToolOutputLines(): number {
 		const configured = this.settings.toolOutputLines;
-		if (configured === undefined || !Number.isFinite(configured)) return 5;
+		if (configured === undefined || !Number.isFinite(configured)) return PHI_SETTINGS_DEFAULTS.toolOutputLines;
 		return Math.max(0, Math.min(200, Math.floor(configured)));
 	}
 
@@ -1603,13 +1581,13 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getToolDisplay(): "minimal" | "compact" | "full" {
+	getToolDisplay(): ToolDisplayMode {
 		const configured = this.settings.toolDisplay;
 		if (configured === "compact" || configured === "full") return configured;
-		return "minimal";
+		return PHI_SETTINGS_DEFAULTS.toolDisplay;
 	}
 
-	setToolDisplay(mode: "minimal" | "compact" | "full"): void {
+	setToolDisplay(mode: ToolDisplayMode): void {
 		this.globalSettings.toolDisplay = mode;
 		this.markModified("toolDisplay");
 		this.save();
@@ -1622,7 +1600,7 @@ export class SettingsManager {
 	}
 
 	getAutocompleteMaxVisible(): number {
-		return this.settings.autocompleteMaxVisible ?? 5;
+		return this.settings.autocompleteMaxVisible ?? SETTINGS_DEFAULTS.autocompleteMaxVisible;
 	}
 
 	setAutocompleteMaxVisible(maxVisible: number): void {
@@ -1632,7 +1610,19 @@ export class SettingsManager {
 	}
 
 	getCodeBlockIndent(): string {
-		return this.settings.markdown?.codeBlockIndent ?? "  ";
+		return this.settings.markdown?.codeBlockIndent ?? SETTINGS_DEFAULTS.markdown.codeBlockIndent;
+	}
+
+	getMermaidRenderingMode(): MermaidRenderingMode {
+		const mode = this.settings.markdown?.mermaid;
+		return mode === "off" || mode === "final" ? mode : SETTINGS_DEFAULTS.markdown.mermaid;
+	}
+
+	setMermaidRenderingMode(mode: MermaidRenderingMode): void {
+		this.globalSettings.markdown ??= {};
+		this.globalSettings.markdown.mermaid = mode;
+		this.markModified("markdown", "mermaid");
+		this.save();
 	}
 
 	getWarnings(): WarningSettings {
@@ -1647,12 +1637,14 @@ export class SettingsManager {
 
 	getLoopMaxIterations(): number {
 		const configured = this.settings.loop?.maxIterations;
-		if (configured === undefined || !Number.isFinite(configured)) return 12;
+		if (configured === undefined || !Number.isFinite(configured)) return PHI_SETTINGS_DEFAULTS.loop.maxIterations;
 		return Math.max(1, Math.min(100, Math.floor(configured)));
 	}
 
 	setLoopMaxIterations(maxIterations: number): void {
-		const value = Number.isFinite(maxIterations) ? Math.max(1, Math.min(100, Math.floor(maxIterations))) : 12;
+		const value = Number.isFinite(maxIterations)
+			? Math.max(1, Math.min(100, Math.floor(maxIterations)))
+			: PHI_SETTINGS_DEFAULTS.loop.maxIterations;
 		this.globalSettings.loop = { ...this.globalSettings.loop, maxIterations: value };
 		this.markModified("loop");
 		this.save();
@@ -1660,14 +1652,14 @@ export class SettingsManager {
 
 	getLoopMaxWallTimeMs(): number {
 		const configured = this.settings.loop?.maxWallTimeMs;
-		if (configured === undefined || !Number.isFinite(configured)) return 7_200_000;
+		if (configured === undefined || !Number.isFinite(configured)) return PHI_SETTINGS_DEFAULTS.loop.maxWallTimeMs;
 		return Math.max(1_000, Math.min(86_400_000, Math.floor(configured)));
 	}
 
 	setLoopMaxWallTimeMs(maxWallTimeMs: number): void {
 		const value = Number.isFinite(maxWallTimeMs)
 			? Math.max(1_000, Math.min(86_400_000, Math.floor(maxWallTimeMs)))
-			: 7_200_000;
+			: PHI_SETTINGS_DEFAULTS.loop.maxWallTimeMs;
 		this.globalSettings.loop = { ...this.globalSettings.loop, maxWallTimeMs: value };
 		this.markModified("loop");
 		this.save();
@@ -1688,14 +1680,14 @@ export class SettingsManager {
 
 	getLoopCheckTimeoutMs(): number {
 		const configured = this.settings.loop?.checkTimeoutMs;
-		if (configured === undefined || !Number.isFinite(configured)) return 600_000;
+		if (configured === undefined || !Number.isFinite(configured)) return PHI_SETTINGS_DEFAULTS.loop.checkTimeoutMs;
 		return Math.max(1_000, Math.min(86_400_000, Math.floor(configured)));
 	}
 
 	setLoopCheckTimeoutMs(checkTimeoutMs: number): void {
 		const value = Number.isFinite(checkTimeoutMs)
 			? Math.max(1_000, Math.min(86_400_000, Math.floor(checkTimeoutMs)))
-			: 600_000;
+			: PHI_SETTINGS_DEFAULTS.loop.checkTimeoutMs;
 		this.globalSettings.loop = { ...this.globalSettings.loop, checkTimeoutMs: value };
 		this.markModified("loop");
 		this.save();
@@ -1714,12 +1706,15 @@ export class SettingsManager {
 
 	getLoopEvaluatorConfidence(): number {
 		const configured = this.settings.loop?.evaluatorConfidence;
-		if (configured === undefined || !Number.isFinite(configured)) return 0.85;
+		if (configured === undefined || !Number.isFinite(configured))
+			return PHI_SETTINGS_DEFAULTS.loop.evaluatorConfidence;
 		return Math.max(0.5, Math.min(1, configured));
 	}
 
 	setLoopEvaluatorConfidence(evaluatorConfidence: number): void {
-		const value = Number.isFinite(evaluatorConfidence) ? Math.max(0.5, Math.min(1, evaluatorConfidence)) : 0.85;
+		const value = Number.isFinite(evaluatorConfidence)
+			? Math.max(0.5, Math.min(1, evaluatorConfidence))
+			: PHI_SETTINGS_DEFAULTS.loop.evaluatorConfidence;
 		this.globalSettings.loop = { ...this.globalSettings.loop, evaluatorConfidence: value };
 		this.markModified("loop");
 		this.save();
@@ -1727,14 +1722,15 @@ export class SettingsManager {
 
 	getLoopMaxCheckOutputBytes(): number {
 		const configured = this.settings.loop?.maxCheckOutputBytes;
-		if (configured === undefined || !Number.isFinite(configured)) return 65_536;
+		if (configured === undefined || !Number.isFinite(configured))
+			return PHI_SETTINGS_DEFAULTS.loop.maxCheckOutputBytes;
 		return Math.max(1_024, Math.min(1_048_576, Math.floor(configured)));
 	}
 
 	setLoopMaxCheckOutputBytes(maxCheckOutputBytes: number): void {
 		const value = Number.isFinite(maxCheckOutputBytes)
 			? Math.max(1_024, Math.min(1_048_576, Math.floor(maxCheckOutputBytes)))
-			: 65_536;
+			: PHI_SETTINGS_DEFAULTS.loop.maxCheckOutputBytes;
 		this.globalSettings.loop = { ...this.globalSettings.loop, maxCheckOutputBytes: value };
 		this.markModified("loop");
 		this.save();
@@ -1753,7 +1749,7 @@ export class SettingsManager {
 
 	/** Whether completed /btw answers are persisted to the TUI transcript. Default: true. */
 	getBtwPersist(): boolean {
-		return this.settings.btw?.persist ?? true;
+		return this.settings.btw?.persist ?? PHI_SETTINGS_DEFAULTS.btw.persist;
 	}
 
 	setBtwPersist(persist: boolean): void {
@@ -1765,7 +1761,7 @@ export class SettingsManager {
 	/** Maximum Q&A pairs kept in the /btw in-memory history. Default: 20. Clamped to [1, 100]. */
 	getBtwMaxHistory(): number {
 		const configured = this.settings.btw?.maxHistory;
-		if (configured === undefined || !Number.isFinite(configured)) return 20;
+		if (configured === undefined || !Number.isFinite(configured)) return PHI_SETTINGS_DEFAULTS.btw.maxHistory;
 		return Math.max(1, Math.min(100, Math.floor(configured)));
 	}
 

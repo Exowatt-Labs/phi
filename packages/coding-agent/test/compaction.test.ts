@@ -452,6 +452,42 @@ describe("findCutPoint", () => {
 		expect(customFitsBudget.isSplitTurn).toBe(false);
 		expect(customFitsBudget.turnStartIndex).toBe(-1);
 	});
+
+	// Regression test for #9740.
+	it("should fall back to the latest valid cut point before oversized trailing tool results", () => {
+		const oldUser = createMessageEntry(createUserMessage("old history"));
+		const oldAssistant = createMessageEntry(createAssistantMessage("old answer"));
+		const currentUser = createMessageEntry(createUserMessage("read the large file"));
+		const toolCall = createMessageEntry({
+			...createAssistantMessage(""),
+			content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "big.txt" } }],
+			stopReason: "toolUse",
+		});
+		const toolResult = createMessageEntry({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [{ type: "text", text: "x".repeat(8000) }],
+			isError: false,
+			timestamp: Date.now(),
+		});
+		const entries = [oldUser, oldAssistant, currentUser, toolCall, toolResult];
+
+		const result = findCutPoint(entries, 0, entries.length, 1000);
+		expect(result).toEqual({
+			firstKeptEntryIndex: 3,
+			turnStartIndex: 2,
+			isSplitTurn: true,
+		});
+
+		const preparation = prepareCompaction(entries, {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1000,
+		});
+		expect(preparation?.firstKeptEntryId).toBe(toolCall.id);
+		expect(preparation?.messagesToSummarize).toEqual([oldUser.message, oldAssistant.message]);
+		expect(preparation?.turnPrefixMessages).toEqual([currentUser.message]);
+	});
 });
 
 describe("buildSessionContext", () => {
@@ -563,6 +599,80 @@ describe("prepareCompaction with context windows", () => {
 	});
 });
 
+describe("prepareCompaction", () => {
+	it("does not treat system messages as conversation history", () => {
+		const system = createMessageEntry({
+			role: "system",
+			content: "",
+			sections: { preamble: "current prompt" },
+			timestamp: Date.now(),
+		});
+		const user = createMessageEntry(createUserMessage("one long turn"));
+		const assistant = createMessageEntry(createAssistantMessage("assistant suffix"));
+		const preparation = prepareCompaction([system, user, assistant], {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+		});
+
+		expect(preparation).toBeDefined();
+		expect(preparation?.firstKeptEntryId).toBe(assistant.id);
+		expect(preparation?.isSplitTurn).toBe(true);
+		expect(preparation?.messagesToSummarize).toEqual([]);
+		expect(preparation?.turnPrefixMessages).toEqual([user.message]);
+	});
+
+	it("splits a turn at the assistant tool call before oversized trailing tool results", () => {
+		// Two turns on a projection that starts with the replayed system prompt: the first turn's
+		// tool results exceed the recent budget by themselves, so the cut lands inside that turn,
+		// on an assistant tool call, and the turn prefix before it is summarized.
+		const system = createMessageEntry({
+			role: "system",
+			content: "",
+			sections: { preamble: "p".repeat(2000) },
+			timestamp: Date.now(),
+		});
+		const user1 = createMessageEntry(createUserMessage("read the three files"));
+		const toolTurn = (index: number) => {
+			const call = createMessageEntry({
+				...createAssistantMessage(""),
+				content: [{ type: "toolCall", id: `call-${index}`, name: "read", arguments: { path: `f${index}` } }],
+				stopReason: "toolUse",
+			});
+			const result = createMessageEntry({
+				role: "toolResult",
+				toolCallId: `call-${index}`,
+				toolName: "read",
+				content: [{ type: "text", text: "x".repeat(3000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			return [call, result];
+		};
+		const [call1, result1] = toolTurn(1);
+		const [call2, result2] = toolTurn(2);
+		const [call3, result3] = toolTurn(3);
+		const assistant1 = createMessageEntry(createAssistantMessage("read them all"));
+		const user2 = createMessageEntry(createUserMessage("reply ready"));
+		const assistant2 = createMessageEntry(createAssistantMessage("ready"));
+		const entries = [system, user1, call1, result1, call2, result2, call3, result3, assistant1, user2, assistant2];
+
+		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1500 });
+
+		// The budget overflows on the second result; the cut lands on the tool call after it.
+		expect(preparation).toBeDefined();
+		expect(preparation?.isSplitTurn).toBe(true);
+		expect(preparation?.firstKeptEntryId).toBe(call3.id);
+		expect(preparation?.messagesToSummarize).toEqual([]);
+		expect(preparation?.turnPrefixMessages.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+			"toolResult",
+		]);
+	});
+});
+
 describe("prepareCompaction with previous compaction", () => {
 	it("should skip repeated compactions when kept messages still fit", () => {
 		const u1 = createMessageEntry(createUserMessage("user msg 1 (summarized by compaction1)"));
@@ -665,6 +775,24 @@ describe("context-aware pinned compaction", () => {
 
 			expect(preparation?.previousSummary).toBe("fresh checkpoint notes");
 		});
+	});
+
+	it("does not let a checkpoint kept by the previous compaction override its newer summary", () => {
+		const firstUser = createMessageEntry(createUserMessage("original request"));
+		const firstAssistant = createMessageEntry(createAssistantMessage("first response"));
+		const keptUser = createMessageEntry(createUserMessage("kept request"));
+		const checkpoint = createCustomMessageEntry("stale checkpoint notes", "checkpoint");
+		const keptAssistant = createMessageEntry(createAssistantMessage("kept response"));
+		const previous = createCompactionEntry("newer summary", keptUser.id);
+		const laterUser = createMessageEntry(createUserMessage("later request"));
+		const laterAssistant = createMessageEntry(createAssistantMessage("later response"));
+
+		const preparation = prepareCompaction(
+			[firstUser, firstAssistant, keptUser, checkpoint, keptAssistant, previous, laterUser, laterAssistant],
+			settings,
+		);
+
+		expect(preparation?.previousSummary).toBe("newer summary");
 	});
 
 	it("does not collect pinned context when the feature flag is off", () => {

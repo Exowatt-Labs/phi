@@ -5,59 +5,35 @@
  * It is only intended for CLI use, not browser environments.
  */
 
-import type { Server } from "node:http";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
 import { OAuthTokenError } from "../errors.ts";
-import type { AuthInteraction, OAuthAuth, OAuthCredential } from "../types.ts";
-import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.ts";
+import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
+import { startOAuthCallbackServer, waitForCallbackOrManualInput } from "./callback-server.ts";
 import { generatePKCE } from "./pkce.ts";
-
-type CallbackServerInfo = {
-	server: Server;
-	redirectUri: string;
-	cancelWait: () => void;
-	waitForCode: () => Promise<{ code: string; state: string } | null>;
-};
-
-type NodeApis = {
-	createServer: typeof import("node:http").createServer;
-};
-
-let nodeApis: NodeApis | null = null;
-let nodeApisPromise: Promise<NodeApis> | null = null;
 
 const decode = (s: string) => atob(s);
 const CLIENT_ID = decode("OWQxYzI1MGEtZTYxYi00NGQ5LTg4ZWQtNTk0NGQxOTYyZjVl");
 const AUTHORIZE_URL = "https://claude.ai/oauth/authorize";
 const TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 const CALLBACK_HOST = getProviderEnvValue("PI_OAUTH_CALLBACK_HOST") || "127.0.0.1";
+// Preferred so the port can be forwarded into containers or over SSH. Anthropic accepts any loopback port,
+// so login falls back to a free port when this one cannot be bound (#10571).
 const CALLBACK_PORT = 53692;
 const CALLBACK_PATH = "/callback";
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`;
 /** Claude Code's manual flow: the browser lands on a page that shows `code#state` to paste back. */
-const MANUAL_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
+const COPY_CODE_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
+const ANTHROPIC_BROWSER_LOGIN_METHOD = "browser";
+const ANTHROPIC_COPY_CODE_LOGIN_METHOD = "copy_code";
 const SCOPES =
 	"org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
-async function getNodeApis(): Promise<NodeApis> {
-	if (nodeApis) return nodeApis;
-	if (!nodeApisPromise) {
-		if (typeof process === "undefined" || (!process.versions?.node && !process.versions?.bun)) {
-			throw new Error("Anthropic OAuth is only available in Node.js environments");
-		}
-		nodeApisPromise = import("node:http").then((httpModule) => ({
-			createServer: httpModule.createServer,
-		}));
-	}
-	nodeApis = await nodeApisPromise;
-	return nodeApis;
-}
 
 type ParsedAuthorizationInput = { code?: string; state?: string; redirectUri: string };
 
-function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
+function parseAuthorizationInput(input: string, localRedirectUri = REDIRECT_URI): ParsedAuthorizationInput {
 	// Codes and URLs never contain whitespace; a URL copied out of a wrapped terminal line does.
 	const value = input.replace(/\s+/g, "");
-	if (!value) return { redirectUri: MANUAL_REDIRECT_URI };
+	if (!value) return { redirectUri: COPY_CODE_REDIRECT_URI };
 
 	try {
 		const url = new URL(value);
@@ -65,7 +41,7 @@ function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 		return {
 			code: url.searchParams.get("code") ?? undefined,
 			state: url.searchParams.get("state") ?? undefined,
-			redirectUri: isLocalCallback ? REDIRECT_URI : MANUAL_REDIRECT_URI,
+			redirectUri: isLocalCallback ? localRedirectUri : COPY_CODE_REDIRECT_URI,
 		};
 	} catch {
 		// not a URL
@@ -73,7 +49,7 @@ function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 
 	if (value.includes("#")) {
 		const [code, state] = value.split("#", 2);
-		return { code, state, redirectUri: MANUAL_REDIRECT_URI };
+		return { code, state, redirectUri: COPY_CODE_REDIRECT_URI };
 	}
 
 	if (value.includes("code=")) {
@@ -81,11 +57,11 @@ function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 		return {
 			code: params.get("code") ?? undefined,
 			state: params.get("state") ?? undefined,
-			redirectUri: MANUAL_REDIRECT_URI,
+			redirectUri: COPY_CODE_REDIRECT_URI,
 		};
 	}
 
-	return { code: value, redirectUri: MANUAL_REDIRECT_URI };
+	return { code: value, redirectUri: COPY_CODE_REDIRECT_URI };
 }
 
 /** Token transport failures may carry response data in messages, stacks, or causes. */
@@ -101,77 +77,6 @@ function formatTokenRequestError(error: unknown): string {
 	return "OAuth token endpoint request failed";
 }
 
-async function startCallbackServer(expectedState: string): Promise<CallbackServerInfo> {
-	const { createServer } = await getNodeApis();
-
-	return new Promise((resolve, reject) => {
-		let settleWait: ((value: { code: string; state: string } | null) => void) | undefined;
-		const waitForCodePromise = new Promise<{ code: string; state: string } | null>((resolveWait) => {
-			let settled = false;
-			settleWait = (value) => {
-				if (settled) return;
-				settled = true;
-				resolveWait(value);
-			};
-		});
-
-		const server = createServer((req, res) => {
-			try {
-				const url = new URL(req.url || "", "http://localhost");
-				if (url.pathname !== CALLBACK_PATH) {
-					res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
-					res.end(oauthErrorHtml("Callback route not found."));
-					return;
-				}
-
-				const code = url.searchParams.get("code");
-				const state = url.searchParams.get("state");
-				const error = url.searchParams.get("error");
-
-				if (error) {
-					res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-					res.end(oauthErrorHtml("Anthropic authentication did not complete.", `Error: ${error}`));
-					return;
-				}
-
-				if (!code || !state) {
-					res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-					res.end(oauthErrorHtml("Missing code or state parameter."));
-					return;
-				}
-
-				if (state !== expectedState) {
-					res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
-					res.end(oauthErrorHtml("State mismatch."));
-					return;
-				}
-
-				res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-				res.end(oauthSuccessHtml("Anthropic authentication completed. You can close this window."));
-				settleWait?.({ code, state });
-			} catch {
-				res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-				res.end("Internal error");
-			}
-		});
-
-		server.on("error", (err) => {
-			reject(err);
-		});
-
-		server.listen(CALLBACK_PORT, CALLBACK_HOST, () => {
-			resolve({
-				server,
-				redirectUri: REDIRECT_URI,
-				cancelWait: () => {
-					settleWait?.(null);
-				},
-				waitForCode: () => waitForCodePromise,
-			});
-		});
-	});
-}
-
 const OAUTH_ERROR_CODES = new Set([
 	"invalid_request",
 	"invalid_client",
@@ -184,7 +89,7 @@ const OAUTH_ERROR_CODES = new Set([
 	"temporarily_unavailable",
 ]);
 
-async function postJson(url: string, body: Record<string, string | number>): Promise<string> {
+async function postJson(url: string, body: Record<string, string | number>, signal: AbortSignal): Promise<string> {
 	let response: Response;
 	try {
 		response = await fetch(url, {
@@ -194,7 +99,7 @@ async function postJson(url: string, body: Record<string, string | number>): Pro
 				Accept: "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: AbortSignal.timeout(30_000),
+			signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
 		});
 	} catch (error) {
 		// A custom fetch may reject with a response, token body, or crafted Error.
@@ -259,17 +164,22 @@ async function exchangeAuthorizationCode(
 	state: string,
 	verifier: string,
 	redirectUri: string,
+	signal: AbortSignal,
 ): Promise<OAuthCredential> {
 	let responseBody: string;
 	try {
-		responseBody = await postJson(TOKEN_URL, {
-			grant_type: "authorization_code",
-			client_id: CLIENT_ID,
-			code,
-			state,
-			redirect_uri: redirectUri,
-			code_verifier: verifier,
-		});
+		responseBody = await postJson(
+			TOKEN_URL,
+			{
+				grant_type: "authorization_code",
+				client_id: CLIENT_ID,
+				code,
+				state,
+				redirect_uri: redirectUri,
+				code_verifier: verifier,
+			},
+			signal,
+		);
 	} catch (error) {
 		throw new Error(
 			`Token exchange request failed. url=${TOKEN_URL}; redirect_uri=${redirectUri}; response_type=authorization_code; details=${formatTokenRequestError(error)}`,
@@ -286,17 +196,25 @@ async function exchangeAuthorizationCode(
 	};
 }
 
-async function loginAnthropic(interaction: AuthInteraction): Promise<OAuthCredential> {
+async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
-	// The callback server only makes the same-machine browser path automatic. If the port is taken
-	// (another login in flight), fall back to the paste-the-code flow instead of failing.
-	const server = await startCallbackServer(verifier).catch(() => undefined);
-	const manualAbort = new AbortController();
-	let code: string | undefined;
-	let state: string | undefined;
-	let redirectUri = REDIRECT_URI;
-	let manualInput: string | undefined;
-	let manualError: Error | undefined;
+	const startCallbackServer = (port: number) =>
+		startOAuthCallbackServer({
+			providerName: "Anthropic",
+			host: CALLBACK_HOST,
+			port,
+			path: CALLBACK_PATH,
+			redirectHost: "localhost",
+			state: verifier,
+			complete: async (code) => code,
+			signal: interaction.signal,
+		});
+	// The callback server only makes the same-machine browser path automatic. If the preferred port is
+	// taken, a free loopback port is used; without any callback server, login continues with the pasted code.
+	const callback = await startCallbackServer(CALLBACK_PORT)
+		.catch(() => startCallbackServer(0))
+		.catch(() => undefined);
+	const localRedirectUri = callback?.redirectUri ?? REDIRECT_URI;
 
 	const buildAuthUrl = (redirect: string) =>
 		`${AUTHORIZE_URL}?${new URLSearchParams({
@@ -310,77 +228,96 @@ async function loginAnthropic(interaction: AuthInteraction): Promise<OAuthCreden
 			state: verifier,
 		}).toString()}`;
 
-	const applyManualInput = (input: string) => {
-		const parsed = parseAuthorizationInput(input);
-		if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
-		code = parsed.code;
-		state = parsed.state ?? verifier;
-		redirectUri = parsed.redirectUri;
-	};
-
 	try {
-		const manualUrl = buildAuthUrl(MANUAL_REDIRECT_URI);
+		const manualUrl = buildAuthUrl(COPY_CODE_REDIRECT_URI);
 		interaction.notify({
 			type: "auth_url",
-			url: server ? buildAuthUrl(REDIRECT_URI) : manualUrl,
+			url: callback ? buildAuthUrl(localRedirectUri) : manualUrl,
 			copyUrl: manualUrl,
 			instructions: "Finish login in the browser. If it shows a code, paste it below.",
 		});
 
-		const manualPromise = interaction
-			.prompt({
-				type: "manual_code",
-				message: "Paste the authorization code here:",
-				placeholder: "code#state",
-				signal: manualAbort.signal,
-			})
-			.then((input) => {
-				manualInput = input;
-				server?.cancelWait();
-			})
-			.catch((error) => {
-				manualError = error instanceof Error ? error : new Error(String(error));
-				server?.cancelWait();
-			});
-
-		const result = server ? await server.waitForCode() : null;
-		if (!server) await manualPromise;
-		if (manualError) throw manualError;
-		if (result?.code) {
-			code = result.code;
-			state = result.state;
-			redirectUri = REDIRECT_URI;
-		} else if (manualInput) {
-			applyManualInput(manualInput);
-		}
-
-		if (!code) {
-			await manualPromise;
-			if (manualError) throw manualError;
-			if (manualInput) applyManualInput(manualInput);
+		const result = await waitForCallbackOrManualInput(interaction, callback, {
+			message: "Paste the authorization code here:",
+			placeholder: "code#state",
+		});
+		let code: string | undefined;
+		let state = verifier;
+		let redirectUri = localRedirectUri;
+		if (result.type === "callback") {
+			// The callback server already checked `state` against the verifier.
+			code = result.value;
+		} else {
+			const parsed = parseAuthorizationInput(result.input, localRedirectUri);
+			if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
+			code = parsed.code;
+			state = parsed.state ?? verifier;
+			redirectUri = parsed.redirectUri;
 		}
 
 		if (!code) throw new Error("Missing authorization code");
-		if (!state) throw new Error("Missing OAuth state");
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
-		return exchangeAuthorizationCode(code, state, verifier, redirectUri);
+		return await exchangeAuthorizationCode(code, state, verifier, redirectUri, interaction.signal);
 	} finally {
-		manualAbort.abort();
-		server?.server.close();
+		callback?.close();
 	}
+}
+
+async function loginAnthropicCopyCode(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+	const { verifier, challenge } = await generatePKCE();
+	const authParams = new URLSearchParams({
+		code: "true",
+		client_id: CLIENT_ID,
+		response_type: "code",
+		redirect_uri: COPY_CODE_REDIRECT_URI,
+		scope: SCOPES,
+		code_challenge: challenge,
+		code_challenge_method: "S256",
+		state: verifier,
+	});
+	const authUrl = `${AUTHORIZE_URL}?${authParams.toString()}`;
+	interaction.notify({
+		type: "auth_url",
+		url: authUrl,
+		// phi: UIs that copy `copyUrl` (the TUI's "press c") get the same code-showing URL here.
+		copyUrl: authUrl,
+		instructions: "Complete login in your browser, then copy the code Anthropic shows and paste it here.",
+	});
+
+	const input = await interaction.prompt({
+		type: "manual_code",
+		message: "Paste the code Anthropic shows after you sign in:",
+		placeholder: "code#state",
+		signal: interaction.signal,
+	});
+	const parsed = parseAuthorizationInput(input);
+	if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
+	if (!parsed.code) throw new Error("Missing authorization code");
+	interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
+	return await exchangeAuthorizationCode(
+		parsed.code,
+		parsed.state ?? verifier,
+		verifier,
+		COPY_CODE_REDIRECT_URI,
+		interaction.signal,
+	);
 }
 
 /**
  * Refresh Anthropic OAuth token
  */
-async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredential> {
+async function refreshAnthropicToken(refreshToken: string, signal: AbortSignal): Promise<OAuthCredential> {
 	let responseBody: string;
 	try {
-		responseBody = await postJson(TOKEN_URL, {
-			grant_type: "refresh_token",
-			client_id: CLIENT_ID,
-			refresh_token: refreshToken,
-		});
+		responseBody = await postJson(
+			TOKEN_URL,
+			{
+				grant_type: "refresh_token",
+				client_id: CLIENT_ID,
+				refresh_token: refreshToken,
+			},
+			signal,
+		);
 	} catch (error) {
 		if (error instanceof OAuthTokenError) throw error;
 		throw new Error(
@@ -400,8 +337,29 @@ async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredent
 
 export const anthropicOAuth: OAuthAuth = {
 	name: "Anthropic (Claude Pro/Max)",
-	login: loginAnthropic,
-	refresh: (credential) => refreshAnthropicToken(credential.refresh),
+	isSubscription: true,
+
+	async login(interaction) {
+		const method = await interaction.prompt({
+			type: "select",
+			message: "Select Anthropic login method:",
+			options: [
+				{ id: ANTHROPIC_BROWSER_LOGIN_METHOD, label: "Browser login (default)" },
+				{ id: ANTHROPIC_COPY_CODE_LOGIN_METHOD, label: "Copy code login (headless)" },
+			],
+		});
+
+		if (method === ANTHROPIC_COPY_CODE_LOGIN_METHOD) {
+			return loginAnthropicCopyCode(interaction);
+		}
+		if (method !== ANTHROPIC_BROWSER_LOGIN_METHOD) {
+			throw new Error(`Unknown Anthropic login method: ${method}`);
+		}
+
+		return loginAnthropic(interaction);
+	},
+
+	refresh: (credential, signal) => refreshAnthropicToken(credential.refresh, signal),
 
 	async toAuth(credential) {
 		return { apiKey: credential.access };

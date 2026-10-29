@@ -8,6 +8,7 @@ import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/ex
 import type { Extension, ExtensionContext } from "../src/core/extensions/types.ts";
 import agentMailExtension from "../src/extensions/agent-mail/index.ts";
 import { AgentMailMember, MAX_MESSAGE_BYTES, type MailEnvelope } from "../src/extensions/agent-mail/transport.ts";
+import { toolContext } from "./tool-context.ts";
 
 type SentMessage = { message: Record<string, unknown>; options?: Record<string, unknown> };
 type Mounted = {
@@ -94,7 +95,7 @@ async function mount(
 async function call(mounted: Mounted, name: "agent_list" | "agent_message", params: Record<string, string> = {}) {
 	const tool = mounted.extension.tools.get(name)?.definition;
 	expect(tool).toBeDefined();
-	return tool!.execute("call-1", params, undefined, undefined, mounted.context);
+	return tool!.execute("call-1", params, undefined, undefined, toolContext(mounted.context));
 }
 
 async function startMember(

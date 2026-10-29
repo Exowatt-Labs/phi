@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { getModel, streamSimple } from "@earendil-works/pi-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AgentSession } from "../src/core/agent-session.ts";
+import { AgentSession, type PromptDisposition } from "../src/core/agent-session.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
@@ -64,8 +64,8 @@ describe("AgentSession compaction/turn serialization", () => {
 	it("queues triggerTurn custom messages while compacting instead of starting a run", async () => {
 		simulateActiveCompaction();
 		const runPromptSpy = vi.spyOn(
-			session as unknown as { _runAgentPrompt: (messages: unknown) => Promise<void> },
-			"_runAgentPrompt",
+			session as unknown as { _startRun: (trigger: unknown) => Promise<void> },
+			"_startRun",
 		);
 
 		await session.sendCustomMessage(
@@ -85,7 +85,7 @@ describe("AgentSession compaction/turn serialization", () => {
 
 	it("starts turns for triggerTurn custom messages when not compacting", async () => {
 		const runPromptSpy = vi
-			.spyOn(session as unknown as { _runAgentPrompt: (messages: unknown) => Promise<void> }, "_runAgentPrompt")
+			.spyOn(session as unknown as { _startRun: (trigger: unknown) => Promise<void> }, "_startRun")
 			.mockResolvedValue();
 
 		await session.sendCustomMessage(
@@ -100,19 +100,19 @@ describe("AgentSession compaction/turn serialization", () => {
 	it("queues prompts while compacting instead of racing the rebuild", async () => {
 		simulateActiveCompaction();
 		const runPromptSpy = vi.spyOn(
-			session as unknown as { _runAgentPrompt: (messages: unknown) => Promise<void> },
-			"_runAgentPrompt",
+			session as unknown as { _startRun: (trigger: unknown) => Promise<void> },
+			"_startRun",
 		);
 
-		let preflightOk: boolean | undefined;
+		let disposition: PromptDisposition | undefined;
 		await session.prompt("hello there", {
-			preflightResult: (ok) => {
-				preflightOk = ok;
+			preflightResult: (result) => {
+				disposition = result;
 			},
 		});
 
 		expect(runPromptSpy).not.toHaveBeenCalled();
-		expect(preflightOk).toBe(true);
+		expect(disposition).toBe("queued");
 		expect(session.agent.hasQueuedMessages()).toBe(true);
 		expect(session.getFollowUpMessages()).toContain("hello there");
 	});
@@ -164,20 +164,21 @@ describe("AgentSession compaction/turn serialization", () => {
 				compactionStarted();
 				return await compactionComplete;
 			});
-		const runPromptSpy = vi
-			.spyOn(session as unknown as { _runAgentPrompt: (messages: unknown) => Promise<void> }, "_runAgentPrompt")
-			.mockResolvedValue();
+		// The pre-prompt compaction check runs inside the run start (`_startRun` → `_prepareRun`),
+		// so stub the agent run itself.
+		const runPromptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
 
-		let preflightOk: boolean | undefined;
+		let disposition: PromptDisposition | undefined;
 		const promptPromise = session.prompt("hello", {
-			preflightResult: (ok) => {
-				preflightOk = ok;
+			preflightResult: (result) => {
+				disposition = result;
 			},
 		});
 
 		await compactionStartedPromise;
 		expect(runAutoCompactionSpy).toHaveBeenCalledWith("threshold", false);
-		expect(preflightOk).toBe(true);
+		expect(disposition).toBe("started");
+		expect(runPromptSpy).not.toHaveBeenCalled();
 
 		releaseCompaction();
 		await promptPromise;

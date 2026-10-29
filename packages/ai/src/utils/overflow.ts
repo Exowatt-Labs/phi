@@ -4,7 +4,7 @@ import type { AssistantMessage } from "../types.ts";
  * Regex patterns to detect context overflow errors from different providers.
  *
  * These patterns match error messages returned when the input exceeds
- * the model's context window.
+ * the model's context window or the provider's request byte-size limit.
  *
  * Provider-specific patterns (with example error messages):
  *
@@ -23,12 +23,13 @@ import type { AssistantMessage } from "../types.ts";
  * - llama.cpp: "the request exceeds the available context size, try increasing it"
  * - LM Studio: "tokens to keep from the initial prompt is greater than the context length"
  * - GitHub Copilot: "prompt token count of X exceeds the limit of Y"
+ * - GitHub Copilot: 'github-copilot API error (413): {"message":"failed to parse request","code":""}'
  * - MiniMax: "invalid params, context window exceeds limit"
  * - Kimi For Coding: "Your request exceeded model token limit: X (requested: Y)"
  * - DS4: "Prompt has X tokens, but the configured context size is Y tokens"
  * - Cerebras: "400/413 status code (no body)"
  * - Mistral: "Prompt contains X tokens ... too large for model with Y maximum context length"
- * - z.ai: Does NOT error, accepts overflow silently - handled via usage.input > contextWindow
+ * - z.ai: `{"code":"1261","message":"Prompt too long"}`, `{"code":"1261","message":"Prompt exceeds max length"}` (CN endpoint), or silent overflow via usage.input > contextWindow
  * - Xiaomi MiMo: Truncates input to fill contextWindow exactly, then returns finish_reason "length"
  *   with output=0 (no room left to generate). Detected via stopReason "length" + zero output +
  *   input filling the context window.
@@ -36,7 +37,8 @@ import type { AssistantMessage } from "../types.ts";
  * - Ollama: Some deployments truncate silently, others return errors like "prompt too long; exceeded max context length by X tokens"
  */
 const OVERFLOW_PATTERNS = [
-	/prompt is too long/i, // Anthropic token overflow
+	/prompt (?:is )?too long/i, // Anthropic and z.ai token overflow
+	/prompt exceeds max length/i, // z.ai CN endpoint token overflow
 	/request_too_large/i, // Anthropic request byte-size overflow (HTTP 413)
 	/input is too long for requested model/i, // Amazon Bedrock
 	/exceeds the context window/i, // OpenAI (Completions & Responses API)
@@ -60,15 +62,25 @@ const OVERFLOW_PATTERNS = [
 	/context[_ ]length[_ ]exceeded/i, // Generic fallback
 	/too many tokens/i, // Generic fallback
 	/token limit exceeded/i, // Generic fallback
-	// Cerebras: 400/413 with no body. Deliberately unanchored: phi prefixes a
-	// provider error with the model it asked (`exowatt/terra: 400 status code (no
-	// body)`), which an anchored pattern stops matching. `(no body)` is specific
-	// enough on its own — it is the OpenAI SDK's wording for an error response that
-	// carried nothing to parse.
-	/4(?:00|13)\s*(?:status code)?\s*\(no body\)/i,
 	/(?:max_output_tokens|max_tokens|max_completion_tokens)[\s\S]{0,200}integer_below_min_value|integer_below_min_value[\s\S]{0,200}(?:max_output_tokens|max_tokens|max_completion_tokens)/i, // LiteLLM/OpenAI-compatible gateways: a computed below-minimum output budget means the input filled the context window, so compaction is the right recovery
 	/(?:invalid\s+['"\\]*(?:max_output_tokens|max_tokens|max_completion_tokens)['"\\]*\s*:\s*)integer\s+below\s+minimum\s+value/i, // LiteLLM/OpenAI-compatible gateways: human-readable below-minimum output budget is semantically context overflow
+	// HTTP 413 means request-size overflow regardless of provider or body text.
+	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
+	// phi: also tolerate attributeProviderError's `provider/model[ (gateway served x)]: ` prefix, for
+	// messages that reach this check without a providerErrorMessage.
+	/^(?:[^\s/]+\/\S+?(?: \(gateway served [^)]*\))?: )?(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i,
 ];
+
+/**
+ * Cerebras: 400/413 with no body (other providers send a bodyless 400/413 for
+ * unrelated failures, so this only counts for `provider === "cerebras"`).
+ * Deliberately unanchored: phi prefixes a provider error with the model it asked
+ * (`cerebras/<model>: 400 status code (no body)`), which an anchored pattern
+ * stops matching when `providerErrorMessage` is absent. `(no body)` is specific
+ * enough on its own; it is the OpenAI SDK's wording for an error response that
+ * carried nothing to parse.
+ */
+const CEREBRAS_BODYLESS_OVERFLOW_PATTERN = /4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
 
 /**
  * Patterns that indicate non-overflow errors (e.g. rate limiting, server errors).
@@ -92,11 +104,13 @@ const NON_OVERFLOW_PATTERNS = [
 /**
  * Check if an assistant message represents a context overflow error.
  *
- * This handles two cases:
+ * This handles three cases:
  * 1. Error-based overflow: Most providers return stopReason "error" with a
  *    specific error message pattern.
  * 2. Silent overflow: Some providers accept overflow requests and return
  *    successfully. For these, we check if usage.input exceeds the context window.
+ * 3. Length-stop overflow: Xiaomi MiMo can return "length" with zero output when
+ *    the input fills the context window.
  *
  * ## Reliability by Provider
  *
@@ -106,6 +120,7 @@ const NON_OVERFLOW_PATTERNS = [
  * - Google Gemini: "input token count exceeds the maximum"
  * - xAI (Grok): "maximum prompt length is X but request contains Y"
  * - Groq: "reduce the length of the messages"
+ * - GitHub Copilot: HTTP 413 "failed to parse request" (request byte-size overflow)
  * - Cerebras: 400/413 status code (no body)
  * - Mistral: "Prompt contains X tokens ... too large for model with Y maximum context length"
  * - OpenRouter (most backends): "maximum context length is X tokens"
@@ -116,6 +131,7 @@ const NON_OVERFLOW_PATTERNS = [
  * - Kimi For Coding: "exceeded model token limit: X (requested: Y)"
  * - DS4: "Prompt has X tokens, but the configured context size is Y tokens"
  * - DashScope/Qwen: "Range of input length should be [1, X]"
+ * - z.ai: "Prompt too long"
  *
  * **Unreliable detection:**
  * - z.ai: Sometimes accepts overflow silently (detectable via usage.input > contextWindow),
@@ -150,8 +166,17 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 		const errorMessage = message.providerErrorMessage ?? message.errorMessage;
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)
 		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(errorMessage));
-		if (!isNonOverflow && OVERFLOW_PATTERNS.some((p) => p.test(errorMessage))) {
-			return true;
+		if (!isNonOverflow) {
+			if (OVERFLOW_PATTERNS.some((p) => p.test(errorMessage))) {
+				return true;
+			}
+			// phi: the Exowatt LiteLLM gateway fronts Cerebras-served groups and forwards the same bodyless 400/413.
+			if (
+				(message.provider === "cerebras" || message.provider === "exowatt") &&
+				CEREBRAS_BODYLESS_OVERFLOW_PATTERN.test(errorMessage)
+			) {
+				return true;
+			}
 		}
 	}
 
@@ -174,6 +199,16 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 	}
 
 	return false;
+}
+
+/**
+ * Check whether a length stop ended below the caller or model's intended output limit.
+ * Such responses may be caused by context pressure or provider-side truncation, so callers
+ * can make one bounded compact-and-retry attempt. `desiredMaxOutput` must be the original
+ * limit before any context-based clamping.
+ */
+export function isRecoverableLength(message: AssistantMessage, desiredMaxOutput: number): boolean {
+	return message.stopReason === "length" && desiredMaxOutput > 0 && message.usage.output < desiredMaxOutput;
 }
 
 /**

@@ -9,7 +9,7 @@
 import { createInterface } from "node:readline";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
-import { flushRawStdout, writeRawStdout } from "../core/output-guard.ts";
+import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
 import {
 	closeSubagentControlChannel,
 	isSubagentControlEnabled,
@@ -17,6 +17,7 @@ import {
 	resolvePendingReply,
 } from "../core/subagent-control.ts";
 import { killTrackedDetachedChildren } from "../utils/shell.ts";
+import { toJsonEvent } from "./json-event.ts";
 
 /**
  * Options for print mode.
@@ -43,6 +44,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 	let unsubscribe: (() => void) | undefined;
 	let lastAssistantMessage: AssistantMessage | undefined;
 	let contextWindowStarted = false;
+	let unsubscribeBackpressure: (() => void) | undefined;
 	let disposed = false;
 	const controlEnabled = mode === "json" && isSubagentControlEnabled();
 	let controlInput: ReturnType<typeof createInterface> | undefined;
@@ -56,6 +58,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 			closeSubagentControlChannel("parent closed the channel");
 		}
 		unsubscribe?.();
+		unsubscribeBackpressure?.();
 		await runtimeHost.dispose();
 	};
 
@@ -118,6 +121,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		});
 
 		unsubscribe?.();
+		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
 			if (event.type === "message_end") {
 				if (event.message.role === "assistant") {
@@ -128,7 +132,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				}
 			}
 			if (mode === "json") {
-				writeRawStdout(`${JSON.stringify(event)}\n`);
+				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
 				return;
 			}
 			// Text mode: a model escalation changes who answered, which a scripted
@@ -149,6 +153,12 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				);
 			}
 		});
+		unsubscribeBackpressure =
+			mode === "json"
+				? session.agent.subscribe(async () => {
+						await waitForRawStdoutBackpressure();
+					})
+				: undefined;
 	};
 
 	try {
@@ -298,6 +308,10 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 						if (content.type === "text") {
 							writeRawStdout(`${content.text}\n`);
 						}
+					}
+					if (assistantMsg.stopReason === "length") {
+						console.error("Response was truncated: the model reached its output token limit.");
+						exitCode = 1;
 					}
 				}
 			}

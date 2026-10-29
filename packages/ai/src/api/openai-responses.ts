@@ -15,7 +15,6 @@ import type {
 	Api,
 	AssistantMessage,
 	CacheRetention,
-	Context,
 	Model,
 	OpenAIResponsesCompat,
 	ProviderEnv,
@@ -24,9 +23,9 @@ import type {
 	SimpleStreamOptions,
 	StreamFunction,
 	StreamOptions,
+	TranscriptContext,
 	Usage,
 } from "../types.ts";
-import { splitDeferredTools } from "../utils/deferred-tools.ts";
 import {
 	extractOpenAICompatibleGatewayError,
 	formatActionableGatewayError,
@@ -35,22 +34,43 @@ import {
 } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
+import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { retryProviderRequest, retryProviderRequestOnce } from "../utils/provider-retry.ts";
+import { getDeclaredTools, resolveTranscript, resolveTranscriptTools } from "../utils/transcript.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import {
 	convertResponsesMessages,
 	convertResponsesTools,
+	getResponsesToolSupport,
 	isRetryableResponsesStreamError,
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
-import { buildBaseOptions } from "./simple-options.ts";
+import { buildBaseOptions, resolveSamplingParams } from "./simple-options.ts";
 
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 // OpenAI Responses rejects max_output_tokens below 16: https://github.com/earendil-works/pi/issues/6265
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16;
+const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
+const CHATGPT_WORKSPACE_LIMIT_HINT =
+	"You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
+// Fixed reasoning.effort while configuration_update items carry the thinking level.
+const CONFIGURATION_UPDATE_REQUEST_EFFORT = "medium";
+
+/**
+ * OpenAI API keys start with `sk-`; a different credential sent directly to OpenAI
+ * is a Sign in with ChatGPT access token.
+ */
+function isChatGPTSignIn(model: Model<"openai-responses">, apiKey: string | undefined): boolean {
+	return (
+		model.provider === "openai" &&
+		model.baseUrl === "https://api.openai.com/v1" &&
+		apiKey !== undefined &&
+		!apiKey.startsWith("sk-")
+	);
+}
 
 type ExplicitPromptCacheOptions = {
 	mode: "explicit";
@@ -159,10 +179,12 @@ function resolveCacheRetention(cacheRetention?: CacheRetention, env?: ProviderEn
 function getCompat(model: Model<"openai-responses">): Required<OpenAIResponsesCompat> {
 	return {
 		supportsDeveloperRole: model.compat?.supportsDeveloperRole ?? true,
+		supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
 		sessionAffinityFormat: model.compat?.sessionAffinityFormat ?? detectSessionAffinityFormat(model),
 		supportsLongCacheRetention: model.compat?.supportsLongCacheRetention ?? true,
 		supportsStrictMode: model.compat?.supportsStrictMode ?? false,
 		supportsOpenAIGrammarTools: model.compat?.supportsOpenAIGrammarTools ?? false,
+		supportsAdditionalTools: model.compat?.supportsAdditionalTools ?? false,
 		supportsToolSearch: model.compat?.supportsToolSearch ?? false,
 		supportsExplicitPromptCacheMode: model.compat?.supportsExplicitPromptCacheMode ?? false,
 		supportsExplicitPromptCacheBreakpoints:
@@ -170,18 +192,56 @@ function getCompat(model: Model<"openai-responses">): Required<OpenAIResponsesCo
 		fastServiceTier: model.compat?.fastServiceTier ?? "",
 		fastServiceTierCostMultiplier: model.compat?.fastServiceTierCostMultiplier ?? 2,
 		sortToolSchemaKeys: model.compat?.sortToolSchemaKeys ?? isBedrockOpenAIEndpoint(model),
+		supportsMaxOutputTokens: model.compat?.supportsMaxOutputTokens ?? true,
+		supportsMidConvoEffort: model.compat?.supportsMidConvoEffort ?? false,
 	};
+}
+
+/** Effort to send in configuration_update items, or undefined to send it as reasoning.effort. */
+function getConfigurationUpdateEffort(
+	model: Model<"openai-responses">,
+	options: OpenAIResponsesOptions | undefined,
+	compat: Required<OpenAIResponsesCompat>,
+): string | undefined {
+	if (
+		!compat.supportsMidConvoEffort ||
+		!options?.reasoningEffort ||
+		// Sign in with ChatGPT rejects configuration_update items.
+		isChatGPTSignIn(model, options.apiKey)
+	) {
+		return undefined;
+	}
+	return model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
 }
 
 function getPromptCacheRetention(
 	compat: Required<OpenAIResponsesCompat>,
 	cacheRetention: CacheRetention,
 ): "24h" | undefined {
-	return cacheRetention === "long" && compat.supportsLongCacheRetention ? "24h" : undefined;
+	return cacheRetention === "long" && compat.supportsLongCacheRetention && !compat.supportsExplicitPromptCacheMode
+		? "24h"
+		: undefined;
 }
 
-function formatOpenAIResponsesError(error: unknown): string {
-	return formatProviderError(normalizeProviderError(error), "OpenAI API error");
+/**
+ * GPT-5.6+ prompt caching. phi always uses explicit mode on these models: the cache
+ * is anchored at the stable-instruction breakpoint (see `addExplicitPromptCacheBreakpoint`)
+ * with a 30-minute lifetime whenever caching is on, which is what keeps large sessions
+ * cached on Bedrock Mantle. `cacheRetention: "none"` keeps explicit mode with no
+ * breakpoint, which disables the implicit prefix cache. `prompt_cache_retention` is
+ * never sent alongside these options (see `getPromptCacheRetention`).
+ */
+function getPromptCacheOptions(
+	compat: Required<OpenAIResponsesCompat>,
+	cacheRetention: CacheRetention,
+): ExplicitPromptCacheOptions | undefined {
+	if (!compat.supportsExplicitPromptCacheMode) return undefined;
+	return cacheRetention === "none" ? { mode: "explicit" } : { mode: "explicit", ttl: "30m" };
+}
+
+/** Label for a Responses API error: the actual provider, not always "OpenAI". */
+function getResponsesErrorPrefix(model: Model<"openai-responses">): string {
+	return `${model.provider === "openai" ? "OpenAI" : model.provider} API error`;
 }
 
 function hasResponsesSemanticOutput(output: AssistantMessage): boolean {
@@ -282,19 +342,23 @@ export interface OpenAIResponsesOptions extends StreamOptions {
  */
 export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> = (
 	model: Model<"openai-responses">,
-	context: Context,
+	context: TranscriptContext,
 	options?: OpenAIResponsesOptions,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
+	const normalizedContext = resolveTranscript(context, getCompat(model).supportsMidConvoSystemMessages);
 
 	// Start async processing
 	(async () => {
+		const compat = getCompat(model);
+		const configurationUpdateEffort = getConfigurationUpdateEffort(model, options, compat);
 		const output: AssistantMessage = {
 			role: "assistant",
 			content: [],
 			api: model.api as Api,
 			provider: model.provider,
 			model: model.id,
+			...(configurationUpdateEffort === undefined ? {} : { providerThinkingLevel: configurationUpdateEffort }),
 			usage: {
 				input: 0,
 				output: 0,
@@ -312,16 +376,30 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			const apiKey = getClientApiKey(model.provider, options?.apiKey, options?.headers);
 			const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
 			const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
-			const compat = getCompat(model);
 			const grammarToolInputProperties = createGrammarToolInputProperties(
-				context.tools,
+				getDeclaredTools(normalizedContext.messages),
 				compat.supportsOpenAIGrammarTools,
 			);
-			const client = createClient(model, context, apiKey, options?.headers, options?.fetch, cacheSessionId);
-			let params = buildParams(model, context, options, compat, grammarToolInputProperties);
+			const client = createClient(
+				model,
+				normalizedContext,
+				apiKey,
+				options?.headers,
+				options?.identity,
+				options?.fetch,
+				cacheSessionId,
+			);
+			let params = buildParams(
+				model,
+				normalizedContext,
+				options,
+				compat,
+				grammarToolInputProperties,
+				configurationUpdateEffort,
+			);
 			const nextParams = await options?.onPayload?.(params, model);
 			if (nextParams !== undefined) {
-				params = nextParams as ResponseCreateParamsStreaming;
+				params = nextParams as typeof params;
 			}
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
@@ -339,6 +417,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 					if (emitStart) stream.push({ type: "start", partial: output });
 
 					await processResponsesStream(openaiStream, output, stream, model, {
+						onProviderStreamEvent: options?.onProviderStreamEvent,
 						serviceTier: normalizeServiceTier(options?.serviceTier),
 						resolveServiceTier: (responseTier, requestTier) =>
 							resolveServiceTier(model, responseTier, requestTier),
@@ -386,7 +465,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				throw new Error("OpenAI Responses stream ended without a stop reason");
 			}
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
-				throw new Error("An unknown error occurred");
+				throw new Error(output.errorMessage || "An unknown error occurred");
 			}
 
 			stream.push({ type: "done", reason: output.stopReason, message: output });
@@ -408,10 +487,20 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				output.responseModel ||= gatewayError.upstreamModel;
 			}
 			output.providerErrorMessage = providerErrorMessage;
-			output.errorMessage =
-				model.provider === "exowatt" && shouldUseActionableGatewayHeadline(error, gatewayError)
-					? formatActionableGatewayError(gatewayError, model)
-					: formatOpenAIResponsesError(error);
+			if (model.provider === "exowatt" && shouldUseActionableGatewayHeadline(error, gatewayError)) {
+				output.errorMessage = formatActionableGatewayError(gatewayError, model);
+			} else {
+				const errorMessage = formatProviderError(normalizedError, getResponsesErrorPrefix(model));
+				// Sign in with ChatGPT shares the subscription's usage limit with other apps.
+				// On ChatGPT Business plans, the workspace admin also sets a per-user limit.
+				if (errorMessage.includes("subscription_sharing_usage_limit_exceeded")) {
+					output.errorMessage = `${errorMessage}\nCheck your ChatGPT usage: ${CHATGPT_USAGE_URL}`;
+				} else if (errorMessage.includes("subscription_sharing_workplace_individual_usage_limit_exceeded")) {
+					output.errorMessage = `${errorMessage}\n${CHATGPT_WORKSPACE_LIMIT_HINT}`;
+				} else {
+					output.errorMessage = errorMessage;
+				}
+			}
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -422,12 +511,15 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 
 export const streamSimple: StreamFunction<"openai-responses", SimpleStreamOptions> = (
 	model: Model<"openai-responses">,
-	context: Context,
+	context: TranscriptContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
 	getClientApiKey(model.provider, options?.apiKey, options?.headers);
 
-	const base = buildBaseOptions(model, context, options, options?.apiKey);
+	const base = {
+		...buildBaseOptions(model, context, options, options?.apiKey),
+		toolChoice: options?.toolChoice,
+	} satisfies OpenAIResponsesOptions;
 	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
 	const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
 
@@ -440,14 +532,15 @@ export const streamSimple: StreamFunction<"openai-responses", SimpleStreamOption
 
 function createClient(
 	model: Model<"openai-responses">,
-	context: Context,
+	context: TranscriptContext,
 	apiKey: string,
 	optionsHeaders?: ProviderHeaders,
+	identity?: ClientIdentity,
 	fetch?: typeof globalThis.fetch,
 	sessionId?: string,
 ) {
 	const compat = getCompat(model);
-	const headers: ProviderHeaders = { ...model.headers };
+	const headers: ProviderHeaders = { ...getIdentityHeaders(model, identity), ...model.headers };
 	if (model.provider === "github-copilot") {
 		const hasImages = hasCopilotVisionInput(context.messages);
 		const copilotHeaders = buildCopilotDynamicHeaders({
@@ -484,29 +577,37 @@ function createClient(
 
 function buildParams(
 	model: Model<"openai-responses">,
-	context: Context,
+	context: TranscriptContext,
 	options: OpenAIResponsesOptions | undefined,
-	compat: Required<OpenAIResponsesCompat> = getCompat(model),
-	grammarToolInputProperties: ReadonlyMap<string, string> = createGrammarToolInputProperties(
-		context.tools,
-		compat.supportsOpenAIGrammarTools,
-	),
+	compat: Required<OpenAIResponsesCompat>,
+	grammarToolInputProperties: ReadonlyMap<string, string>,
+	configurationUpdateEffort: string | undefined,
 ) {
-	const toolPlacement = splitDeferredTools(context, compat.supportsToolSearch);
+	const transcriptTools = resolveTranscriptTools(context.messages, getResponsesToolSupport(compat));
 	const messages = convertResponsesMessages(model, context, OPENAI_TOOL_CALL_PROVIDERS, {
 		grammarToolInputProperties,
-		deferredTools: toolPlacement.deferred,
+		supportsMidConvoSystemMessages: compat.supportsMidConvoSystemMessages,
+		supportsAdditionalTools: compat.supportsAdditionalTools,
+		supportsToolSearch: compat.supportsToolSearch,
 		toolOptions: {
 			supportsStrictMode: compat.supportsStrictMode,
 			supportsOpenAIGrammarTools: compat.supportsOpenAIGrammarTools,
 		},
+		configurationUpdateEffort,
 	});
+	if (compat.sortToolSchemaKeys) {
+		// phi: tools declared in additional_tools items (every tool, on "changes" transports) get the same stable key order.
+		for (const item of messages) {
+			if (item.type === "additional_tools") item.tools = item.tools.map(sortFunctionToolSchemaKeys);
+		}
+	}
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
-	const explicitPromptCacheEnabled = compat.supportsExplicitPromptCacheMode;
-	const explicitPromptCacheBreakpointsEnabled = compat.supportsExplicitPromptCacheBreakpoints;
+	// Sign in with ChatGPT rejects these request fields.
+	const omitUnsupportedFields = isChatGPTSignIn(model, options?.apiKey);
+	// Explicit breakpoints only mean something alongside `prompt_cache_options`.
 	const input =
-		explicitPromptCacheBreakpointsEnabled && cacheRetention !== "none"
+		compat.supportsExplicitPromptCacheBreakpoints && cacheRetention !== "none" && !omitUnsupportedFields
 			? addExplicitPromptCacheBreakpoint(messages)
 			: messages;
 	const params: ResponseCreateParamsStreaming & { prompt_cache_options?: ExplicitPromptCacheOptions } = {
@@ -514,20 +615,16 @@ function buildParams(
 		input,
 		stream: true,
 		prompt_cache_key: cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId),
-		prompt_cache_retention: explicitPromptCacheEnabled ? undefined : getPromptCacheRetention(compat, cacheRetention),
-		prompt_cache_options: explicitPromptCacheEnabled
-			? cacheRetention === "none"
-				? { mode: "explicit" }
-				: { mode: "explicit", ttl: "30m" }
-			: undefined,
+		prompt_cache_retention: omitUnsupportedFields ? undefined : getPromptCacheRetention(compat, cacheRetention),
+		prompt_cache_options: omitUnsupportedFields ? undefined : getPromptCacheOptions(compat, cacheRetention),
 		store: false,
 	};
 
-	if (options?.maxTokens) {
+	if (options?.maxTokens && compat.supportsMaxOutputTokens && !omitUnsupportedFields) {
 		params.max_output_tokens = Math.max(options.maxTokens, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS);
 	}
 
-	if (options?.temperature !== undefined) {
+	if (options?.temperature !== undefined && !omitUnsupportedFields) {
 		params.temperature = options?.temperature;
 	}
 
@@ -538,27 +635,25 @@ function buildParams(
 		);
 	}
 
-	if (toolPlacement.immediate.length > 0) {
-		params.tools = convertResponsesTools(toolPlacement.immediate, {
+	if (transcriptTools.requestTools.length > 0) {
+		params.tools = convertResponsesTools(transcriptTools.requestTools, {
 			supportsStrictMode: compat.supportsStrictMode,
 			supportsOpenAIGrammarTools: compat.supportsOpenAIGrammarTools,
 		});
-		if (compat.sortToolSchemaKeys) {
-			params.tools = params.tools.map((tool) =>
-				tool.type === "function" && tool.parameters ? { ...tool, parameters: sortJsonKeys(tool.parameters) } : tool,
-			);
-		}
+		if (compat.sortToolSchemaKeys) params.tools = params.tools.map(sortFunctionToolSchemaKeys);
 	}
 
 	if (options?.toolChoice !== undefined) {
 		params.tool_choice = options.toolChoice;
 	}
 
+	const reasoningEffort = options?.reasoningEffort ?? (options?.reasoningSummary ? "medium" : undefined);
 	if (model.reasoning) {
-		if (options?.reasoningEffort || options?.reasoningSummary) {
-			const effort = options?.reasoningEffort
+		if (reasoningEffort) {
+			const requestedEffort = options?.reasoningEffort
 				? (model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort)
-				: "medium";
+				: reasoningEffort;
+			const effort = configurationUpdateEffort === undefined ? requestedEffort : CONFIGURATION_UPDATE_REQUEST_EFFORT;
 			params.reasoning = {
 				effort: effort as NonNullable<typeof params.reasoning>["effort"],
 				summary: options?.reasoningSummary || "auto",
@@ -570,6 +665,12 @@ function buildParams(
 			};
 		}
 		if (model.provider === "xai") params.include = ["reasoning.encrypted_content"];
+	}
+
+	// Last so model and request sampling parameters override named request fields.
+	const samplingParams = resolveSamplingParams(model, reasoningEffort ?? "off", options?.samplingParams);
+	if (samplingParams) {
+		Object.assign(params, samplingParams);
 	}
 
 	return params;
@@ -609,6 +710,10 @@ function resolveServiceTier(
 	return fastTier !== undefined && (tier as string | undefined) === fastTier ? "fast" : tier;
 }
 
+function sortFunctionToolSchemaKeys<T extends { type: string; parameters?: unknown }>(tool: T): T {
+	return tool.type === "function" && tool.parameters ? { ...tool, parameters: sortJsonKeys(tool.parameters) } : tool;
+}
+
 /** Recursively sort object keys (arrays keep their order) so a JSON schema serializes the same way every time. */
 function sortJsonKeys<T>(value: T): T {
 	if (Array.isArray(value)) return value.map((item) => sortJsonKeys(item)) as T;
@@ -628,7 +733,8 @@ function getServiceTierCostMultiplier(
 		case "flex":
 			return 0.5;
 		case "fast":
-			return getOpenAIResponsesFastServiceTier(model)?.costMultiplier ?? 2;
+			// `fast` is OpenAI's renamed `priority`; a model's own fast wire tier (Bedrock) prices first.
+			return getOpenAIResponsesFastServiceTier(model)?.costMultiplier ?? (model.id === "gpt-5.5" ? 2.5 : 2);
 		case "priority":
 			return model.id === "gpt-5.5" ? 2.5 : 2;
 		default:

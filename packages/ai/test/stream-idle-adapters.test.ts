@@ -2,10 +2,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
 import { stream as streamOpenAICompletions } from "../src/api/openai-completions.ts";
 import { getModel } from "../src/compat.ts";
-import type { Api, Context, Model, StreamOptions } from "../src/types.ts";
+import type { Api, Model, StreamOptions } from "../src/types.ts";
 import { isStreamIdleTimeoutError, withStreamIdleGuard } from "../src/utils/stream-idle-guard.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
-const context: Context = { messages: [] };
+const context = normalizeContext({ messages: [] });
 
 function keepaliveThenStallFetch(chunk: string): {
 	fetch: typeof globalThis.fetch;

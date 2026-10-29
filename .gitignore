@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 dist/
 .artifacts/
 *.log
@@ -36,10 +36,13 @@ out.jsonl
 pi-*.html
 out.html
 packages/coding-agent/binaries/
+packages/env/bin/
+packages/env/daemon/target/
 todo.md
 plans/
 .pi/hf-sessions/
 .pi/hf-sessions-backup/
+.pi/settings.json
 collect.sh
 
 # Exowatt docs site build output
@@ -47,3 +50,4 @@ site/
 
 # Serena MCP local project config
 .serena/
+packages/agent/docs/extensions/pi-server-artifact/index.md

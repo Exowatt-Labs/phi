@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stream as streamAnthropic } from "../src/api/anthropic-messages.ts";
-import type { Context, Model } from "../src/types.ts";
+import type { Model } from "../src/types.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 // `message_start.message.model` is who answered. It is recorded on
 // `responseModel` even when it equals the requested id: behind a gateway that
@@ -35,23 +36,26 @@ function completionSse(model: string | undefined): string {
 
 vi.mock("@anthropic-ai/sdk", () => {
 	class FakeAnthropic {
-		messages = {
-			create: () => ({
-				asResponse: async () =>
-					new Response(mockState.sseBody ?? completionSse("claude-test"), {
-						status: 200,
-						headers: { "content-type": "text/event-stream" },
-					}),
-			}),
+		// The adapter sends through the beta Messages API since the v0.85.0 merge.
+		beta = {
+			messages: {
+				create: () => ({
+					asResponse: async () =>
+						new Response(mockState.sseBody ?? completionSse("claude-test"), {
+							status: 200,
+							headers: { "content-type": "text/event-stream" },
+						}),
+				}),
+			},
 		};
 	}
 	return { default: FakeAnthropic };
 });
 
-const context: Context = {
+const context = normalizeContext({
 	systemPrompt: "System prompt.",
 	messages: [{ role: "user", content: "Hello", timestamp: Date.now() }],
-};
+});
 
 const gatewayModel: Model<"anthropic-messages"> = {
 	id: "claude-test",
