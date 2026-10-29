@@ -31,16 +31,19 @@ vi.mock("@anthropic-ai/sdk", () => {
 		constructor(opts: Record<string, unknown>) {
 			mockState.constructorOpts = opts;
 		}
-		messages = {
-			create: (params: Record<string, unknown>) => {
-				mockState.createParams = params;
-				return {
-					asResponse: async () =>
-						new Response(mockState.sseBody ?? plainCompletionSse(), {
-							status: 200,
-							headers: { "content-type": "text/event-stream" },
-						}),
-				};
+		// Requests go through the beta Messages API, which carries betas as a `betas` parameter.
+		beta = {
+			messages: {
+				create: (params: Record<string, unknown>) => {
+					mockState.createParams = params;
+					return {
+						asResponse: async () =>
+							new Response(mockState.sseBody ?? plainCompletionSse(), {
+								status: 200,
+								headers: { "content-type": "text/event-stream" },
+							}),
+					};
+				},
 			},
 		};
 	}
@@ -65,7 +68,10 @@ const anthropicModel: Model<"anthropic-messages"> = {
 	maxTokens: 4096,
 };
 
+/** The betas the request asked for (the SDK sends them as the anthropic-beta header). */
 function constructorBetaHeader(): string {
+	const betas = mockState.createParams?.betas;
+	if (Array.isArray(betas)) return betas.join(",");
 	const headers = (mockState.constructorOpts?.defaultHeaders ?? {}) as Record<string, string>;
 	return headers["anthropic-beta"] ?? "";
 }

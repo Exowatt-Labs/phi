@@ -47,3 +47,4 @@ site/
 
 # Serena MCP local project config
 .serena/
+packages/agent/docs/extensions/pi-server-artifact/index.md

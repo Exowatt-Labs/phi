@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.85.0] - 2026-09-04
+
+## [0.84.4] - 2026-08-28
+
+## [0.84.3] - 2026-08-24
+
+## [0.84.2] - 2026-08-14
+
+## [0.84.1] - 2026-08-07
+
 ## [0.84.0] - 2026-08-06
 
 ### Breaking Changes
@@ -9,6 +19,5 @@
 
 ### Added
 
-- Added optional structured `authRequired` metadata to failed assistant transcript items so remote hosts can offer the provider's exact interactive login recovery.
 - Added transport-neutral CBOR protocol schemas, codecs, and length-prefixed framing for remote pi sessions.
 - Added `not_implemented` and `internal_error` protocol error codes for sanitized server failures ([#7644](https://github.com/earendil-works/pi/pull/7644)).

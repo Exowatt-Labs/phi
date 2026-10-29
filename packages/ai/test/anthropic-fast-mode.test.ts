@@ -56,23 +56,29 @@ vi.mock("@anthropic-ai/sdk", () => {
 		constructor(opts: { defaultHeaders?: Record<string, string> }) {
 			this.betaHeader = opts.defaultHeaders?.["anthropic-beta"] ?? "";
 		}
-		messages = {
-			create: (params: Record<string, unknown>) => {
-				mockState.calls.push({ params: { ...params }, betaHeader: this.betaHeader });
-				const behavior = mockState.behaviors.shift() ?? { status: 200 as const };
-				return {
-					asResponse: async () => {
-						if (behavior.message !== undefined) {
-							throw new FakeApiError(behavior.status, behavior.message, behavior.headers);
-						}
-						return new Response(completionSse(behavior.usageSpeed), {
-							status: 200,
-							headers: { "content-type": "text/event-stream" },
-						});
-					},
-				};
+		// Betas travel as the `betas` request parameter on the beta Messages API
+		// (the SDK turns them into the anthropic-beta header).
+		beta = {
+			messages: {
+				create: (params: Record<string, unknown>) => this.create(params),
 			},
 		};
+		private create(params: Record<string, unknown>) {
+			const betas = Array.isArray(params.betas) ? (params.betas as string[]).join(",") : this.betaHeader;
+			mockState.calls.push({ params: { ...params }, betaHeader: betas });
+			const behavior = mockState.behaviors.shift() ?? { status: 200 as const };
+			return {
+				asResponse: async () => {
+					if (behavior.message !== undefined) {
+						throw new FakeApiError(behavior.status, behavior.message, behavior.headers);
+					}
+					return new Response(completionSse(behavior.usageSpeed), {
+						status: 200,
+						headers: { "content-type": "text/event-stream" },
+					});
+				},
+			};
+		}
 	}
 	return { default: FakeAnthropic };
 });
