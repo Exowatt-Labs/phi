@@ -403,7 +403,9 @@ export class Agent {
 			throw new Error("No messages to continue from");
 		}
 
-		if (lastMessage.role === "assistant" || lastMessage.role === "custom") {
+		// phi: a run may also continue from a custom message (e.g. subagent results). The `custom`
+		// role is declared by the host's CustomAgentMessages augmentation, not by this package.
+		if (lastMessage.role === "assistant" || (lastMessage.role as string) === "custom") {
 			const queuedSteering = this.steeringQueue.drain();
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });

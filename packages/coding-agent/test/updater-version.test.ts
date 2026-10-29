@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isDifferentRelease, type PhiRelease } from "./version.ts";
+import { isDifferentRelease, type PhiRelease } from "../src/extensions/updater/version.ts";
 
 function release(releaseId: string, version = releaseId.slice(0, releaseId.indexOf("+"))): PhiRelease {
 	const sha = /\+([0-9a-f]{12})/i.exec(releaseId)?.[1] ?? "a".repeat(12);

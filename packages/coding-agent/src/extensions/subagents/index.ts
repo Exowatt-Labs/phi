@@ -31,7 +31,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { getAgentDir } from "../../config.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
-import { parseModelPattern } from "../../core/model-resolver.ts";
+import { resolveModelReference } from "../../core/model-resolver.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { isSubagentControlEnabled } from "../../core/subagent-control.ts";
@@ -397,7 +397,17 @@ function prepareRun(
 	const modelSpec = item.model ?? agent?.model;
 	if (modelSpec) {
 		const available = ctx.modelRegistry.getAvailable();
-		const parsed = parseModelPattern(modelSpec, available, { allowInvalidThinkingLevelFallback: false });
+		// Strict suffix handling: an unknown `:suffix` stays part of the id and fails instead of
+		// silently resolving to a different model.
+		const resolved = resolveModelReference(
+			{ text: modelSpec, thinkingSuffix: "strict", fuzzy: false },
+			available,
+			() => true,
+		);
+		const parsed =
+			resolved.status === "resolved"
+				? { model: resolved.model, thinkingLevel: resolved.thinkingLevel }
+				: { model: undefined, thinkingLevel: undefined };
 		if (!parsed.model) {
 			return `Unknown model "${modelSpec}". Use "provider/modelId" with an optional ":thinkingLevel" suffix (off, minimal, low, medium, high, xhigh, max).`;
 		}

@@ -106,7 +106,7 @@ import { createCompactionSummaryMessage, createCustomMessage } from "../../core/
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
-	parseModelPattern,
+	resolveModelReference,
 	resolveModelScopeFromModels,
 } from "../../core/model-resolver.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
@@ -4771,14 +4771,22 @@ export class InteractiveMode {
 		const panel = this.btwPanel;
 		const ownerSession = this.btwPanelSession ?? this.session;
 
-		// M2: use parseModelPattern to resolve model + optional thinking suffix.
+		// M2: resolve btw.model (optional `:thinking` suffix) against the owner session's catalog.
 		const btwModelRef = this.settingsManager.getBtwModel();
 		const available = ownerSession.modelRuntime.getModels();
 		let model = ownerSession.model;
 		// pi-ai's request-level ThinkingLevel has no "off" (absence means off).
 		let thinkingLevel: Exclude<ThinkingLevel, "off"> | undefined;
 		if (btwModelRef) {
-			const parsed = parseModelPattern(btwModelRef, [...available]);
+			const resolved = resolveModelReference(
+				{ text: btwModelRef, thinkingSuffix: "lenient", fuzzy: false },
+				[...available],
+				() => true,
+			);
+			const parsed =
+				resolved.status === "resolved"
+					? { model: resolved.model, thinkingLevel: resolved.thinkingLevel }
+					: { model: undefined, thinkingLevel: undefined };
 			if (!parsed.model) {
 				panel.setError(`Configured btw.model was not found: ${btwModelRef}`);
 				this.ui.requestRender();
