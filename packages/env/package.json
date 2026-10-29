@@ -25,7 +25,7 @@
 		"clean": "shx rm -rf dist",
 		"build": "tsc -p tsconfig.build.json",
 		"build:daemon": "cargo build --manifest-path daemon/Cargo.toml --locked",
-		"test": "vitest --run",
+		"test": "node scripts/test.mjs",
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"keywords": [
