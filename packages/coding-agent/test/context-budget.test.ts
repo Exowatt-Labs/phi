@@ -3,6 +3,7 @@ import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import type { Extension, ExtensionContext } from "../src/core/extensions/types.ts";
 import contextBudgetExtension from "../src/extensions/context-budget/index.ts";
+import { toolContext } from "./tool-context.ts";
 
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
 
@@ -108,7 +109,13 @@ describe("context-budget extension", () => {
 		const { extension, sent } = await loadBudget();
 		const checkpoint = extension.tools.get("checkpoint")?.definition;
 		expect(checkpoint).toBeDefined();
-		await checkpoint?.execute("call-1", { notes: "Keep this handoff." }, undefined, undefined, context(80_000));
+		await checkpoint?.execute(
+			"call-1",
+			{ notes: "Keep this handoff." },
+			undefined,
+			undefined,
+			toolContext(context(80_000)),
+		);
 		await invoke(extension, "turn_end", context(80_000));
 		expect(sent).toHaveLength(1);
 		expect(sent[0]?.message.content).toContain("The compaction window opens at 160k");

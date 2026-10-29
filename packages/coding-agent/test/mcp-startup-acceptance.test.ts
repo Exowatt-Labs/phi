@@ -25,6 +25,7 @@ vi.mock("@earendil-works/pi-coding-agent", () => ({
 import type { ExtensionContext } from "../src/core/extensions/types.ts";
 import mcpExtension from "../src/extensions/mcp/index.ts";
 import { createHarness } from "./suite/harness.ts";
+import { toolContext } from "./tool-context.ts";
 
 const SERVER_NAME = "held-http";
 const TOOL_NAME = "query_metrics";
@@ -204,7 +205,7 @@ async function executeFinder(
 ): Promise<unknown> {
 	const finder = harness.session.getToolDefinition(FINDER_TOOL_NAME);
 	if (!finder) throw new Error(`${FINDER_TOOL_NAME} was not registered`);
-	return finder.execute("acceptance-finder", params, undefined, undefined, {} as ExtensionContext);
+	return finder.execute("acceptance-finder", params, undefined, undefined, toolContext({} as ExtensionContext));
 }
 
 describe("native MCP startup acceptance", () => {

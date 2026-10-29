@@ -1,3 +1,4 @@
+import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager.ts";
 import {
@@ -180,19 +181,16 @@ describe("subagents orphaned background run reconciliation", () => {
 			runs,
 		};
 		if (background !== "omitted") details.background = background;
-		return {
-			type: "message",
-			...entryBase(),
-			message: {
-				role: "toolResult",
-				toolCallId: "call-1",
-				toolName: "subagent",
-				content: [{ type: "text", text: "Launched 1 subagent in the background" }],
-				isError: false,
-				timestamp: 0,
-				details,
-			},
+		const message: ToolResultMessage<SubagentToolDetails> = {
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "subagent",
+			content: [{ type: "text", text: "Launched 1 subagent in the background" }],
+			isError: false,
+			timestamp: 0,
+			details,
 		};
+		return { type: "message", ...entryBase(), message };
 	}
 
 	function resultsMessage(runs: SubagentRunSnapshot[]): SessionEntry {

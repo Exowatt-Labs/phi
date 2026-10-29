@@ -544,7 +544,6 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		const context: AgentContext = {
-			systemPrompt: "",
 			messages: [],
 			tools: [tool],
 		};
@@ -556,7 +555,7 @@ describe("agentLoop with AgentMessage", () => {
 		let streamCalls = 0;
 		const streamFn = () => {
 			const callNumber = ++streamCalls;
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				const message = createAssistantMessage(
 					[
@@ -605,7 +604,6 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		const context: AgentContext = {
-			systemPrompt: "",
 			messages: [],
 			tools: [tool],
 		};
@@ -617,7 +615,7 @@ describe("agentLoop with AgentMessage", () => {
 		let streamCalls = 0;
 		const streamFn = () => {
 			const callNumber = ++streamCalls;
-			const stream = new MockAssistantStream();
+			const stream = createAssistantMessageEventStream();
 			queueMicrotask(() => {
 				if (callNumber === 2) {
 					const message = createAssistantMessage(
@@ -1735,37 +1733,31 @@ describe("agentLoop with AgentMessage", () => {
 				receivedHandoff = newContext?.handoff;
 				return undefined;
 			},
-			shouldStopAfterTurn: () => true,
+			finishTurn: () => ({ action: "end" }),
 		};
 
 		let llmCalls = 0;
-		const stream = agentLoop(
-			[createUserMessage("work")],
-			{ systemPrompt: "", messages: [], tools: [tool] },
-			config,
-			undefined,
-			() => {
-				llmCalls++;
-				const mockStream = new MockAssistantStream();
-				queueMicrotask(() => {
-					mockStream.push({
-						type: "done",
-						reason: llmCalls === 1 ? "toolUse" : "stop",
-						message:
-							llmCalls === 1
-								? createAssistantMessage(
-										[
-											{ type: "toolCall", id: "reset", name: "work", arguments: { value: "reset" } },
-											{ type: "toolCall", id: "slow", name: "work", arguments: { value: "slow" } },
-										],
-										"toolUse",
-									)
-								: createAssistantMessage([{ type: "text", text: "done" }]),
-					});
+		const stream = agentLoop([createUserMessage("work")], { messages: [], tools: [tool] }, config, undefined, () => {
+			llmCalls++;
+			const mockStream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				mockStream.push({
+					type: "done",
+					reason: llmCalls === 1 ? "toolUse" : "stop",
+					message:
+						llmCalls === 1
+							? createAssistantMessage(
+									[
+										{ type: "toolCall", id: "reset", name: "work", arguments: { value: "reset" } },
+										{ type: "toolCall", id: "slow", name: "work", arguments: { value: "slow" } },
+									],
+									"toolUse",
+								)
+							: createAssistantMessage([{ type: "text", text: "done" }]),
 				});
-				return mockStream;
-			},
-		);
+			});
+			return mockStream;
+		});
 
 		for await (const _event of stream) {
 			// consume
@@ -1806,30 +1798,24 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let llmCalls = 0;
-		const stream = agentLoop(
-			[createUserMessage("work")],
-			{ systemPrompt: "", messages: [], tools: [tool] },
-			config,
-			undefined,
-			() => {
-				llmCalls++;
-				const mockStream = new MockAssistantStream();
-				queueMicrotask(() => {
-					mockStream.push({
-						type: "done",
-						reason: llmCalls === 1 ? "toolUse" : "stop",
-						message:
-							llmCalls === 1
-								? createAssistantMessage(
-										[{ type: "toolCall", id: "work", name: "work", arguments: { value: "run" } }],
-										"toolUse",
-									)
-								: createAssistantMessage([{ type: "text", text: "done" }]),
-					});
+		const stream = agentLoop([createUserMessage("work")], { messages: [], tools: [tool] }, config, undefined, () => {
+			llmCalls++;
+			const mockStream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				mockStream.push({
+					type: "done",
+					reason: llmCalls === 1 ? "toolUse" : "stop",
+					message:
+						llmCalls === 1
+							? createAssistantMessage(
+									[{ type: "toolCall", id: "work", name: "work", arguments: { value: "run" } }],
+									"toolUse",
+								)
+							: createAssistantMessage([{ type: "text", text: "done" }]),
 				});
-				return mockStream;
-			},
-		);
+			});
+			return mockStream;
+		});
 
 		for await (const _event of stream) {
 			// consume
@@ -1862,18 +1848,18 @@ describe("agentLoop with AgentMessage", () => {
 		const config: AgentLoopConfig = {
 			model: createModel(),
 			convertToLlm: identityConverter,
-			shouldStopAfterTurn: ({ newContext }) => {
+			finishTurn: ({ newContext }) => {
 				requestSeen = newContext !== undefined;
-				return true;
+				return { action: "end" };
 			},
 		};
 		const stream = agentLoop(
 			[createUserMessage("work")],
-			{ systemPrompt: "", messages: [], tools: [tool] },
+			{ messages: [], tools: [tool] },
 			config,
 			controller.signal,
 			() => {
-				const mockStream = new MockAssistantStream();
+				const mockStream = createAssistantMessageEventStream();
 				queueMicrotask(() => {
 					mockStream.push({
 						type: "done",
@@ -1925,30 +1911,24 @@ describe("agentLoop with AgentMessage", () => {
 		};
 
 		let llmCalls = 0;
-		const stream = agentLoop(
-			[createUserMessage("work")],
-			{ systemPrompt: "", messages: [], tools: [tool] },
-			config,
-			undefined,
-			() => {
-				llmCalls++;
-				const mockStream = new MockAssistantStream();
-				queueMicrotask(() => {
-					const message =
-						llmCalls === 1
-							? createAssistantMessage(
-									[
-										{ type: "toolCall", id: "reset", name: "work", arguments: { reset: true } },
-										{ type: "toolCall", id: "fail", name: "work", arguments: { reset: false } },
-									],
-									"toolUse",
-								)
-							: createAssistantMessage([{ type: "text", text: "done" }]);
-					mockStream.push({ type: "done", reason: llmCalls === 1 ? "toolUse" : "stop", message });
-				});
-				return mockStream;
-			},
-		);
+		const stream = agentLoop([createUserMessage("work")], { messages: [], tools: [tool] }, config, undefined, () => {
+			llmCalls++;
+			const mockStream = createAssistantMessageEventStream();
+			queueMicrotask(() => {
+				const message =
+					llmCalls === 1
+						? createAssistantMessage(
+								[
+									{ type: "toolCall", id: "reset", name: "work", arguments: { reset: true } },
+									{ type: "toolCall", id: "fail", name: "work", arguments: { reset: false } },
+								],
+								"toolUse",
+							)
+						: createAssistantMessage([{ type: "text", text: "done" }]);
+				mockStream.push({ type: "done", reason: llmCalls === 1 ? "toolUse" : "stop", message });
+			});
+			return mockStream;
+		});
 
 		for await (const _event of stream) {
 			// consume
@@ -2525,7 +2505,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 		it("resolves and executes a registered missing tool", async () => {
 			const executed: string[] = [];
 			const tool = makeDeferredTool(executed);
-			const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
+			const context: AgentContext = { messages: [], tools: [] };
 			let callIndex = 0;
 			const stream = agentLoop(
 				[createUserMessage("use deferred")],
@@ -2537,7 +2517,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 				},
 				undefined,
 				() => {
-					const result = new MockAssistantStream();
+					const result = createAssistantMessageEventStream();
 					queueMicrotask(() => {
 						const first = callIndex++ === 0;
 						result.push({
@@ -2566,7 +2546,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 		});
 
 		it("keeps an unresolvable inactive tool as not found", async () => {
-			const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
+			const context: AgentContext = { messages: [], tools: [] };
 			let callIndex = 0;
 			const stream = agentLoop(
 				[createUserMessage("use missing")],
@@ -2578,7 +2558,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 				},
 				undefined,
 				() => {
-					const result = new MockAssistantStream();
+					const result = createAssistantMessageEventStream();
 					queueMicrotask(() => {
 						const first = callIndex++ === 0;
 						result.push({
@@ -2628,7 +2608,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 					return { content: [{ type: "text", text: "parallel" }], details: {} };
 				},
 			} satisfies AgentTool;
-			const context: AgentContext = { systemPrompt: "", messages: [], tools: [parallel] };
+			const context: AgentContext = { messages: [], tools: [parallel] };
 			let callIndex = 0;
 			const stream = agentLoop(
 				[createUserMessage("use both")],
@@ -2643,7 +2623,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 				},
 				undefined,
 				() => {
-					const result = new MockAssistantStream();
+					const result = createAssistantMessageEventStream();
 					queueMicrotask(() => {
 						const first = callIndex++ === 0;
 						result.push({
@@ -2684,7 +2664,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 						},
 					}) satisfies AgentTool,
 			);
-			const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
+			const context: AgentContext = { messages: [], tools: [] };
 			let callIndex = 0;
 			const stream = agentLoop(
 				[createUserMessage("use both")],
@@ -2696,7 +2676,7 @@ describe("agentLoopContinue with AgentMessage", () => {
 				},
 				undefined,
 				() => {
-					const result = new MockAssistantStream();
+					const result = createAssistantMessageEventStream();
 					queueMicrotask(() => {
 						const first = callIndex++ === 0;
 						result.push({

@@ -22,6 +22,7 @@ import { loadBridgeConfig, serverConfigFingerprint } from "../src/extensions/mcp
 import { FINDER_TOOL_NAME } from "../src/extensions/mcp/finder.ts";
 import mcpExtension, { McpManager } from "../src/extensions/mcp/index.ts";
 import type { McpToolInfo } from "../src/extensions/mcp/protocol.ts";
+import { toolContext } from "./tool-context.ts";
 
 type Loaded = Awaited<ReturnType<typeof loadExtensionFromFactory>>;
 type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -300,7 +301,13 @@ describe("native MCP extension", () => {
 		await manager.beginSession(await loadBridgeConfig(agentDir), sessionContext);
 		await vi.waitFor(() => expect(tools.has("mcp_demo_ping")).toBe(true));
 		const finder = tools.get(FINDER_TOOL_NAME)!;
-		const firstLoad = await finder.execute("find", { query: "ping" } as never, undefined, undefined, sessionContext);
+		const firstLoad = await finder.execute(
+			"find",
+			{ query: "ping" } as never,
+			undefined,
+			undefined,
+			toolContext(sessionContext),
+		);
 		expect(firstLoad.details).toMatchObject({ added: ["mcp_demo_ping"] });
 		expect(firstLoad.content).toEqual([
 			expect.objectContaining({ type: "text", text: expect.stringContaining("Loaded 1 tool(s):") }),
@@ -333,7 +340,7 @@ describe("native MCP extension", () => {
 		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(false);
 
 		const finder = definition(extension, FINDER_TOOL_NAME);
-		await finder.execute("find", { query: "ping" } as never, undefined, undefined, context);
+		await finder.execute("find", { query: "ping" } as never, undefined, undefined, toolContext(context));
 		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(true);
 		expect(extensionActiveTools).toContain("mcp_demo_ping");
 		persistedEntries.push({
@@ -460,9 +467,21 @@ describe("native MCP extension", () => {
 		expect(firstTurn).toEqual([undefined]);
 
 		const finder = definition(extension, FINDER_TOOL_NAME);
-		const first = await finder.execute("find", { query: "ping" } as never, undefined, undefined, context);
+		const first = await finder.execute(
+			"find",
+			{ query: "ping" } as never,
+			undefined,
+			undefined,
+			toolContext(context),
+		);
 		expect(first.content[0]).toMatchObject({ text: expect.stringContaining("Read the lazy MCP contract.") });
-		const again = await finder.execute("find", { query: "ping" } as never, undefined, undefined, context);
+		const again = await finder.execute(
+			"find",
+			{ query: "ping" } as never,
+			undefined,
+			undefined,
+			toolContext(context),
+		);
 		expect(again.content[0]).toMatchObject({ text: expect.not.stringContaining("Read the lazy MCP contract.") });
 		const nextTurn = await invoke(extension, "before_agent_start", {
 			type: "before_agent_start",
@@ -581,7 +600,7 @@ describe("native MCP extension", () => {
 		const finder = definition(extension, FINDER_TOOL_NAME);
 		let settled = false;
 		const search = finder
-			.execute("find", { query: "ping", server: "demo" } as never, undefined, undefined, context)
+			.execute("find", { query: "ping", server: "demo" } as never, undefined, undefined, toolContext(context))
 			.then(() => {
 				settled = true;
 			});
@@ -721,7 +740,7 @@ describe("native MCP extension", () => {
 		const tool = definition(extension, "mcp_demo_ping");
 		let failure: unknown;
 		try {
-			await tool.execute("call", {}, undefined, undefined, context);
+			await tool.execute("call", {}, undefined, undefined, toolContext(context));
 		} catch (error) {
 			failure = error;
 		}
@@ -765,7 +784,7 @@ describe("native MCP extension", () => {
 		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_old")).toBe(true));
 
 		const oldTool = definition(extension, "mcp_demo_old");
-		await expect(oldTool.execute("old-call", {}, undefined, undefined, context)).rejects.toThrow(
+		await expect(oldTool.execute("old-call", {}, undefined, undefined, toolContext(context))).rejects.toThrow(
 			"MCP OAuth server rejected the request.",
 		);
 		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_new")).toBe(true));
@@ -902,7 +921,7 @@ describe("native MCP extension", () => {
 		expect(prompt).toContain(FINDER_TOOL_NAME);
 
 		// Calling an eager-listed tool must not persist a redundant finder load.
-		await ping.execute("call", {} as never, undefined, undefined, context);
+		await ping.execute("call", {} as never, undefined, undefined, toolContext(context));
 		expect(persistedEntries).toEqual([]);
 
 		const command = extension.commands.get("mcp");
@@ -911,7 +930,13 @@ describe("native MCP extension", () => {
 		expect(notify.mock.lastCall?.[0]).toContain("2 tools — lazy + 2 eager, 1/2 loaded");
 
 		const finder = definition(extension, FINDER_TOOL_NAME);
-		const found = await finder.execute("find", { query: "pong" } as never, undefined, undefined, context);
+		const found = await finder.execute(
+			"find",
+			{ query: "pong" } as never,
+			undefined,
+			undefined,
+			toolContext(context),
+		);
 		expect(extensionActiveTools).toEqual(expect.arrayContaining(["mcp_demo_ping", "mcp_demo_pong"]));
 		// The instructions are already in the system prompt; the finder must not repeat them.
 		expect(JSON.stringify(found.content)).not.toContain("Use ping first.");

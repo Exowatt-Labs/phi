@@ -713,7 +713,9 @@ describe("openai-responses provider defaults", () => {
 		});
 
 		it("leaves tool schema key order alone for OpenAI itself", async () => {
-			let capturedPayload: { tools?: Array<{ parameters?: unknown }> } | undefined;
+			let capturedPayload:
+				| { input?: Array<{ type?: string; tools?: Array<{ name?: string; parameters?: unknown }> }> }
+				| undefined;
 			vi.spyOn(globalThis, "fetch").mockResolvedValue(
 				new Response("data: [DONE]\n\n", { status: 200, headers: { "content-type": "text/event-stream" } }),
 			);
@@ -739,7 +741,10 @@ describe("openai-responses provider defaults", () => {
 			for await (const event of stream) {
 				if (event.type === "done" || event.type === "error") break;
 			}
-			const parameters = capturedPayload?.tools?.[0]?.parameters as Record<string, any>;
+			// gpt-5.4 declares its tools in additional_tools input items, not top-level `tools`.
+			const declared = capturedPayload?.input?.find((item) => item.type === "additional_tools")?.tools?.[0];
+			expect(declared?.name).toBe("edit");
+			const parameters = declared?.parameters as Record<string, any>;
 			expect(Object.keys(parameters.properties)).toEqual(["path", "edits"]);
 		});
 
