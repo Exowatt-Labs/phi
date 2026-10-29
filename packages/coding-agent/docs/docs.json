@@ -54,6 +54,10 @@
         {
           "title": "Tool Display",
           "path": "tool-display.md"
+        },
+        {
+          "title": "phi remote",
+          "path": "remote.md"
         }
       ]
     },
@@ -100,6 +104,10 @@
         {
           "title": "Session Format",
           "path": "session-format.md"
+        },
+        {
+          "title": "phi remote Protocol",
+          "path": "remote-protocol.md"
         }
       ]
     },
