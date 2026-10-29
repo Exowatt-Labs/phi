@@ -1,0 +1,411 @@
+/**
+ * phi remote, session side, end to end: a real AgentSession (faux model, fake tools) with the
+ * built-in `remote` extension, talking to a fake hub on a temp PI_REMOTE_DIR socket.
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createEventBus } from "../src/core/event-bus.ts";
+import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
+import { builtInExtensions } from "../src/extensions/index.ts";
+import remoteExtension, { resetRemoteState } from "../src/extensions/remote/index.ts";
+import type { TranscriptItem } from "../src/remote/protocol.ts";
+import { createHarnessWithExtensions, type FauxResponseInput, type Harness } from "./test-harness.ts";
+
+type Frame = any;
+
+class FakeHub {
+	readonly connections: { socket: Socket; frames: Frame[] }[] = [];
+	private server!: Server;
+	private nextId = 0;
+	readonly path: string;
+
+	constructor(dir: string) {
+		this.path = join(dir, "hub.sock");
+	}
+
+	async listen(): Promise<void> {
+		this.server = createServer((socket) => {
+			const connection = { socket, frames: [] as Frame[] };
+			this.connections.push(connection);
+			let buffer = "";
+			socket.setEncoding("utf8");
+			socket.on("data", (chunk: string) => {
+				buffer += chunk;
+				let newline = buffer.indexOf("\n");
+				while (newline !== -1) {
+					const line = buffer.slice(0, newline);
+					buffer = buffer.slice(newline + 1);
+					newline = buffer.indexOf("\n");
+					const frame = JSON.parse(line);
+					connection.frames.push(frame);
+					if (frame.t === "register") socket.write(`${JSON.stringify({ t: "registered", hubId: "hub-test" })}\n`);
+				}
+			});
+			socket.on("error", () => undefined);
+		});
+		await new Promise<void>((resolve) => this.server.listen(this.path, resolve));
+	}
+
+	get frames(): Frame[] {
+		return this.connections.flatMap((connection) => connection.frames);
+	}
+
+	write(raw: string, index = 0): void {
+		this.connections[index].socket.write(raw);
+	}
+
+	async request(op: string, args: Record<string, unknown> = {}, index = 0): Promise<Frame> {
+		const id = `r${++this.nextId}`;
+		this.write(`${JSON.stringify({ t: "req", id, op, args })}\n`, index);
+		return waitFor(() => this.connections[index].frames.find((frame) => frame.t === "reply" && frame.re === id));
+	}
+
+	upserts(): TranscriptItem[] {
+		return this.frames.filter((f) => f.t === "event" && f.event.type === "item.upsert").map((f) => f.event.item);
+	}
+
+	async close(): Promise<void> {
+		for (const connection of this.connections) connection.socket.destroy();
+		await new Promise<void>((resolve) => this.server.close(() => resolve()));
+	}
+}
+
+async function waitFor<T>(probe: () => T | undefined | false, timeoutMs = 5000): Promise<T> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		const value = probe();
+		if (value) return value;
+		if (Date.now() > deadline) throw new Error("timed out");
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+}
+
+const readTool: AgentTool = {
+	name: "read",
+	label: "Read",
+	description: "Read a file",
+	parameters: Type.Object({ path: Type.String() }),
+	execute: async (_id, params) => ({
+		content: [{ type: "text", text: `contents of ${(params as { path: string }).path}` }],
+		details: {},
+	}),
+};
+
+const bashTool: AgentTool = {
+	name: "bash",
+	label: "Bash",
+	description: "Run a command",
+	parameters: Type.Object({ command: Type.String() }),
+	execute: async (_id, _params, _signal, onUpdate) => {
+		onUpdate?.({ content: [{ type: "text", text: "total 0" }], details: {} });
+		return { content: [{ type: "text", text: "total 0\n-rw-r--r-- app.ts" }], details: {} };
+	},
+};
+
+async function startSession(responses: FauxResponseInput[], mode: "rpc" | "print" | "tui" = "rpc"): Promise<Harness> {
+	const harness = await createHarnessWithExtensions({
+		responses,
+		tools: [readTool, bashTool],
+		baseToolsOverride: { read: readTool, bash: bashTool },
+		extensionFactories: [{ name: "remote", factory: remoteExtension }],
+	});
+	await harness.session.bindExtensions({ mode });
+	return harness;
+}
+
+describe("phi remote session extension", () => {
+	let dir: string;
+	let hub: FakeHub;
+	let harness: Harness | undefined;
+
+	beforeEach(async () => {
+		dir = mkdtempSync(join(tmpdir(), "phr-"));
+		vi.stubEnv("PI_REMOTE_DIR", dir);
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv("PHI_REMOTE", undefined);
+		vi.stubEnv("PHI_REMOTE_SPAWN_ID", undefined);
+		hub = new FakeHub(dir);
+	});
+
+	afterEach(async () => {
+		if (harness) {
+			await harness.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			harness.cleanup();
+			harness = undefined;
+		}
+		resetRemoteState();
+		await hub.close().catch(() => undefined);
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	it("is a hidden built-in", () => {
+		expect(builtInExtensions).toContainEqual({ name: "remote", factory: remoteExtension, hidden: true });
+	});
+
+	it("streams a realistic turn with ids identical between live upserts and the snapshot", async () => {
+		await hub.listen();
+		harness = await startSession([
+			{
+				thinking: "Let me look at the file and the directory.",
+				text: "Checking two things.",
+				toolCalls: [
+					{ id: "call_read", name: "read", args: { path: "src/app.ts" } },
+					{ id: "call_bash", name: "bash", args: { command: "ls -la" } },
+				],
+			},
+			"All done: app.ts exists.",
+		]);
+		const register = await waitFor(() => hub.frames.find((frame) => frame.t === "register"));
+		expect(register.v).toBe(1);
+		expect(register.session).toMatchObject({
+			sessionId: harness.session.sessionId,
+			kind: "interactive",
+			status: "idle",
+			pid: process.pid,
+			model: { provider: "faux", id: "faux-1" },
+			thinkingLevel: "off",
+		});
+
+		// A prompt from the phone on an idle session starts a turn.
+		const reply = await hub.request("prompt", { text: "Look at app.ts", mode: "auto" });
+		expect(reply).toMatchObject({ ok: true });
+		await waitFor(() => hub.upserts().some((item) => item.kind === "assistant" && item.text.startsWith("All done")));
+		await waitFor(() =>
+			hub.frames.some(
+				(frame) => frame.t === "event" && frame.event.type === "state" && frame.event.state.status === "idle",
+			),
+		);
+
+		const snapshot = await hub.request("snapshot", {});
+		expect(snapshot.ok).toBe(true);
+		const items: TranscriptItem[] = snapshot.data.items;
+		expect(snapshot.data.hasMore).toBe(false);
+		expect(snapshot.data.state).toEqual({ status: "idle" });
+		expect(items.map((item) => item.kind)).toEqual(["user", "assistant", "tool", "tool", "assistant"]);
+
+		const [user, first, read, bash, last] = items;
+		expect(user).toMatchObject({ kind: "user", text: "Look at app.ts" });
+		expect(user.id).toMatch(/^u:\d+$/);
+		expect(first).toMatchObject({
+			kind: "assistant",
+			text: "Checking two things.",
+			thinking: "Let me look at the file and the directory.",
+			model: "faux-1",
+		});
+		expect(first).not.toHaveProperty("streaming");
+		expect(first.id).toMatch(/^a:\d+$/);
+		expect(read).toMatchObject({
+			kind: "tool",
+			toolCallId: "call_read",
+			name: "read",
+			summary: "read  src/app.ts",
+			args: { path: "src/app.ts" },
+			status: "ok",
+			output: "contents of src/app.ts",
+		});
+		expect(read.id).toBe(`t:${first.ts}:call_read`);
+		expect(bash).toMatchObject({ summary: "bash  ls -la", status: "ok", output: "total 0\n-rw-r--r-- app.ts" });
+		expect(last).toMatchObject({ kind: "assistant", text: "All done: app.ts exists." });
+
+		// Every snapshot item is exactly the last live upsert for its id.
+		const live = new Map<string, TranscriptItem>();
+		for (const item of hub.upserts()) live.set(item.id, item);
+		for (const item of items) expect(live.get(item.id)).toEqual(item);
+		// The assistant streamed: its first upsert carried streaming:true.
+		expect(hub.upserts().find((item) => item.id === first.id)).toMatchObject({ streaming: true });
+		// A tool went through running before ok.
+		expect(hub.upserts().find((item) => item.id === bash.id)).toMatchObject({ status: "running" });
+
+		// Summary upserts are trailing-edge: the settled one arrives within the throttle window.
+		const summary = await waitFor(
+			() =>
+				hub.frames
+					.filter((frame) => frame.t === "upsert" && frame.session.status === "idle" && frame.session.lastText)
+					.at(-1)?.session,
+		);
+		expect(summary).toMatchObject({ status: "idle", name: "Look at app.ts", lastText: "All done: app.ts exists." });
+		// No redundant re-sends: consecutive upserts of one item always differ.
+		const byId = new Map<string, string[]>();
+		for (const item of hub.upserts()) byId.set(item.id, [...(byId.get(item.id) ?? []), JSON.stringify(item)]);
+		for (const versions of byId.values()) {
+			for (let index = 1; index < versions.length; index++) expect(versions[index]).not.toBe(versions[index - 1]);
+		}
+
+		// History pages older items with the same ids.
+		const history = await hub.request("history", { before: read.id, limit: 2 });
+		expect(history.data).toEqual({ items: [user, first], hasMore: false });
+		const page = await hub.request("snapshot", { limit: 2 });
+		expect(page.data.items).toEqual([bash, last]);
+		expect(page.data.hasMore).toBe(true);
+		expect(await hub.request("history", { before: "u:1" })).toMatchObject({
+			ok: false,
+			error: { code: "not_found" },
+		});
+	});
+
+	it("steers a working session and routes followUp", async () => {
+		await hub.listen();
+		harness = await startSession([{ text: "working on it", delayMs: 300 }, "steered reply"]);
+		await waitFor(() => hub.frames.find((frame) => frame.t === "register"));
+		const run = harness.session.prompt("start");
+		await waitFor(() =>
+			hub.frames.some((f) => f.t === "event" && f.event.type === "state" && f.event.state.status === "working"),
+		);
+		expect(await hub.request("prompt", { text: "also check the tests" })).toMatchObject({ ok: true });
+		await run;
+		await harness.session.waitForIdle();
+		await waitFor(() => hub.upserts().some((item) => item.kind === "assistant" && item.text === "steered reply"));
+		const snapshot = await hub.request("snapshot");
+		expect(snapshot.data.items.map((item: TranscriptItem) => [item.kind, "text" in item ? item.text : ""])).toEqual([
+			["user", "start"],
+			["assistant", "working on it"],
+			["user", "also check the tests"],
+			["assistant", "steered reply"],
+		]);
+		expect(harness.faux.callCount).toBe(2);
+	});
+
+	it("answers models / setModel / setThinking / abort / close and rejects bad requests", async () => {
+		await hub.listen();
+		harness = await startSession(["ok"]);
+		await waitFor(() => hub.frames.find((frame) => frame.t === "register"));
+
+		const models = await hub.request("models");
+		expect(models.ok).toBe(true);
+		expect(models.data.current).toEqual({ provider: "faux", id: "faux-1" });
+		expect(models.data.models).toContainEqual({
+			provider: "faux",
+			id: "faux-1",
+			name: "Faux Model",
+			reasoning: false,
+		});
+		expect(models.data.thinkingLevels).toEqual(["off"]);
+		expect(models.data.thinkingLevel).toBe("off");
+
+		expect(await hub.request("setModel", { provider: "nope", modelId: "nothing" })).toMatchObject({
+			ok: false,
+			error: { code: "not_found" },
+		});
+		expect(await hub.request("setModel", { provider: "faux", modelId: "faux-1" })).toMatchObject({ ok: true });
+		expect(await hub.request("setThinking", { level: "sideways" })).toMatchObject({
+			ok: false,
+			error: { code: "bad_request" },
+		});
+		expect(await hub.request("setThinking", { level: "high" })).toMatchObject({ ok: true });
+		expect(await hub.request("abort")).toMatchObject({ ok: true });
+		expect(await hub.request("close")).toMatchObject({ ok: false, error: { code: "forbidden" } });
+		expect(await hub.request("teleport")).toMatchObject({ ok: false, error: { code: "bad_request" } });
+		expect(await hub.request("prompt", { text: "x", mode: "sometimes" })).toMatchObject({
+			ok: false,
+			error: { code: "bad_request" },
+		});
+		expect(
+			await hub.request("prompt", { text: "x", images: [{ mimeType: "image/tiff", data: "AAAA" }] }),
+		).toMatchObject({ ok: false, error: { code: "bad_request" } });
+	});
+
+	it("re-registers on the same connection when the session id changes", async () => {
+		await hub.listen();
+		const runtime = createExtensionRuntime();
+		runtime.getSessionName = () => undefined;
+		runtime.getThinkingLevel = () => "off";
+		const context = (sessionId: string) =>
+			({
+				mode: "tui",
+				cwd: "/tmp/project",
+				model: undefined,
+				sessionManager: {
+					getSessionId: () => sessionId,
+					getLeafId: () => null,
+					getBranch: () => [],
+					getEntries: () => [],
+					getEntry: () => undefined,
+				},
+				isIdle: () => true,
+				getContextUsage: () => undefined,
+			}) as never;
+		const load = () =>
+			loadExtensionFromFactory(remoteExtension, process.cwd(), createEventBus(), runtime, "<inline:remote>");
+		const invoke = async (
+			extension: Awaited<ReturnType<typeof load>>,
+			name: string,
+			event: unknown,
+			ctx: unknown,
+		) => {
+			for (const handler of extension.handlers.get(name) ?? []) await handler(event, ctx);
+		};
+
+		const first = await load();
+		await invoke(first, "session_start", { type: "session_start", reason: "startup" }, context("session-one"));
+		await waitFor(() =>
+			hub.frames.find((frame) => frame.t === "register" && frame.session.sessionId === "session-one"),
+		);
+		// /new: the old instance shuts down, a fresh one starts with a new session id.
+		await invoke(first, "session_shutdown", { type: "session_shutdown", reason: "new" }, context("session-one"));
+		const second = await load();
+		await invoke(second, "session_start", { type: "session_start", reason: "new" }, context("session-two"));
+		await waitFor(() =>
+			hub.frames.find((frame) => frame.t === "register" && frame.session.sessionId === "session-two"),
+		);
+		expect(hub.connections).toHaveLength(1);
+		expect(hub.connections[0].frames.filter((frame) => frame.t === "register")).toHaveLength(2);
+
+		await invoke(second, "session_shutdown", { type: "session_shutdown", reason: "quit" }, context("session-two"));
+		await waitFor(() => hub.connections[0].socket.destroyed || hub.connections[0].socket.readableEnded);
+	});
+
+	it("stays quiet without a hub and shrugs off garbage from one", async () => {
+		// No socket at all: the session works and nothing connects.
+		harness = await startSession(["fine"]);
+		await harness.session.prompt("hello");
+		expect(harness.session.messages.at(-1)).toMatchObject({ role: "assistant" });
+		await harness.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		harness.cleanup();
+
+		await hub.listen();
+		harness = await startSession(["still fine"]);
+		await waitFor(() => hub.frames.find((frame) => frame.t === "register"));
+		hub.write('not json\n{"t":42}\n[1,2]\n{"t":"req"}\n{"t":"req","id":"g1","op":"snapshot","args":7}\n');
+		const reply = await waitFor(() => hub.frames.find((frame) => frame.t === "reply" && frame.re === "g1"));
+		expect(reply.ok).toBe(true);
+		await harness.session.prompt("hello again");
+		expect(harness.session.messages.at(-1)).toMatchObject({ role: "assistant" });
+		expect((await hub.request("snapshot")).data.items.map((item: TranscriptItem) => item.kind)).toEqual([
+			"user",
+			"assistant",
+		]);
+	});
+
+	it("does not connect in print mode", async () => {
+		await hub.listen();
+		harness = await startSession(["ok"], "print");
+		await harness.session.prompt("hi");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		expect(hub.connections).toHaveLength(0);
+	});
+
+	it("loads nothing in nested subagents or with PHI_REMOTE=0", async () => {
+		for (const [name, value] of [
+			["PI_SUBAGENT_ID", "child-run"],
+			["PHI_REMOTE", "0"],
+		] as const) {
+			vi.stubEnv(name, value);
+			const extension = await loadExtensionFromFactory(
+				remoteExtension,
+				process.cwd(),
+				createEventBus(),
+				createExtensionRuntime(),
+				"<inline:remote>",
+			);
+			expect(extension.handlers.size).toBe(0);
+			expect(extension.commands.size).toBe(0);
+			vi.unstubAllEnvs();
+		}
+	});
+});

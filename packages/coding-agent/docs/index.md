@@ -49,6 +49,7 @@ For the full first-run flow, see [Quickstart](quickstart.md).
 - [Sessions](sessions.md) - session management, branching, and tree navigation.
 - [Compaction](compaction.md) - context compaction and branch summarization.
 - [`/loop`](loop.md) - bounded autonomous task control with verification and live visibility.
+- [phi remote](remote.md) - see and drive every phi session on this machine from the phi iPhone app.
 
 ## Customization
 
@@ -71,6 +72,7 @@ For the full first-run flow, see [Quickstart](quickstart.md).
 
 - [Environment variables](environment-variables.md) - Pi process configuration and session metadata available to bash tools.
 - [Session format](session-format.md) - JSONL session file format, entry types, and SessionManager API.
+- [phi remote protocol](remote-protocol.md) - the hub ↔ app WebSocket contract (v1).
 
 ## Platform setup
 

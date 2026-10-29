@@ -74,6 +74,7 @@ import { runMigrations, showDeprecationWarnings } from "./migrations.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
+import { runRemoteCommand } from "./remote/cli.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
@@ -560,6 +561,11 @@ export async function main(args: string[], options?: MainOptions) {
 		printCredentialPrintHelp();
 		process.exitCode = 0;
 		return;
+	}
+
+	// `phi remote ...` (hub for the phone app) needs no settings, migrations or session startup.
+	if (args[0] === "remote") {
+		process.exit(await runRemoteCommand(args.slice(1)));
 	}
 
 	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];
