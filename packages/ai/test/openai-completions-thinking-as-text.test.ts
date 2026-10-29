@@ -11,6 +11,7 @@ import type {
 	OpenAICompletionsCompat,
 	Usage,
 } from "../src/types.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 const emptyUsage: Usage = {
 	input: 0,
@@ -42,16 +43,17 @@ const compat = {
 	thinkingTokenBudgetField: undefined,
 	supportsStrictMode: true,
 	supportsOpenAIGrammarTools: false,
+	supportsMidConvoSystemMessages: false,
+	supportsMidConvoToolAdditions: false,
 	cacheControlFormat: undefined,
 	sendSessionAffinityHeaders: false,
 	sessionAffinityFormat: "openai",
 	supportsLongCacheRetention: true,
 } satisfies Omit<
 	Required<OpenAICompletionsCompat>,
-	"cacheControlFormat" | "deferredToolsMode" | "sendReasoningEffortOff" | "thinkingTokenBudgetField" | "vllmPriority"
+	"cacheControlFormat" | "sendReasoningEffortOff" | "thinkingTokenBudgetField" | "vllmPriority"
 > & {
 	cacheControlFormat?: OpenAICompletionsCompat["cacheControlFormat"];
-	deferredToolsMode?: OpenAICompletionsCompat["deferredToolsMode"];
 	sendReasoningEffortOff?: OpenAICompletionsCompat["sendReasoningEffortOff"];
 	thinkingTokenBudgetField?: OpenAICompletionsCompat["thinkingTokenBudgetField"];
 };
@@ -118,11 +120,13 @@ describe("openai-completions thinking-as-text replay", () => {
 	it("serializes same-model thinking-plus-text replay as assistant text parts", () => {
 		const messages = convertMessages(
 			buildModel(),
-			buildContext(
-				buildAssistant([
-					{ type: "thinking", thinking: "internal reasoning" },
-					{ type: "text", text: "visible answer" },
-				]),
+			normalizeContext(
+				buildContext(
+					buildAssistant([
+						{ type: "thinking", thinking: "internal reasoning" },
+						{ type: "text", text: "visible answer" },
+					]),
+				),
 			),
 			compat,
 		);
@@ -139,7 +143,7 @@ describe("openai-completions thinking-as-text replay", () => {
 	it("serializes same-model thinking-only replay as assistant text parts", () => {
 		const messages = convertMessages(
 			buildModel(),
-			buildContext(buildAssistant([{ type: "thinking", thinking: "internal reasoning" }])),
+			normalizeContext(buildContext(buildAssistant([{ type: "thinking", thinking: "internal reasoning" }]))),
 			compat,
 		);
 
@@ -199,11 +203,13 @@ describe("openai-completions thinking-as-text replay", () => {
 			const events = await collectEvents(
 				streamOpenAICompletions(
 					buildModel(`http://127.0.0.1:${port}`),
-					buildContext(
-						buildAssistant([
-							{ type: "thinking", thinking: "internal reasoning" },
-							{ type: "text", text: "visible answer" },
-						]),
+					normalizeContext(
+						buildContext(
+							buildAssistant([
+								{ type: "thinking", thinking: "internal reasoning" },
+								{ type: "text", text: "visible answer" },
+							]),
+						),
 					),
 					{ apiKey: "test-key" },
 				),

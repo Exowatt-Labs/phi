@@ -93,7 +93,9 @@ export class FooterComponent implements Component {
 		let lastRouting: AssistantMessage["routing"] | undefined;
 
 		for (const entry of this.session.sessionManager.getEntries()) {
-			if (entry.type === "message" && entry.message.role === "assistant") {
+			if (entry.type === "usage") {
+				addUsageToTotals(usageTotals, entry.usage);
+			} else if (entry.type === "message" && entry.message.role === "assistant") {
 				addUsageToTotals(usageTotals, entry.message.usage);
 				if (isAutoRouted(entry.message)) {
 					lastRouting = entry.message.routing;

@@ -97,16 +97,7 @@ When closing issues via commit:
 
 ## Testing pi Interactive Mode with tmux
 
-Run the TUI in a controlled terminal (from the repo root):
-
-```bash
-tmux new-session -d -s pi-test -x 80 -y 24
-tmux send-keys -t pi-test "./pi-test.sh" Enter
-sleep 3 && tmux capture-pane -t pi-test -p     # capture after startup
-tmux send-keys -t pi-test "your prompt here" Enter
-tmux send-keys -t pi-test Escape               # special keys (also C-o for ctrl+o, etc.)
-tmux kill-session -t pi-test
-```
+For testing pi's interactive mode, load and follow [.pi/skills/interactive-testing.md](.pi/skills/interactive-testing.md).
 
 ## Changelog
 
@@ -122,12 +113,12 @@ Rules:
 
 Attribution:
 
-- Internal (from issues): `Fixed foo bar ([#123](https://github.com/earendil-works/pi-mono/issues/123))`
-- External contributions: `Added feature X ([#456](https://github.com/earendil-works/pi-mono/pull/456) by [@username](https://github.com/username))`
+- Internal (from issues): `Fixed foo bar ([#123](https://github.com/earendil-works/pi/issues/123))`
+- External contributions: `Added feature X ([#456](https://github.com/earendil-works/pi/pull/456) by [@username](https://github.com/username))`
 
 ## Releasing
 
-**This fork does not publish to any package registry.** phi ships as a prebuilt binary through the Forca feed. Upstream's npm path does not exist here: the fork removed upstream's workflows in `2976043a2`, so there is no `.github/workflows/build-binaries.yml` and no `publish-npm` job, and nothing consumes `packages/coding-agent/install-lock` at install time. Do not run `npm run release:patch` / `release:minor` / `release:major` / `publish` — those are upstream's registry flow and would tag `vX.Y.Z` and attempt a publish. The authoritative process is [We own phi — change it, then ship it](docs/fork/ownership-and-shipping.md); the user-facing side is [Install phi](docs/install.md).
+**This fork does not publish to any package registry.** phi ships as a prebuilt binary through the Forca feed. Upstream's npm path does not exist here: the fork removed upstream's workflows in `2976043a2`, so there is no `.github/workflows/build-binaries.yml` and no `publish-npm` job, and nothing consumes `packages/coding-agent/install-lock` at install time. Do not run `npm run release:patch` / `release:minor` / `release:major` / `publish` — those are upstream's registry flow and would tag `vX.Y.Z` and attempt a publish. The authoritative process is [We own phi — change it, then ship it](docs/fork/ownership-and-shipping.md); the user-facing side is [Install phi](docs/install.md). Upstream's `.pi/skills/release.md` describes that registry flow too and does not apply here.
 
 **Lockstep versioning**: all packages share one version; every release updates all together. `patch` = fixes + additions, `minor` = breaking changes. No major releases. `scripts/generate-coding-agent-install-lock.mjs` enforces this — every `@earendil-works/pi-*` entry must equal the installer version, so bumping one package alone fails `npm run check`.
 

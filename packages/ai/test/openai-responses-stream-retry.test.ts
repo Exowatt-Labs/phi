@@ -6,7 +6,8 @@ import type {
 } from "openai/resources/responses/responses.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type OpenAIResponsesOptions, stream as streamOpenAIResponses } from "../src/api/openai-responses.ts";
-import type { AssistantMessageEvent, Context, Model } from "../src/types.ts";
+import type { AssistantMessageEvent, Model } from "../src/types.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 type MockAttempt = {
 	events?: readonly ResponseStreamEvent[];
@@ -87,11 +88,11 @@ const model: Model<"openai-responses"> = {
 	maxTokens: 100,
 };
 
-const context: Context = {
+const context = normalizeContext({
 	systemPrompt: "",
 	messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 }],
 	tools: [],
-};
+});
 
 const exowattModel: Model<"openai-responses"> = {
 	...model,
@@ -422,7 +423,7 @@ describe("OpenAI Responses streaming retries", () => {
 
 		expect(mockState.calls).toBe(1);
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toBe("OpenAI API error (503): callback failed");
+		expect(result.errorMessage).toBe("exowatt API error (503): callback failed");
 		expect(result.errorMessage).not.toContain("upstream");
 		expect(result.errorMessage).not.toContain("retry");
 	});
@@ -457,7 +458,7 @@ describe("OpenAI Responses streaming retries", () => {
 
 		expect(mockState.calls).toBe(1);
 		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("OpenAI API error (403)");
+		expect(result.errorMessage).toContain("exowatt API error (403)");
 		expect(result.errorMessage).toContain("blocked by gateway policy");
 		expect(result.errorMessage).not.toContain("retry the request or choose another model");
 	});

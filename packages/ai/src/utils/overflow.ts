@@ -60,15 +60,20 @@ const OVERFLOW_PATTERNS = [
 	/context[_ ]length[_ ]exceeded/i, // Generic fallback
 	/too many tokens/i, // Generic fallback
 	/token limit exceeded/i, // Generic fallback
-	// Cerebras: 400/413 with no body. Deliberately unanchored: phi prefixes a
-	// provider error with the model it asked (`exowatt/terra: 400 status code (no
-	// body)`), which an anchored pattern stops matching. `(no body)` is specific
-	// enough on its own — it is the OpenAI SDK's wording for an error response that
-	// carried nothing to parse.
-	/4(?:00|13)\s*(?:status code)?\s*\(no body\)/i,
 	/(?:max_output_tokens|max_tokens|max_completion_tokens)[\s\S]{0,200}integer_below_min_value|integer_below_min_value[\s\S]{0,200}(?:max_output_tokens|max_tokens|max_completion_tokens)/i, // LiteLLM/OpenAI-compatible gateways: a computed below-minimum output budget means the input filled the context window, so compaction is the right recovery
 	/(?:invalid\s+['"\\]*(?:max_output_tokens|max_tokens|max_completion_tokens)['"\\]*\s*:\s*)integer\s+below\s+minimum\s+value/i, // LiteLLM/OpenAI-compatible gateways: human-readable below-minimum output budget is semantically context overflow
 ];
+
+/**
+ * Cerebras: 400/413 with no body (other providers send a bodyless 400/413 for
+ * unrelated failures, so this only counts for `provider === "cerebras"`).
+ * Deliberately unanchored: phi prefixes a provider error with the model it asked
+ * (`cerebras/<model>: 400 status code (no body)`), which an anchored pattern
+ * stops matching when `providerErrorMessage` is absent. `(no body)` is specific
+ * enough on its own; it is the OpenAI SDK's wording for an error response that
+ * carried nothing to parse.
+ */
+const CEREBRAS_BODYLESS_OVERFLOW_PATTERN = /4(?:00|13)\s*(?:status code)?\s*\(no body\)/i;
 
 /**
  * Patterns that indicate non-overflow errors (e.g. rate limiting, server errors).
@@ -152,8 +157,17 @@ export function isContextOverflow(message: AssistantMessage, contextWindow?: num
 		const errorMessage = message.providerErrorMessage ?? message.errorMessage;
 		// Skip messages matching known non-overflow patterns (e.g. throttling / rate-limit)
 		const isNonOverflow = NON_OVERFLOW_PATTERNS.some((p) => p.test(errorMessage));
-		if (!isNonOverflow && OVERFLOW_PATTERNS.some((p) => p.test(errorMessage))) {
-			return true;
+		if (!isNonOverflow) {
+			if (OVERFLOW_PATTERNS.some((p) => p.test(errorMessage))) {
+				return true;
+			}
+			// phi: the Exowatt LiteLLM gateway fronts Cerebras-served groups and forwards the same bodyless 400/413.
+			if (
+				(message.provider === "cerebras" || message.provider === "exowatt") &&
+				CEREBRAS_BODYLESS_OVERFLOW_PATTERN.test(errorMessage)
+			) {
+				return true;
+			}
 		}
 	}
 

@@ -14,6 +14,7 @@ import {
 	setDefaultStreamIdleTimeoutMs,
 	withStreamIdleGuard,
 } from "../src/utils/stream-idle-guard.ts";
+import { normalizeContext } from "../src/utils/transcript.ts";
 
 const model: Model<"openai-completions"> = {
 	id: "gpt-test",
@@ -302,7 +303,10 @@ describe("guardStreamIdle", () => {
 
 	it("preserves guard activity through the simple-stream adapter boundary", () => {
 		const onStreamActivity = vi.fn();
-		const options = buildBaseOptions(model, { messages: [] }, { idleTimeoutMs: 1234, onStreamActivity });
+		const options = buildBaseOptions(model, normalizeContext({ messages: [] }), {
+			idleTimeoutMs: 1234,
+			onStreamActivity,
+		});
 
 		expect(options.idleTimeoutMs).toBe(1234);
 		options.onStreamActivity?.();

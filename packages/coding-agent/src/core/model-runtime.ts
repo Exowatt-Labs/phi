@@ -30,6 +30,7 @@ import {
 	type ModelsSimpleStreamOptions,
 	type ModelsStore,
 	type MutableModels,
+	normalizeContext,
 	type Provider,
 	type ProviderHeaders,
 	type ProviderRequestOptions,
@@ -653,13 +654,18 @@ export class ModelRuntime implements Models {
 		context: Context,
 		options?: ModelsApiStreamOptions<TApi>,
 	): AssistantMessageEventStream {
+		const transcript = normalizeContext(context);
 		return lazyStream(model, async () => {
 			const prepared = await this.prepareRequest(
 				model,
 				options as (StreamOptions & ModelsRequestTransforms) | undefined,
 			);
 			return withStreamIdleGuard(prepared.model as Model<TApi>, prepared.options, (guardedOptions) =>
-				prepared.provider.stream(prepared.model as Model<TApi>, context, guardedOptions as ApiStreamOptions<TApi>),
+				prepared.provider.stream(
+					prepared.model as Model<TApi>,
+					transcript,
+					guardedOptions as ApiStreamOptions<TApi>,
+				),
 			);
 		});
 	}
@@ -673,10 +679,11 @@ export class ModelRuntime implements Models {
 	}
 
 	streamSimple(model: Model<Api>, context: Context, options?: ModelsSimpleStreamOptions): AssistantMessageEventStream {
+		const transcript = normalizeContext(context);
 		return lazyStream(model, async () => {
 			const prepared = await this.prepareRequest(model, options);
 			return withStreamIdleGuard(prepared.model, prepared.options, (guardedOptions) =>
-				prepared.provider.streamSimple(prepared.model, context, guardedOptions as SimpleStreamOptions),
+				prepared.provider.streamSimple(prepared.model, transcript, guardedOptions as SimpleStreamOptions),
 			);
 		});
 	}
