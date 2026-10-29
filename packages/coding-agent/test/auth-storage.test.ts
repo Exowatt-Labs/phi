@@ -114,7 +114,8 @@ describe("AuthStorage", () => {
 	});
 
 	test("keeps a coalesced reload alive while another credential reader is waiting", async () => {
-		writeAuthJson({ anthropic: { type: "api_key", key: "old" } });
+		// Different length from "new": on coarse-timestamp filesystems (CI overlayfs) equal-size rewrites keep the same revision.
+		writeAuthJson({ anthropic: { type: "api_key", key: "stale" } });
 		const storage = AuthStorage.create(authJsonPath);
 		writeAuthJson({ anthropic: { type: "api_key", key: "new" } });
 		let grantLock: (() => void) | undefined;
