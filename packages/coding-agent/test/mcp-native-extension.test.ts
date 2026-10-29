@@ -1,4 +1,13 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -609,6 +618,42 @@ describe("native MCP extension", () => {
 		release();
 		await search;
 		expect(settled).toBe(true);
+	});
+
+	it("fails a server that needs a sign-in at once when headless, and the finder never retries it", async () => {
+		writeConfig();
+		const previousBrowserAuth = process.env.PHI_MCP_BROWSER_AUTH;
+		delete process.env.PHI_MCP_BROWSER_AUTH;
+		try {
+			fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("unauthorized", { status: 401 }));
+			const extension = await load();
+			const started = Date.now();
+			await invoke(extension, "session_start", { type: "session_start" });
+			const finder = definition(extension, FINDER_TOOL_NAME);
+			const search = async (params: Record<string, unknown>) => {
+				const result = await finder.execute("find", params as never, undefined, undefined, toolContext(context));
+				return (result.content[0] as { text: string }).text;
+			};
+
+			const first = await search({ query: "ping" });
+			expect(Date.now() - started).toBeLessThan(1_000);
+			expect(first).toContain('demo: The MCP OAuth server returned HTTP 401 (MCP server "demo" needs a sign-in');
+			expect(first).toContain("run `phi mcp login demo` in a terminal");
+			const calls = fetchMock.mock.calls.length;
+
+			// Negative-cached for the session: neither a broad nor a server-scoped search reconnects.
+			expect(await search({ query: "ping" })).toContain("needs a sign-in");
+			expect(await search({ query: "ping", server: "demo" })).toContain("needs a sign-in");
+			expect(fetchMock.mock.calls.length).toBe(calls);
+			// No discovery and no login lock: nothing a terminal `phi mcp login` could block on.
+			expect(fetchMock.mock.calls.some((call: unknown[]) => String(call[0]).includes(".well-known"))).toBe(false);
+			const authDir = join(agentDir, "mcp-auth");
+			const files = existsSync(authDir) ? readdirSync(authDir, { recursive: true }).map(String) : [];
+			expect(files.filter((file) => file.endsWith("_lock.json"))).toEqual([]);
+		} finally {
+			if (previousBrowserAuth === undefined) delete process.env.PHI_MCP_BROWSER_AUTH;
+			else process.env.PHI_MCP_BROWSER_AUTH = previousBrowserAuth;
+		}
 	});
 
 	it("uses a valid cached catalogue and cached instructions before refresh completes", async () => {

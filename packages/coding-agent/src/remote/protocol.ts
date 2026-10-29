@@ -1,0 +1,192 @@
+/**
+ * phi remote — shared types.
+ *
+ * Two wires live here:
+ *  1. The PUBLIC protocol v1 between the hub and phone apps (WebSocket JSON). Contract:
+ *     Exowatt-Labs/phi-remote docs/PROTOCOL.md (copied to docs/remote-protocol.md in this repo).
+ *  2. The INTERNAL local wire between each phi session and the hub over ~/.pi/agent/remote/hub.sock
+ *     (newline-delimited JSON, one object per line). Internal to phi; may change freely, but both
+ *     sides (src/remote/hub/** and src/extensions/remote/**) must agree on it.
+ *
+ * Types only — no runtime code — so either side can import it without pulling the other in.
+ */
+
+export const REMOTE_PROTOCOL_VERSION = 1;
+export const REMOTE_DEFAULT_PORT = 7717;
+
+// ---------------------------------------------------------------------------------------------
+// Shared domain types (identical on both wires)
+// ---------------------------------------------------------------------------------------------
+
+export type SessionStatus = "working" | "idle";
+
+export interface ToolActivity {
+	tool: string;
+	summary?: string;
+}
+
+export interface SessionSummary {
+	sessionId: string;
+	/** Session name, else first prompt line (≤60), else cwd basename. */
+	name: string;
+	cwd: string;
+	host: string;
+	pid: number;
+	/** headless = spawned by the hub via `session.spawn`. */
+	kind: "interactive" | "headless";
+	status: SessionStatus;
+	model?: { provider: string; id: string; name?: string };
+	thinkingLevel?: string;
+	startedAt: number;
+	lastActivityAt: number;
+	/** Last assistant text, ≤200 chars, single line. */
+	lastText?: string;
+	activity?: ToolActivity;
+	usage?: { costUsd?: number; contextPercent?: number };
+}
+
+export interface LiveState {
+	status: SessionStatus;
+	activity?: ToolActivity;
+}
+
+export type TranscriptItem =
+	| { id: string; ts: number; kind: "user"; text: string; images?: number }
+	| {
+			id: string;
+			ts: number;
+			kind: "assistant";
+			text: string;
+			thinking?: string;
+			model?: string;
+			streaming?: boolean;
+			error?: string;
+	  }
+	| {
+			id: string;
+			ts: number;
+			kind: "tool";
+			toolCallId: string;
+			name: string;
+			/** One line, e.g. "bash  ls -la" / "read  src/app.ts". */
+			summary: string;
+			/** JSON, truncated to ~4 KB. */
+			args?: unknown;
+			status: "running" | "ok" | "error";
+			/** Text, truncated to ~8 KB (head + tail). */
+			output?: string;
+			outputTruncated?: boolean;
+	  }
+	| { id: string; ts: number; kind: "note"; label?: string; text: string };
+
+export type LiveEvent =
+	| { type: "item.upsert"; item: TranscriptItem }
+	| { type: "state"; state: LiveState }
+	| { type: "reset" };
+
+export interface ModelInfo {
+	provider: string;
+	id: string;
+	name: string;
+	reasoning: boolean;
+}
+
+export interface ModelsPayload {
+	models: ModelInfo[];
+	current?: { provider: string; id: string };
+	thinkingLevel?: string;
+	thinkingLevels: string[];
+}
+
+export interface PromptImage {
+	mimeType: string;
+	/** base64 */
+	data: string;
+}
+
+export type PromptMode = "auto" | "steer" | "followUp";
+
+export type RemoteErrorCode = "not_found" | "bad_request" | "session_offline" | "forbidden" | "internal";
+
+export interface RemoteError {
+	code: RemoteErrorCode;
+	message: string;
+}
+
+// ---------------------------------------------------------------------------------------------
+// INTERNAL local wire: session <-> hub over hub.sock (NDJSON)
+// ---------------------------------------------------------------------------------------------
+
+/** Operations the hub asks a session to perform. */
+export type SessionOp =
+	| { op: "snapshot"; args: { limit?: number } }
+	| { op: "history"; args: { before: string; limit?: number } }
+	| { op: "prompt"; args: { text: string; images?: PromptImage[]; mode?: PromptMode } }
+	| { op: "abort"; args: Record<string, never> }
+	| { op: "models"; args: Record<string, never> }
+	| { op: "setModel"; args: { provider: string; modelId: string } }
+	| { op: "setThinking"; args: { level: string } }
+	| { op: "close"; args: Record<string, never> };
+
+export type SessionOpReplyData =
+	| { items: TranscriptItem[]; hasMore: boolean; state: LiveState } // snapshot
+	| { items: TranscriptItem[]; hasMore: boolean } // history
+	| ModelsPayload // models
+	| Record<string, never>; // everything else
+
+/** Session -> hub. */
+export type SessionToHub =
+	| {
+			t: "register";
+			/** Wire version of this local protocol; hub rejects unknown versions with `bye`. */
+			v: 1;
+			session: SessionSummary;
+			/** Set when this session was spawned by the hub (env PHI_REMOTE_SPAWN_ID). */
+			spawnId?: string;
+	  }
+	| { t: "upsert"; session: SessionSummary }
+	| { t: "event"; sessionId: string; event: LiveEvent }
+	| { t: "reply"; re: string; ok: true; data?: SessionOpReplyData }
+	| { t: "reply"; re: string; ok: false; error: RemoteError };
+
+/** Hub -> session. */
+export type HubToSession =
+	| { t: "registered"; hubId: string }
+	| ({ t: "req"; id: string } & SessionOp)
+	| { t: "bye"; reason: string };
+
+/**
+ * Local control (CLI / `/remote` command) -> hub, on the same socket. A control connection sends
+ * `ctl` frames instead of `register`. Replies: `{ t: "ctl.reply", re, ok, data?, error? }`.
+ */
+export type ControlOp =
+	| { op: "status" }
+	| { op: "pair.create" } // -> PairInfo
+	| { op: "devices.list" } // -> { devices: DeviceInfo[] }
+	| { op: "devices.revoke"; deviceId: string }
+	| { op: "shutdown" };
+
+export interface PairInfo {
+	code: string;
+	expiresAt: number;
+	hubId: string;
+	name: string;
+	urls: string[];
+	/** phiremote://pair?... deep link (QR payload). */
+	link: string;
+}
+
+export interface DeviceInfo {
+	id: string;
+	name: string;
+	platform: string;
+	createdAt: number;
+	lastSeenAt?: number;
+	push: boolean;
+	connected: boolean;
+}
+
+export type ControlToHub = { t: "ctl"; id: string } & ControlOp;
+export type HubToControl =
+	| { t: "ctl.reply"; re: string; ok: true; data?: unknown }
+	| { t: "ctl.reply"; re: string; ok: false; error: RemoteError };

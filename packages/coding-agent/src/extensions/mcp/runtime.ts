@@ -2,7 +2,7 @@ import type { McpClient } from "./client.ts";
 import type { ServerConfig, ServerEntry } from "./config.ts";
 import { errorMessage } from "./json.ts";
 import { OAuthError } from "./oauth/http.ts";
-import type { McpServerIdentity, McpToolInfo } from "./protocol.ts";
+import { McpError, type McpServerIdentity, type McpToolInfo } from "./protocol.ts";
 
 export type ServerConnectionStatus = "idle" | "cached" | "connecting" | "ready" | "failed" | "closed";
 
@@ -39,6 +39,9 @@ export interface FinderCatalogEntry {
 /** Keep transport/server failures useful without exposing transport details. */
 export function safeMcpError(error: unknown, config?: ServerConfig): string {
 	if (config?.type === "http" && config.auth.mode === "oauth" && !(error instanceof OAuthError)) {
+		// The OAuth transport builds a 401 from the status and the authorizer's own
+		// local reason (such as "needs a sign-in"), never from server text.
+		if (error instanceof McpError && error.code === 401) return error.message;
 		return "MCP OAuth request failed.";
 	}
 	let message = errorMessage(error);

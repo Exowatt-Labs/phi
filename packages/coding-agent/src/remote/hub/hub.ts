@@ -1,0 +1,1726 @@
+/**
+ * phi remote hub: one process per user per machine.
+ *
+ * - Local side: a unix socket (`hub.sock`, NDJSON). Each phi session connects, `register`s its
+ *   SessionSummary, streams `upsert`/`event` frames and answers the `req`s the hub forwards.
+ *   Local control clients (the CLI, the in-session `/remote` command) send `ctl` frames instead.
+ * - Network side: plain HTTP + WebSocket (protocol v1, docs/remote-protocol.md) on 127.0.0.1 and
+ *   every Tailscale IPv4 (or `--bind`). Phones pair with one-time codes, then authenticate each
+ *   socket with a device token in the first `hello` frame.
+ * - Headless sessions (`session.spawn`) and APNs pushes on working → idle.
+ */
+
+import { randomBytes } from "node:crypto";
+import { chmodSync, closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { connect as connectIpc, createServer as createIpcServer, type Socket } from "node:net";
+import { homedir, type NetworkInterfaceInfo } from "node:os";
+import { basename } from "node:path";
+import { getSessionsDir, VERSION } from "../../config.ts";
+import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubSocketPath } from "../paths.ts";
+import {
+	type ControlToHub,
+	type DeviceInfo,
+	type HubToControl,
+	type HubToSession,
+	type LiveEvent,
+	type PairInfo,
+	type PromptImage,
+	type PromptMode,
+	REMOTE_DEFAULT_PORT,
+	REMOTE_PROTOCOL_VERSION,
+	type RemoteError,
+	type RemoteErrorCode,
+	type SessionOp,
+	type SessionOpReplyData,
+	type SessionStatus,
+	type SessionSummary,
+} from "../protocol.ts";
+import { ApnsClient, type PushAlert, type PushSender } from "./apns.ts";
+import { DeviceStore } from "./devices.ts";
+import { RotatingLog, readJsonFile, removeFile, secureRemoteDir, writeJsonFile, writePrivateFile } from "./files.ts";
+import {
+	CLOSE_PROTOCOL_MISMATCH,
+	CLOSE_UNAUTHORIZED,
+	type HubControlOp,
+	type HubFrame,
+	type HubStatus,
+	type PushTestResult,
+} from "./frames.ts";
+import { createHttpLiteServer, type HttpHead, type HttpReply, type HttpRequest } from "./http.ts";
+import { type ModelCatalog, PhiModelCatalog } from "./models.ts";
+import { attachNdjsonReader, ndjson } from "./ndjson.ts";
+import { displayHostname, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
+import { PairCodes, RateLimiter } from "./pairing.ts";
+import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
+import { type HeadlessChild, HeadlessManager, isSafeModelArg, type PhiInvocation, validateSpawnCwd } from "./spawn.ts";
+import { acceptWebSocket, CLOSE_GOING_AWAY, type WsConnection } from "./ws.ts";
+
+export interface HubOptions {
+	/** HTTP port; 0 picks an ephemeral port (tests). Default 7717. */
+	port?: number;
+	/** Explicit bind addresses. Omitted: 127.0.0.1 + every Tailscale IPv4, re-scanned. */
+	binds?: string[];
+	/** Extra roots `session.spawn` may use besides $HOME. */
+	allowRoots?: string[];
+	home?: string;
+	hostname?: string;
+	version?: string;
+	/** Directory with persisted sessions, for `cwds.recent`. */
+	sessionsDir?: string;
+	pingIntervalMs?: number;
+	helloTimeoutMs?: number;
+	requestTimeoutMs?: number;
+	spawnTimeoutMs?: number;
+	upsertThrottleMs?: number;
+	pushDebounceMs?: number;
+	rescanIntervalMs?: number;
+	pairRateLimit?: { limit: number; windowMs: number };
+	/** Pairing code lifetime (default 10 minutes). */
+	pairCodeTtlMs?: number;
+	/**
+	 * HTTP connection timeouts (slowloris): `idleMs` closes a connection that sends nothing for that
+	 * long (default 15 s), `headersMs` bounds the time to send the request headers (default 10 s),
+	 * `requestMs` the whole request (default 15 s).
+	 */
+	httpTimeouts?: { idleMs?: number; headersMs?: number; requestMs?: number };
+	/** WebSocket connections allowed to wait for their `hello` at once (default 32). */
+	maxPendingAuth?: number;
+	/** Push transport; defaults to APNs per `apns.json`. */
+	pushSender?: PushSender;
+	/** Whether push is configured; defaults to "apns.json is valid". */
+	pushEnabled?: () => boolean;
+	/** Command used for headless children (tests override). */
+	invocation?: PhiInvocation;
+	/** Models for `models.list` without a session and spawn validation (default: phi's registry). */
+	modelCatalog?: ModelCatalog;
+	magicDnsLookup?: () => Promise<string | undefined>;
+	/** Network interfaces for the default binds (tests); defaults to `os.networkInterfaces()`. */
+	interfaces?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
+	/** Called when a local client asks the hub to shut down. Default: `stop()`. */
+	onShutdownRequested?: () => void;
+	log?: (line: string) => void;
+}
+
+export class HubAlreadyRunningError extends Error {
+	readonly pid: number | undefined;
+	constructor(pid: number | undefined) {
+		super(`phi remote hub is already running${pid ? ` (pid ${pid})` : ""}`);
+		this.pid = pid;
+	}
+}
+
+interface PendingRequest {
+	callback: (error: RemoteError | undefined, data: SessionOpReplyData | undefined) => void;
+	timer: NodeJS.Timeout;
+}
+
+interface SessionConn {
+	socket: Socket;
+	sessionId?: string;
+	/** Set when this connection is a child the hub spawned. */
+	headless?: HeadlessChild;
+	pending: Map<string, PendingRequest>;
+}
+
+interface SessionEntry {
+	conn: SessionConn;
+	summary: SessionSummary;
+	status: SessionStatus;
+	lastAssistant?: { text: string; error?: string };
+	lastUpsertAt: number;
+	upsertTimer?: NodeJS.Timeout;
+	pushTimer?: NodeJS.Timeout;
+	/** An app aborted the current run; the coming working → idle must not push. */
+	abortRequested?: boolean;
+}
+
+interface AppClient {
+	ws: WsConnection;
+	deviceId?: string;
+	/** `?v=` query parameter of the upgrade request, if any. */
+	protocolParam?: string;
+	subs: Map<string, "pending" | "active">;
+	focus: string | null;
+	helloTimer?: NodeJS.Timeout;
+}
+
+interface PendingSpawn {
+	client: AppClient;
+	re: string;
+	prompt?: string;
+	child: HeadlessChild;
+	timer: NodeJS.Timeout;
+}
+
+const ACK_FRAMES = new Set([
+	"session.prompt",
+	"session.abort",
+	"session.setModel",
+	"session.setThinking",
+	"session.spawn",
+	"session.close",
+	"push.register",
+	"push.unregister",
+]);
+
+const MAX_HEADLESS = 16;
+const IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+const MAX_PAIR_BODY = 16 * 1024;
+/** Largest frame accepted before `hello` authenticates the socket (the hello itself is tiny). */
+const PRE_AUTH_MAX_MESSAGE = 64 * 1024;
+/** Largest frame after `hello` (contract: 12 MiB, prompts may carry images). */
+const MAX_MESSAGE = 12 * 1024 * 1024;
+const DEFAULT_MAX_PENDING_AUTH = 32;
+/** TCP connections per listening address (phones, pairing, probes); far above real use. */
+const MAX_HTTP_CONNECTIONS = 256;
+
+type HttpLiteServer = ReturnType<typeof createHttpLiteServer>;
+const RECENT_CWDS_CACHE_MS = 30_000;
+const MAGIC_DNS_CACHE_MS = 60_000;
+
+export function buildPairLink(info: { code: string; name: string; hubId: string; urls: readonly string[] }): string {
+	const parts = [
+		"v=1",
+		`code=${encodeURIComponent(info.code)}`,
+		`name=${encodeURIComponent(info.name)}`,
+		`hubId=${encodeURIComponent(info.hubId)}`,
+		...info.urls.map((url) => `url=${encodeURIComponent(url)}`),
+	];
+	return `phiremote://pair?${parts.join("&")}`;
+}
+
+function oneLine(text: unknown, max: number): string {
+	if (typeof text !== "string") return "";
+	const flat = text.replace(/\s+/g, " ").trim();
+	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function str(value: unknown): string | undefined {
+	return typeof value === "string" ? value : undefined;
+}
+
+/**
+ * Path of an HTTP request target, or undefined when it is not origin-form (`/path?query`).
+ * Never throws: `new URL()` throws on targets such as `//` or `http://[`, which would otherwise
+ * take the hub down from an unauthenticated request.
+ */
+export function requestTarget(raw: string | undefined): { path: string; query: URLSearchParams } | undefined {
+	const target = raw ?? "/";
+	if (!target.startsWith("/") || target.startsWith("//")) return undefined;
+	const cut = target.search(/[?#]/);
+	const path = cut === -1 ? target : target.slice(0, cut);
+	const rest = cut === -1 ? "" : target.slice(cut + 1);
+	const hash = rest.indexOf("#");
+	let query: URLSearchParams;
+	try {
+		query = new URLSearchParams(target[cut] === "?" ? (hash === -1 ? rest : rest.slice(0, hash)) : "");
+	} catch {
+		query = new URLSearchParams();
+	}
+	return { path, query };
+}
+
+function isProcessAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+}
+
+/**
+ * Addresses the hub listens on without `--bind`: loopback plus this machine's Tailscale IPv4s
+ * (100.64.0.0/10). Never a wildcard, never IPv6, never a LAN address.
+ */
+export function defaultBindAddresses(ifaces?: NodeJS.Dict<NetworkInterfaceInfo[]>): string[] {
+	return ["127.0.0.1", ...tailscaleIPv4s(ifaces)];
+}
+
+/** Probe `hub.sock`: the running hub's status, or undefined if nothing answers. */
+export function probeHub(socketPath = hubSocketPath(), timeoutMs = 1000): Promise<HubStatus | undefined> {
+	return new Promise((resolve) => {
+		const socket = connectIpc(socketPath);
+		let done = false;
+		const finish = (value: HubStatus | undefined) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			socket.destroy();
+			resolve(value);
+		};
+		const timer = setTimeout(() => finish(undefined), timeoutMs);
+		socket.on("error", () => finish(undefined));
+		socket.on("connect", () => socket.write(ndjson({ t: "ctl", id: "probe", op: "status" })));
+		attachNdjsonReader(socket, (msg) => {
+			if (isObject(msg) && msg.t === "ctl.reply" && msg.re === "probe") {
+				finish(msg.ok ? (msg.data as HubStatus) : undefined);
+			}
+		});
+		socket.on("close", () => finish(undefined));
+	});
+}
+
+export class Hub {
+	readonly hostname: string;
+	readonly version: string;
+	hubId = "";
+	startedAt = 0;
+	port: number;
+
+	private readonly opts: HubOptions;
+	private readonly explicitBinds: string[] | undefined;
+	private readonly allowRoots: string[];
+	private readonly home: string;
+	private readonly servers = new Map<string, HttpLiteServer>();
+	private ipcServer: ReturnType<typeof createIpcServer> | undefined;
+	private socketPath = "";
+	private readonly sessionConns = new Set<SessionConn>();
+	private readonly ctlSockets = new Set<Socket>();
+	private readonly sessions = new Map<string, SessionEntry>();
+	private readonly clients = new Set<AppClient>();
+	private devices!: DeviceStore;
+	private readonly pairCodes: PairCodes;
+	private readonly pairLimiter: RateLimiter;
+	private headless!: HeadlessManager;
+	private readonly pendingSpawns = new Map<string, PendingSpawn>();
+	private readonly apns: ApnsClient | undefined;
+	private readonly pushSender: PushSender;
+	private readonly pushEnabled: () => boolean;
+	private readonly models: ModelCatalog;
+	private rescanTimer: NodeJS.Timeout | undefined;
+	private recentCwdsCache: { at: number; cwds: string[] } | undefined;
+	private magicDnsCache: { at: number; name: string | undefined } | undefined;
+	private reqSeq = 0;
+	private lockHeld = false;
+	private stopping: Promise<void> | undefined;
+	private readonly log: (line: string) => void;
+
+	constructor(options: HubOptions = {}) {
+		this.opts = options;
+		this.port = options.port ?? REMOTE_DEFAULT_PORT;
+		this.explicitBinds = options.binds && options.binds.length > 0 ? [...new Set(options.binds)] : undefined;
+		this.home = options.home ?? homedir();
+		this.allowRoots = [this.home, ...(options.allowRoots ?? [])];
+		this.hostname = options.hostname ?? displayHostname();
+		this.version = options.version ?? VERSION;
+		this.pairCodes = new PairCodes(options.pairCodeTtlMs);
+		this.models = options.modelCatalog ?? new PhiModelCatalog(this.home);
+		this.pairLimiter = new RateLimiter(options.pairRateLimit?.limit ?? 5, options.pairRateLimit?.windowMs ?? 60_000);
+		if (options.pushSender) {
+			this.apns = undefined;
+			this.pushSender = options.pushSender;
+			this.pushEnabled = options.pushEnabled ?? (() => true);
+		} else {
+			const apns = new ApnsClient();
+			this.apns = apns;
+			this.pushSender = apns.send;
+			this.pushEnabled = options.pushEnabled ?? (() => apns.config() !== undefined);
+		}
+		this.log =
+			options.log ??
+			((line: string) => {
+				process.stderr.write(`[${new Date().toISOString()}] ${line}\n`);
+			});
+	}
+
+	/** Addresses currently listening. */
+	get binds(): string[] {
+		return [...this.servers.keys()];
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Lifecycle
+	// ----------------------------------------------------------------------------------------
+
+	async start(): Promise<void> {
+		secureRemoteDir();
+		this.socketPath = hubSocketPath();
+		this.devices = new DeviceStore();
+		this.headless = new HeadlessManager({
+			invocation: this.opts.invocation,
+			log: new RotatingLog(headlessLogPath()),
+			onExit: (child) => this.onHeadlessExit(child),
+		});
+		this.hubId = this.loadHubId();
+
+		await this.listenIpc();
+		try {
+			const initial = this.explicitBinds ?? defaultBindAddresses(this.opts.interfaces?.());
+			for (const address of initial) {
+				const ok = await this.bind(address);
+				if (!ok && (this.explicitBinds || address === "127.0.0.1")) {
+					throw new Error(`could not listen on ${address}:${this.port}`);
+				}
+			}
+		} catch (error) {
+			await this.closeServers();
+			this.releaseLock();
+			throw error;
+		}
+		this.startedAt = Date.now();
+		this.writeHubJson();
+		if (!this.explicitBinds) {
+			this.rescanTimer = setInterval(() => void this.rescan(), this.opts.rescanIntervalMs ?? 30_000);
+			this.rescanTimer.unref?.();
+		}
+		this.log(`hub ${this.hubId} listening on ${this.binds.map((b) => `${b}:${this.port}`).join(", ")}`);
+	}
+
+	stop(): Promise<void> {
+		this.stopping ??= this.doStop();
+		return this.stopping;
+	}
+
+	/**
+	 * Synchronous last resort when the process is going away without `stop()` (uncaught error,
+	 * second Ctrl-C, `process.exit`): SIGTERM every headless child.
+	 */
+	killChildrenSync(): void {
+		try {
+			this.headless?.killAllSync();
+		} catch {
+			// exiting anyway
+		}
+	}
+
+	private async doStop(): Promise<void> {
+		if (this.rescanTimer) clearInterval(this.rescanTimer);
+		for (const pending of this.pendingSpawns.values()) {
+			clearTimeout(pending.timer);
+			this.sendAck(pending.client, pending.re, { code: "internal", message: "hub is shutting down" });
+		}
+		this.pendingSpawns.clear();
+		for (const client of this.clients) client.ws.close(CLOSE_GOING_AWAY, "hub shutting down");
+		for (const entry of this.sessions.values()) {
+			if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
+			if (entry.pushTimer) clearTimeout(entry.pushTimer);
+		}
+		for (const conn of this.sessionConns) {
+			this.failPending(conn, "hub is shutting down");
+			conn.socket.end();
+		}
+		for (const socket of this.ctlSockets) socket.end();
+		await this.headless?.stopAll();
+		await this.closeServers();
+		for (const client of this.clients) client.ws.terminate();
+		for (const conn of this.sessionConns) conn.socket.destroy();
+		this.apns?.close();
+		const info = readJsonFile<{ pid?: number }>(hubJsonPath());
+		if (info?.pid === process.pid) removeFile(hubJsonPath());
+		this.releaseLock();
+		this.log("hub stopped");
+	}
+
+	private async closeServers(): Promise<void> {
+		const closing: Promise<void>[] = [];
+		for (const server of this.servers.values()) {
+			closing.push(new Promise((resolve) => server.close(() => resolve())));
+			server.closeAll();
+		}
+		this.servers.clear();
+		if (this.ipcServer) {
+			const ipc = this.ipcServer;
+			this.ipcServer = undefined;
+			closing.push(new Promise((resolve) => ipc.close(() => resolve())));
+			try {
+				unlinkSync(this.socketPath);
+			} catch {
+				// already gone
+			}
+		}
+		await Promise.all(closing);
+	}
+
+	private loadHubId(): string {
+		try {
+			const existing = readFileSync(hubIdPath(), "utf8").trim();
+			if (/^[A-Za-z0-9_-]{8,64}$/.test(existing)) return existing;
+		} catch {
+			// first run
+		}
+		const id = randomBytes(8).toString("hex");
+		writePrivateFile(hubIdPath(), `${id}\n`);
+		return id;
+	}
+
+	private writeHubJson(): void {
+		writeJsonFile(hubJsonPath(), {
+			hubId: this.hubId,
+			pid: process.pid,
+			port: this.port,
+			binds: this.binds,
+			startedAt: this.startedAt,
+			version: this.version,
+		});
+	}
+
+	/**
+	 * Take `hub.lock` (O_EXCL, holds our pid) for the hub's lifetime. A lock whose holder answers on
+	 * the socket within a few seconds means a hub is running (or just starting); a lock whose holder
+	 * is dead, or alive but silent (pid reused after a reboot), is stale and taken over.
+	 */
+	private async acquireLock(): Promise<void> {
+		const path = hubLockPath();
+		for (let attempt = 0; attempt < 3; attempt++) {
+			try {
+				const fd = openSync(path, "wx", 0o600);
+				writeSync(fd, `${process.pid}\n`);
+				closeSync(fd);
+				this.lockHeld = true;
+				return;
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			}
+			let holder = 0;
+			try {
+				holder = Number.parseInt(readFileSync(path, "utf8").trim(), 10) || 0;
+			} catch {
+				holder = 0;
+			}
+			const deadline = Date.now() + 5000;
+			while (holder && isProcessAlive(holder) && Date.now() < deadline) {
+				const running = await probeHub(this.socketPath, 500);
+				if (running) throw new HubAlreadyRunningError(running.pid);
+				await new Promise((r) => setTimeout(r, 200));
+			}
+			const running = await probeHub(this.socketPath, 500);
+			if (running) throw new HubAlreadyRunningError(running.pid);
+			removeFile(path);
+		}
+		throw new Error(`could not take ${path}`);
+	}
+
+	private releaseLock(): void {
+		if (!this.lockHeld) return;
+		this.lockHeld = false;
+		try {
+			if (Number.parseInt(readFileSync(hubLockPath(), "utf8").trim(), 10) === process.pid) removeFile(hubLockPath());
+		} catch {
+			// gone
+		}
+	}
+
+	private async listenIpc(): Promise<void> {
+		const existing = await probeHub(this.socketPath);
+		if (existing) throw new HubAlreadyRunningError(existing.pid);
+		await this.acquireLock();
+		try {
+			unlinkSync(this.socketPath); // stale socket from a crashed hub
+		} catch {
+			// none
+		}
+		const server = createIpcServer((socket) => this.onIpcConnection(socket));
+		await new Promise<void>((resolve, reject) => {
+			server.once("error", reject);
+			server.listen(this.socketPath, () => {
+				server.off("error", reject);
+				resolve();
+			});
+		}).catch(async (error: NodeJS.ErrnoException) => {
+			this.releaseLock();
+			if (error.code === "EADDRINUSE") {
+				const other = await probeHub(this.socketPath);
+				throw new HubAlreadyRunningError(other?.pid);
+			}
+			throw error;
+		});
+		server.on("error", (error) => this.log(`ipc server error: ${error.message}`));
+		try {
+			chmodSync(this.socketPath, 0o600);
+		} catch {
+			// directory is 0700 anyway
+		}
+		this.ipcServer = server;
+	}
+
+	private async bind(address: string): Promise<boolean> {
+		if (this.servers.has(address)) return true;
+		const timeouts = this.opts.httpTimeouts ?? {};
+		const server = createHttpLiteServer({
+			onRequest: (request, reply) => this.onHttpRequest(request, reply),
+			onUpgrade: (head, socket, rest) => this.onUpgrade(head, socket, rest),
+			onError: (error) => this.log(`http request failed: ${error instanceof Error ? error.message : String(error)}`),
+			// Slowloris: the head must arrive within headersMs, the whole request within requestMs, and
+			// a connection may not sit silent for idleMs. Upgraded WebSockets rely on ping/pong instead.
+			headersTimeoutMs: timeouts.headersMs ?? 10_000,
+			requestTimeoutMs: timeouts.requestMs ?? 15_000,
+			idleTimeoutMs: timeouts.idleMs ?? 15_000,
+			maxHeaderBytes: 16 * 1024,
+			maxBodyBytes: MAX_PAIR_BODY,
+			maxConnections: MAX_HTTP_CONNECTIONS,
+		});
+		try {
+			await new Promise<void>((resolve, reject) => {
+				server.once("error", reject);
+				server.listen(this.port, address, () => {
+					server.off("error", reject);
+					resolve();
+				});
+			});
+		} catch (error) {
+			this.log(`cannot listen on ${address}:${this.port}: ${(error as Error).message}`);
+			return false;
+		}
+		server.on("error", (error) => this.log(`http server ${address} error: ${error.message}`));
+		const actual = server.address();
+		if (this.port === 0 && actual && typeof actual === "object") this.port = actual.port;
+		this.servers.set(address, server);
+		return true;
+	}
+
+	/** Bind Tailscale addresses that appeared since the last scan (Tailscale may start after us). */
+	private async rescan(): Promise<void> {
+		if (this.explicitBinds || this.stopping) return;
+		const current = new Set(defaultBindAddresses(this.opts.interfaces?.()));
+		let changed = false;
+		for (const address of current) {
+			if (!this.servers.has(address) && (await this.bind(address))) {
+				this.log(`now also listening on ${address}:${this.port}`);
+				changed = true;
+			}
+		}
+		for (const [address, server] of this.servers) {
+			if (!current.has(address)) {
+				server.close();
+				server.closeAll();
+				this.servers.delete(address);
+				this.log(`stopped listening on vanished address ${address}`);
+				changed = true;
+			}
+		}
+		if (changed) this.writeHubJson();
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// HTTP: /v1/info, /v1/pair, /v1/ws
+	// ----------------------------------------------------------------------------------------
+
+	private onHttpRequest(request: HttpRequest, reply: HttpReply): void {
+		const path = requestTarget(request.url)?.path;
+		const method = request.method;
+		if (path === "/v1/info" && (method === "GET" || method === "HEAD")) {
+			reply.json(200, {
+				name: this.hostname,
+				hubId: this.hubId,
+				hubVersion: this.version,
+				protocol: REMOTE_PROTOCOL_VERSION,
+			});
+			return;
+		}
+		if (path === "/v1/pair") {
+			if (method !== "POST") {
+				reply.json(405, { error: "method_not_allowed" });
+				return;
+			}
+			this.handlePair(request, reply);
+			return;
+		}
+		if (path === "/v1/ws") {
+			reply.json(426, { error: "upgrade_required" });
+			return;
+		}
+		reply.json(404, { error: "not_found" });
+	}
+
+	private handlePair(request: HttpRequest, reply: HttpReply): void {
+		const ip = request.remoteAddress;
+		// Every attempt counts, malformed ones included (contract clarification 5).
+		if (!this.pairLimiter.take(ip)) {
+			reply.json(429, { error: "rate_limited" });
+			return;
+		}
+		let body: Record<string, unknown>;
+		try {
+			if (!request.body) throw new Error("no body"); // too large (> 16 KiB) or chunked
+			const parsed = JSON.parse(request.body.toString("utf8")) as unknown;
+			if (!isObject(parsed) || typeof parsed.code !== "string") throw new Error("no code");
+			body = parsed;
+		} catch {
+			reply.json(400, { error: "bad_request" });
+			return;
+		}
+		if (!this.pairCodes.redeem(body.code)) {
+			reply.json(401, { error: "invalid_code" });
+			return;
+		}
+		const name = oneLine(str(body.deviceName) ?? "", 80) || "iPhone";
+		const platform = oneLine(str(body.platform) ?? "", 20) || "ios";
+		const { device, token } = this.devices.add(name, platform);
+		this.log(`paired device "${device.name}" (${device.id}) from ${ip}`);
+		reply.json(200, { deviceId: device.id, token, hubId: this.hubId, name: this.hostname });
+	}
+
+	private onUpgrade(head: HttpHead, socket: Socket, rest: Buffer): void {
+		socket.on("error", () => {});
+		try {
+			this.upgrade(head, socket, rest);
+		} catch (error) {
+			this.log(`websocket upgrade failed: ${error instanceof Error ? error.message : String(error)}`);
+			socket.destroy();
+		}
+	}
+
+	private upgrade(req: HttpHead, socket: Socket, head: Buffer): void {
+		const target = requestTarget(req.url);
+		const refuse = (status: string) => {
+			socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+			setTimeout(() => socket.destroy(), 2000).unref();
+		};
+		if (target?.path !== "/v1/ws") {
+			refuse("404 Not Found");
+			return;
+		}
+		let pendingAuth = 0;
+		for (const c of this.clients) if (!c.deviceId) pendingAuth++;
+		if (pendingAuth >= (this.opts.maxPendingAuth ?? DEFAULT_MAX_PENDING_AUTH)) {
+			// Unauthenticated sockets hold memory until their hello deadline; cap how many may wait.
+			refuse("503 Service Unavailable");
+			return;
+		}
+		const ws = acceptWebSocket(req, socket, head, {
+			pingIntervalMs: this.opts.pingIntervalMs ?? 20_000,
+			maxMessageBytes: PRE_AUTH_MAX_MESSAGE,
+		});
+		if (!ws) return;
+		const client: AppClient = {
+			ws,
+			protocolParam: target.query.get("v") ?? target.query.get("protocol") ?? undefined,
+			subs: new Map(),
+			focus: null,
+		};
+		this.clients.add(client);
+		client.helloTimer = setTimeout(() => {
+			if (!client.deviceId) ws.close(CLOSE_UNAUTHORIZED, "hello required");
+		}, this.opts.helloTimeoutMs ?? 5000);
+		ws.on("message", (data) => this.onClientMessage(client, data));
+		ws.on("close", () => {
+			if (client.helloTimer) clearTimeout(client.helloTimer);
+			this.clients.delete(client);
+			if (client.deviceId && !this.stopping) {
+				const now = Date.now();
+				try {
+					this.devices.update(client.deviceId, (d) => {
+						d.lastSeenAt = now;
+					});
+				} catch (error) {
+					this.log(`could not save devices.json: ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+		});
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// WebSocket clients (phones)
+	// ----------------------------------------------------------------------------------------
+
+	private send(client: AppClient, frame: HubFrame): void {
+		client.ws.send(JSON.stringify(frame));
+	}
+
+	private sendError(client: AppClient, re: string | undefined, code: RemoteErrorCode, message: string): void {
+		this.send(client, { t: "error", ...(re !== undefined ? { re } : {}), code, message });
+	}
+
+	private sendAck(client: AppClient, re: string, error?: RemoteError, sessionId?: string): void {
+		this.send(client, {
+			t: "ack",
+			re,
+			ok: !error,
+			...(error ? { error } : {}),
+			...(sessionId ? { sessionId } : {}),
+		});
+	}
+
+	/** Reply to a failed request in the shape its frame type expects (`ack` or `error`). */
+	private fail(client: AppClient, t: string, re: string | undefined, error: RemoteError): void {
+		if (ACK_FRAMES.has(t) && re !== undefined) this.sendAck(client, re, error);
+		else this.sendError(client, re, error.code, error.message);
+	}
+
+	private broadcast(frame: HubFrame): void {
+		const text = JSON.stringify(frame);
+		for (const client of this.clients) if (client.deviceId) client.ws.send(text);
+	}
+
+	private onClientMessage(client: AppClient, data: string | Buffer): void {
+		let frame: unknown;
+		try {
+			frame = JSON.parse(typeof data === "string" ? data : data.toString("utf8"));
+		} catch {
+			frame = undefined;
+		}
+		if (!isObject(frame) || typeof frame.t !== "string") {
+			if (!client.deviceId) client.ws.close(CLOSE_UNAUTHORIZED, "hello required");
+			else {
+				const re = isObject(frame) ? str(frame.id) : undefined;
+				this.sendError(client, re, "bad_request", "frames must be JSON objects with a `t` field");
+			}
+			return;
+		}
+		if (!client.deviceId) {
+			if (frame.t !== "hello") {
+				client.ws.close(CLOSE_UNAUTHORIZED, "hello required");
+				return;
+			}
+			try {
+				this.handleHello(client, frame);
+			} catch (error) {
+				this.log(`hello failed: ${error instanceof Error ? error.message : String(error)}`);
+				client.ws.close(1011, "internal error");
+			}
+			return;
+		}
+		const t = frame.t;
+		const re = str(frame.id);
+		try {
+			this.dispatch(client, t, re, frame);
+		} catch (error) {
+			this.fail(client, t, re, {
+				code: "internal",
+				message: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	private handleHello(client: AppClient, frame: Record<string, unknown>): void {
+		const protocol = frame.protocol;
+		if (
+			(protocol !== undefined && protocol !== REMOTE_PROTOCOL_VERSION) ||
+			(client.protocolParam !== undefined && client.protocolParam !== String(REMOTE_PROTOCOL_VERSION))
+		) {
+			client.ws.close(CLOSE_PROTOCOL_MISMATCH, `protocol ${REMOTE_PROTOCOL_VERSION} required`);
+			return;
+		}
+		const device = this.devices.verify(frame.token);
+		if (!device) {
+			client.ws.close(CLOSE_UNAUTHORIZED, "unauthorized");
+			return;
+		}
+		if (client.helloTimer) clearTimeout(client.helloTimer);
+		client.helloTimer = undefined;
+		client.deviceId = device.id;
+		client.ws.setMaxMessageBytes(MAX_MESSAGE);
+		const deviceName = isObject(frame.device) ? oneLine(str(frame.device.name) ?? "", 80) : "";
+		this.devices.update(device.id, (d) => {
+			d.lastSeenAt = Date.now();
+			if (deviceName) d.name = deviceName;
+		});
+		this.send(client, {
+			t: "welcome",
+			host: { name: this.hostname, hubId: this.hubId, hubVersion: this.version, protocol: REMOTE_PROTOCOL_VERSION },
+			deviceId: device.id,
+		});
+	}
+
+	private dispatch(client: AppClient, t: string, re: string | undefined, f: Record<string, unknown>): void {
+		const needsId = t !== "session.unsubscribe" && t !== "focus" && t !== "hello";
+		if (needsId && re === undefined) {
+			this.sendError(client, undefined, "bad_request", `${t} requires a string id`);
+			return;
+		}
+		const id = re as string;
+		switch (t) {
+			case "hello":
+				return; // already authenticated; ignore
+			case "ping":
+				this.send(client, { t: "pong", re: id });
+				return;
+			case "sessions.list":
+				this.send(client, { t: "sessions", re: id, sessions: this.sortedSummaries() });
+				return;
+			case "session.subscribe":
+				this.subscribe(client, id, f);
+				return;
+			case "session.unsubscribe": {
+				const sid = str(f.sessionId);
+				if (sid) client.subs.delete(sid);
+				return;
+			}
+			case "focus": {
+				const sid = f.sessionId;
+				client.focus = typeof sid === "string" ? sid : null;
+				return;
+			}
+			case "session.history": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const before = str(f.before);
+				if (!before) {
+					this.fail(client, t, id, { code: "bad_request", message: "before is required" });
+					return;
+				}
+				const limit = limitArg(f.limit);
+				if (limit === null) {
+					this.fail(client, t, id, { code: "bad_request", message: "limit must be a number >= 1" });
+					return;
+				}
+				this.forward(client, t, id, sid, { op: "history", args: { before, limit } }, (data) => {
+					const d = data as { items?: unknown; hasMore?: unknown } | undefined;
+					this.send(client, {
+						t: "session.history",
+						re: id,
+						sessionId: sid,
+						items: Array.isArray(d?.items) ? d.items : [],
+						hasMore: d?.hasMore === true,
+					});
+				});
+				return;
+			}
+			case "session.prompt": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const text = typeof f.text === "string" ? f.text : undefined;
+				const images = parseImages(f.images);
+				const mode: PromptMode | undefined =
+					f.mode === undefined
+						? "auto"
+						: f.mode === "auto" || f.mode === "steer" || f.mode === "followUp"
+							? f.mode
+							: undefined;
+				if (text === undefined || images === null || mode === undefined) {
+					this.fail(client, t, id, { code: "bad_request", message: "invalid prompt" });
+					return;
+				}
+				const args = { text, mode, ...(images && images.length > 0 ? { images } : {}) };
+				this.forward(client, t, id, sid, { op: "prompt", args }, () => this.sendAck(client, id));
+				return;
+			}
+			case "session.abort": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const entry = this.sessions.get(sid);
+				if (entry && entry.status === "working") entry.abortRequested = true;
+				this.forward(client, t, id, sid, { op: "abort", args: {} }, () => this.sendAck(client, id));
+				return;
+			}
+			case "models.list": {
+				if (f.sessionId === undefined || f.sessionId === null) {
+					// New-thread screen: the machine's models and the user's defaults.
+					this.models.list().then(
+						(payload) => this.send(client, { t: "models", re: id, ...payload }),
+						(error: unknown) =>
+							this.sendError(
+								client,
+								id,
+								"internal",
+								`could not load models: ${error instanceof Error ? error.message : String(error)}`,
+							),
+					);
+					return;
+				}
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				this.forward(client, t, id, sid, { op: "models", args: {} }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					this.send(client, {
+						t: "models",
+						re: id,
+						models: Array.isArray(d.models) ? (d.models as never[]) : [],
+						...(isObject(d.current) ? { current: d.current as { provider: string; id: string } } : {}),
+						...(typeof d.thinkingLevel === "string" ? { thinkingLevel: d.thinkingLevel } : {}),
+						thinkingLevels: Array.isArray(d.thinkingLevels) ? (d.thinkingLevels as string[]) : [],
+					});
+				});
+				return;
+			}
+			case "session.setModel": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const provider = str(f.provider);
+				const modelId = str(f.modelId);
+				if (!provider || !modelId) {
+					this.fail(client, t, id, { code: "bad_request", message: "provider and modelId are required" });
+					return;
+				}
+				this.forward(client, t, id, sid, { op: "setModel", args: { provider, modelId } }, () =>
+					this.sendAck(client, id),
+				);
+				return;
+			}
+			case "session.setThinking": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const level = str(f.level);
+				if (!level) {
+					this.fail(client, t, id, { code: "bad_request", message: "level is required" });
+					return;
+				}
+				this.forward(client, t, id, sid, { op: "setThinking", args: { level } }, () => this.sendAck(client, id));
+				return;
+			}
+			case "cwds.recent":
+				this.send(client, { t: "cwds", re: id, cwds: this.recentCwds() });
+				return;
+			case "session.spawn":
+				this.spawnSession(client, id, f).catch((error: unknown) =>
+					this.fail(client, t, id, {
+						code: "internal",
+						message: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				return;
+			case "session.close":
+				this.closeSession(client, id, f);
+				return;
+			case "push.register": {
+				const apnsToken = str(f.apnsToken)?.trim();
+				const env = f.env;
+				const bundleId = str(f.bundleId)?.trim();
+				if (
+					!apnsToken ||
+					!/^[0-9A-Fa-f]{32,512}$/.test(apnsToken) ||
+					(env !== "sandbox" && env !== "production") ||
+					!bundleId ||
+					!/^[A-Za-z0-9.-]{1,200}$/.test(bundleId)
+				) {
+					this.fail(client, t, id, { code: "bad_request", message: "invalid push registration" });
+					return;
+				}
+				this.devices.update(client.deviceId as string, (d) => {
+					d.push = { apnsToken, env, bundleId };
+				});
+				this.sendAck(client, id);
+				return;
+			}
+			case "push.unregister":
+				this.devices.update(client.deviceId as string, (d) => {
+					delete d.push;
+				});
+				this.sendAck(client, id);
+				return;
+			default:
+				this.sendError(client, re, "bad_request", `unknown frame type: ${t}`);
+		}
+	}
+
+	private requireSession(client: AppClient, t: string, re: string, f: Record<string, unknown>): string | undefined {
+		const sid = str(f.sessionId);
+		if (!sid) {
+			this.fail(client, t, re, { code: "bad_request", message: "sessionId is required" });
+			return undefined;
+		}
+		if (!this.sessions.has(sid)) {
+			this.fail(client, t, re, { code: "not_found", message: `no live session ${sid}` });
+			return undefined;
+		}
+		return sid;
+	}
+
+	/** Forward `op` to the session; on failure reply in the frame's shape, on success call `onOk`. */
+	private forward(
+		client: AppClient,
+		t: string,
+		re: string,
+		sessionId: string,
+		op: SessionOp,
+		onOk: (data: SessionOpReplyData | undefined) => void,
+	): void {
+		this.requestSession(sessionId, op, (error, data) => {
+			if (error) this.fail(client, t, re, error);
+			else onOk(data);
+		});
+	}
+
+	private subscribe(client: AppClient, re: string, f: Record<string, unknown>): void {
+		const sid = this.requireSession(client, "session.subscribe", re, f);
+		if (!sid) return;
+		const limit = limitArg(f.limit);
+		if (limit === null) {
+			this.sendError(client, re, "bad_request", "limit must be a number >= 1");
+			return;
+		}
+		// Events that arrive before the snapshot reply are already reflected in it (the session
+		// answers in order on one socket), so the subscription stays "pending" — muted — until the
+		// reply is handled, synchronously, in the same pass that reads it.
+		client.subs.set(sid, "pending");
+		this.requestSession(sid, { op: "snapshot", args: { limit } }, (error, data) => {
+			if (client.subs.get(sid) !== "pending") {
+				this.sendError(client, re, "not_found", `session ${sid} is no longer subscribed`);
+				return;
+			}
+			if (error) {
+				client.subs.delete(sid);
+				this.sendError(client, re, error.code, error.message);
+				return;
+			}
+			const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+			const entry = this.sessions.get(sid);
+			this.send(client, {
+				t: "session.snapshot",
+				re,
+				sessionId: sid,
+				items: Array.isArray(d.items) ? (d.items as never[]) : [],
+				hasMore: d.hasMore === true,
+				state: isObject(d.state)
+					? (d.state as never)
+					: {
+							status: entry?.status ?? "idle",
+							...(entry?.summary.activity ? { activity: entry.summary.activity } : {}),
+						},
+			});
+			client.subs.set(sid, "active");
+		});
+	}
+
+	private sortedSummaries(): SessionSummary[] {
+		return [...this.sessions.values()]
+			.map((e) => e.summary)
+			.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
+	}
+
+	private recentCwds(): string[] {
+		const live = this.sortedSummaries().map((s) => s.cwd);
+		const now = Date.now();
+		if (!this.recentCwdsCache || now - this.recentCwdsCache.at > RECENT_CWDS_CACHE_MS) {
+			let persisted: string[] = [];
+			try {
+				persisted = readRecentSessionCwds(this.opts.sessionsDir ?? getSessionsDir(), 20);
+			} catch {
+				persisted = [];
+			}
+			this.recentCwdsCache = { at: now, cwds: persisted };
+		}
+		const acceptable = (cwd: string) => !("error" in validateSpawnCwd(cwd, this.allowRoots, this.home));
+		return mergeRecentCwds(live.filter(acceptable), this.recentCwdsCache.cwds.filter(acceptable), 20);
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Headless sessions
+	// ----------------------------------------------------------------------------------------
+
+	private async spawnSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.spawn";
+		const checked = validateSpawnCwd(f.cwd, this.allowRoots, this.home);
+		if ("error" in checked) return this.fail(client, t, re, checked.error);
+		const provider = f.provider === undefined ? undefined : f.provider;
+		const modelId = f.modelId === undefined ? undefined : f.modelId;
+		if (
+			(provider !== undefined && !isSafeModelArg(provider)) ||
+			(modelId !== undefined && !isSafeModelArg(modelId))
+		) {
+			return this.fail(client, t, re, { code: "bad_request", message: "invalid provider or modelId" });
+		}
+		if (f.prompt !== undefined && typeof f.prompt !== "string") {
+			return this.fail(client, t, re, { code: "bad_request", message: "prompt must be a string" });
+		}
+		if (provider !== undefined || modelId !== undefined) {
+			let known: boolean;
+			try {
+				known = await this.models.has(provider, modelId);
+			} catch (error) {
+				// Fail closed: only strings the registry vouches for become child arguments.
+				return this.fail(client, t, re, {
+					code: "internal",
+					message: `could not check the model: ${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+			if (!known) {
+				const label = provider && modelId ? `${provider}/${modelId}` : (modelId ?? provider);
+				return this.fail(client, t, re, { code: "not_found", message: `unknown model ${label}` });
+			}
+		}
+		if (this.headless.size >= MAX_HEADLESS) {
+			return this.fail(client, t, re, { code: "forbidden", message: `at most ${MAX_HEADLESS} headless sessions` });
+		}
+		let child: HeadlessChild;
+		try {
+			child = this.headless.spawn({ cwd: checked.cwd, provider, modelId });
+		} catch (error) {
+			return this.fail(client, t, re, { code: "internal", message: `spawn failed: ${(error as Error).message}` });
+		}
+		const timer = setTimeout(() => {
+			if (!this.pendingSpawns.delete(child.spawnId)) return;
+			this.sendAck(client, re, { code: "internal", message: "headless session did not connect in time" });
+			void this.headless.end(child);
+		}, this.opts.spawnTimeoutMs ?? 30_000);
+		this.pendingSpawns.set(child.spawnId, {
+			client,
+			re,
+			prompt: typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined,
+			child,
+			timer,
+		});
+		this.log(`spawned headless session pid=${child.pid ?? "?"} in ${checked.cwd}`);
+	}
+
+	private onHeadlessExit(child: HeadlessChild): void {
+		const pending = this.pendingSpawns.get(child.spawnId);
+		if (!pending) return;
+		this.pendingSpawns.delete(child.spawnId);
+		clearTimeout(pending.timer);
+		const tail = child.stderrTail.trim().split("\n").pop() ?? "";
+		this.sendAck(pending.client, pending.re, {
+			code: "internal",
+			message: `headless session exited (code ${child.exitCode ?? "signal"})${tail ? `: ${oneLine(tail, 300)}` : ""}`,
+		});
+	}
+
+	private closeSession(client: AppClient, re: string, f: Record<string, unknown>): void {
+		const t = "session.close";
+		const sid = this.requireSession(client, t, re, f);
+		if (!sid) return;
+		const entry = this.sessions.get(sid) as SessionEntry;
+		if (entry.summary.kind !== "headless") {
+			this.fail(client, t, re, {
+				code: "forbidden",
+				message: "only headless sessions can be closed remotely",
+			});
+			return;
+		}
+		const child = entry.conn.headless ?? this.headless.bySessionId(sid);
+		this.requestSession(sid, { op: "close", args: {} }, (error) => {
+			if (child) {
+				void this.headless.end(child);
+				this.sendAck(client, re);
+			} else if (error && error.code !== "session_offline") {
+				this.sendAck(client, re, error);
+			} else {
+				this.sendAck(client, re);
+			}
+		});
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Local socket: sessions and control clients
+	// ----------------------------------------------------------------------------------------
+
+	private onIpcConnection(socket: Socket): void {
+		socket.on("error", () => {});
+		let kind: "unknown" | "session" | "ctl" | "rejected" = "unknown";
+		const conn: SessionConn = { socket, pending: new Map() };
+		const onMessage = (msg: unknown): void => {
+			try {
+				handle(msg);
+			} catch (error) {
+				// A local peer sent something the hub cannot handle: drop that peer, keep the hub.
+				this.log(`dropping local connection: ${error instanceof Error ? error.message : String(error)}`);
+				socket.destroy();
+			}
+		};
+		const handle = (msg: unknown): void => {
+			if (!isObject(msg)) return;
+			if (kind === "unknown") {
+				if (msg.t === "register") {
+					kind = "session";
+					this.sessionConns.add(conn);
+					this.handleRegister(conn, msg);
+				} else if (msg.t === "ctl") {
+					kind = "ctl";
+					this.ctlSockets.add(socket);
+					void this.handleCtl(socket, msg as unknown as ControlToHub);
+				} else {
+					kind = "rejected";
+					this.writeSession(conn, { t: "bye", reason: "expected register or ctl" });
+					socket.end();
+				}
+				return;
+			}
+			if (kind === "rejected") return;
+			if (kind === "ctl") {
+				if (msg.t === "ctl") void this.handleCtl(socket, msg as unknown as ControlToHub);
+				return;
+			}
+			this.handleSessionMessage(conn, msg);
+		};
+		attachNdjsonReader(socket, onMessage, undefined, { onOverflow: () => socket.destroy() });
+		socket.on("close", () => {
+			this.ctlSockets.delete(socket);
+			if (kind !== "session") return;
+			this.sessionConns.delete(conn);
+			this.failPending(conn, "session disconnected");
+			if (conn.sessionId) this.removeSession(conn.sessionId, conn);
+		});
+	}
+
+	private writeSession(conn: SessionConn, frame: HubToSession): void {
+		if (!conn.socket.destroyed) conn.socket.write(ndjson(frame));
+	}
+
+	private failPending(conn: SessionConn, message: string): void {
+		const pending = [...conn.pending.values()];
+		conn.pending.clear();
+		for (const p of pending) {
+			clearTimeout(p.timer);
+			p.callback({ code: "session_offline", message }, undefined);
+		}
+	}
+
+	/** Send `op` to the session's owner; `callback` runs exactly once (reply, timeout, or disconnect). */
+	private requestSession(
+		sessionId: string,
+		op: SessionOp,
+		callback: (error: RemoteError | undefined, data: SessionOpReplyData | undefined) => void,
+	): void {
+		const entry = this.sessions.get(sessionId);
+		if (!entry || entry.conn.socket.destroyed) {
+			callback({ code: "session_offline", message: `session ${sessionId} is not connected` }, undefined);
+			return;
+		}
+		const conn = entry.conn;
+		const id = `h${++this.reqSeq}`;
+		const timeoutMs = this.opts.requestTimeoutMs ?? 15_000;
+		const timer = setTimeout(() => {
+			if (!conn.pending.delete(id)) return;
+			callback(
+				{ code: "session_offline", message: `session did not answer within ${timeoutMs / 1000}s` },
+				undefined,
+			);
+		}, timeoutMs);
+		conn.pending.set(id, { callback, timer });
+		this.writeSession(conn, { t: "req", id, ...op } as HubToSession);
+	}
+
+	private handleRegister(conn: SessionConn, msg: Record<string, unknown>): void {
+		if (msg.v !== 1) {
+			this.writeSession(conn, { t: "bye", reason: `unsupported wire version ${String(msg.v)}; expected 1` });
+			conn.socket.end();
+			return;
+		}
+		const spawnId = str(msg.spawnId);
+		if (spawnId && !conn.headless) {
+			const child = this.headless.get(spawnId);
+			if (child) conn.headless = child;
+		}
+		const summary = this.normalizeSummary(msg.session, conn);
+		if (!summary) {
+			this.writeSession(conn, { t: "bye", reason: "register requires session.sessionId" });
+			conn.socket.end();
+			return;
+		}
+		if (!conn.headless) {
+			const byPid = this.headless.byPid(summary.pid);
+			if (byPid) {
+				conn.headless = byPid;
+				summary.kind = "headless";
+			}
+		}
+		this.adoptSession(conn, summary);
+		this.writeSession(conn, { t: "registered", hubId: this.hubId });
+
+		if (spawnId) {
+			const pending = this.pendingSpawns.get(spawnId);
+			if (pending) {
+				this.pendingSpawns.delete(spawnId);
+				clearTimeout(pending.timer);
+				this.sendAck(pending.client, pending.re, undefined, summary.sessionId);
+				if (pending.prompt) {
+					this.requestSession(
+						summary.sessionId,
+						{ op: "prompt", args: { text: pending.prompt, mode: "auto" } },
+						(error) => {
+							if (error) this.log(`initial prompt for ${summary.sessionId} failed: ${error.message}`);
+						},
+					);
+				}
+			}
+		}
+	}
+
+	/**
+	 * Make `summary` the session owned by `conn`. A new id on a connection that already owned one
+	 * (/new, resume, fork) is remove(old) + add(new).
+	 */
+	private adoptSession(conn: SessionConn, summary: SessionSummary): void {
+		const id = summary.sessionId;
+		if (conn.sessionId && conn.sessionId !== id) this.removeSession(conn.sessionId, conn);
+		if (conn.headless) conn.headless.sessionId = id;
+		const existing = this.sessions.get(id);
+		if (existing && existing.conn === conn) {
+			this.updateSummary(existing, summary);
+			return;
+		}
+		if (existing) {
+			// Another connection claims the same session (e.g. a reconnect raced the old socket's
+			// close). The newest registration wins; the old connection no longer owns it.
+			if (existing.upsertTimer) clearTimeout(existing.upsertTimer);
+			if (existing.pushTimer) clearTimeout(existing.pushTimer);
+			if (existing.conn.sessionId === id) existing.conn.sessionId = undefined;
+		}
+		conn.sessionId = id;
+		const entry: SessionEntry = { conn, summary, status: summary.status, lastUpsertAt: Date.now() };
+		this.sessions.set(id, entry);
+		if (!existing) this.log(`session ${id} registered (${summary.kind}, ${summary.cwd})`);
+		this.broadcast({ t: "session.upsert", session: summary });
+	}
+
+	private removeSession(sessionId: string, conn: SessionConn): void {
+		const entry = this.sessions.get(sessionId);
+		if (!entry || entry.conn !== conn) return;
+		if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
+		if (entry.pushTimer) clearTimeout(entry.pushTimer);
+		this.sessions.delete(sessionId);
+		for (const client of this.clients) client.subs.delete(sessionId);
+		this.log(`session ${sessionId} removed`);
+		this.broadcast({ t: "session.remove", sessionId });
+	}
+
+	private handleSessionMessage(conn: SessionConn, msg: Record<string, unknown>): void {
+		switch (msg.t) {
+			case "register":
+				this.handleRegister(conn, msg);
+				return;
+			case "upsert": {
+				const summary = this.normalizeSummary(msg.session, conn);
+				if (!summary || !conn.sessionId) return;
+				if (summary.sessionId !== conn.sessionId) {
+					// Lenient: an upsert under a new id is treated like a re-register.
+					this.adoptSession(conn, summary);
+					return;
+				}
+				const entry = this.sessions.get(summary.sessionId);
+				if (entry && entry.conn === conn) this.updateSummary(entry, summary);
+				return;
+			}
+			case "event": {
+				const sid = str(msg.sessionId);
+				const entry = sid ? this.sessions.get(sid) : undefined;
+				if (!sid || !entry || entry.conn !== conn || !isObject(msg.event)) return;
+				this.onSessionEvent(entry, msg.event as unknown as LiveEvent);
+				return;
+			}
+			case "reply": {
+				const re = str(msg.re);
+				const pending = re ? conn.pending.get(re) : undefined;
+				if (!re || !pending) return;
+				conn.pending.delete(re);
+				clearTimeout(pending.timer);
+				if (msg.ok === true) {
+					pending.callback(undefined, msg.data as SessionOpReplyData | undefined);
+				} else {
+					const error = isObject(msg.error) ? msg.error : {};
+					pending.callback(
+						{
+							code: (str(error.code) as RemoteErrorCode | undefined) ?? "internal",
+							message: str(error.message) ?? "session reported an error",
+						},
+						undefined,
+					);
+				}
+				return;
+			}
+			default:
+				return;
+		}
+	}
+
+	private normalizeSummary(value: unknown, conn: SessionConn): SessionSummary | undefined {
+		if (!isObject(value)) return undefined;
+		const sessionId = str(value.sessionId);
+		if (!sessionId) return undefined;
+		const cwd = str(value.cwd) ?? "";
+		const now = Date.now();
+		const summary = { ...value } as unknown as SessionSummary;
+		summary.sessionId = sessionId;
+		summary.cwd = cwd;
+		summary.name = str(value.name) || basename(cwd) || sessionId.slice(0, 8);
+		summary.host = str(value.host) ?? this.hostname;
+		summary.pid = typeof value.pid === "number" ? value.pid : 0;
+		summary.kind = conn.headless ? "headless" : value.kind === "headless" ? "headless" : "interactive";
+		summary.status = value.status === "working" ? "working" : "idle";
+		summary.startedAt = typeof value.startedAt === "number" ? value.startedAt : now;
+		summary.lastActivityAt = typeof value.lastActivityAt === "number" ? value.lastActivityAt : now;
+		// Optional fields the hub itself reads (push text, sorting) must have their declared types.
+		if (summary.lastText !== undefined && typeof summary.lastText !== "string") delete summary.lastText;
+		if (summary.thinkingLevel !== undefined && typeof summary.thinkingLevel !== "string")
+			delete summary.thinkingLevel;
+		if (summary.activity !== undefined && !isObject(summary.activity)) delete summary.activity;
+		if (summary.model !== undefined && !isObject(summary.model)) delete summary.model;
+		if (summary.usage !== undefined && !isObject(summary.usage)) delete summary.usage;
+		return summary;
+	}
+
+	private updateSummary(entry: SessionEntry, summary: SessionSummary): void {
+		entry.summary = summary;
+		this.setStatus(entry, summary.status);
+		this.queueUpsert(entry);
+	}
+
+	/** Fan out the entry's current summary, at most once per throttle window per session. */
+	private queueUpsert(entry: SessionEntry): void {
+		if (entry.upsertTimer) return; // trailing send already scheduled; it reads the latest summary
+		const throttle = this.opts.upsertThrottleMs ?? 500;
+		const wait = entry.lastUpsertAt + throttle - Date.now();
+		const fire = () => {
+			entry.upsertTimer = undefined;
+			if (this.sessions.get(entry.summary.sessionId) !== entry) return;
+			entry.lastUpsertAt = Date.now();
+			this.broadcast({ t: "session.upsert", session: entry.summary });
+		};
+		if (wait <= 0) fire();
+		else entry.upsertTimer = setTimeout(fire, wait);
+	}
+
+	private onSessionEvent(entry: SessionEntry, event: LiveEvent): void {
+		if (event.type === "state" && isObject(event.state)) {
+			const status: SessionStatus = event.state.status === "working" ? "working" : "idle";
+			const activity = event.state.activity;
+			const changed =
+				entry.summary.status !== status ||
+				JSON.stringify(entry.summary.activity ?? null) !== JSON.stringify(activity ?? null);
+			if (changed) {
+				entry.summary = { ...entry.summary, status, activity, lastActivityAt: Date.now() };
+				if (!activity) delete entry.summary.activity;
+				this.queueUpsert(entry);
+			}
+			this.setStatus(entry, status);
+		} else if (event.type === "item.upsert" && isObject(event.item) && event.item.kind === "assistant") {
+			const item = event.item as Record<string, unknown>;
+			entry.lastAssistant = { text: str(item.text) ?? "", error: str(item.error) };
+		}
+		const sid = entry.summary.sessionId;
+		const frame = JSON.stringify({ t: "session.event", sessionId: sid, event } satisfies HubFrame);
+		for (const client of this.clients) {
+			if (client.deviceId && client.subs.get(sid) === "active") client.ws.send(frame);
+		}
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Push notifications
+	// ----------------------------------------------------------------------------------------
+
+	private setStatus(entry: SessionEntry, status: SessionStatus): void {
+		const previous = entry.status;
+		entry.status = status;
+		if (status === "working") {
+			if (entry.pushTimer) clearTimeout(entry.pushTimer);
+			entry.pushTimer = undefined;
+			if (previous !== "working") entry.abortRequested = false;
+			return;
+		}
+		if (previous !== "working") return;
+		if (entry.abortRequested) {
+			// An abort never pushes (the user just acted on this session).
+			entry.abortRequested = false;
+			return;
+		}
+		// Debounced: a session that immediately starts working again (queued follow-up, /loop)
+		// should not buzz the phone, and the final assistant item may land just after the state.
+		if (entry.pushTimer) clearTimeout(entry.pushTimer);
+		entry.pushTimer = setTimeout(() => {
+			entry.pushTimer = undefined;
+			if (this.sessions.get(entry.summary.sessionId) === entry && entry.status === "idle") {
+				this.notifyIdle(entry).catch((error: unknown) =>
+					this.log(`push failed: ${error instanceof Error ? error.message : String(error)}`),
+				);
+			}
+		}, this.opts.pushDebounceMs ?? 1000);
+	}
+
+	private async notifyIdle(entry: SessionEntry): Promise<void> {
+		if (!this.pushEnabled()) return;
+		const sessionId = entry.summary.sessionId;
+		const last = entry.lastAssistant;
+		if (last?.error === "aborted") return; // aborted (e.g. Esc in the terminal): never pushes
+		const body = oneLine(last?.error || last?.text || entry.summary.lastText || "Finished", 140);
+		const alert: PushAlert = { title: oneLine(entry.summary.name, 100) || "phi", body };
+		const payload = { hubId: this.hubId, sessionId };
+		for (const device of this.devices.list()) {
+			const registration = device.push;
+			if (!registration) continue;
+			const focused = [...this.clients].some((c) => c.deviceId === device.id && c.focus === sessionId);
+			if (focused) continue;
+			const result = await this.pushSender(registration, alert, payload);
+			if (result.drop) this.dropPush(device.id, registration.apnsToken, result.reason ?? String(result.status));
+			else if (!result.ok) this.log(`push to ${device.id} failed: ${result.status ?? ""} ${result.reason ?? ""}`);
+		}
+	}
+
+	private dropPush(deviceId: string, apnsToken: string, why: string): void {
+		this.devices.update(deviceId, (d) => {
+			if (d.push?.apnsToken === apnsToken) delete d.push;
+		});
+		this.log(`dropped push registration of ${deviceId} (${why})`);
+	}
+
+	async pushTest(deviceId?: string): Promise<PushTestResult> {
+		return runPushTest(this.devices, this.pushSender, this.pushEnabled(), this.hubId, this.hostname, deviceId);
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Local control (CLI, /remote)
+	// ----------------------------------------------------------------------------------------
+
+	private async handleCtl(socket: Socket, msg: ControlToHub): Promise<void> {
+		const op = msg as unknown as { id?: unknown } & HubControlOp;
+		const re = str(op.id) ?? "";
+		const reply = (frame: HubToControl) => {
+			if (!socket.destroyed) socket.write(ndjson(frame));
+		};
+		const ok = (data?: unknown) => reply({ t: "ctl.reply", re, ok: true, ...(data !== undefined ? { data } : {}) });
+		const err = (code: RemoteErrorCode, message: string) =>
+			reply({ t: "ctl.reply", re, ok: false, error: { code, message } });
+		try {
+			switch (op.op) {
+				case "status":
+					return ok(this.status());
+				case "pair.create":
+					return ok(await this.createPair());
+				case "devices.list":
+					return ok({ devices: this.deviceInfos() });
+				case "devices.revoke":
+					return this.revokeDevice(str(op.deviceId) ?? "") ? ok() : err("not_found", "no such device");
+				case "push.test":
+					return ok(await this.pushTest(str(op.deviceId)));
+				case "shutdown":
+					ok();
+					setImmediate(() => (this.opts.onShutdownRequested ? this.opts.onShutdownRequested() : void this.stop()));
+					return;
+				default:
+					return err("bad_request", `unknown control op: ${String((op as { op?: unknown }).op)}`);
+			}
+		} catch (error) {
+			err("internal", error instanceof Error ? error.message : String(error));
+		}
+	}
+
+	status(): HubStatus {
+		return {
+			hubId: this.hubId,
+			name: this.hostname,
+			pid: process.pid,
+			version: this.version,
+			port: this.port,
+			binds: this.binds,
+			urls: pairingUrls({
+				port: this.port,
+				binds: this.binds,
+				magicDns: this.magicDnsCache?.name,
+				explicitBinds: this.explicitBinds !== undefined,
+			}),
+			startedAt: this.startedAt,
+			sessions: this.sortedSummaries(),
+			devices: this.deviceInfos(),
+			apps: [...this.clients].filter((c) => c.deviceId).length,
+			push: this.pushEnabled(),
+			allowRoots: this.allowRoots,
+		};
+	}
+
+	async createPair(): Promise<PairInfo> {
+		const { code, expiresAt } = this.pairCodes.create();
+		const magicDns = await this.magicDns();
+		const urls = pairingUrls({
+			port: this.port,
+			binds: this.binds,
+			magicDns,
+			explicitBinds: this.explicitBinds !== undefined,
+		});
+		return {
+			code,
+			expiresAt,
+			hubId: this.hubId,
+			name: this.hostname,
+			urls,
+			link: buildPairLink({ code, name: this.hostname, hubId: this.hubId, urls }),
+		};
+	}
+
+	private async magicDns(): Promise<string | undefined> {
+		const now = Date.now();
+		if (this.magicDnsCache && now - this.magicDnsCache.at < MAGIC_DNS_CACHE_MS) return this.magicDnsCache.name;
+		let name: string | undefined;
+		try {
+			name = await (this.opts.magicDnsLookup ?? lookupMagicDnsName)();
+		} catch {
+			name = undefined;
+		}
+		this.magicDnsCache = { at: now, name };
+		return name;
+	}
+
+	deviceInfos(): DeviceInfo[] {
+		const connected = new Set([...this.clients].map((c) => c.deviceId).filter(Boolean));
+		return this.devices.list().map((d) => ({
+			id: d.id,
+			name: d.name,
+			platform: d.platform,
+			createdAt: d.createdAt,
+			...(d.lastSeenAt !== undefined ? { lastSeenAt: d.lastSeenAt } : {}),
+			push: Boolean(d.push),
+			connected: connected.has(d.id),
+		}));
+	}
+
+	revokeDevice(deviceId: string): boolean {
+		if (!this.devices.remove(deviceId)) return false;
+		for (const client of this.clients) {
+			if (client.deviceId !== deviceId) continue;
+			// Deauthorize first: nothing more is sent to or accepted from this socket, even during the
+			// closing handshake. close() drops the TCP connection if the phone does not answer in 2 s.
+			client.deviceId = undefined;
+			client.subs.clear();
+			client.focus = null;
+			client.ws.close(CLOSE_UNAUTHORIZED, "device revoked");
+		}
+		this.log(`revoked device ${deviceId}`);
+		return true;
+	}
+}
+
+/** Send a test alert to one device or to every device with a push registration. */
+export async function runPushTest(
+	devices: DeviceStore,
+	sender: PushSender,
+	enabled: boolean,
+	hubId: string,
+	hostname: string,
+	deviceId?: string,
+): Promise<PushTestResult> {
+	const targets = deviceId ? devices.list().filter((d) => d.id === deviceId) : devices.list().filter((d) => d.push);
+	if (deviceId && targets.length === 0) throw new Error(`no such device: ${deviceId}`);
+	const results: PushTestResult["results"] = [];
+	for (const device of targets) {
+		if (!enabled) {
+			results.push({ deviceId: device.id, name: device.name, ok: false, reason: "APNs is not configured" });
+			continue;
+		}
+		const registration = device.push;
+		if (!registration) {
+			results.push({ deviceId: device.id, name: device.name, ok: false, reason: "no push registration" });
+			continue;
+		}
+		const result = await sender(
+			registration,
+			{ title: "phi remote", body: `Test notification from ${hostname}` },
+			{ hubId },
+		);
+		if (result.drop) {
+			devices.update(device.id, (d) => {
+				if (d.push?.apnsToken === registration.apnsToken) delete d.push;
+			});
+		}
+		results.push({
+			deviceId: device.id,
+			name: device.name,
+			ok: result.ok,
+			...(result.status !== undefined ? { status: result.status } : {}),
+			...(result.reason ? { reason: result.drop ? `${result.reason} (registration dropped)` : result.reason } : {}),
+		});
+	}
+	return { results };
+}
+
+/** `limit` of subscribe/history: default 120, clamped to 500 (clarification 4); null when invalid. */
+function limitArg(value: unknown): number | null {
+	if (value === undefined || value === null) return 120;
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return null;
+	return Math.min(500, Math.floor(value));
+}
+
+/** Validate prompt images; null when malformed, undefined when absent. */
+function parseImages(value: unknown): PromptImage[] | undefined | null {
+	if (value === undefined || value === null) return undefined;
+	if (!Array.isArray(value) || value.length > 16) return null;
+	const images: PromptImage[] = [];
+	for (const item of value) {
+		if (!isObject(item) || typeof item.mimeType !== "string" || typeof item.data !== "string") return null;
+		if (!IMAGE_MIME_TYPES.has(item.mimeType)) return null;
+		images.push({ mimeType: item.mimeType, data: item.data });
+	}
+	return images;
+}

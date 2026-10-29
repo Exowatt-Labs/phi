@@ -1,0 +1,208 @@
+# phi remote — protocol v1 (contract)
+
+Source of truth shared by the phi host side (`Exowatt-Labs/phi`, `phi remote`) and the
+iOS app (`Exowatt-Labs/phi-remote`). Both sides build against this file. A change here
+is a contract change: update this file in the same change and say so in the report.
+
+Goal: Claude Code Remote Control, for phi. Every phi session on a machine is visible and
+drivable from the phone: live transcript, send a prompt / steer, abort, switch model,
+start a new session in a directory, and get a push when a session finishes.
+
+## Topology
+
+```
+iPhone app ──WebSocket (JSON)──▶ phi remote hub (one per machine/user) ◀──unix socket── each phi session
+            Tailscale / LAN       `phi remote serve`, port 7717            (built-in `remote` extension)
+```
+
+- **Hub**: `phi remote serve` — one long-running process per user per machine (installed as a
+  launchd agent on macOS / systemd user unit on Linux by `phi remote install`). Owns the network
+  listener, auth, device pairing, the session registry, spawning headless sessions, and APNs.
+- **Session side**: a built-in phi extension loaded in every top-level session (interactive and
+  `--mode rpc`; never in nested subagents). If the hub socket exists it connects (fail-open,
+  reconnect with backoff, never blocks or slows the session), registers, streams events, and
+  executes commands the hub forwards. Sessions never open network ports.
+- The session↔hub local wire is internal to phi (not part of this contract).
+
+### Files (`~/.pi/agent/remote/`, dir mode 0700)
+
+| File | Mode | Content |
+|---|---|---|
+| `hub.sock` | 0600 | unix socket, sessions + local CLI control |
+| `hub.json` | 0600 | `{ hubId, pid, port, binds: string[], startedAt, version }` |
+| `devices.json` | 0600 | paired devices: `{ id, name, platform, tokenSha256, createdAt, lastSeenAt, push?: { apnsToken, env, bundleId } }[]` |
+| `apns.json` | 0600 | optional: `{ teamId, keyId, keyPath, bundleId }` (keyPath → `.p8`, 0600) |
+
+`hubId` is a random stable id (created once, kept across restarts). Secrets never go in the
+macOS keychain — files only.
+
+## Network listener
+
+- Port **7717** (`--port`). Default binds: `127.0.0.1` plus every local IPv4 in the Tailscale
+  CGNAT range `100.64.0.0/10`. `--bind <addr>[,<addr>]` overrides (e.g. `0.0.0.0` for LAN).
+- Plain `http`/`ws` (Tailscale's WireGuard encrypts the path). The app sets
+  `NSAllowsArbitraryLoads`.
+- `GET /v1/info` (no auth) → `{ "name": "<hostname>", "hubId": "...", "hubVersion": "...", "protocol": 1 }`.
+- `POST /v1/pair` (no auth, JSON) `{ "code": "...", "deviceName": "Felipe's iPhone", "platform": "ios" }`
+  → `200 { "deviceId": "...", "token": "...", "hubId": "...", "name": "<hostname>" }`;
+  `401 { "error": "invalid_code" }`; `429` when rate-limited (5 attempts/min/IP).
+  Codes: 8 chars Crockford base32 (no I/L/O/U), case-insensitive, single use, 10-minute TTL,
+  minted only by a local user (`phi remote pair` or `/remote` in a session).
+- Device token: 32 random bytes, base64url. Hub stores only its SHA-256. Revoking a device
+  closes its sockets immediately.
+- `GET /v1/ws` → WebSocket upgrade. **First frame must be `hello`** within 5 s, else close
+  `4401`. Bad/revoked token → close `4401`. Protocol mismatch → close `4426`.
+- Inbound frame cap 12 MiB (prompts may carry images). Hub sends WS pings every 20 s; a client
+  missing 3 pongs is dropped. Clients may also send `ping`.
+
+## Pairing QR / deep link
+
+```
+phiremote://pair?v=1&code=K7Q2M9XD&name=EXOMAC-FA&hubId=<id>&url=http%3A%2F%2F100.81.216.52%3A7717&url=http%3A%2F%2Fexomac-fa.tailnet.ts.net%3A7717
+```
+
+`url` repeats (try in order with `GET /v1/info`, first that answers with the same `hubId`
+wins). The CLI prints the QR in the terminal plus the code and URLs for manual entry.
+
+## Frames (WebSocket text, one JSON object each)
+
+Every frame has `t` (type). Requests carry a client-chosen `id` (string); the reply carries
+`re: <id>`. Unsolicited hub frames have no `re`.
+
+### Client → hub
+
+| `t` | fields | reply |
+|---|---|---|
+| `hello` | `token`, `app: { version, build }`, `device?: { name }` | `welcome` or close 4401 |
+| `ping` | `id` | `pong` |
+| `sessions.list` | `id` | `sessions` |
+| `session.subscribe` | `id`, `sessionId`, `limit?` (default 120 items) | `session.snapshot`, then `session.event` stream |
+| `session.unsubscribe` | `sessionId` | — |
+| `session.history` | `id`, `sessionId`, `before` (item id), `limit?` | `session.history` |
+| `session.prompt` | `id`, `sessionId`, `text`, `images?: { mimeType, data }[]` (base64), `mode?: "auto" \| "steer" \| "followUp"` | `ack` |
+| `session.abort` | `id`, `sessionId` | `ack` |
+| `models.list` | `id`, `sessionId` | `models` |
+| `session.setModel` | `id`, `sessionId`, `provider`, `modelId` | `ack` |
+| `session.setThinking` | `id`, `sessionId`, `level` | `ack` |
+| `cwds.recent` | `id` | `cwds` |
+| `session.spawn` | `id`, `cwd`, `prompt?`, `provider?`, `modelId?` | `ack` with `sessionId` |
+| `session.close` | `id`, `sessionId` (headless sessions only) | `ack` |
+| `push.register` | `id`, `apnsToken`, `env: "sandbox" \| "production"`, `bundleId` | `ack` |
+| `push.unregister` | `id` | `ack` |
+| `focus` | `sessionId \| null` (what the app has on screen in the foreground; suppresses pushes for it) | — |
+
+`mode: "auto"` (default): idle session → new prompt; working session → steer (delivered after the
+current tool call, like pressing Enter while phi works). `followUp` queues it until the agent is done.
+
+### Hub → client
+
+| `t` | fields |
+|---|---|
+| `welcome` | `host: { name, hubId, hubVersion, protocol: 1 }`, `deviceId` |
+| `pong` | `re` |
+| `ack` | `re`, `ok: boolean`, `error?: { code, message }`, `sessionId?` |
+| `error` | `re?`, `code`, `message` |
+| `sessions` | `re`, `sessions: SessionSummary[]` |
+| `session.upsert` | `session: SessionSummary` (pushed to every client on any change; throttled ≤ 2/s per session) |
+| `session.remove` | `sessionId` |
+| `session.snapshot` | `re`, `sessionId`, `items: TranscriptItem[]` (oldest → newest), `hasMore`, `state: LiveState` |
+| `session.history` | `re`, `sessionId`, `items`, `hasMore` |
+| `session.event` | `sessionId`, `event: LiveEvent` |
+| `models` | `re`, `models: { provider, id, name, reasoning: boolean }[]`, `current?: { provider, id }`, `thinkingLevel?`, `thinkingLevels: string[]` |
+| `cwds` | `re`, `cwds: string[]` (most recent first, from live + recent sessions, existing dirs only) |
+
+Error codes: `not_found`, `bad_request`, `session_offline`, `forbidden`, `internal`.
+
+### Types
+
+```ts
+type SessionSummary = {
+  sessionId: string;          // phi session id
+  name: string;               // session name, else first prompt line (≤60), else cwd basename
+  cwd: string;
+  host: string;               // hostname
+  pid: number;
+  kind: "interactive" | "headless"; // headless = spawned by the hub
+  status: "working" | "idle";
+  model?: { provider: string; id: string; name?: string };
+  thinkingLevel?: string;
+  startedAt: number;          // ms epoch
+  lastActivityAt: number;     // ms epoch
+  lastText?: string;          // last assistant text, ≤200 chars, single line
+  activity?: { tool: string; summary?: string }; // current tool while working
+  usage?: { costUsd?: number; contextPercent?: number };
+};
+
+type LiveState = { status: "working" | "idle"; activity?: { tool: string; summary?: string } };
+
+type TranscriptItem =
+  | { id: string; ts: number; kind: "user"; text: string; images?: number }
+  | { id: string; ts: number; kind: "assistant"; text: string; thinking?: string; model?: string;
+      streaming?: boolean; error?: string }
+  | { id: string; ts: number; kind: "tool"; toolCallId: string; name: string;
+      summary: string;            // one line, e.g. "bash  ls -la" / "read  src/app.ts"
+      args?: unknown;             // JSON, truncated to ~4 KB
+      status: "running" | "ok" | "error";
+      output?: string;            // text, truncated to ~8 KB (head + tail)
+      outputTruncated?: boolean }
+  | { id: string; ts: number; kind: "note"; label?: string; text: string }; // custom messages,
+      // compaction / branch summaries, user `!bash` runs, subagent results, etc.
+
+type LiveEvent =
+  | { type: "item.upsert"; item: TranscriptItem } // full item; idempotent; streaming text ≤ 8 updates/s
+  | { type: "state"; state: LiveState }
+  | { type: "reset" };                            // /new, resume, fork, tree nav, compaction → resubscribe
+```
+
+Ordering: an assistant message produces one `assistant` item followed by one `tool` item per tool
+call (tool result merged into it when it arrives). Item ids are stable across snapshot and events,
+so the client keeps a map keyed by `id` and an ordered id list; an upsert for a known id replaces in
+place, an unknown id appends.
+
+## Push notifications (hub → APNs, direct, no third party)
+
+- Configured by `phi remote push setup --key <AuthKey.p8> --key-id <id> --team-id <id> --bundle-id <id>`
+  (writes `apns.json`). Without it, pushes are silently off.
+- Sent when a session goes `working → idle` (and when it fails), to every registered device that
+  does **not** currently have that session in `focus`. Title = session name, body = first 140 chars
+  of the final assistant text (or the error). Custom payload: `{ "hubId": "...", "sessionId": "..." }`.
+  `apns-push-type: alert`, `apns-topic: <bundleId>`, `env` picks `api.sandbox.push.apple.com` vs
+  `api.push.apple.com` (TestFlight builds are `production`).
+- APNs `410`/`BadDeviceToken` → drop that device's push registration.
+
+## Headless sessions (`session.spawn`)
+
+The hub starts `phi --mode rpc` in `cwd` (must exist and be inside `$HOME` unless
+`--allow-root <dir>` was given), keeps its stdio, answers any RPC `extension_ui_request` with a
+cancel, and sends `prompt` (if given) once the child's remote extension registers. The child is a
+normal phi session: persisted, resumable from a terminal later. `session.close` ends it.
+
+## App constants
+
+| | |
+|---|---|
+| Display name | `phi` |
+| App Store Connect name | `phi remote` |
+| Bundle id | `dev.felipearce.phiremote` |
+| URL scheme | `phiremote` |
+| Default port | 7717 |
+
+## Clarifications (v1, binding — resolved after the mock-hub conformance run)
+
+Additive; everything above still holds. Both hub and app follow these.
+
+1. **`hello.protocol`**: the app sends `protocol: 1` in `hello`. A hub closes `4426` when it is present and not `1`; absent is accepted as 1.
+2. **Failures for requests whose success reply is not `ack`** (`sessions.list`, `session.subscribe`, `session.history`, `models.list`, `cwds.recent`): `error { re, code, message }`. Requests whose success reply is `ack` fail with `ack { re, ok: false, error }`.
+3. **Malformed frames after auth** (bad JSON, unknown `t`, missing `id` on a request): `error { re?, code: "bad_request", message }`; the socket stays open.
+4. **`session.history`**: default `limit` 120, maximum 500 (larger values are clamped). Unknown `before` id → `error not_found`. `session.subscribe` `limit` has the same default and cap.
+5. **`POST /v1/pair`**: every attempt counts toward 5/min/IP. 429 body `{ "error": "rate_limited" }`; malformed body → 400 `{ "error": "bad_request" }`. The app strips spaces/dashes and uppercases before sending; the hub also normalises.
+6. **`session.spawn`**: missing/non-directory `cwd` → `bad_request`; outside allowed roots → `forbidden`; unknown model → `not_found`. The `ack` is sent only after the child has registered (hub-side timeout 30 s → `ack ok:false internal`). A `session.upsert` for the new session may arrive before the `ack`. `cwds.recent` lists only directories `session.spawn` would accept.
+7. **`session.setModel`** unknown model → `not_found`. **`session.setThinking`** invalid level → `bad_request`; on a non-reasoning model the level is reported as `off`.
+8. **`models.list`**: `sessionId` is optional. Without it the hub answers from its own model registry (same auth/config as phi on that machine; `current`/`thinkingLevel` are the user's defaults). Used by the new-thread screen.
+9. **`session.abort`** on an idle session → `ack ok:true` (no-op). Effect on the transcript: the streaming assistant item gets `error: "aborted"`, running tool items become `status: "error"`. An abort never triggers a push.
+10. **Push vs focus** is per device: a push is suppressed when any connection of that device has the session in `focus`.
+11. **`state` events** are sent on every status or activity change, throttled to ≤ 4/s per session with a trailing edge (the final state is always delivered). `session.upsert` throttle (≤ 2/s) is also trailing-edge.
+12. **Heartbeat** = WebSocket control-frame ping/pong (iOS answers these automatically). The JSON `ping` frame is an optional app-level RTT probe.
+13. **Pairing link `url` order**: MagicDNS name first, then Tailscale IPs, then any other bound non-loopback address; `127.0.0.1` only when the hub was explicitly bound to loopback only (Simulator/dev).
+14. **Session removal**: `session.remove` is the only signal; subscribers drop that session's subscription.
+15. **Values**: `session_offline` = the owning session is disconnected or did not answer within 15 s. Image `mimeType` ∈ `image/jpeg`, `image/png`, `image/webp`, `image/gif`. `hubId` is an opaque string (≤ 64 chars). A tool item's `ts` is when the tool call started.

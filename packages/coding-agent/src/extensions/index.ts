@@ -9,6 +9,7 @@ import loopExtension from "./loop/index.ts";
 import mcpExtension from "./mcp/index.ts";
 import memoryExtension from "./memory/index.ts";
 import phiRouterAutoExtension from "./phi-router-auto.ts";
+import remoteExtension from "./remote/index.ts";
 import stallGuardExtension from "./stall-guard/index.ts";
 import subagentsExtension from "./subagents/index.ts";
 import superviewFeedExtension from "./superview-feed.ts";
@@ -36,6 +37,8 @@ export const builtInExtensions: InlineExtension[] = [
 	// has published the settle record by the time the feed builds its payload from it.
 	{ name: "workspace-state", factory: workspaceStateExtension, hidden: true },
 	{ name: "superview-feed", factory: superviewFeedExtension, hidden: true },
+	// After the extensions above: a message_end replacement they make is what phi remote shows.
+	{ name: "remote", factory: remoteExtension, hidden: true },
 	{ name: "loop", factory: loopExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },

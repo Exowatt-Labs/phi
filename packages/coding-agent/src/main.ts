@@ -85,6 +85,7 @@ import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { initTheme, setThemeJsonValidator, stopThemeWatcher } from "./modes/interactive/theme/theme.ts";
 import { validateThemeJson } from "./modes/interactive/theme/theme-schema.ts";
 import { cleanupManagedInstall, handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
+import { runRemoteCommand } from "./remote/cli.ts";
 import { isLocalPath, normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupWindowsSelfUpdateQuarantine } from "./utils/windows-self-update.ts";
 
@@ -608,6 +609,11 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exitCode = authTokenExitCode;
 		return;
 	}
+	// `phi remote ...` (hub for the phone app) needs no settings, migrations or session startup.
+	if (args[0] === "remote") {
+		process.exit(await runRemoteCommand(args.slice(1)));
+	}
+
 	// Commands and startup selectors can load user-authored themes before runtime creation.
 	setThemeJsonValidator(validateThemeJson);
 	const extensionFactories = [...builtInExtensions, ...(options?.extensionFactories ?? [])];

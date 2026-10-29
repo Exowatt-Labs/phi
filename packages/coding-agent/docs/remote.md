@@ -1,0 +1,177 @@
+# phi remote
+
+`phi remote` lets the phi iPhone app see and drive every phi session running on your machine. It
+works like Claude Code Remote Control. From the phone you can read the live transcript, send a
+prompt or steer a running turn, abort, switch the model or thinking level, start a new session in
+a directory, and get a notification when a session finishes.
+
+```
+iPhone app ──WebSocket──▶ phi remote hub (one per user per machine) ◀──unix socket── each phi session
+            over Tailscale    `phi remote serve`, port 7717              (built-in remote extension)
+```
+
+- **The hub** is a small background process. It owns the network listener, device pairing,
+  the list of sessions, the headless sessions it starts for the phone, and push notifications.
+- **Sessions** are your normal phi sessions. Each one connects to the hub's local socket if the
+  hub is running and registers itself. Sessions never open network ports. A session that cannot
+  reach the hub carries on as usual.
+
+The wire contract between the hub and the app is in [phi remote protocol](remote-protocol.md).
+
+## Quick start
+
+1. Install [Tailscale](https://tailscale.com) on the computer and the iPhone, signed in to the same
+   tailnet.
+2. Pair the phone:
+
+   ```bash
+   phi remote pair
+   ```
+
+   This starts the hub if it is not running, then prints a QR code, an 8-character code and the
+   URLs the phone can use. Scan the QR code with the phi app (or the iPhone camera). The command
+   prints `Paired <device>` and exits once the phone has paired.
+3. Optional: run the hub at login so it is always available:
+
+   ```bash
+   phi remote install
+   ```
+
+You can also start pairing from inside a session with `/remote`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `phi remote serve [--port N] [--bind a,b] [--allow-root dir]` | Run the hub in the foreground (Ctrl-C stops it). |
+| `phi remote start [same flags]` | Start the hub in the background; logs go to `hub.log`. |
+| `phi remote stop` | Stop the hub. Headless sessions it started are ended. |
+| `phi remote status [--json]` | Show the hub, its URLs, the live sessions and the paired devices. |
+| `phi remote pair` | Show a pairing QR code and wait for the phone. |
+| `phi remote devices [--json]` | List paired devices. |
+| `phi remote revoke <device-id>` | Unpair a device and close its connections at once. |
+| `phi remote install [flags]` / `uninstall` | Run the hub at login (launchd on macOS, `systemd --user` on Linux). |
+| `phi remote push setup ...` / `push test` | Configure and test push notifications (see below). |
+
+Only one hub runs per user. `serve` and `start` report the existing hub if one is already running.
+
+## Network and security
+
+- The hub listens on port **7717**. By default it binds `127.0.0.1` and every Tailscale address
+  of this machine (`100.64.0.0/10`). It re-scans every 30 seconds, so it picks up Tailscale when
+  Tailscale starts after the hub. It never listens on all interfaces unless you pass
+  `--bind 0.0.0.0` (for example, to pair over home Wi-Fi without Tailscale).
+- Traffic is plain HTTP/WebSocket. Tailscale's WireGuard tunnel encrypts it between your devices.
+- **Pairing codes** are single use and expire after 10 minutes. Only a local user can mint one
+  (`phi remote pair` or `/remote`). Pairing attempts are limited to 5 per minute per IP address.
+- Each paired device gets a random 32-byte **token**. The hub stores only its SHA-256 hash and
+  compares hashes in constant time. Every connection must authenticate within 5 seconds.
+  `phi remote revoke` closes that device's connections immediately.
+- Without a token, a client can only read `/v1/info` (host name, hub id, version, protocol) and
+  try `/v1/pair`. Every other path returns 404. Pairing bodies over 16 KiB are refused. A
+  connection must send its request headers within 10 seconds and the whole request within 15
+  seconds. Before authenticating, a WebSocket message may be at most 64 KiB, and at most 32
+  connections may wait to authenticate. After authenticating, a message may be up to 12 MiB. Both
+  limits apply to the size in the frame header, before anything is buffered. Pairing codes and
+  tokens are never written to a log.
+- The pairing link lists the URLs the phone tries in order: the MagicDNS name (from
+  `tailscale status`, when available), the Tailscale IPs, then any other non-loopback address the
+  hub is bound to. `127.0.0.1` is included only when the hub is bound to loopback alone
+  (`--bind 127.0.0.1`), which is useful for the iOS Simulator.
+
+## Starting sessions from the phone (headless)
+
+When the app starts a new session, the hub runs `phi --mode rpc` in the chosen directory, using
+the same phi executable as the hub. The command runs without a shell, and the hub checks the model
+against the model registry before passing it on. The new session is a normal, persisted phi session
+that you can resume from a terminal later. It does not inherit the hub's session variables
+(`PI_SESSION_*`, `PI_SUBAGENT_*`, `PHI_REMOTE*`). Nobody is at its terminal, so the hub cancels any
+extension dialog (confirm, select, input, editor) that the session opens. The session's stderr goes
+to `headless.log`, which rotates at 5 MB.
+
+Headless sessions end with the hub. When the hub stops, crashes or gets a signal, it signals them.
+If the hub is killed outright, their stdin closes and they exit on their own.
+
+The directory must exist and be inside your home directory. Pass `--allow-root <dir>` (repeatable)
+to `serve`, `start` or `install` to allow other roots. Symlinks are resolved before the check. The
+app's recent-directories list shows only directories it could start a session in.
+
+Only headless sessions can be closed from the phone. `phi remote stop` ends all of them.
+
+## Push notifications
+
+The hub sends pushes directly to Apple Push Notification service (APNs). No third-party service is
+involved. You need an APNs auth key (`AuthKey_XXXXXXXXXX.p8`) from the Apple Developer account that
+signs the app:
+
+```bash
+phi remote push setup --key ~/Downloads/AuthKey_ABC123DEFG.p8 \
+  --key-id ABC123DEFG --team-id TEAM123456 --bundle-id dev.felipearce.phiremote
+phi remote push test
+```
+
+`setup` copies the key to `~/.pi/agent/remote/apns/` with mode 0600, and writes `apns.json`. The
+original key file can then be deleted. The hub reads the configuration on every push, so a restart
+is not needed.
+
+A push is sent when a session goes from working to idle. The title is the session name and the body
+is the start of the final reply, or the error. A push is not sent:
+
+- when the phone has that session open on screen;
+- when the run was aborted;
+- when push is not configured.
+
+If APNs reports that a device token is no longer valid, the hub drops that device's push
+registration. The app registers again the next time it opens.
+
+## Files
+
+Everything lives in `~/.pi/agent/remote/` (mode 0700). Set `PI_REMOTE_DIR` to use another
+directory, for example to run a second hub for testing. When it starts, the hub sets the directory
+back to 0700 and its files back to 0600, even if they already existed with looser modes. State
+files are written atomically: a temp file, then a rename.
+
+| File | Content |
+|---|---|
+| `hub.sock` | Local socket used by sessions and by the `phi remote` commands (0600). |
+| `hub.json` | The running hub: `hubId`, pid, port, bound addresses, start time, version (0600). |
+| `hub-id` | The hub's stable id, created once (0600). |
+| `hub.lock` | Held by the running hub so that two hubs cannot start at the same time (0600). |
+| `devices.json` | Paired devices: names, token hashes, push registrations (0600). |
+| `apns.json`, `apns/` | Push configuration and the copied `.p8` key (0600). |
+| `hub.log` | Hub output when started with `start`, `install` or `/remote` (0600). |
+| `headless.log` | stderr of the headless sessions the hub started (0600). |
+
+Secrets are kept only in these files. phi never uses the macOS keychain for them.
+
+## Run at login
+
+`phi remote install` creates and loads a login service, and stops any hub you started by hand
+first.
+
+- **macOS:** `~/Library/LaunchAgents/com.exowatt.phi-remote.plist`, loaded with
+  `launchctl bootstrap gui/$UID`.
+- **Linux:** `~/.config/systemd/user/phi-remote.service`, enabled with `systemctl --user enable`
+  and (re)started with `systemctl --user restart`.
+
+Running `install` again replaces the definition and restarts the hub with it.
+
+The service runs the same phi executable you installed it from (`node` + `cli.js`, or the compiled
+binary). It keeps the `PATH` from install time, because launchd and systemd start services with a
+minimal `PATH` and headless sessions need your tools.
+
+The service restarts the hub if it crashes. If you run `phi remote stop`, the hub stays stopped
+until your next login. `phi remote uninstall` removes the service. Run `install` again after you
+move or reinstall phi.
+
+## Troubleshooting
+
+- **The phone cannot connect.** Run `phi remote status` and check the `urls` line. If it shows no
+  Tailscale address, Tailscale is not running on this machine. The hub binds the address within
+  30 seconds of Tailscale coming up.
+- **A session is missing from the app.** Sessions connect when the hub's socket exists. Sessions
+  started before the hub connect on their own after a short delay. Nested subagent sessions are
+  never listed.
+- **Port 7717 is in use.** Start the hub with `--port <n>`. Pairing links carry the port, so pair
+  again afterwards.
+- **Logs:** `~/.pi/agent/remote/hub.log` and `headless.log`.

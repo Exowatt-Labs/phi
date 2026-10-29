@@ -329,6 +329,13 @@ when the host variable is present. Desktop hosts that can present phi's local
 browser flow may instead set `PHI_MCP_BROWSER_AUTH=1` (also `true` or `yes`).
 The precedence is: per-server `auth.browser`, then interactive TUI, remote OAuth
 host, or `PHI_MCP_BROWSER_AUTH`; explicit `false` is therefore always a veto.
+On Linux, `PHI_MCP_BROWSER_AUTH` only counts when `DISPLAY` or `WAYLAND_DISPLAY`
+is set: a host's server on a headless VM has no browser to open. Without a way
+to sign in, a server with no usable credential fails at once with
+``run `phi mcp login <server>` in a terminal``, before discovery, the login lock,
+or a callback socket; a stored refresh token still renews silently. A failed
+server is skipped by `mcp_find_tools` for the rest of the session (`/mcp
+reconnect` retries it).
 The SSH host already runs phi and owns its MCP token store, so the bridge does
 not add protection from a compromised SSH host. Forca's complete wire, lifecycle, compatibility, and redacted-diagnostics
 contract is maintained in
