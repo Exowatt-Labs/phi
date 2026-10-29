@@ -34,7 +34,7 @@ import {
 } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
-import { getPiUserAgent } from "../utils/pi-user-agent.ts";
+import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
 import { retryProviderRequest, retryProviderRequestOnce } from "../utils/provider-retry.ts";
 import { getDeclaredTools, resolveTranscript, resolveTranscriptTools } from "../utils/transcript.ts";
@@ -44,6 +44,7 @@ import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
 import {
 	convertResponsesMessages,
 	convertResponsesTools,
+	getResponsesToolSupport,
 	isRetryableResponsesStreamError,
 	processResponsesStream,
 } from "./openai-responses-shared.ts";
@@ -53,6 +54,8 @@ const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"
 // OpenAI Responses rejects max_output_tokens below 16: https://github.com/earendil-works/pi/issues/6265
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16;
 const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
+const CHATGPT_WORKSPACE_LIMIT_HINT =
+	"You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
 // Fixed reasoning.effort while configuration_update items carry the thinking level.
 const CONFIGURATION_UPDATE_REQUEST_EFFORT = "medium";
 
@@ -382,6 +385,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				normalizedContext,
 				apiKey,
 				options?.headers,
+				options?.identity,
 				options?.fetch,
 				cacheSessionId,
 			);
@@ -488,9 +492,14 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 			} else {
 				const errorMessage = formatProviderError(normalizedError, getResponsesErrorPrefix(model));
 				// Sign in with ChatGPT shares the subscription's usage limit with other apps.
-				output.errorMessage = errorMessage.includes("subscription_sharing_usage_limit_exceeded")
-					? `${errorMessage}\nCheck your ChatGPT usage: ${CHATGPT_USAGE_URL}`
-					: errorMessage;
+				// On ChatGPT Business plans, the workspace admin also sets a per-user limit.
+				if (errorMessage.includes("subscription_sharing_usage_limit_exceeded")) {
+					output.errorMessage = `${errorMessage}\nCheck your ChatGPT usage: ${CHATGPT_USAGE_URL}`;
+				} else if (errorMessage.includes("subscription_sharing_workplace_individual_usage_limit_exceeded")) {
+					output.errorMessage = `${errorMessage}\n${CHATGPT_WORKSPACE_LIMIT_HINT}`;
+				} else {
+					output.errorMessage = errorMessage;
+				}
 			}
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
@@ -526,11 +535,12 @@ function createClient(
 	context: TranscriptContext,
 	apiKey: string,
 	optionsHeaders?: ProviderHeaders,
+	identity?: ClientIdentity,
 	fetch?: typeof globalThis.fetch,
 	sessionId?: string,
 ) {
 	const compat = getCompat(model);
-	const headers: ProviderHeaders = { "User-Agent": getPiUserAgent(), ...model.headers };
+	const headers: ProviderHeaders = { ...getIdentityHeaders(model, identity), ...model.headers };
 	if (model.provider === "github-copilot") {
 		const hasImages = hasCopilotVisionInput(context.messages);
 		const copilotHeaders = buildCopilotDynamicHeaders({
@@ -573,10 +583,7 @@ function buildParams(
 	grammarToolInputProperties: ReadonlyMap<string, string>,
 	configurationUpdateEffort: string | undefined,
 ) {
-	const transcriptTools = resolveTranscriptTools(
-		context.messages,
-		compat.supportsAdditionalTools || compat.supportsToolSearch,
-	);
+	const transcriptTools = resolveTranscriptTools(context.messages, getResponsesToolSupport(compat));
 	const messages = convertResponsesMessages(model, context, OPENAI_TOOL_CALL_PROVIDERS, {
 		grammarToolInputProperties,
 		supportsMidConvoSystemMessages: compat.supportsMidConvoSystemMessages,
@@ -588,6 +595,12 @@ function buildParams(
 		},
 		configurationUpdateEffort,
 	});
+	if (compat.sortToolSchemaKeys) {
+		// phi: tools declared in additional_tools items (every tool, on "changes" transports) get the same stable key order.
+		for (const item of messages) {
+			if (item.type === "additional_tools") item.tools = item.tools.map(sortFunctionToolSchemaKeys);
+		}
+	}
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
 	// Sign in with ChatGPT rejects these request fields.
@@ -627,11 +640,7 @@ function buildParams(
 			supportsStrictMode: compat.supportsStrictMode,
 			supportsOpenAIGrammarTools: compat.supportsOpenAIGrammarTools,
 		});
-		if (compat.sortToolSchemaKeys) {
-			params.tools = params.tools.map((tool) =>
-				tool.type === "function" && tool.parameters ? { ...tool, parameters: sortJsonKeys(tool.parameters) } : tool,
-			);
-		}
+		if (compat.sortToolSchemaKeys) params.tools = params.tools.map(sortFunctionToolSchemaKeys);
 	}
 
 	if (options?.toolChoice !== undefined) {
@@ -699,6 +708,10 @@ function resolveServiceTier(
 	const tier = responseTier ?? requestTier;
 	const fastTier = getOpenAIResponsesFastServiceTier(model)?.tier;
 	return fastTier !== undefined && (tier as string | undefined) === fastTier ? "fast" : tier;
+}
+
+function sortFunctionToolSchemaKeys<T extends { type: string; parameters?: unknown }>(tool: T): T {
+	return tool.type === "function" && tool.parameters ? { ...tool, parameters: sortJsonKeys(tool.parameters) } : tool;
 }
 
 /** Recursively sort object keys (arrays keep their order) so a JSON schema serializes the same way every time. */

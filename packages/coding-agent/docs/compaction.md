@@ -86,6 +86,8 @@ The TUI summary card keeps those facts in its header, for example:
 Compacted 227k → 98k · background summary applied at run end · 41 tool results, 96 turns summarized
 ```
 
+By default, `reserveTokens` is 16384 tokens (configurable in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settings.json`). It only decides when compaction starts. Summary requests use the model's output limit, reduced when needed so input and output fit the context window.
+
 `pinned` context is carried through the summary verbatim. It includes the first user message,
 items named by a checkpoint's `keep` list, and strings returned by an extension's
 `session_before_compact` hook as `pinned`. phi re-emits these strings as a `pinned-context`
@@ -511,7 +513,7 @@ Configure compaction in `~/.pi/agent/settings.json` or `<project-dir>/.pi/settin
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `enabled` | `true` | Enable auto-compaction |
-| `reserveTokens` | `16384` | Tokens to reserve for LLM response |
+| `reserveTokens` | `16384` | Free context tokens below which auto-compaction starts. It only decides when compaction starts; summary requests use the model's output limit |
 | `keepRecentTokens` | adaptive | Recent tokens kept verbatim. Unset = `max(20000, 10% of the effective window)` |
 | `softCeilingTokens` | `300000` | Caps the window all compaction thresholds use: `min(contextWindow, softCeilingTokens)`. `0` = raw window |
 | `model` | session model | Summarizer override as `"provider/modelId[:thinkingLevel]"`; unresolvable specs fall back to the session model. An explicit summarizer defaults to `low` thinking |
@@ -536,7 +538,7 @@ Use `compaction.modelOverrides` to tune token budgets for different models:
 }
 ```
 
-For a model with a 1M context window, this override triggers compaction above 600K tokens and keeps the ordinary 20000 recent tokens. Other models retain the ordinary 16384-token reserve. `reserveTokens` also influences summarization output limits, capped by the model's maximum output tokens; it is not solely a trigger threshold.
+For a model with a 1M context window, this override triggers compaction above 600K tokens and keeps the ordinary 20000 recent tokens. Other models retain the ordinary 16384-token reserve.
 
 Keys are exact, case-sensitive `provider/modelId` values, including any slashes within the model ID. Each `reserveTokens` and `keepRecentTokens` value falls back independently from the model override to the ordinary setting to the built-in default. Values must be non-negative safe integers. Invalid values in the matching model override produce an error when read; only omitted fields fall back to the ordinary setting. Model override entries must be objects. Invalid ordinary token settings produce an error when read, even if the active model has a valid override. Only omitted ordinary values use built-in defaults. `enabled` remains global, not model-specific.
 

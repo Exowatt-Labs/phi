@@ -4,7 +4,7 @@ import type { AssistantMessage } from "../types.ts";
  * Regex patterns to detect context overflow errors from different providers.
  *
  * These patterns match error messages returned when the input exceeds
- * the model's context window.
+ * the model's context window or the provider's request byte-size limit.
  *
  * Provider-specific patterns (with example error messages):
  *
@@ -23,6 +23,7 @@ import type { AssistantMessage } from "../types.ts";
  * - llama.cpp: "the request exceeds the available context size, try increasing it"
  * - LM Studio: "tokens to keep from the initial prompt is greater than the context length"
  * - GitHub Copilot: "prompt token count of X exceeds the limit of Y"
+ * - GitHub Copilot: 'github-copilot API error (413): {"message":"failed to parse request","code":""}'
  * - MiniMax: "invalid params, context window exceeds limit"
  * - Kimi For Coding: "Your request exceeded model token limit: X (requested: Y)"
  * - DS4: "Prompt has X tokens, but the configured context size is Y tokens"
@@ -63,6 +64,11 @@ const OVERFLOW_PATTERNS = [
 	/token limit exceeded/i, // Generic fallback
 	/(?:max_output_tokens|max_tokens|max_completion_tokens)[\s\S]{0,200}integer_below_min_value|integer_below_min_value[\s\S]{0,200}(?:max_output_tokens|max_tokens|max_completion_tokens)/i, // LiteLLM/OpenAI-compatible gateways: a computed below-minimum output budget means the input filled the context window, so compaction is the right recovery
 	/(?:invalid\s+['"\\]*(?:max_output_tokens|max_tokens|max_completion_tokens)['"\\]*\s*:\s*)integer\s+below\s+minimum\s+value/i, // LiteLLM/OpenAI-compatible gateways: human-readable below-minimum output budget is semantically context overflow
+	// HTTP 413 means request-size overflow regardless of provider or body text.
+	// Match raw SDK errors and formatProviderError's prefix, not a status mentioned in the body.
+	// phi: also tolerate attributeProviderError's `provider/model[ (gateway served x)]: ` prefix, for
+	// messages that reach this check without a providerErrorMessage.
+	/^(?:[^\s/]+\/\S+?(?: \(gateway served [^)]*\))?: )?(?:[\w -]+ API error \(413\):|413(?:\s|:|$))/i,
 ];
 
 /**
@@ -114,6 +120,7 @@ const NON_OVERFLOW_PATTERNS = [
  * - Google Gemini: "input token count exceeds the maximum"
  * - xAI (Grok): "maximum prompt length is X but request contains Y"
  * - Groq: "reduce the length of the messages"
+ * - GitHub Copilot: HTTP 413 "failed to parse request" (request byte-size overflow)
  * - Cerebras: 400/413 status code (no body)
  * - Mistral: "Prompt contains X tokens ... too large for model with Y maximum context length"
  * - OpenRouter (most backends): "maximum context length is X tokens"
