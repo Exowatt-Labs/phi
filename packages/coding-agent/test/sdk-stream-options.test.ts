@@ -87,7 +87,7 @@ describe("createAgentSession stream options", () => {
 		api: Api,
 		settings: Partial<Settings>,
 		requestOptions: SimpleStreamOptions = {},
-		extensionSource?: string,
+		_extensionSource?: string,
 		streamFactory?: (options: SimpleStreamOptions | undefined) => ReturnType<typeof createDoneStream>,
 		extensionFactory?: ExtensionFactory,
 		providerEvent?: unknown,

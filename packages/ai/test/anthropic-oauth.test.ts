@@ -96,6 +96,7 @@ describe.sequential("Anthropic OAuth", () => {
 				if (event.type === "auth_url") authUrl = event.url;
 			},
 			prompt: async (prompt) => {
+				if (prompt.type === "select") return "browser";
 				if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
 				const url = new URL(authUrl);
 				const state = url.searchParams.get("state");
@@ -130,6 +131,7 @@ describe.sequential("Anthropic OAuth", () => {
 				}
 			},
 			prompt: async (prompt) => {
+				if (prompt.type === "select") return "browser";
 				if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
 				const state = new URL(copyUrl).searchParams.get("state");
 				return `  pasted-\n  code#${state}  `;
@@ -159,7 +161,7 @@ describe.sequential("Anthropic OAuth", () => {
 				notify: (event) => {
 					if (event.type === "auth_url") autoUrl = event.url;
 				},
-				prompt: async () => "the-code",
+				prompt: async (prompt) => (prompt.type === "select" ? "browser" : "the-code"),
 			});
 			expect(credential.access).toBe("a");
 			expect(new URL(autoUrl).searchParams.get("redirect_uri")).toBe(
@@ -168,6 +170,95 @@ describe.sequential("Anthropic OAuth", () => {
 		} finally {
 			await new Promise((resolve) => blocker.close(resolve));
 		}
+	});
+
+	it("offers browser login first and uses the selected Anthropic copy code flow", async () => {
+		const selectPrompts: Array<{
+			message: string;
+			options: readonly { id: string; label: string }[];
+		}> = [];
+		let authUrl = "";
+		const fetchMock = vi.fn(async (input: unknown, init?: RequestInit): Promise<Response> => {
+			expect(getUrl(input)).toBe("https://platform.claude.com/v1/oauth/token");
+			const body = getJsonBody(init);
+			expect(body.grant_type).toBe("authorization_code");
+			expect(body.code).toBe("copied-code");
+			expect(body.state).toBe(new URL(authUrl).searchParams.get("state"));
+			expect(body.redirect_uri).toBe("https://platform.claude.com/oauth/code/callback");
+			return jsonResponse({
+				access_token: "access-token",
+				refresh_token: "refresh-token",
+				expires_in: 3600,
+			});
+		});
+		vi.stubGlobal("fetch", fetchMock);
+
+		const credentials = await anthropicOAuth.login({
+			signal: neverAbortedSignal,
+			notify: (event) => {
+				if (event.type === "auth_url") authUrl = event.url;
+			},
+			prompt: async (prompt) => {
+				if (prompt.type === "select") {
+					selectPrompts.push(prompt);
+					return "copy_code";
+				}
+				if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
+				return `copied-code#${new URL(authUrl).searchParams.get("state")}`;
+			},
+		});
+
+		expect(credentials.access).toBe("access-token");
+		expect(credentials.refresh).toBe("refresh-token");
+		expect(new URL(authUrl).searchParams.get("redirect_uri")).toBe("https://platform.claude.com/oauth/code/callback");
+		expect(fetchMock).toHaveBeenCalledOnce();
+		expect(selectPrompts).toEqual([
+			{
+				type: "select",
+				message: "Select Anthropic login method:",
+				options: [
+					{ id: "browser", label: "Browser login (default)" },
+					{ id: "copy_code", label: "Copy code login (headless)" },
+				],
+			},
+		]);
+	});
+
+	it("surfaces the copy code URL as copyUrl so the TUI copy shortcut copies it", async () => {
+		const authEvents: Extract<AuthEvent, { type: "auth_url" }>[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => jsonResponse({ access_token: "a", refresh_token: "r", expires_in: 3600 })),
+		);
+
+		await anthropicOAuth.login({
+			signal: neverAbortedSignal,
+			notify: (event) => {
+				if (event.type === "auth_url") authEvents.push(event);
+			},
+			prompt: async (prompt) => {
+				if (prompt.type === "select") return "copy_code";
+				return `the-code#${new URL(authEvents[0]?.url ?? "").searchParams.get("state")}`;
+			},
+		});
+
+		expect(authEvents).toHaveLength(1);
+		expect(authEvents[0]?.copyUrl).toBe(authEvents[0]?.url);
+		expect(new URL(authEvents[0]?.copyUrl ?? "").searchParams.get("redirect_uri")).toBe(
+			"https://platform.claude.com/oauth/code/callback",
+		);
+	});
+
+	it("cancels when Anthropic login method selection is cancelled", async () => {
+		await expect(
+			anthropicOAuth.login({
+				signal: neverAbortedSignal,
+				prompt: async () => {
+					throw new Error("Login cancelled");
+				},
+				notify: () => {},
+			}),
+		).rejects.toThrow("Login cancelled");
 	});
 
 	it("omits scope from refresh token requests", async () => {
@@ -272,6 +363,7 @@ describe.sequential("Anthropic OAuth", () => {
 						signal: neverAbortedSignal,
 						notify: () => {},
 						prompt: async (prompt) => {
+							if (prompt.type === "select") return "browser";
 							if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
 							return "authorization-code";
 						},
@@ -334,6 +426,7 @@ describe.sequential("Anthropic OAuth", () => {
 				signal: neverAbortedSignal,
 				notify: () => {},
 				prompt: async (prompt) => {
+					if (prompt.type === "select") return "browser";
 					if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
 					return "authorization-code";
 				},
@@ -355,6 +448,7 @@ describe.sequential("Anthropic OAuth", () => {
 				signal: neverAbortedSignal,
 				notify: () => {},
 				prompt: async (prompt) => {
+					if (prompt.type === "select") return "browser";
 					if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
 					return "authorization-code";
 				},
@@ -383,6 +477,7 @@ describe.sequential("Anthropic OAuth", () => {
 			notify: (event) => events.push(event),
 			prompt: async (prompt) => {
 				prompts.push(prompt);
+				if (prompt.type === "select") return "browser";
 				if (prompt.type === "manual_code") {
 					manualSignal = prompt.signal;
 					return "the-code";
@@ -420,9 +515,11 @@ describe.sequential("Anthropic OAuth", () => {
 				callbackPage = nativeFetch(`http://127.0.0.1:53692/callback?code=browser-code&state=${state}`);
 			},
 			prompt: (prompt) =>
-				new Promise((_, reject) => {
-					prompt.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-				}),
+				prompt.type === "select"
+					? Promise.resolve("browser")
+					: new Promise((_, reject) => {
+							prompt.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+						}),
 		});
 
 		expect(credential.access).toBe("access");

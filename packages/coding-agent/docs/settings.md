@@ -67,7 +67,7 @@ See `docs/btw.md` for full `/btw` documentation.
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `defaultTools` | `string[]` | `read`, `bash`, `edit`, `write` | Tools enabled at startup. Plain names replace the defaults; `+name` adds a tool and `-name` removes one. An empty array disables all built-in tools but not extension or SDK tools. |
-| `codemode.mode` | `"on"` \| `"only"` | `"on"` | How the `codemode` tool presents tools while it is active. `on`: declared tools get their `codemode` declaration appended to their description, and `codemode` lists only tools that are not declared (MCP `codemode` exposure). `only`: `codemode` lists every tool scripts can call, and active built-in and extension tools are hidden from the model, so it reaches them through `codemode`. |
+| `codemode.mode` | `"on"` \| `"only"` | `"on"` | How the `codemode` tool presents tools while it is active. `on`: declared tools get a note on calling them from scripts appended to their description, and `codemode` lists only tools that are not declared. `only`: `codemode` lists every tool scripts can call, and active built-in and extension tools are hidden from the model, so it reaches them through `codemode`. |
 | `codemode.inlineBudget` | number | `3000` | Estimated tokens (characters / 4) the `codemode` tool's description may spend on tool declarations. Tools that do not fit are left out and found with `searchTools()`. `0` lists only namespaces. |
 
 Available built-in tools are `read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, and `ls`. `defaultTools` can also name `codemode` and `tool_search`, which built-in extensions register inactive, and other extension tools registered inactive.
@@ -81,6 +81,8 @@ A list of only `+name` and `-name` entries changes the inherited selection inste
 ```
 
 This replaces `bash` with `powershell` and enables `grep`: `["-bash", "+powershell", "+grep"]`. Project settings apply on top of user settings: a project list with only `+name` and `-name` entries changes the user's selection, and a project list with a plain name replaces it. In one list, plain names form the selection, and `+name` and `-name` then apply in order.
+
+`/reload` enables tools newly added to `defaultTools`. It does not disable tools removed from it or re-enable unchanged tools you turned off. `--tools`, `--no-tools`, and `--no-builtin-tools` override `defaultTools`, also on reload.
 
 CLI tool options override this setting for one invocation; `--tools` does not accept `+name` or `-name`. See [Command Line](cli.md#tools).
 
@@ -120,8 +122,8 @@ See [Compaction Reference](compaction.md) for trigger, summarization, and valida
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `theme` | string | `"system"` | Built-in or custom theme name. `system` derives colors from the terminal theme. |
-| `quietStartup` | boolean | `false` | Hide the startup header. |
-| `tuiMode` | `"regular" \| "fullscreen"` | `"regular"` | Interactive terminal UI mode. Changes from `/settings` apply immediately; `--tui-mode` overrides this setting at startup. phi ≤ 0.83 wrote this as `uiMode`, which is still read as a fallback. |
+| `quietStartup` | boolean \| `"header"` | `false` | `true` hides the startup header and loaded-resource listing. `"header"` keeps the header (version and key hints) but hides the model scope line and loaded-resource listing. |
+| `tuiMode` | `"regular" \| "fullscreen"` | `"fullscreen"` | Interactive terminal UI mode. Changes from `/settings` apply immediately; `--tui-mode` overrides this setting at startup (`--tui-mode regular` or `"tuiMode": "regular"` opts out of fullscreen). phi ≤ 0.83 wrote this as `uiMode`, which is still read as a fallback. |
 | `fullscreenExitOutput` | `"transcript" \| "resume-hint"` | `"transcript"` | Output printed when fullscreen mode exits. |
 | `fullscreenScrollbar` | `"auto" \| "always" \| "hidden"` | `"auto"` | Fullscreen transcript scrollbar behavior. |
 | `fullscreenCopyOnSelect` | boolean | `true` | Copy selected text automatically in fullscreen mode. |
@@ -268,11 +270,57 @@ Resource arrays support glob exclusions with `!pattern`, exact inclusion with `+
 
 The built-in extensions are named `builtin:mcp`, `builtin:llama.cpp`, `builtin:codemode`, and `builtin:tool-search` in `extensions`. They load by default; `-builtin:mcp` disables one. A `+builtin:<name>` or `-builtin:<name>` entry in project settings overrides the user setting. `pi config` lists them under Built-in. `--no-extensions` disables them too, and `-e builtin:<name>` loads one explicitly.
 
+## phi built-in extensions
+
+These settings belong to extensions that ship inside the phi binary.
+
+### Subagents
+
+The `subagent` tool supervises each child process with a liveness watchdog and, on Linux, runs it in its own `systemd-run --user --scope` cgroup. Thresholds are minutes.
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `subagents.watchdogEnabled` | boolean | `true` | `false` disables every watchdog and default-budget kill. |
+| `subagents.stallSoftMinutes` | number | `5` | Parsed-event silence while waiting for model output before a run is flagged. |
+| `subagents.stallHardMinutes` | number | `21` | Stream hard fuse; floored at `max(15, 3 × streamIdleTimeoutMs)`, soft-only when that guard is off. |
+| `subagents.toolStallSoftMinutes` | number | `20` | Silence threshold while a tool execution is outstanding. |
+| `subagents.toolStallHardMinutes` | number | `60` | Hard kill threshold while a tool execution is outstanding. |
+| `subagents.maxRunMinutes` | number | `120` | Soft wall-clock budget per run: only idle children are killed. `0` disables. |
+| `subagents.toolMaxMinutes` | number | `90` | Ceiling for one tool call inside a subagent, even while it streams output. `0` disables. |
+| `subagents.maxHardRunMinutes` | number | `360` | Absolute ceiling for a run without an explicit `timeoutSeconds`. `0` disables. |
+| `subagents.childIsolation` | `"auto" \| "off"` | `"auto"` | Run each child in its own cgroup when the host can. `PI_SUBAGENT_ISOLATION=off` disables it for a process tree. |
+| `subagents.childMemoryMax` | string \| number | 30% of RAM, clamped to 2–16 GiB | `MemoryMax` for each child cgroup: bytes, `"8G"`, `"512M"`, or `"25%"`. `0`/`"off"` removes the ceiling. |
+| `subagents.childCpuCores` | number \| `"off"` | `max(4, CPUs / 6)` | Whole CPUs per child cgroup; also exported as test-runner worker caps. |
+| `agentMail.enabled` | boolean | `true` | Join other local UI sessions and offer the `agent_list` / `agent_message` tools. |
+
+### /loop
+
+Defaults for bounded `/loop` runs; see [/loop](loop.md).
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `loop.maxIterations` | number | `12` | Iteration cap, 1–100. |
+| `loop.maxWallTimeMs` | number | `7200000` | Wall-time cap, up to 24 hours. |
+| `loop.maxCostUsd` | number | unset | Spend cap in USD; unset means unlimited. |
+| `loop.checkTimeoutMs` | number | `600000` | Timeout for each `--check` command. |
+| `loop.maxCheckOutputBytes` | number | `65536` | Check output kept per iteration, 1 KiB–1 MiB. |
+| `loop.evaluatorModel` | string | session default | Model that judges `--until` conditions. |
+| `loop.evaluatorConfidence` | number | `0.85` | Confidence the evaluator needs to stop the loop, 0.5–1. |
+
+### Workspace state
+
+| Setting | Type | Default | Description |
+|---|---|---|---|
+| `sessionState.classifier` | `"llm" \| "heuristic"` | `"llm"` | How the end-of-run workspace state is classified: an isolated side-question call, or a local heuristic. |
+| `sessionState.model` | string | `exowatt/luna` | Model for the `llm` classifier. |
+
+Memory and the feads agent are configured through their own files and environment variables; see [Memory](memory.md), [feads agent](feads-agent.md), and [Environment Variables](environment-variables.md#phi-additions).
+
 ## Updates, telemetry, and warnings
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
 | `collapseChangelog` | boolean | `false` | Show a condensed changelog after an update. |
-| `enableInstallTelemetry` | boolean | `true` | Enable anonymous install/update reporting and selected provider attribution headers. Does not control update checks. |
+| `enableInstallTelemetry` | boolean | `false` in phi (`true` upstream) | Enable anonymous install/update reporting and selected provider attribution headers. Does not control update checks. `PI_TELEMETRY=1` also opts in. |
 | `enableAnalytics` | boolean | `false` | Opt in to analytics data sharing. Currently used only by the experimental first-run setup. |
 | `warnings.anthropicExtraUsage` | boolean | `true` | Warn when Anthropic subscription authentication may use paid extra usage. |

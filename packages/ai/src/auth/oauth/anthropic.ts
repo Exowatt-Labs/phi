@@ -20,7 +20,9 @@ const CALLBACK_PORT = 53692;
 const CALLBACK_PATH = "/callback";
 const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`;
 /** Claude Code's manual flow: the browser lands on a page that shows `code#state` to paste back. */
-const MANUAL_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
+const COPY_CODE_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
+const ANTHROPIC_BROWSER_LOGIN_METHOD = "browser";
+const ANTHROPIC_COPY_CODE_LOGIN_METHOD = "copy_code";
 const SCOPES =
 	"org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 
@@ -29,7 +31,7 @@ type ParsedAuthorizationInput = { code?: string; state?: string; redirectUri: st
 function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 	// Codes and URLs never contain whitespace; a URL copied out of a wrapped terminal line does.
 	const value = input.replace(/\s+/g, "");
-	if (!value) return { redirectUri: MANUAL_REDIRECT_URI };
+	if (!value) return { redirectUri: COPY_CODE_REDIRECT_URI };
 
 	try {
 		const url = new URL(value);
@@ -37,7 +39,7 @@ function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 		return {
 			code: url.searchParams.get("code") ?? undefined,
 			state: url.searchParams.get("state") ?? undefined,
-			redirectUri: isLocalCallback ? REDIRECT_URI : MANUAL_REDIRECT_URI,
+			redirectUri: isLocalCallback ? REDIRECT_URI : COPY_CODE_REDIRECT_URI,
 		};
 	} catch {
 		// not a URL
@@ -45,7 +47,7 @@ function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 
 	if (value.includes("#")) {
 		const [code, state] = value.split("#", 2);
-		return { code, state, redirectUri: MANUAL_REDIRECT_URI };
+		return { code, state, redirectUri: COPY_CODE_REDIRECT_URI };
 	}
 
 	if (value.includes("code=")) {
@@ -53,11 +55,11 @@ function parseAuthorizationInput(input: string): ParsedAuthorizationInput {
 		return {
 			code: params.get("code") ?? undefined,
 			state: params.get("state") ?? undefined,
-			redirectUri: MANUAL_REDIRECT_URI,
+			redirectUri: COPY_CODE_REDIRECT_URI,
 		};
 	}
 
-	return { code: value, redirectUri: MANUAL_REDIRECT_URI };
+	return { code: value, redirectUri: COPY_CODE_REDIRECT_URI };
 }
 
 /** Token transport failures may carry response data in messages, stacks, or causes. */
@@ -219,7 +221,7 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 		}).toString()}`;
 
 	try {
-		const manualUrl = buildAuthUrl(MANUAL_REDIRECT_URI);
+		const manualUrl = buildAuthUrl(COPY_CODE_REDIRECT_URI);
 		interaction.notify({
 			type: "auth_url",
 			url: callback ? buildAuthUrl(REDIRECT_URI) : manualUrl,
@@ -251,6 +253,46 @@ async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAu
 	} finally {
 		callback?.close();
 	}
+}
+
+async function loginAnthropicCopyCode(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
+	const { verifier, challenge } = await generatePKCE();
+	const authParams = new URLSearchParams({
+		code: "true",
+		client_id: CLIENT_ID,
+		response_type: "code",
+		redirect_uri: COPY_CODE_REDIRECT_URI,
+		scope: SCOPES,
+		code_challenge: challenge,
+		code_challenge_method: "S256",
+		state: verifier,
+	});
+	const authUrl = `${AUTHORIZE_URL}?${authParams.toString()}`;
+	interaction.notify({
+		type: "auth_url",
+		url: authUrl,
+		// phi: UIs that copy `copyUrl` (the TUI's "press c") get the same code-showing URL here.
+		copyUrl: authUrl,
+		instructions: "Complete login in your browser, then copy the code Anthropic shows and paste it here.",
+	});
+
+	const input = await interaction.prompt({
+		type: "manual_code",
+		message: "Paste the code Anthropic shows after you sign in:",
+		placeholder: "code#state",
+		signal: interaction.signal,
+	});
+	const parsed = parseAuthorizationInput(input);
+	if (parsed.state && parsed.state !== verifier) throw new Error("OAuth state mismatch");
+	if (!parsed.code) throw new Error("Missing authorization code");
+	interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
+	return await exchangeAuthorizationCode(
+		parsed.code,
+		parsed.state ?? verifier,
+		verifier,
+		COPY_CODE_REDIRECT_URI,
+		interaction.signal,
+	);
 }
 
 /**
@@ -288,7 +330,27 @@ async function refreshAnthropicToken(refreshToken: string, signal: AbortSignal):
 export const anthropicOAuth: OAuthAuth = {
 	name: "Anthropic (Claude Pro/Max)",
 	isSubscription: true,
-	login: loginAnthropic,
+
+	async login(interaction) {
+		const method = await interaction.prompt({
+			type: "select",
+			message: "Select Anthropic login method:",
+			options: [
+				{ id: ANTHROPIC_BROWSER_LOGIN_METHOD, label: "Browser login (default)" },
+				{ id: ANTHROPIC_COPY_CODE_LOGIN_METHOD, label: "Copy code login (headless)" },
+			],
+		});
+
+		if (method === ANTHROPIC_COPY_CODE_LOGIN_METHOD) {
+			return loginAnthropicCopyCode(interaction);
+		}
+		if (method !== ANTHROPIC_BROWSER_LOGIN_METHOD) {
+			throw new Error(`Unknown Anthropic login method: ${method}`);
+		}
+
+		return loginAnthropic(interaction);
+	},
+
 	refresh: (credential, signal) => refreshAnthropicToken(credential.refresh, signal),
 
 	async toAuth(credential) {

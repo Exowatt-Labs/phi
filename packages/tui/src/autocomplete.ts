@@ -383,12 +383,13 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 				};
 			}
 
-			// Preserve argument completion for commands at the start of the line.
-			if (textBeforeCursor.startsWith("/")) {
-				const spaceIndex = textBeforeCursor.indexOf(" ");
+			// Preserve argument completion for commands at the start of the line (leading whitespace allowed).
+			const commandText = textBeforeCursor.trimStart();
+			if (commandText.startsWith("/")) {
+				const spaceIndex = commandText.indexOf(" ");
 				if (spaceIndex !== -1) {
-					const commandName = textBeforeCursor.slice(1, spaceIndex);
-					const argumentText = textBeforeCursor.slice(spaceIndex + 1);
+					const commandName = commandText.slice(1, spaceIndex);
+					const argumentText = commandText.slice(spaceIndex + 1);
 
 					const command = this.commands.find((cmd) => {
 						const name = "name" in cmd ? cmd.name : cmd.value;
@@ -522,7 +523,12 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 	}
 
 	private isStartOfLineArgumentToken(text: string, tokenStart: number): boolean {
-		return text.startsWith("/") && tokenStart > 0 && findLastDelimiter(text.slice(0, tokenStart)) !== -1;
+		const commandStart = text.length - text.trimStart().length;
+		return (
+			text[commandStart] === "/" &&
+			tokenStart > commandStart &&
+			findLastDelimiter(text.slice(commandStart, tokenStart)) !== -1
+		);
 	}
 
 	// Extract a slash command token at the cursor using the same boundaries as @.
