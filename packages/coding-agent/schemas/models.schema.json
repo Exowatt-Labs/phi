@@ -1047,6 +1047,11 @@
           "type": "boolean",
           "description": "Recursively sort the keys of tool JSON schemas before sending, so Amazon Bedrock renders the same prompt prefix before and after the first tool call. Default: true for Amazon Bedrock /openai/v1 endpoints, false otherwise."
         },
+        "supportsMidConvoEffort": {
+          "type": "boolean",
+          "description": "Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages and openai-responses APIs.",
+          "default": false
+        },
         "supportsMaxOutputTokens": {
           "type": "boolean",
           "description": "Whether the provider accepts max_output_tokens. Some Codex-protocol gateways reject it.",
@@ -1080,11 +1085,6 @@
         "supportsStrictTools": {
           "type": "boolean",
           "description": "Whether the provider supports Anthropic strict tool schemas. Generated Anthropic models enable it explicitly.",
-          "default": false
-        },
-        "supportsMidConvoEffort": {
-          "type": "boolean",
-          "description": "Whether the exact model transport supports effort-only system messages and thinking binding controls.",
           "default": false
         },
         "supportsMidConvoToolChanges": {
