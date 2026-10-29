@@ -175,6 +175,7 @@ async function runLoop(
 	let config = initialConfig;
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let consecutiveTruncatedToolCallResponses = 0;
+	let explicitContinuation = false;
 	// Check for steering messages at start (user may have typed while waiting)
 	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
 
@@ -210,37 +211,49 @@ async function runLoop(
 				await emit({ type: "turn_start" });
 			}
 
-			// Process prepared and queued messages before the next assistant response. Tool
-			// loadout changes are declared to the model on a system message (upstream); phi's
-			// request preflight (compaction at request time) then runs, and one steering drain
-			// that arrived during a long preparation is folded in before the request goes out.
-			let pollAfterRequestPreparation = pendingMessages.length === 0;
-			let queuedMessages: AgentMessage[] = [...preparedMessages, ...pendingMessages];
-			while (true) {
-				for (const message of declareToolChanges(currentContext, queuedMessages)) {
-					await emit({ type: "message_start", message });
-					await emit({ type: "message_end", message });
-					currentContext.messages.push(message);
-					newMessages.push(message);
-				}
-				queuedMessages = [];
-
-				currentContext = (await config.prepareProviderRequest?.(currentContext)) ?? currentContext;
-				if (!config.prepareProviderRequest || !pollAfterRequestPreparation) break;
-
-				// Pick up one steering drain that arrived during long request preparation, then
-				// prepare again with those messages included.
-				queuedMessages = (await config.getSteeringMessages?.()) || [];
-				if (queuedMessages.length === 0) break;
-				pollAfterRequestPreparation = false;
+			// Process prepared and queued messages before the next assistant response.
+			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
+				await emit({ type: "message_start", message });
+				await emit({ type: "message_end", message });
+				currentContext.messages.push(message);
+				newMessages.push(message);
 			}
 			pendingMessages = [];
+
+			const requestUpdate = await config.prepareRequest?.(
+				{
+					context: currentContext,
+					model: config.model,
+					thinkingLevel: config.reasoning ?? "off",
+				},
+				signal,
+			);
+			if (requestUpdate) {
+				currentContext = requestUpdate.context ?? currentContext;
+				config = {
+					...config,
+					model: requestUpdate.model ?? config.model,
+					reasoning:
+						requestUpdate.thinkingLevel === undefined
+							? config.reasoning
+							: requestUpdate.thinkingLevel === "off"
+								? undefined
+								: requestUpdate.thinkingLevel,
+				};
+			}
 
 			// Stream assistant response
 			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				lastCompletedTurn = {
+					message,
+					toolResults: [],
+					context: currentContext,
+					newMessages,
+				};
+				await config.finishTurn?.(lastCompletedTurn, signal);
 				await emit({ type: "turn_end", message, toolResults: [] });
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
@@ -279,8 +292,6 @@ async function runLoop(
 				}
 			}
 
-			await emit({ type: "turn_end", message, toolResults });
-
 			lastCompletedTurn = {
 				message,
 				toolResults,
@@ -289,20 +300,35 @@ async function runLoop(
 				newContext,
 				compaction,
 			};
+			const decision = await config.finishTurn?.(lastCompletedTurn, signal);
+			await emit({ type: "turn_end", message, toolResults });
 
-			if ((await config.shouldStopAfterTurn?.(lastCompletedTurn)) && !newContext && !compaction) {
+			// phi: a tool result that asked for a fresh context window or a compaction must reach
+			// prepareNextTurn, so the run continues even when the turn would otherwise end.
+			if (decision?.action === "end" && !newContext && !compaction) {
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
 
+			explicitContinuation = decision?.action === "continue";
 			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			if (hasMoreToolCalls || pendingMessages.length > 0) {
+				explicitContinuation = false;
+			}
 		}
 
 		// Agent would stop here. Check for follow-up messages.
 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
 		if (followUpMessages.length > 0) {
 			// Set as pending so inner loop processes them
+			explicitContinuation = false;
 			pendingMessages = followUpMessages;
+			continue;
+		}
+
+		// No natural request was selected, so fulfill the continuation decision with one context-only turn.
+		if (explicitContinuation) {
+			explicitContinuation = false;
 			continue;
 		}
 

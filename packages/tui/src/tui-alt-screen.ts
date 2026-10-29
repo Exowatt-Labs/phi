@@ -1753,17 +1753,24 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			box.clip.y + box.clip.height - 1,
 		);
 		if (visibleBottom < visibleTop) return screen;
+		// Center over the whole clip, scrollbar column included, so the pill does not shift when an
+		// auto scrollbar hides or reappears; only the text is cut short of the scrollbar (upstream #9842).
 		const clipLeft = Math.max(0, box.clip.x);
-		const scrollbarColumn = getScrollbarGeometry(box)?.column;
-		const clipRight = Math.min(width, scrollbarColumn ?? box.clip.x + box.clip.width);
+		const clipRight = Math.min(width, box.clip.x + box.clip.width);
 		const clipWidth = clipRight - clipLeft;
 		if (clipWidth <= 0) return screen;
-		const text = this.scrollToEndIndicator
-			? truncateToWidth(this.scrollToEndIndicator(), clipWidth, "")
-			: this.jumpToBottomStyle(truncateToWidth(this.getJumpToBottomLabel(), clipWidth, ""));
-		const pillWidth = visibleWidth(text);
+		const scrollbarColumn = getScrollbarGeometry(box)?.column;
+		const rightEdge = Math.min(clipRight, scrollbarColumn ?? clipRight);
+		const label = truncateToWidth(
+			this.scrollToEndIndicator ? this.scrollToEndIndicator() : this.getJumpToBottomLabel(),
+			clipWidth,
+			"",
+		);
+		const x = clipLeft + Math.max(0, Math.floor((clipWidth - visibleWidth(label)) / 2));
+		const fitted = truncateToWidth(label, Math.max(0, rightEdge - x), "");
+		const pillWidth = visibleWidth(fitted);
 		if (pillWidth <= 0 || isImageLine(screen[visibleBottom] ?? "")) return screen;
-		const x = clipLeft + Math.max(0, Math.floor((clipWidth - pillWidth) / 2));
+		const text = this.scrollToEndIndicator ? fitted : this.jumpToBottomStyle(fitted);
 		const result = [...screen];
 		result[visibleBottom] = compositeTuiLine(result[visibleBottom] ?? "", text, x, pillWidth, width);
 		this.jumpToBottomRect = { x, y: visibleBottom, width: pillWidth };
