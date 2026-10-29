@@ -50,7 +50,14 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 		async execute(_toolCallId, params) {
 			const limit = clampLimit(params.limit);
 			const wanted = params.server?.toLowerCase();
-			let catalog = [...runtime.getCatalogEntries()];
+			// A failed server stays failed for the session (until /mcp reconnect): a
+			// search neither retries its handshake nor offers its cached tools.
+			const failed = () => runtime.getServers().filter((entry) => entry.status === "failed");
+			const usable = () => {
+				const down = new Set(failed().map((entry) => entry.serverName));
+				return runtime.getCatalogEntries().filter((entry) => !down.has(entry.serverName));
+			};
+			let catalog = usable();
 
 			if (wanted) {
 				const server = runtime.getServers().find((entry) => entry.serverName.toLowerCase() === wanted);
@@ -60,23 +67,26 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 						params.query,
 					);
 				}
-				await runtime.ensureServer(server.serverName).catch(() => undefined);
-				catalog = runtime.getCatalogEntries().filter((entry) => entry.serverName.toLowerCase() === wanted);
+				if (server.status !== "failed") await runtime.ensureServer(server.serverName).catch(() => undefined);
+				catalog = usable().filter((entry) => entry.serverName.toLowerCase() === wanted);
 			} else if (rank(catalog, params.query).length === 0) {
 				// A cached/ready catalogue already answers a match immediately. Only
 				// force the remaining handshakes when it cannot answer this query.
 				const pending = runtime
 					.getServers()
-					.filter((entry) => entry.status !== "ready" && entry.status !== "closed");
+					.filter((entry) => entry.status !== "ready" && entry.status !== "closed" && entry.status !== "failed");
 				await Promise.all(pending.map((entry) => runtime.ensureServer(entry.serverName).catch(() => undefined)));
-				catalog = [...runtime.getCatalogEntries()];
+				catalog = usable();
 			}
 
-			const scope = wanted ? catalog.filter((entry) => entry.serverName.toLowerCase() === wanted) : catalog;
-			const ranked = rank(scope, params.query);
+			const ranked = rank(catalog, params.query);
 			if (ranked.length === 0) {
+				const down = failed()
+					.filter((entry) => !wanted || entry.serverName.toLowerCase() === wanted)
+					.map((entry) => `\n  ${entry.serverName}: ${entry.error ?? "unavailable"}`);
 				return text(
-					`No MCP tool matched "${params.query}". Not loaded yet: ${runtime.describeInventory()}. Try broader or different words.`,
+					`No MCP tool matched "${params.query}". Not loaded yet: ${runtime.describeInventory()}. Try broader or different words.` +
+						(down.length > 0 ? `\nUnavailable this session:${down.join("")}` : ""),
 					params.query,
 				);
 			}

@@ -438,7 +438,9 @@ describe("MCP native OAuth", () => {
 		// The remedy is the same whether the cause was `auth.browser: false` or the run
 		// mode, so the message names it instead of guessing which one applied.
 		expect(authorizer.describeFailure()).toMatch(/cannot open a browser/);
-		expect(authorizer.describeFailure()).toMatch(/interactively/);
+		expect(authorizer.describeFailure()).toMatch(/run `phi mcp login demo` in a terminal/);
+		// No refresh token, so not even discovery runs: the refusal costs one request.
+		expect(fake.requests.some((entry) => entry.includes(".well-known"))).toBe(false);
 	});
 
 	it("keeps an explicit non-interactive OAuth policy from invoking a remote host", async () => {
@@ -1578,13 +1580,31 @@ describe("MCP OAuth configuration", () => {
 		setSessionInteractive(false);
 		expect(oauthAuthorizerOptions("plain", plain, { oauthHost: host })?.interactive).toBe(true);
 
-		for (const value of ["1", "true", "TRUE", "yes", "YES"]) {
-			process.env[MCP_BROWSER_AUTH_ENV_VAR] = value;
-			expect(mcpBrowserAuthAllowed()).toBe(true);
-			expect(oauthAuthorizerOptions("plain", plain, undefined)?.interactive).toBe(true);
+		const display = { DISPLAY: process.env.DISPLAY, WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY };
+		try {
+			process.env.DISPLAY = ":0";
+			for (const value of ["1", "true", "TRUE", "yes", "YES"]) {
+				process.env[MCP_BROWSER_AUTH_ENV_VAR] = value;
+				expect(mcpBrowserAuthAllowed()).toBe(true);
+				expect(oauthAuthorizerOptions("plain", plain, undefined)?.interactive).toBe(true);
+			}
+			process.env[MCP_BROWSER_AUTH_ENV_VAR] = "on";
+			expect(mcpBrowserAuthAllowed()).toBe(false);
+
+			// A desktop host's server on a headless Linux box (P3 on a VM) sets the
+			// opt-in too, but xdg-open has no display there: nobody could finish a login.
+			process.env[MCP_BROWSER_AUTH_ENV_VAR] = "1";
+			delete process.env.DISPLAY;
+			delete process.env.WAYLAND_DISPLAY;
+			const canShow = process.platform === "darwin" || process.platform === "win32";
+			expect(mcpBrowserAuthAllowed()).toBe(canShow);
+			expect(oauthAuthorizerOptions("plain", plain, undefined)?.interactive).toBe(canShow);
+		} finally {
+			for (const [key, value] of Object.entries(display)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
 		}
-		process.env[MCP_BROWSER_AUTH_ENV_VAR] = "on";
-		expect(mcpBrowserAuthAllowed()).toBe(false);
 
 		const vetoed = { ...plain, auth: { ...plain.auth, browser: false } };
 		setSessionInteractive(true);

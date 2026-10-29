@@ -43,11 +43,21 @@ export const CONFIG_PATH_ENV_VAR = "PHI_MCP_CONFIG";
 /** A desktop host sets this when it can present phi's local browser OAuth flow. */
 export const MCP_BROWSER_AUTH_ENV_VAR = "PHI_MCP_BROWSER_AUTH";
 
-/** Browser auth remains opt-in outside the TUI; only the established true spellings count. */
+/**
+ * Browser auth remains opt-in outside the TUI; only the established true spellings count.
+ * The opt-in only holds where this process can show a browser: a desktop host's
+ * server on a headless Linux box (P3 on a VM) has no display for xdg-open, so a
+ * login there would hold the callback socket and login lock until it timed out.
+ */
 export function mcpBrowserAuthAllowed(): boolean {
 	const value = process.env[MCP_BROWSER_AUTH_ENV_VAR];
 	if (!value) return false;
-	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes";
+	if (!(value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "yes")) return false;
+	return (
+		process.platform === "darwin" ||
+		process.platform === "win32" ||
+		!!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)
+	);
 }
 
 /**
