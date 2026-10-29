@@ -651,11 +651,11 @@ describe("AgentSession model and extension characterization", () => {
 		harnesses.push(harness);
 		harness.setResponses([
 			(context) => {
-				prompts.push(context.systemPrompt ?? "");
+				prompts.push(getCurrentSystemPrompt(context.messages));
 				return fauxAssistantMessage([fauxToolCall("noop", {})], { stopReason: "toolUse" });
 			},
 			(context) => {
-				prompts.push(context.systemPrompt ?? "");
+				prompts.push(getCurrentSystemPrompt(context.messages));
 				return fauxAssistantMessage("done");
 			},
 		]);

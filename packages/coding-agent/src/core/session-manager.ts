@@ -85,6 +85,8 @@ export interface ContextWindowEntry extends SessionEntryBase {
 	handoff?: string;
 	/** Active context size immediately before the window transition, when known. */
 	tokensBefore: number | null;
+	/** Complete prompt and tool state at this boundary, replayed ahead of the window marker (as for compaction). */
+	systemMessage?: SystemMessage;
 }
 
 export type CompactionTrigger = "background" | "threshold" | "overflow" | "manual" | "checkpoint" | "stall";
@@ -519,6 +521,7 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 	if (entry.type === "context_window") {
 		const handoff = entry.handoff ? `\n\nHandoff from the previous window:\n${entry.handoff}` : "";
 		return [
+			...(entry.systemMessage ? [entry.systemMessage] : []),
 			createCustomMessage(
 				"context-window",
 				`Context window ${entry.id} starts here. Earlier conversation is not available in this window.${handoff}`,
@@ -1413,13 +1416,17 @@ export class SessionManager {
 
 	/** Append a fresh context-window boundary as child of current leaf, then advance leaf. Returns entry id. */
 	appendContextWindow(handoff: string | undefined, tokensBefore: number | null): string {
+		const timestamp = new Date().toISOString();
+		// The new window drops every earlier system message, so it carries the prompt/tool state forward.
+		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
 		const entry: ContextWindowEntry = {
 			type: "context_window",
 			id: generateId(this.byId),
 			parentId: this.leafId,
-			timestamp: new Date().toISOString(),
+			timestamp,
 			handoff,
 			tokensBefore,
+			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
 		};
 		this._appendEntry(entry);
 		return entry.id;

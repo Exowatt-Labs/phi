@@ -117,7 +117,7 @@ describe("generateSummary reasoning options", () => {
 
 		expect(completeSimpleMock).toHaveBeenCalledTimes(1);
 		expect(result.summary).toContain("Turn Context (split turn)");
-		const requestContext = completeSimpleMock.mock.calls[0][1] as Context;
+		const requestContext = completeSimpleMock.mock.calls[0][1] as TranscriptContext;
 		const prompt = JSON.stringify(requestContext.messages);
 		// Regression test for #9652: clear boundaries and continuation wording avoid the reasoning-extraction false positive.
 		expect(prompt).toContain("# Conversation\\n[User]: Summarize this.");

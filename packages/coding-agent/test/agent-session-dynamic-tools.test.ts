@@ -293,17 +293,14 @@ describe("AgentSession dynamic tool registration", () => {
 		await session.bindExtensions({});
 		session.setActiveToolsByName([]);
 		const ineligible = await session.agent.resolveToolCall?.("deferred_tool", {
-			systemPrompt: "",
 			messages: [],
 			tools: [],
 		});
 		const deferred = await session.agent.resolveToolCall?.("deferred_tool", {
-			systemPrompt: "",
 			messages: [{ role: "user", content: "selected", timestamp: Date.now() }],
 			tools: [],
 		});
 		const ordinary = await session.agent.resolveToolCall?.("ordinary_tool", {
-			systemPrompt: "",
 			messages: [],
 			tools: [],
 		});

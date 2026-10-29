@@ -701,6 +701,11 @@ export class AgentSession {
 	private _baseSystemPromptOptions!: NormalizedBuildSystemPromptOptions;
 	/** Prompt options after before_agent_start mutations for the active run. */
 	private _runSystemPromptOptions?: NormalizedBuildSystemPromptOptions;
+	/**
+	 * phi: the last before_agent_start prompt sent to the provider and the base it was built on. A
+	 * forced prompt is per run and never recorded, so the context breakdown carries it between runs.
+	 */
+	private _lastForcedSystemPrompt: { base: string; sent: string } | undefined;
 
 	constructor(config: AgentSessionConfig) {
 		this.agent = config.agent;
@@ -986,7 +991,8 @@ export class AgentSession {
 		const messages = this.sessionManager.buildSessionContext().messages;
 		this.agent.state.messages = messages;
 
-		const marker = messages[0]!;
+		// The window replays its prompt/tool state ahead of the marker.
+		const marker = messages.find((message) => message.role !== "system")!;
 		this._emit({ type: "message_start", message: marker });
 		this._emit({ type: "message_end", message: marker });
 
@@ -1011,6 +1017,10 @@ export class AgentSession {
 		const model = this.model;
 		const settings = this.settingsManager.getCompactionSettings(model);
 		const projection = this.sessionManager.buildSessionProjection();
+		// Inputs that arrived during the run are persisted only when the request goes out, so the
+		// projected context lacks them; they still count toward this request's size.
+		const pending = this._pendingProviderMessages.filter((message) => !context.messages.includes(message));
+		const requestContext = pending.length > 0 ? { ...context, messages: [...context.messages, ...pending] } : context;
 
 		// A virtual selection is checked in prepareRequest, against the model the request is routed to.
 		if (
@@ -1018,7 +1028,7 @@ export class AgentSession {
 			isVirtualModel(model) ||
 			model.contextWindow <= 0 ||
 			!shouldCompact(
-				this._estimateContextTokens(context).tokens,
+				this._estimateContextTokens(requestContext).tokens,
 				effectiveContextWindow(model.contextWindow, settings, contextAwareCompactionEnabled() ? model : undefined),
 				settings,
 			)
@@ -1086,7 +1096,11 @@ export class AgentSession {
 	private _estimateContextTokens(context: AgentContext = this.agent.state) {
 		const options = {
 			model: this.model,
-			systemPrompt: getCurrentSystemPrompt(context.messages),
+			// phi: until the first request declares it into the transcript, the prompt lives only in the
+			// session; count it anyway so the estimate covers it before the model reports usage.
+			systemPrompt: getCurrentSystemMessage(context.messages)
+				? getCurrentSystemPrompt(context.messages)
+				: this.systemPrompt,
 			tools: context.tools,
 		};
 		if (this._reportedUsageApplies(context)) return estimateContextTokens(context.messages, options);
@@ -1411,9 +1425,13 @@ export class AgentSession {
 			this._failedResponse = undefined;
 			const prepare = async () => {
 				const projection = this.sessionManager.buildSessionProjection();
+				// phi: inputs that landed during the run are persisted only when the request goes out
+				// (see _flushPendingProviderMessages), so the projection lacks them. They are still part
+				// of this request: routing must see the user's turn and the threshold must count them.
+				const pending = this._pendingProviderMessages.filter((message) => !projection.messages.includes(message));
 				const canonicalContext = {
 					...request.context,
-					messages: projection.messages,
+					messages: pending.length > 0 ? [...projection.messages, ...pending] : projection.messages,
 					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
 					tools: this.agent.state.tools.slice(),
 				};
@@ -2414,6 +2432,8 @@ export class AgentSession {
 		this.agent.transformContext = async (messages, signal) => {
 			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
 			const forced = this._runSystemPromptOptions?.forceSystemPrompt;
+			this._lastForcedSystemPrompt =
+				forced === undefined ? undefined : { base: buildSystemPrompt(this._baseSystemPromptOptions), sent: forced };
 			if (forced === undefined) return transformed;
 			const current = getCurrentSystemMessage(transformed);
 			const head: SystemMessage = {
@@ -6086,7 +6106,16 @@ export class AgentSession {
 		if (contextWindow <= 0) return undefined;
 
 		// The prompt the provider sees is replayed from the transcript sections (see `systemPrompt`).
-		const systemPromptTokens = estimateSystemPromptTokens(this.systemPrompt);
+		// Between runs, a before_agent_start prompt is gone from it (forced per run, re-applied on the
+		// next one), so carry the last forced prompt's additions over onto the current base.
+		const last = this._lastForcedSystemPrompt;
+		const systemPromptTokens = estimateSystemPromptTokens(
+			last && this._runSystemPromptOptions === undefined
+				? last.sent.startsWith(last.base)
+					? this.systemPrompt + last.sent.slice(last.base.length)
+					: last.sent
+				: this.systemPrompt,
+		);
 
 		const toolList = this.agent.state.tools ?? [];
 		const toolsTokens = estimateToolDefinitionTokens(toolList);

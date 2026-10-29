@@ -7,6 +7,7 @@ import {
 	createAssistantMessageEventStream,
 	type InferenceSpeed,
 	type Model,
+	normalizeContext,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -105,7 +106,7 @@ describe("AgentSession fast mode (/fast)", () => {
 		const events: AgentSessionEvent[] = [];
 		session.subscribe((event) => events.push(event));
 		const request = async () => {
-			const stream = await session.agent.streamFunction(model, { messages: [] }, {});
+			const stream = await session.agent.streamFunction(model, normalizeContext({ messages: [] }), {});
 			await stream.result();
 			return captured.at(-1)?.serviceTier;
 		};
