@@ -1,7 +1,7 @@
 import { crc32, deflateSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import type { ToolResultContent } from "../src/utils/tool-result-images.ts";
 import { CLAUDE_NATIVE_IMAGE_LIMITS, countVisualTokens } from "../src/utils/image-resize-core.ts";
+import type { ToolResultContent } from "../src/utils/tool-result-images.ts";
 import { normalizeToolResultImages } from "../src/utils/tool-result-images.ts";
 
 const TINY_PNG_BASE64 =
