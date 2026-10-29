@@ -516,14 +516,29 @@ describe("A. network exposure", () => {
 		const got: unknown[] = [];
 		attachNdjsonReader(stream, (value) => got.push(value));
 		const line = JSON.stringify({ blob: "y".repeat(8 * 1024 * 1024) });
-		const started = performance.now();
-		for (let offset = 0; offset < line.length; offset += 16 * 1024)
-			stream.write(line.slice(offset, offset + 16 * 1024));
-		stream.write("\n");
-		await new Promise((resolve) => setImmediate(resolve));
+		// Count the characters the newline search covers instead of timing it: wall-clock
+		// bounds flake on loaded CI runners.
+		let scannedChars = 0;
+		const realIndexOf = String.prototype.indexOf;
+		const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (
+			this: string,
+			search: string,
+			position?: number,
+		) {
+			if (search === "\n") scannedChars += Math.max(0, this.length - Math.max(0, position ?? 0));
+			return realIndexOf.call(this, search, position);
+		});
+		try {
+			for (let offset = 0; offset < line.length; offset += 16 * 1024)
+				stream.write(line.slice(offset, offset + 16 * 1024));
+			stream.write("\n");
+			await new Promise((resolve) => setImmediate(resolve));
+		} finally {
+			spy.mockRestore();
+		}
 		expect(got).toHaveLength(1);
-		// 512 chunks of an 8 MiB line: a rescan per chunk would read ~2 GiB.
-		expect(performance.now() - started).toBeLessThan(1500);
+		// 512 chunks of an 8 MiB line: a rescan per chunk would cover ~2 GiB; one pass covers ~8 MiB.
+		expect(scannedChars).toBeLessThan(2 * line.length);
 	});
 });
 
