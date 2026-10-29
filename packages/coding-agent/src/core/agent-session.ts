@@ -74,6 +74,7 @@ import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { fitSuppliedImages } from "../utils/image-limits.ts";
 import { collectImageAttachmentsFromText, hasImagePathCandidates } from "../utils/image-path-attach.ts";
+import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
 import { agentSessionRegistry } from "./agent-session-registry.ts";
@@ -85,6 +86,7 @@ import {
 	BACKGROUND_COMPACTION_FRACTION,
 	type CompactionPreparation,
 	type CompactionResult,
+	type ContextUsageEstimate,
 	calculateContextTokens,
 	collectEntriesForBranchSummary,
 	compact,
@@ -1093,25 +1095,51 @@ export class AgentSession {
 	 * Best available native estimate of the active context. Exact-prefix usage wins; an unknown
 	 * legacy prefix uses the larger of matching-model usage and the full prompt/tool/message estimate.
 	 */
-	private _estimateContextTokens(context: AgentContext = this.agent.state) {
+	private _estimateContextTokens(
+		context: AgentContext = this.agent.state,
+		estimateOptions: { declaredOnly?: boolean } = {},
+	): ContextUsageEstimate {
+		// phi: until the first request declares it into the transcript, the prompt lives only in the
+		// session; count it anyway so the estimate covers it before the model reports usage.
+		// `declaredOnly` counts the transcript as the model saw it, without that fallback.
+		const declared = getCurrentSystemMessage(context.messages) !== undefined;
 		const options = {
 			model: this.model,
-			// phi: until the first request declares it into the transcript, the prompt lives only in the
-			// session; count it anyway so the estimate covers it before the model reports usage.
-			systemPrompt: getCurrentSystemMessage(context.messages)
+			systemPrompt: declared
 				? getCurrentSystemPrompt(context.messages)
-				: this.systemPrompt,
-			tools: context.tools,
+				: estimateOptions.declaredOnly
+					? undefined
+					: this.systemPrompt,
+			tools: declared || !estimateOptions.declaredOnly ? context.tools : undefined,
 		};
-		if (this._reportedUsageApplies(context)) return estimateContextTokens(context.messages, options);
-
 		const fullEstimate = estimateContextTokens(context.messages, { ...options, useReportedUsage: false });
+		if (this._reportedUsageApplies(context)) {
+			const estimate = estimateContextTokens(context.messages, options);
+			return this._usageInvalidatedByLaterEntry(context.messages, estimate) ? fullEstimate : estimate;
+		}
+
 		if (this._reportedUsagePrefix !== undefined || !this._hasCurrentModelUsageAfterActiveCompaction()) {
 			return fullEstimate;
 		}
 
 		const historicalEstimate = estimateContextTokens(context.messages, options);
+		if (this._usageInvalidatedByLaterEntry(context.messages, historicalEstimate)) return fullEstimate;
 		return historicalEstimate.tokens > fullEstimate.tokens ? historicalEstimate : fullEstimate;
+	}
+
+	/**
+	 * Whether `estimate` anchors on usage that a later context edit or compaction on the branch
+	 * invalidated: the provider counted a context that no longer exists.
+	 */
+	private _usageInvalidatedByLaterEntry(messages: AgentMessage[], estimate: ContextUsageEstimate): boolean {
+		if (estimate.lastUsageIndex === null) return false;
+		const usageMessage = messages[estimate.lastUsageIndex];
+		const entryId = usageMessage ? this._findPersistedMessageEntryId(usageMessage) : undefined;
+		if (entryId === undefined) return false;
+		const branch = this.sessionManager.getBranch();
+		const usageIndex = branch.findIndex((entry) => entry.id === entryId);
+		if (usageIndex < 0) return false;
+		return branch.slice(usageIndex + 1).some((entry) => entry.type === "context_edit" || entry.type === "compaction");
 	}
 
 	private _reportedUsageApplies(context: AgentContext): boolean {
@@ -2527,13 +2555,24 @@ export class AgentSession {
 		void this._runQueuedContinuation().catch(() => {});
 	}
 
+	/**
+	 * phi: continue the agent. From the context-window rollover marker, queued input opens the new
+	 * window (rollover continuity); from any other tail upstream's rule applies (a continuation runs
+	 * first and queued follow-ups stay deferred until it would stop).
+	 */
+	private async _continueAgent(): Promise<void> {
+		const last = this.agent.state.messages[this.agent.state.messages.length - 1];
+		const fromRolloverMarker = last?.role === "custom" && last.customType === "context-window";
+		await this.agent.continue({ queuedInputFirst: fromRolloverMarker });
+	}
+
 	private async _runQueuedContinuation(): Promise<void> {
 		this._isAgentRunActive = true;
 		this._refreshSystemPrompt();
 		try {
-			await this.agent.continue();
+			await this._continueAgent();
 			while (await this._handlePostAgentRun()) {
-				await this.agent.continue();
+				await this._continueAgent();
 			}
 		} finally {
 			this._runSystemPromptOptions = undefined;
@@ -2582,12 +2621,12 @@ export class AgentSession {
 			while (!this._agentRunAbortRequested) {
 				if (await this._handlePostAgentRun()) {
 					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
+					await this._continueAgent();
 					continue;
 				}
 				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
 				if (this._agentRunAbortRequested) break;
-				await this.agent.continue();
+				await this._continueAgent();
 			}
 		} finally {
 			this._skipNextProviderRequestPreflight = false;
@@ -2632,11 +2671,15 @@ export class AgentSession {
 		if (trigger.messageType === "custom") {
 			messages.push(trigger.message);
 		} else {
-			// phi: the prompt flow already fitted supplied images to provider limits and attached
-			// images referenced by path, so the user message is built as-is here.
+			// Normalize images after before_agent_start so extension-driven model selection
+			// determines the resize profile used for the request and history. phi: images
+			// referenced by path were attached in prompt(); they are fitted here with the rest.
+			const normalized = await this._normalizePromptImages(trigger.images);
+			const text =
+				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
 			messages.push({
 				role: "user",
-				content: [{ type: "text", text: trigger.prompt }, ...(trigger.images ?? [])],
+				content: [{ type: "text", text }, ...normalized.images],
 				timestamp: Date.now(),
 			});
 		}
@@ -2659,6 +2702,28 @@ export class AgentSession {
 		this._runSystemPromptOptions = result.systemPromptOptions;
 		if (updateMessage) messages.unshift(updateMessage);
 		return messages;
+	}
+
+	private async _normalizePromptImages(
+		images: ImageContent[] | undefined,
+	): Promise<{ images: ImageContent[]; hints: string[] }> {
+		if (!images) return { images: [], hints: [] };
+
+		const normalizedImages: ImageContent[] = [];
+		const hints: string[] = [];
+		for (const image of images) {
+			const processed = await processImage(Buffer.from(image.data, "base64"), image.mimeType, {
+				autoResizeImages: this.settingsManager.getImageAutoResize(),
+				resizeOptions: this._limitsModel()?.inputLimits?.images?.resize,
+			});
+			if (!processed.ok) {
+				hints.push(processed.message);
+				continue;
+			}
+			normalizedImages.push({ type: "image", data: processed.data, mimeType: processed.mimeType });
+			hints.push(...processed.hints);
+		}
+		return { images: normalizedImages, hints };
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
@@ -2839,12 +2904,13 @@ export class AgentSession {
 			}
 
 			const prepareAndQueue = async (): Promise<boolean> => {
-				// Fit supplied images to provider limits and attach images referenced
-				// by path in the message text. Pasted screenshots arrive as temp-file
-				// paths; without this the model only sees them if it volunteers a
-				// read-tool call on the path.
+				// Attach images referenced by path in the message text. Pasted screenshots
+				// arrive as temp-file paths; without this the model only sees them if it
+				// volunteers a read-tool call on the path. Images are fitted to the limits of
+				// the model that receives them: below for queued input, in _prepareRun for a
+				// new run (before_agent_start may select the model).
 				if (currentImages?.length || hasImagePathCandidates(expandedText)) {
-					currentImages = await this._prepareImages(expandedText, currentImages);
+					currentImages = await this._prepareImages(expandedText, currentImages, { fitSupplied: false });
 				}
 
 				// If streaming, queue via steer() or followUp() based on option. A prompt that
@@ -2856,10 +2922,15 @@ export class AgentSession {
 							"Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
 						);
 					}
+					const queuedImages = currentImages?.length
+						? await fitSuppliedImages(currentImages, {
+								autoResizeImages: this.settingsManager.getImageAutoResize(),
+							})
+						: currentImages;
 					if (options.streamingBehavior === "followUp") {
-						await this._queueFollowUp(expandedText, currentImages);
+						await this._queueFollowUp(expandedText, queuedImages);
 					} else {
-						await this._queueSteer(expandedText, currentImages);
+						await this._queueSteer(expandedText, queuedImages);
 					}
 					return true;
 				}
@@ -2869,7 +2940,14 @@ export class AgentSession {
 				// agent.state.messages mid-run). Queue the prompt; it is delivered when
 				// compaction finishes.
 				if (this.isCompacting) {
-					await this._queueFollowUp(expandedText, currentImages);
+					await this._queueFollowUp(
+						expandedText,
+						currentImages?.length
+							? await fitSuppliedImages(currentImages, {
+									autoResizeImages: this.settingsManager.getImageAutoResize(),
+								})
+							: currentImages,
+					);
 					return true;
 				}
 				// Validate model and auth before this prompt counts as starting, so a failure here
@@ -3128,10 +3206,15 @@ export class AgentSession {
 	 * image is not attached again: hosts such as P3 Code send an attachment's
 	 * bytes and also name its saved path. Failures never block the prompt.
 	 */
-	private async _prepareImages(text: string, images: ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
-		const supplied = images?.length
-			? await fitSuppliedImages(images, { autoResizeImages: this.settingsManager.getImageAutoResize() })
-			: images;
+	private async _prepareImages(
+		text: string,
+		images: ImageContent[] | undefined,
+		options: { fitSupplied?: boolean } = {},
+	): Promise<ImageContent[] | undefined> {
+		const supplied =
+			images?.length && options.fitSupplied !== false
+				? await fitSuppliedImages(images, { autoResizeImages: this.settingsManager.getImageAutoResize() })
+				: images;
 		if (!hasImagePathCandidates(text)) return supplied;
 		try {
 			const { images: detected } = await collectImageAttachmentsFromText(text, this._cwd, {
@@ -4104,14 +4187,24 @@ export class AgentSession {
 		// For error messages or all-zero usage messages, estimate from the last valid response.
 		// This ensures sessions that hit persistent API errors (e.g. 529) or malformed zero-usage
 		// responses can still compact and do not reset context accounting.
+		// phi: the message's own usage counts only when it describes the current prefix (same
+		// model, prompt and tools as the provider saw). Usage captured before a context edit
+		// describes a context that no longer exists, so an edited projection is re-estimated.
+		const hasContextEdits = currentProjection.entries.some((entry) => entry.sourceEntry.type === "context_edit");
 		const directContextTokens =
 			sameModel && this._reportedUsageApplies(this.agent.state) && assistantMessage.usage
 				? calculateContextTokens(assistantMessage.usage)
 				: 0;
-		const contextTokens =
-			assistantMessage.stopReason === "error" || directContextTokens === 0
-				? this._estimateContextTokens().tokens
-				: directContextTokens;
+		let contextTokens: number;
+		if (hasContextEdits) {
+			contextTokens = estimateProjectedContextTokens(currentProjection, branch).tokens;
+		} else if (assistantMessage.stopReason === "error" || directContextTokens === 0) {
+			// Only what the model saw counts here: a prompt that no request has declared yet is
+			// not part of the context this message reports on.
+			contextTokens = this._estimateContextTokens(this.agent.state, { declaredOnly: true }).tokens;
+		} else {
+			contextTokens = directContextTokens;
+		}
 		if (
 			shouldCompact(
 				contextTokens,
@@ -4156,7 +4249,7 @@ export class AgentSession {
 				return false;
 			}
 
-			const pathEntries = this.sessionManager.getBranch();
+			let pathEntries = this.sessionManager.getBranch();
 			abortController = new AbortController();
 			this._autoCompactionAbortController = abortController;
 
@@ -4192,6 +4285,11 @@ export class AgentSession {
 
 			const summarizer = this._resolveSummarizationModel();
 
+			// Inputs that arrived during the run are the newest turn of the summary's cut: persisted
+			// now, they bound the kept tail and are never part of a summary (a rollover above carried
+			// them as pendingMessages instead).
+			this._flushPendingProviderMessages();
+			pathEntries = this.sessionManager.getBranch();
 			const preparation = prepareCompaction(
 				pathEntries,
 				settings,
@@ -4431,7 +4529,9 @@ export class AgentSession {
 	 * thinking — checkpoint summaries don't need frontier reasoning budgets.
 	 */
 	private _resolveSummarizationModel(): { model: Model<any>; thinkingLevel: ThinkingLevel | undefined } {
-		const fallback = { model: this.model as Model<any>, thinkingLevel: this.thinkingLevel };
+		// Without an explicit summarizer the request's own level applies: the session level for a
+		// physical model, the route's level for a virtual one (see _getSummarizationRequestAuth).
+		const fallback = { model: this.model as Model<any>, thinkingLevel: undefined };
 		const spec = this.settingsManager.getCompactionModel(this.model?.provider);
 		if (!spec) return fallback;
 		const slash = spec.indexOf("/");

@@ -479,6 +479,16 @@ Per-tag decisions:
 - Compaction preparation on projected entries: a trailing prune does not hide the cut point (keep-recent is measured
   on the full tool results the prune shortened), the first user request comes from the session path (a message kept
   by the previous compaction is not re-pinned), checkpoint/pinned scans run in path order.
+- `Agent.continue()` follows upstream (queued steering/follow-ups drain only from an assistant tail; a custom tail
+  runs a continuation and keeps queued follow-ups deferred until it would stop — upstream's actionable boundaries
+  rely on it). phi's rollover continuity is kept through `continue({ queuedInputFirst: true })`, which the session
+  passes only when the tail is its `context-window` marker, so a queued follow-up still opens the new window.
+- `_checkCompaction` case 3 follows upstream's shape: edited projections re-estimate from the projection, the
+  error/zero-usage fallback estimates the transcript as the model saw it (`declaredOnly`), and usage captured
+  before a later context edit or compaction is not trusted; phi's prefix rules and effective window stay.
+  Summaries routed through a virtual model use the route's thinking level. Deferred in-run input is flushed
+  before a summary so it forms the cut's newest turn. Image fitting moved after `before_agent_start` (upstream
+  order: the selected model's limits apply), phi's path-attached images included.
 - Tests: upstream-only tests of upstream's MCP runtime (conformance suite, OAuth store, manager view, #10285
   renderers) were deleted; every phi test that referenced a retired API was rewritten onto the new one (list in the
   sync PR). `scripts/check-entry-graphs.mjs` budgets allow phi's stream idle guard and OAuth error module.

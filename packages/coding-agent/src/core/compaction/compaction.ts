@@ -1053,8 +1053,12 @@ function findProjectedCutPoint(
 	// visible input. Advance only for a closed suffix containing an omitted assistant
 	// attempt; arbitrary metadata must not move the cut past unsent input.
 	const suffix = entries.slice(cutIndex + 1, endIndex);
+	// phi: the session boundary hides errored and aborted assistant attempts from context; they are
+	// still attempts, so an omitted one is recognized by its entry rather than by its messages.
 	const isIntrinsicallyVisible = (entry: ProjectedSessionEntry): boolean =>
-		entry.sourceEntry.type !== "context_edit" && sessionEntryToContextMessages(entry.sourceEntry).length > 0;
+		entry.sourceEntry.type !== "context_edit" &&
+		((entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "assistant") ||
+			sessionEntryToContextMessages(entry.sourceEntry).length > 0);
 	const isOmitted = (entry: ProjectedSessionEntry): boolean =>
 		isIntrinsicallyVisible(entry) && entry.messages.length === 0;
 	const omittedSuffixIds = new Set(suffix.filter(isOmitted).map((entry) => entry.sourceEntry.id));

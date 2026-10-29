@@ -17,6 +17,11 @@ import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import { createTestResourceLoader } from "../utilities.ts";
 import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
+/** Texts of the conversation sent to the provider; the prompt rides on system messages. */
+function conversationTexts(messages: readonly { role: string }[]): string[] {
+	return messages.filter((message) => message.role !== "system").map(getMessageText);
+}
+
 const processImage = vi.hoisted(() =>
 	vi.fn(async (_bytes: Uint8Array, mimeType: string) => ({
 		ok: true as const,
@@ -116,7 +121,7 @@ describe("AgentSession prompt characterization", () => {
 		harness.setResponses([
 			fauxAssistantMessage(fauxToolCall("reset", {}), { stopReason: "toolUse" }),
 			(context) => {
-				secondRequestTexts = context.messages.map(getMessageText);
+				secondRequestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("continued");
 			},
 		]);
@@ -126,8 +131,10 @@ describe("AgentSession prompt characterization", () => {
 		expect(secondRequestTexts).toEqual([
 			expect.stringContaining("Handoff from the previous window:\ncontinue from the handoff"),
 		]);
-		expect(harness.session.messages.map((message) => message.role)).toEqual(["custom", "assistant"]);
+		// The new window replays the prompt/tool state ahead of its marker.
+		expect(harness.session.messages.map((message) => message.role)).toEqual(["system", "custom", "assistant"]);
 		expect(harness.sessionManager.getBranch().map((entry) => entry.type)).toEqual([
+			"message",
 			"message",
 			"message",
 			"message",
@@ -161,7 +168,7 @@ describe("AgentSession prompt characterization", () => {
 		harness.setResponses([
 			fauxAssistantMessage(fauxToolCall("work", {}), { stopReason: "toolUse" }),
 			(context) => {
-				secondRequestTexts = context.messages.map(getMessageText);
+				secondRequestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("finished");
 			},
 		]);
@@ -169,7 +176,7 @@ describe("AgentSession prompt characterization", () => {
 		await harness.session.prompt("start");
 
 		expect(secondRequestTexts).toEqual([expect.stringContaining("policy handoff")]);
-		expect(harness.session.messages.map((message) => message.role)).toEqual(["custom", "assistant"]);
+		expect(harness.session.messages.map((message) => message.role)).toEqual(["system", "custom", "assistant"]);
 		expect(harness.sessionManager.getBranch().some((entry) => entry.type === "context_window")).toBe(true);
 	});
 
@@ -189,8 +196,9 @@ describe("AgentSession prompt characterization", () => {
 		await harness.session.prompt("start");
 
 		expect(harness.getPendingResponseCount()).toBe(1);
-		expect(harness.session.messages.map((message) => message.role)).toEqual(["custom"]);
+		expect(harness.session.messages.map((message) => message.role)).toEqual(["system", "custom"]);
 		expect(harness.sessionManager.getBranch().map((entry) => entry.type)).toEqual([
+			"message",
 			"message",
 			"message",
 			"context_window",
@@ -221,7 +229,7 @@ describe("AgentSession prompt characterization", () => {
 		harness.setResponses([
 			fauxAssistantMessage("finished"),
 			(context) => {
-				secondRequestTexts = context.messages.map(getMessageText);
+				secondRequestTexts = conversationTexts(context.messages);
 				return fauxAssistantMessage("follow-up reply");
 			},
 		]);

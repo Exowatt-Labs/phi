@@ -192,6 +192,15 @@ type ActiveRun = {
  * `Agent` owns the current transcript, emits lifecycle events, executes tools,
  * and exposes queueing APIs for steering and follow-up messages.
  */
+/** Options for {@link Agent.continue}. */
+export interface ContinueOptions {
+	/**
+	 * phi: when the last message is a custom message, deliver queued steering/follow-up input first
+	 * instead of running a continuation from it. Default: only an assistant tail drains the queues.
+	 */
+	queuedInputFirst?: boolean;
+}
+
 export class Agent {
 	private _state: MutableAgentState;
 	private readonly listeners = new Set<(event: AgentEvent, signal: AbortSignal) => Promise<void> | void>();
@@ -393,7 +402,7 @@ export class Agent {
 	}
 
 	/** Continue from the current transcript. The last message must be a user or tool-result message. */
-	async continue(): Promise<void> {
+	async continue(options: ContinueOptions = {}): Promise<void> {
 		if (this.activeRun) {
 			throw new Error("Agent is already processing. Wait for completion before continuing.");
 		}
@@ -403,9 +412,13 @@ export class Agent {
 			throw new Error("No messages to continue from");
 		}
 
-		// phi: a run may also continue from a custom message (e.g. subagent results). The `custom`
-		// role is declared by the host's CustomAgentMessages augmentation, not by this package.
-		if (lastMessage.role === "assistant" || (lastMessage.role as string) === "custom") {
+		// phi: a host may continue from a custom message with queued input first (its context-window
+		// rollover marker: the queued follow-up opens the new window instead of a bare continuation).
+		// The `custom` role is declared by the host's CustomAgentMessages augmentation, not here.
+		const queuedInputFirst =
+			lastMessage.role === "assistant" ||
+			(options.queuedInputFirst === true && (lastMessage.role as string) === "custom");
+		if (queuedInputFirst) {
 			const queuedSteering = this.steeringQueue.drain();
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });

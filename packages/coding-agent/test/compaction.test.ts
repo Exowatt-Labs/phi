@@ -620,6 +620,57 @@ describe("prepareCompaction", () => {
 		expect(preparation?.messagesToSummarize).toEqual([]);
 		expect(preparation?.turnPrefixMessages).toEqual([user.message]);
 	});
+
+	it("splits a turn at the assistant tool call before oversized trailing tool results", () => {
+		// Two turns on a projection that starts with the replayed system prompt: the first turn's
+		// tool results exceed the recent budget by themselves, so the cut lands inside that turn,
+		// on an assistant tool call, and the turn prefix before it is summarized.
+		const system = createMessageEntry({
+			role: "system",
+			content: "",
+			sections: { preamble: "p".repeat(2000) },
+			timestamp: Date.now(),
+		});
+		const user1 = createMessageEntry(createUserMessage("read the three files"));
+		const toolTurn = (index: number) => {
+			const call = createMessageEntry({
+				...createAssistantMessage(""),
+				content: [{ type: "toolCall", id: `call-${index}`, name: "read", arguments: { path: `f${index}` } }],
+				stopReason: "toolUse",
+			});
+			const result = createMessageEntry({
+				role: "toolResult",
+				toolCallId: `call-${index}`,
+				toolName: "read",
+				content: [{ type: "text", text: "x".repeat(3000) }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+			return [call, result];
+		};
+		const [call1, result1] = toolTurn(1);
+		const [call2, result2] = toolTurn(2);
+		const [call3, result3] = toolTurn(3);
+		const assistant1 = createMessageEntry(createAssistantMessage("read them all"));
+		const user2 = createMessageEntry(createUserMessage("reply ready"));
+		const assistant2 = createMessageEntry(createAssistantMessage("ready"));
+		const entries = [system, user1, call1, result1, call2, result2, call3, result3, assistant1, user2, assistant2];
+
+		const preparation = prepareCompaction(entries, { ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1500 });
+
+		// The budget overflows on the second result; the cut lands on the tool call after it.
+		expect(preparation).toBeDefined();
+		expect(preparation?.isSplitTurn).toBe(true);
+		expect(preparation?.firstKeptEntryId).toBe(call3.id);
+		expect(preparation?.messagesToSummarize).toEqual([]);
+		expect(preparation?.turnPrefixMessages.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+			"toolResult",
+			"assistant",
+			"toolResult",
+		]);
+	});
 });
 
 describe("prepareCompaction with previous compaction", () => {
