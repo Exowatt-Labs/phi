@@ -74,9 +74,9 @@ Anthropic Fast is available on Claude Opus 5.5, Opus 5, and Opus 4.8 through the
 | `toolDisplay` | string | `"minimal"` | How much of a tool call/result is shown while collapsed. `"minimal"`: intent line plus a one-line summary. `"compact"`: short previews (upstream pi behavior). `"full"`: same as `"compact"` but sessions start expanded. Errors and running calls always keep their output, and `ctrl+o` always expands. See [tool-display.md](tool-display.md) |
 | `autocompleteMaxVisible` | number | `5` | Max visible items in autocomplete dropdown (3-20) |
 | `showHardwareCursor` | boolean | `false` | Show the terminal cursor while TUI positions it for IME support |
-| `uiMode` | string | `"regular"` | Interactive UI mode: `"regular"` or experimental `"fullscreen"`. Changes from `/settings` apply after restart; `--ui-mode` overrides this setting for one run |
-| `fullscreenScrollbar` | string | `"auto"` | Fullscreen transcript scrollbar: `"auto"` shows it temporarily while scrolling, `"always"` reserves the rightmost column and keeps it visible, and `"hidden"` hides it. Has no effect in regular UI mode |
-| `fullscreenWheelScrollLines` | number | `3` | Number of transcript lines moved per mouse-wheel tick in fullscreen UI (clamped to 1-20). Has no effect in regular UI mode |
+| `tuiMode` | string | `"regular"` | Interactive TUI mode: `"regular"` or experimental `"fullscreen"`. Changes from `/settings` apply immediately; `--tui-mode` overrides this setting at startup. phi ≤ 0.83 wrote this as `uiMode`, which is still read as a fallback |
+| `fullscreenScrollbar` | string | `"auto"` | Fullscreen transcript scrollbar: `"auto"` shows it temporarily while scrolling, `"always"` reserves the rightmost column and keeps it visible, and `"hidden"` hides it. Has no effect in regular TUI mode |
+| `fullscreenWheelScrollLines` | number | `3` | Number of transcript lines moved per mouse-wheel tick in fullscreen TUI (clamped to 1-20). Has no effect in regular TUI mode |
 
 For VS Code, include `--wait` so pi resumes after the editor exits:
 
@@ -336,6 +336,7 @@ When multiple sources specify a session directory, precedence is `--session-dir`
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `markdown.codeBlockIndent` | string | `"  "` | Indentation for code blocks |
+| `markdown.mermaid` | string | `"streaming"` | Mermaid rendering mode: `"off"`, `"final"`, or `"streaming"` |
 
 ### Resources
 

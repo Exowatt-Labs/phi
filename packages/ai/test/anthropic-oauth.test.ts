@@ -3,6 +3,8 @@ import { OAuthTokenError } from "../src/auth/errors.ts";
 import { anthropicOAuth } from "../src/auth/oauth/anthropic.ts";
 import type { AuthEvent, AuthPrompt } from "../src/auth/types.ts";
 
+const neverAbortedSignal = new AbortController().signal;
+
 function jsonResponse(body: unknown, status: number = 200): Response {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -88,6 +90,7 @@ describe.sequential("Anthropic OAuth", () => {
 		vi.stubGlobal("fetch", fetchMock);
 
 		const credentials = await anthropicOAuth.login({
+			signal: neverAbortedSignal,
 			notify: (event) => {
 				if (event.type === "auth_url") authUrl = event.url;
 			},
@@ -118,6 +121,7 @@ describe.sequential("Anthropic OAuth", () => {
 		vi.stubGlobal("fetch", fetchMock);
 
 		await anthropicOAuth.login({
+			signal: neverAbortedSignal,
 			notify: (event) => {
 				if (event.type === "auth_url") {
 					autoUrl = event.url;
@@ -150,6 +154,7 @@ describe.sequential("Anthropic OAuth", () => {
 				}),
 			);
 			const credential = await anthropicOAuth.login({
+				signal: neverAbortedSignal,
 				notify: (event) => {
 					if (event.type === "auth_url") autoUrl = event.url;
 				},
@@ -181,12 +186,15 @@ describe.sequential("Anthropic OAuth", () => {
 		});
 		vi.stubGlobal("fetch", fetchMock);
 
-		const credentials = await anthropicOAuth.refresh({
-			type: "oauth",
-			access: "old-access-token",
-			refresh: "refresh-token",
-			expires: 0,
-		});
+		const credentials = await anthropicOAuth.refresh(
+			{
+				type: "oauth",
+				access: "old-access-token",
+				refresh: "refresh-token",
+				expires: 0,
+			},
+			neverAbortedSignal,
+		);
 
 		expect(credentials.access).toBe("new-access-token");
 		expect(credentials.refresh).toBe("new-refresh-token");
@@ -199,12 +207,15 @@ describe.sequential("Anthropic OAuth", () => {
 			vi.fn(async () => jsonResponse({ error: "invalid_grant", error_description: "refresh token rejected" }, 400)),
 		);
 
-		const refresh = anthropicOAuth.refresh({
-			type: "oauth",
-			access: "old-access-token",
-			refresh: "stale-refresh-token",
-			expires: 0,
-		});
+		const refresh = anthropicOAuth.refresh(
+			{
+				type: "oauth",
+				access: "old-access-token",
+				refresh: "stale-refresh-token",
+				expires: 0,
+			},
+			neverAbortedSignal,
+		);
 		await expect(refresh).rejects.toMatchObject({
 			name: "OAuthTokenError",
 			oauthErrorCode: "invalid_grant",
@@ -225,12 +236,15 @@ describe.sequential("Anthropic OAuth", () => {
 		);
 
 		const error = await rejectedWithoutSecret(
-			anthropicOAuth.refresh({
-				type: "oauth",
-				access: "old-access-token",
-				refresh: "stale-refresh-token",
-				expires: 0,
-			}),
+			anthropicOAuth.refresh(
+				{
+					type: "oauth",
+					access: "old-access-token",
+					refresh: "stale-refresh-token",
+					expires: 0,
+				},
+				neverAbortedSignal,
+			),
 			"sentinel-response-secret",
 		);
 		expect(error).toMatchObject({ oauthErrorCode: "token_endpoint_error" });
@@ -244,13 +258,17 @@ describe.sequential("Anthropic OAuth", () => {
 		);
 		const request =
 			operation === "refresh"
-				? anthropicOAuth.refresh({
-						type: "oauth",
-						access: "old-access-token",
-						refresh: "stale-refresh-token",
-						expires: 0,
-					})
+				? anthropicOAuth.refresh(
+						{
+							type: "oauth",
+							access: "old-access-token",
+							refresh: "stale-refresh-token",
+							expires: 0,
+						},
+						neverAbortedSignal,
+					)
 				: anthropicOAuth.login({
+						signal: neverAbortedSignal,
 						notify: () => {},
 						prompt: async (prompt) => {
 							if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
@@ -268,12 +286,15 @@ describe.sequential("Anthropic OAuth", () => {
 		);
 
 		const error = await rejectedWithoutSecret(
-			anthropicOAuth.refresh({
-				type: "oauth",
-				access: "old-access-token",
-				refresh: "stale-refresh-token",
-				expires: 0,
-			}),
+			anthropicOAuth.refresh(
+				{
+					type: "oauth",
+					access: "old-access-token",
+					refresh: "stale-refresh-token",
+					expires: 0,
+				},
+				neverAbortedSignal,
+			),
 			"sentinel-nonjson-refresh",
 		);
 		expect(error.message).toContain("invalid JSON");
@@ -287,12 +308,15 @@ describe.sequential("Anthropic OAuth", () => {
 		);
 
 		const error = await rejectedWithoutSecret(
-			anthropicOAuth.refresh({
-				type: "oauth",
-				access: "old-access-token",
-				refresh: "stale-refresh-token",
-				expires: 0,
-			}),
+			anthropicOAuth.refresh(
+				{
+					type: "oauth",
+					access: "old-access-token",
+					refresh: "stale-refresh-token",
+					expires: 0,
+				},
+				neverAbortedSignal,
+			),
 			"sentinel-access-secret",
 		);
 		expect(error.message).toContain("invalid token response");
@@ -306,6 +330,7 @@ describe.sequential("Anthropic OAuth", () => {
 
 		const error = await rejectedWithoutSecret(
 			anthropicOAuth.login({
+				signal: neverAbortedSignal,
 				notify: () => {},
 				prompt: async (prompt) => {
 					if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
@@ -326,6 +351,7 @@ describe.sequential("Anthropic OAuth", () => {
 
 		const error = await rejectedWithoutSecret(
 			anthropicOAuth.login({
+				signal: neverAbortedSignal,
 				notify: () => {},
 				prompt: async (prompt) => {
 					if (prompt.type !== "manual_code") throw new Error(`Unexpected prompt: ${prompt.type}`);
@@ -352,6 +378,7 @@ describe.sequential("Anthropic OAuth", () => {
 		let manualSignal: AbortSignal | undefined;
 
 		const credential = await anthropicOAuth.login({
+			signal: neverAbortedSignal,
 			notify: (event) => events.push(event),
 			prompt: async (prompt) => {
 				prompts.push(prompt);

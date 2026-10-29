@@ -1,4 +1,5 @@
 import type { ProviderEnv } from "../types.ts";
+import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
 import { formatThrownValue } from "../utils/diagnostics.ts";
 import { type AuthRequiredDetails, isInvalidGrantError } from "./errors.ts";
 import type {
@@ -27,6 +28,7 @@ export interface AuthResolutionOverrides {
 	env?: ProviderEnv;
 	/** Require this much remaining OAuth-token validity; defaults to five minutes. */
 	minOAuthValidityMs?: number;
+	signal?: AbortSignal;
 }
 
 export class ModelsError extends Error {
@@ -59,23 +61,44 @@ function withCauseDetail(message: string, cause: unknown): string {
  * nothing is stored. No silent env fallback after a failed refresh or for a
  * credential type without a matching handler.
  */
-export async function resolveProviderAuth(
+export function resolveProviderAuth(
 	provider: { id: string; auth: ProviderAuth },
 	credentials: CredentialStore,
 	authContext: AuthContext,
 	overrides?: AuthResolutionOverrides,
 ): Promise<AuthResult | undefined> {
+	const signal = operationSignal(overrides?.signal);
+	return raceWithAbortSignal(
+		resolveProviderAuthWithSignal(provider, credentials, authContext, overrides, signal),
+		signal,
+	);
+}
+
+async function resolveProviderAuthWithSignal(
+	provider: { id: string; auth: ProviderAuth },
+	credentials: CredentialStore,
+	authContext: AuthContext,
+	overrides: AuthResolutionOverrides | undefined,
+	signal: AbortSignal,
+): Promise<AuthResult | undefined> {
+	signal.throwIfAborted();
 	const requestAuthContext = overrides?.env ? overlayEnvAuthContext(authContext, overrides.env) : authContext;
 
 	if (overrides?.apiKey !== undefined && provider.auth.apiKey) {
-		return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, {
-			type: "api_key",
-			key: overrides.apiKey,
-			env: overrides.env,
-		});
+		return resolveApiKey(
+			requestAuthContext,
+			provider.auth.apiKey,
+			provider.id,
+			{
+				type: "api_key",
+				key: overrides.apiKey,
+				env: overrides.env,
+			},
+			signal,
+		);
 	}
 
-	const stored = await readCredential(credentials, provider.id);
+	const stored = await readCredential(credentials, provider.id, signal);
 	if (stored) {
 		if (stored.type === "oauth" && provider.auth.oauth) {
 			return resolveStoredOAuth(
@@ -83,19 +106,20 @@ export async function resolveProviderAuth(
 				provider.id,
 				provider.auth.oauth,
 				stored,
+				signal,
 				overrides?.minOAuthValidityMs,
 			);
 		}
 		if (stored.type === "api_key" && provider.auth.apiKey) {
 			const credential = overrides?.env ? { ...stored, env: { ...stored.env, ...overrides.env } } : stored;
-			return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, credential);
+			return resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, credential, signal);
 		}
 		return undefined;
 	}
 
 	// Ambient (env vars, AWS profiles, ADC files).
 	return provider.auth.apiKey
-		? resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, undefined)
+		? resolveApiKey(requestAuthContext, provider.auth.apiKey, provider.id, undefined, signal)
 		: undefined;
 }
 
@@ -126,6 +150,7 @@ function authRequiredError(providerId: string, credentialInvalidated: boolean): 
 		},
 	);
 }
+const DEFAULT_OAUTH_REFRESH_TIMEOUT_MS = 15_000;
 
 /**
  * Share one refresh result per store/provider inside a process. Caller abort
@@ -154,7 +179,8 @@ export function refreshStoredOAuth(
 				if (current?.type !== "oauth") return undefined; // logged out meanwhile
 				if (!expiresSoon(current)) return undefined; // another process/request refreshed
 				try {
-					return await oauth.refresh(current);
+					// Per-flight timeout only: a caller's own abort must not cancel the shared rotation.
+					return await oauth.refresh(current, AbortSignal.timeout(DEFAULT_OAUTH_REFRESH_TIMEOUT_MS));
 				} catch (error) {
 					if (isInvalidGrantError(error)) {
 						invalidGrant = error;
@@ -193,6 +219,7 @@ async function resolveStoredOAuth(
 	providerId: string,
 	oauth: OAuthAuth,
 	stored: OAuthCredential,
+	signal: AbortSignal,
 	minOAuthValidityMs?: number,
 ): Promise<AuthResult | undefined> {
 	const minimumValidityMs = Math.max(DEFAULT_OAUTH_MINIMUM_VALIDITY_MS, minOAuthValidityMs ?? 0);
@@ -200,9 +227,9 @@ async function resolveStoredOAuth(
 	let credential = stored;
 
 	if (expiresSoon(credential)) {
-		const post = await refreshStoredOAuth(credentials, providerId, oauth, expiresSoon);
+		const post = await raceWithAbortSignal(refreshStoredOAuth(credentials, providerId, oauth, expiresSoon), signal);
 		if (post?.type !== "oauth") {
-			const current = await readCredential(credentials, providerId);
+			const current = await readCredential(credentials, providerId, signal);
 			if (!current) throw authRequiredError(providerId, false);
 			return undefined; // credential type changed meanwhile; let the caller retry
 		}
@@ -227,17 +254,22 @@ async function resolveApiKey(
 	apiKey: ApiKeyAuth,
 	providerId: string,
 	credential: ApiKeyCredential | undefined,
+	signal: AbortSignal,
 ): Promise<AuthResult | undefined> {
 	try {
-		return await apiKey.resolve({ ctx: authContext, credential });
+		return await apiKey.resolve({ ctx: authContext, credential, signal });
 	} catch (error) {
 		throw new ModelsError("auth", `API key auth failed for provider ${providerId}`, { cause: error });
 	}
 }
 
-async function readCredential(credentials: CredentialStore, providerId: string): Promise<Credential | undefined> {
+async function readCredential(
+	credentials: CredentialStore,
+	providerId: string,
+	signal: AbortSignal,
+): Promise<Credential | undefined> {
 	try {
-		return await credentials.read(providerId);
+		return await credentials.read(providerId, { signal });
 	} catch (error) {
 		throw new ModelsError("auth", `Credential store read failed for ${providerId}`, { cause: error });
 	}

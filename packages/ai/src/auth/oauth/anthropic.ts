@@ -8,7 +8,7 @@
 import type { Server } from "node:http";
 import { getProviderEnvValue } from "../../utils/provider-env.ts";
 import { OAuthTokenError } from "../errors.ts";
-import type { AuthInteraction, OAuthAuth, OAuthCredential } from "../types.ts";
+import type { OAuthAuth, OAuthCredential, ProviderAuthInteraction } from "../types.ts";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.ts";
 import { generatePKCE } from "./pkce.ts";
 
@@ -184,7 +184,7 @@ const OAUTH_ERROR_CODES = new Set([
 	"temporarily_unavailable",
 ]);
 
-async function postJson(url: string, body: Record<string, string | number>): Promise<string> {
+async function postJson(url: string, body: Record<string, string | number>, signal: AbortSignal): Promise<string> {
 	let response: Response;
 	try {
 		response = await fetch(url, {
@@ -194,7 +194,7 @@ async function postJson(url: string, body: Record<string, string | number>): Pro
 				Accept: "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: AbortSignal.timeout(30_000),
+			signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
 		});
 	} catch (error) {
 		// A custom fetch may reject with a response, token body, or crafted Error.
@@ -259,17 +259,22 @@ async function exchangeAuthorizationCode(
 	state: string,
 	verifier: string,
 	redirectUri: string,
+	signal: AbortSignal,
 ): Promise<OAuthCredential> {
 	let responseBody: string;
 	try {
-		responseBody = await postJson(TOKEN_URL, {
-			grant_type: "authorization_code",
-			client_id: CLIENT_ID,
-			code,
-			state,
-			redirect_uri: redirectUri,
-			code_verifier: verifier,
-		});
+		responseBody = await postJson(
+			TOKEN_URL,
+			{
+				grant_type: "authorization_code",
+				client_id: CLIENT_ID,
+				code,
+				state,
+				redirect_uri: redirectUri,
+				code_verifier: verifier,
+			},
+			signal,
+		);
 	} catch (error) {
 		throw new Error(
 			`Token exchange request failed. url=${TOKEN_URL}; redirect_uri=${redirectUri}; response_type=authorization_code; details=${formatTokenRequestError(error)}`,
@@ -286,12 +291,15 @@ async function exchangeAuthorizationCode(
 	};
 }
 
-async function loginAnthropic(interaction: AuthInteraction): Promise<OAuthCredential> {
+async function loginAnthropic(interaction: ProviderAuthInteraction): Promise<OAuthCredential> {
 	const { verifier, challenge } = await generatePKCE();
 	// The callback server only makes the same-machine browser path automatic. If the port is taken
 	// (another login in flight), fall back to the paste-the-code flow instead of failing.
 	const server = await startCallbackServer(verifier).catch(() => undefined);
 	const manualAbort = new AbortController();
+	const onAbort = () => server?.cancelWait();
+	interaction.signal.addEventListener("abort", onAbort, { once: true });
+	if (interaction.signal.aborted) onAbort();
 	let code: string | undefined;
 	let state: string | undefined;
 	let redirectUri = REDIRECT_URI;
@@ -363,8 +371,9 @@ async function loginAnthropic(interaction: AuthInteraction): Promise<OAuthCreden
 		if (!code) throw new Error("Missing authorization code");
 		if (!state) throw new Error("Missing OAuth state");
 		interaction.notify({ type: "progress", message: "Exchanging authorization code for tokens..." });
-		return exchangeAuthorizationCode(code, state, verifier, redirectUri);
+		return exchangeAuthorizationCode(code, state, verifier, redirectUri, interaction.signal);
 	} finally {
+		interaction.signal.removeEventListener("abort", onAbort);
 		manualAbort.abort();
 		server?.server.close();
 	}
@@ -373,14 +382,18 @@ async function loginAnthropic(interaction: AuthInteraction): Promise<OAuthCreden
 /**
  * Refresh Anthropic OAuth token
  */
-async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredential> {
+async function refreshAnthropicToken(refreshToken: string, signal: AbortSignal): Promise<OAuthCredential> {
 	let responseBody: string;
 	try {
-		responseBody = await postJson(TOKEN_URL, {
-			grant_type: "refresh_token",
-			client_id: CLIENT_ID,
-			refresh_token: refreshToken,
-		});
+		responseBody = await postJson(
+			TOKEN_URL,
+			{
+				grant_type: "refresh_token",
+				client_id: CLIENT_ID,
+				refresh_token: refreshToken,
+			},
+			signal,
+		);
 	} catch (error) {
 		if (error instanceof OAuthTokenError) throw error;
 		throw new Error(
@@ -400,8 +413,9 @@ async function refreshAnthropicToken(refreshToken: string): Promise<OAuthCredent
 
 export const anthropicOAuth: OAuthAuth = {
 	name: "Anthropic (Claude Pro/Max)",
+	isSubscription: true,
 	login: loginAnthropic,
-	refresh: (credential) => refreshAnthropicToken(credential.refresh),
+	refresh: (credential, signal) => refreshAnthropicToken(credential.refresh, signal),
 
 	async toAuth(credential) {
 		return { apiKey: credential.access };

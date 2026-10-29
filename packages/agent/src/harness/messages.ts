@@ -34,7 +34,7 @@ export interface CustomMessage<T = unknown> {
 	content: string | (TextContent | ImageContent)[];
 	display: boolean;
 	details?: T;
-	/** When true, the message participates in LLM context only until the next assistant message exists; afterwards it is dropped from context (but stays in the session for display/forensics). */
+	/** phi: mirrors coding-agent's CustomMessage so both `custom` role declarations stay identical. */
 	ephemeral?: boolean;
 	timestamp: number;
 }
@@ -80,25 +80,29 @@ export function bashExecutionToText(msg: BashExecutionMessage): string {
 	return text;
 }
 
-export function createBranchSummaryMessage(summary: string, fromId: string, timestamp: string): BranchSummaryMessage {
+export function createBranchSummaryMessage(
+	summary: string,
+	fromId: string,
+	timestamp: string | number,
+): BranchSummaryMessage {
 	return {
 		role: "branchSummary",
 		summary,
 		fromId,
-		timestamp: new Date(timestamp).getTime(),
+		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
 	};
 }
 
 export function createCompactionSummaryMessage(
 	summary: string,
 	tokensBefore: number,
-	timestamp: string,
+	timestamp: string | number,
 ): CompactionSummaryMessage {
 	return {
 		role: "compactionSummary",
 		summary,
 		tokensBefore,
-		timestamp: new Date(timestamp).getTime(),
+		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
 	};
 }
 
@@ -107,8 +111,7 @@ export function createCustomMessage(
 	content: string | (TextContent | ImageContent)[],
 	display: boolean,
 	details: unknown | undefined,
-	timestamp: string,
-	ephemeral = false,
+	timestamp: string | number,
 ): CustomMessage {
 	return {
 		role: "custom",
@@ -116,14 +119,13 @@ export function createCustomMessage(
 		content,
 		display,
 		details,
-		...(ephemeral ? { ephemeral: true } : {}),
-		timestamp: new Date(timestamp).getTime(),
+		timestamp: typeof timestamp === "number" ? timestamp : new Date(timestamp).getTime(),
 	};
 }
 
 export function convertToLlm(messages: AgentMessage[]): Message[] {
 	return messages
-		.map((m, index): Message | undefined => {
+		.map((m): Message | undefined => {
 			switch (m.role) {
 				case "bashExecution":
 					if (m.excludeFromContext) {
@@ -135,9 +137,6 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						timestamp: m.timestamp,
 					};
 				case "custom": {
-					if (m.ephemeral === true && messages.slice(index + 1).some((later) => later.role === "assistant")) {
-						return undefined;
-					}
 					const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
 					return {
 						role: "user",

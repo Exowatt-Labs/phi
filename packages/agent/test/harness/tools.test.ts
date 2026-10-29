@@ -1,6 +1,5 @@
 import { symlink } from "node:fs/promises";
 import { applyPatch } from "diff";
-import { Value } from "typebox/value";
 import { describe, expect, it } from "vitest";
 import { NodeExecutionEnv } from "../../src/harness/env/nodejs.ts";
 import { type BashToolDetails, createBashTool } from "../../src/harness/tools/bash.ts";
@@ -266,55 +265,6 @@ describe("AgentHarness tools", () => {
 
 			expect(textOutput(result)).toBe("Successfully wrote 5 bytes to nested/dir/file.txt");
 			expect(getOrThrow(await context.env.readTextFile("nested/dir/file.txt"))).toBe("hello");
-		});
-
-		it("appends to existing files", async () => {
-			const context = createContext();
-			getOrThrow(await context.env.writeFile("append.txt", "first\n"));
-
-			await createWriteTool().execute(
-				"write-append-existing",
-				{ path: "append.txt", content: "second\n", mode: "append" },
-				undefined,
-				undefined,
-				context,
-			);
-
-			expect(getOrThrow(await context.env.readTextFile("append.txt"))).toBe("first\nsecond\n");
-		});
-
-		it("creates missing files and parent directories in append mode", async () => {
-			const context = createContext();
-
-			await createWriteTool().execute(
-				"write-append-missing",
-				{ path: "nested/append/file.txt", content: "created\n", mode: "append" },
-				undefined,
-				undefined,
-				context,
-			);
-
-			expect(getOrThrow(await context.env.readTextFile("nested/append/file.txt"))).toBe("created\n");
-		});
-
-		it("overwrites existing files when mode is omitted", async () => {
-			const context = createContext();
-			getOrThrow(await context.env.writeFile("overwrite.txt", "old\n"));
-
-			await createWriteTool().execute(
-				"write-overwrite-default",
-				{ path: "overwrite.txt", content: "new\n" },
-				undefined,
-				undefined,
-				context,
-			);
-
-			expect(getOrThrow(await context.env.readTextFile("overwrite.txt"))).toBe("new\n");
-		});
-
-		it("accepts write arguments without mode", () => {
-			const tool = createWriteTool();
-			expect(Value.Check(tool.parameters, { path: "file.txt", content: "content" })).toBe(true);
 		});
 
 		it("keeps the mutation queue locked until an aborted write settles", async () => {

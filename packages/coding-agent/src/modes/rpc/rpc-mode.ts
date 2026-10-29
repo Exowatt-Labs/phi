@@ -29,6 +29,7 @@ import {
 import { getSupportedServiceTiers } from "../../core/service-tier.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { type Theme, theme } from "../interactive/theme/theme.ts";
+import { toJsonEvent } from "../json-event.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import type {
 	RpcCommand,
@@ -360,7 +361,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
 		unsubscribe = session.subscribe((event) => {
-			output(event);
+			output(toJsonEvent(event));
 			if (event.type === "agent_settled") {
 				void checkShutdownRequested();
 			}
@@ -487,7 +488,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				if (command.persist !== undefined && typeof command.persist !== "boolean") {
 					return error(id, "set_model", "Invalid persist: expected a boolean");
 				}
-				const models = await session.modelRuntime.getAvailable();
+				const models = session.modelRuntime.getAvailableSnapshot();
 				const model = models.find((m) => m.provider === command.provider && m.id === command.modelId);
 				if (!model) {
 					return error(id, "set_model", `Model not found: ${command.provider}/${command.modelId}`);
@@ -515,7 +516,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				const models =
 					command.scope !== "all" && patterns && patterns.length > 0
 						? (await resolveModelScope(patterns, session.modelRuntime)).map(({ model }) => model)
-						: await session.modelRuntime.getAvailable();
+						: session.modelRuntime.getAvailableSnapshot();
 				// Decorated with the resolved level list rather than leaving every host to
 				// reimplement `thinkingLevelMap` semantics; a host that did not reimplement
 				// them offered every level in its picker, including ones the provider rejects.

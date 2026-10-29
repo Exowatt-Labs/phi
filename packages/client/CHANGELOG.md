@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.84.0] - 2026-08-06
+
+### Breaking Changes
+
+- Replaced `SessionSummary` with durable `SessionMetadata` for `PiClient.listSessions()` and server snapshots; runtime state is available only from acquired session snapshots ([#7708](https://github.com/earendil-works/pi/pull/7708)).
 
 ### Added
 
