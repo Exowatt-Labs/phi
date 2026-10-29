@@ -52,6 +52,20 @@ import { buildBaseOptions } from "./simple-options.ts";
 const OPENAI_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]);
 // OpenAI Responses rejects max_output_tokens below 16: https://github.com/earendil-works/pi/issues/6265
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS = 16;
+const CHATGPT_USAGE_URL = "https://chatgpt.com/settings/usage";
+
+/**
+ * OpenAI API keys start with `sk-`; a different credential sent directly to OpenAI
+ * is a Sign in with ChatGPT access token.
+ */
+function isChatGPTSignIn(model: Model<"openai-responses">, apiKey: string | undefined): boolean {
+	return (
+		model.provider === "openai" &&
+		model.baseUrl === "https://api.openai.com/v1" &&
+		apiKey !== undefined &&
+		!apiKey.startsWith("sk-")
+	);
+}
 
 type ExplicitPromptCacheOptions = {
 	mode: "explicit";
@@ -370,6 +384,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 					if (emitStart) stream.push({ type: "start", partial: output });
 
 					await processResponsesStream(openaiStream, output, stream, model, {
+						onProviderStreamEvent: options?.onProviderStreamEvent,
 						serviceTier: normalizeServiceTier(options?.serviceTier),
 						resolveServiceTier: (responseTier, requestTier) =>
 							resolveServiceTier(model, responseTier, requestTier),
@@ -439,10 +454,15 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				output.responseModel ||= gatewayError.upstreamModel;
 			}
 			output.providerErrorMessage = providerErrorMessage;
-			output.errorMessage =
-				model.provider === "exowatt" && shouldUseActionableGatewayHeadline(error, gatewayError)
-					? formatActionableGatewayError(gatewayError, model)
-					: formatProviderError(normalizedError, getResponsesErrorPrefix(model));
+			if (model.provider === "exowatt" && shouldUseActionableGatewayHeadline(error, gatewayError)) {
+				output.errorMessage = formatActionableGatewayError(gatewayError, model);
+			} else {
+				const errorMessage = formatProviderError(normalizedError, getResponsesErrorPrefix(model));
+				// Sign in with ChatGPT shares the subscription's usage limit with other apps.
+				output.errorMessage = errorMessage.includes("subscription_sharing_usage_limit_exceeded")
+					? `${errorMessage}\nCheck your ChatGPT usage: ${CHATGPT_USAGE_URL}`
+					: errorMessage;
+			}
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -542,8 +562,11 @@ function buildParams(
 	});
 
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
+	// Sign in with ChatGPT rejects these request fields.
+	const omitUnsupportedFields = isChatGPTSignIn(model, options?.apiKey);
+	// Explicit breakpoints only mean something alongside `prompt_cache_options`.
 	const input =
-		compat.supportsExplicitPromptCacheBreakpoints && cacheRetention !== "none"
+		compat.supportsExplicitPromptCacheBreakpoints && cacheRetention !== "none" && !omitUnsupportedFields
 			? addExplicitPromptCacheBreakpoint(messages)
 			: messages;
 	const params: ResponseCreateParamsStreaming & { prompt_cache_options?: ExplicitPromptCacheOptions } = {
@@ -551,16 +574,16 @@ function buildParams(
 		input,
 		stream: true,
 		prompt_cache_key: cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId),
-		prompt_cache_retention: getPromptCacheRetention(compat, cacheRetention),
-		prompt_cache_options: getPromptCacheOptions(compat, cacheRetention),
+		prompt_cache_retention: omitUnsupportedFields ? undefined : getPromptCacheRetention(compat, cacheRetention),
+		prompt_cache_options: omitUnsupportedFields ? undefined : getPromptCacheOptions(compat, cacheRetention),
 		store: false,
 	};
 
-	if (options?.maxTokens && compat.supportsMaxOutputTokens) {
+	if (options?.maxTokens && compat.supportsMaxOutputTokens && !omitUnsupportedFields) {
 		params.max_output_tokens = Math.max(options.maxTokens, OPENAI_RESPONSES_MIN_OUTPUT_TOKENS);
 	}
 
-	if (options?.temperature !== undefined) {
+	if (options?.temperature !== undefined && !omitUnsupportedFields) {
 		params.temperature = options?.temperature;
 	}
 
@@ -605,10 +628,8 @@ function buildParams(
 		if (model.provider === "xai") params.include = ["reasoning.encrypted_content"];
 	}
 
-	// Last so custom keys override the named request fields.
-	if (options?.samplingParams) {
-		Object.assign(params, options.samplingParams);
-	}
+	// Last so custom keys override the named request fields. Per-request keys override model defaults.
+	Object.assign(params, model.samplingParams, options?.samplingParams);
 
 	return params;
 }
@@ -666,7 +687,8 @@ function getServiceTierCostMultiplier(
 		case "flex":
 			return 0.5;
 		case "fast":
-			return getOpenAIResponsesFastServiceTier(model)?.costMultiplier ?? 2;
+			// `fast` is OpenAI's renamed `priority`; a model's own fast wire tier (Bedrock) prices first.
+			return getOpenAIResponsesFastServiceTier(model)?.costMultiplier ?? (model.id === "gpt-5.5" ? 2.5 : 2);
 		case "priority":
 			return model.id === "gpt-5.5" ? 2.5 : 2;
 		default:

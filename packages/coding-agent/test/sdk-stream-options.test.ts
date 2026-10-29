@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,6 +11,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
+import type { ExtensionFactory } from "../src/core/extensions/types.ts";
+import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { type Settings, SettingsManager } from "../src/core/settings-manager.ts";
@@ -87,14 +89,18 @@ describe("createAgentSession stream options", () => {
 		requestOptions: SimpleStreamOptions = {},
 		extensionSource?: string,
 		streamFactory?: (options: SimpleStreamOptions | undefined) => ReturnType<typeof createDoneStream>,
+		extensionFactory?: ExtensionFactory,
+		providerEvent?: unknown,
 	): Promise<SimpleStreamOptions | undefined> {
 		const model = createModel(api);
 		const settingsManager = SettingsManager.inMemory(settings);
-		if (extensionSource) {
-			const extensionsDir = join(agentDir, "extensions");
-			mkdirSync(extensionsDir, { recursive: true });
-			writeFileSync(join(extensionsDir, "headers.ts"), extensionSource);
-		}
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			extensionFactories: extensionFactory ? [extensionFactory] : [],
+		});
+		await resourceLoader.reload();
 
 		const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
 		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "test-api-key" }));
@@ -104,9 +110,17 @@ describe("createAgentSession stream options", () => {
 		modelRegistry.registerProvider(model.provider, {
 			api,
 			headers: { "x-provider": "provider" },
-			streamSimple: (_model, _context, providerOptions) => {
+			streamSimple: (requestModel, _context, providerOptions) => {
 				capturedOptions = providerOptions;
-				return streamFactory?.(providerOptions) ?? createDoneStream(api);
+				if (streamFactory) return streamFactory(providerOptions);
+				if (providerEvent === undefined) return createDoneStream(api);
+
+				const stream = createAssistantMessageEventStream();
+				void (async () => {
+					await providerOptions?.onProviderStreamEvent?.(providerEvent, requestModel);
+					stream.end(createDoneMessage(api));
+				})();
+				return stream;
 			},
 		});
 
@@ -119,11 +133,20 @@ describe("createAgentSession stream options", () => {
 			modelRuntime,
 			settingsManager,
 			sessionManager,
+			resourceLoader,
 		});
 
 		try {
-			const stream = await session.agent.streamFunction(model, normalizeContext({ messages: [] }), requestOptions);
-			await stream.result();
+			if (providerEvent === undefined) {
+				const stream = await session.agent.streamFunction(
+					model,
+					normalizeContext({ messages: [] }),
+					requestOptions,
+				);
+				await stream.result();
+			} else {
+				await session.prompt("test");
+			}
 			return capturedOptions;
 		} finally {
 			session.dispose();
@@ -299,12 +322,45 @@ describe("createAgentSession stream options", () => {
 		expect(options?.maxRetryDelayMs).toBe(3000);
 	});
 
+	// Regression test for #9784.
+	it("forwards provider stream events to extensions", async () => {
+		const providerEvent = { openrouter_metadata: { strategy: "direct" } };
+		const extensionEvents: unknown[] = [];
+
+		const options = await captureStreamOptions(
+			"openai-completions",
+			{},
+			{},
+			undefined,
+			undefined,
+			(pi) => {
+				pi.on("provider_stream_event", (event) => {
+					extensionEvents.push(event);
+				});
+			},
+			providerEvent,
+		);
+
+		expect(options?.onProviderStreamEvent).toEqual(expect.any(Function));
+		expect(extensionEvents).toEqual([
+			{
+				data: providerEvent,
+				type: "provider_stream_event",
+				provider: "capture-provider",
+				api: "openai-completions",
+				model: "capture-model",
+			},
+		]);
+	});
+
 	it("runs before_provider_headers on assembled headers without forwarding the transform", async () => {
 		const options = await captureStreamOptions(
 			"openai-completions",
 			{},
 			{ headers: { "x-explicit": "explicit" } },
-			`export default function (pi) {
+			undefined,
+			undefined,
+			(pi) => {
 				pi.on("before_provider_headers", (event) => {
 					event.headers["x-hook"] = [
 						event.headers["x-provider"],
@@ -312,7 +368,7 @@ describe("createAgentSession stream options", () => {
 						event.headers["x-explicit"],
 					].join(":");
 				});
-			}`,
+			},
 		);
 
 		expect(options?.headers).toMatchObject({

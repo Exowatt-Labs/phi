@@ -135,9 +135,7 @@ describe("Fireworks models", () => {
 
 	// Regression for #9323: native effort must reach Messages without budget-based fallback.
 	it.each([
-		["accounts/fireworks/models/deepseek-v4-flash-0731", ["off", "low", "high", "max"]],
-		["accounts/fireworks/models/deepseek-v4-flash-vision-exp", ["off", "low", "high", "max"]],
-		["accounts/fireworks/models/deepseek-v4-pro-0813", ["off", "low", "high", "max"]],
+		["accounts/fireworks/models/deepseek-v4p1-flash", ["off", "low", "high", "max"]],
 		["accounts/fireworks/models/qwen3p8-max", ["off", "low", "medium", "xhigh"]],
 		["accounts/fireworks/models/qwen3p8-2p4t-a95b", ["off", "low", "medium", "xhigh"]],
 	] as const)("sends native Messages effort levels for %s", async (modelId, levels) => {
@@ -170,8 +168,8 @@ describe("Fireworks models", () => {
 
 	// Regression for #9323: accepted aliases are not distinct native effort levels.
 	it.each([
-		["accounts/fireworks/models/glm-5p2", ["off", "high", "max"]],
-		["accounts/fireworks/routers/glm-5p2-fast", ["off", "high", "max"]],
+		["accounts/fireworks/models/glm-5p3", ["low", "high", "max"]],
+		["accounts/fireworks/routers/glm-5p3-fast", ["low", "high", "max"]],
 		["accounts/fireworks/models/kimi-k3", ["low", "high", "max"]],
 		["accounts/fireworks/routers/kimi-k3-fast", ["low", "high", "max"]],
 	] as const)("exposes distinct native effort levels for %s", (modelId, levels) => {
@@ -179,7 +177,7 @@ describe("Fireworks models", () => {
 	});
 
 	it("keeps toggle-only Messages models without a verified fallback on budget-based thinking", async () => {
-		const model = getModel("fireworks", "accounts/fireworks/models/kimi-k2p6");
+		const model = getModel("fireworks", "accounts/fireworks/models/nemotron-3-ultra-nvfp4");
 		expect(model.compat?.forceAdaptiveThinking).toBeUndefined();
 		let payload: Record<string, unknown> | undefined;
 		await streamSimple(

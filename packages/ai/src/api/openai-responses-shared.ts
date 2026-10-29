@@ -21,6 +21,7 @@ import type {
 	Model,
 	ServiceTier,
 	StopReason,
+	StreamOptions,
 	SystemMessage,
 	TextContent,
 	TextSignatureV1,
@@ -110,6 +111,7 @@ function convertToolResultOutput<TApi extends Api>(
 export type OpenAIResponsesServiceTier = ResponseCreateParamsStreaming["service_tier"] | ServiceTier;
 
 export interface OpenAIResponsesStreamOptions {
+	onProviderStreamEvent?: StreamOptions["onProviderStreamEvent"];
 	serviceTier?: OpenAIResponsesServiceTier;
 	grammarToolInputProperties?: ReadonlyMap<string, string>;
 	resolveServiceTier?: (
@@ -714,6 +716,7 @@ export async function processResponsesStream<TApi extends Api>(
 				break;
 			}
 			const event = iteration.value;
+			await options?.onProviderStreamEvent?.(event, model);
 			if (event.type === "response.created") {
 				output.responseId = event.response.id;
 			} else if (event.type === "response.output_item.added") {
@@ -898,6 +901,20 @@ export async function processResponsesStream<TApi extends Api>(
 				await iterator.return();
 			} catch {
 				// Preserve the stream error that caused the retry decision.
+			}
+		}
+	}
+	// The agent runs every tool call in the final message. Refuse to hand over calls whose
+	// output_item.done never arrived: their arguments may be cut off or mixed up, e.g. when a
+	// non-compliant server omits output_index. Finished calls have their scratch buffers removed.
+	if (output.stopReason === "toolUse") {
+		for (const block of output.content) {
+			if (block.type !== "toolCall") continue;
+			const toolCall = block as StreamingToolCall;
+			if (toolCall.partialJson !== undefined || toolCall.customInput !== undefined) {
+				throw new Error(
+					`OpenAI Responses stream completed with an unfinished tool call: ${toolCall.name} (${toolCall.id})`,
+				);
 			}
 		}
 	}

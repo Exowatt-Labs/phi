@@ -58,6 +58,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "./utils.ts";
+import { WheelScrollAccelerator, type WheelScrollLines } from "./wheel-scroll.ts";
 
 const ENTER_ALT_SCREEN = "\x1b[?1049h";
 const EXIT_ALT_SCREEN = "\x1b[?1049l";
@@ -128,6 +129,13 @@ interface WheelEvent {
 	button: number;
 }
 
+/** A wheel event's resolved scroll delta (accelerated, Alt-multiplied) at its pointer position. */
+interface WheelDelta {
+	x: number;
+	y: number;
+	delta: number;
+}
+
 interface ScrollbarDrag {
 	scrollView: ScrollView;
 	grabOffset: number;
@@ -184,8 +192,11 @@ interface SearchHighlightRange {
 }
 
 export interface TuiAltScreenOptions {
-	/** Number of logical lines moved for each mouse-wheel event. */
-	wheelScrollLines?: number;
+	/**
+	 * Logical lines moved for each mouse-wheel event (default: 1). `"auto"` accelerates fast wheel
+	 * spins on terminals that send one event per notch. Alt+wheel moves five times as far.
+	 */
+	wheelScrollLines?: WheelScrollLines;
 	/** Capture mouse events for viewport scrolling and application-owned text selection. */
 	mouse?: boolean;
 	/** Style a non-current transcript search match. */
@@ -264,7 +275,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		x: number;
 		y: number;
 	};
-	private wheelScrollLines: number;
+	private readonly wheelScroll: WheelScrollAccelerator;
 	private readonly mouseEnabled: boolean;
 	private readonly searchMatchStyle: (text: string) => string;
 	private readonly searchCurrentMatchStyle: (text: string) => string;
@@ -296,7 +307,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 		this.implicitScrollView = new ScrollView(this.implicitDocument, { follow: "end", primary: true });
 		this.flashes = new AltScreenFlashContainer(() => this.requestRender());
-		this.wheelScrollLines = Math.max(1, Math.floor(options.wheelScrollLines ?? 1));
+		this.wheelScroll = new WheelScrollAccelerator(options.wheelScrollLines ?? 1);
 		this.mouseEnabled = options.mouse ?? true;
 		this.searchMatchStyle = options.searchMatchStyle ?? ((text) => `\x1b[4m${text}\x1b[24m`);
 		this.searchCurrentMatchStyle = options.searchCurrentMatchStyle ?? ((text) => `\x1b[1;7m${text}\x1b[22;27m`);
@@ -322,6 +333,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	get isFollowingOutput(): boolean {
 		return this.getPrimaryScrollView().isFollowingEnd;
+	}
+
+	setWheelScrollLines(lines: WheelScrollLines): void {
+		this.wheelScroll.setLines(lines);
 	}
 
 	getCopyOnSelect(): boolean {
@@ -525,10 +540,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	override requestRender(force = false): void {
 		this.layoutRenderCache.clear();
 		super.requestRender(force);
-	}
-
-	setWheelScrollLines(lines: number): void {
-		this.wheelScrollLines = Math.max(1, Math.floor(lines));
 	}
 
 	scrollBy(lines: number): void {
@@ -749,19 +760,22 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (wheelEvents) {
 			// Components (overlays, mouse regions, lists) get each wheel tick first; whatever they
 			// leave unhandled scrolls the viewport as one batched, coalesced scroll render.
-			const unhandled: WheelEvent[] = [];
+			const unhandled: WheelDelta[] = [];
 			let render = false;
+			const now = performance.now();
 			for (const wheelEvent of wheelEvents) {
-				const event = this.createMouseEvent("wheel", wheelEvent.button, wheelEvent.x, wheelEvent.y, {
-					wheelDelta: wheelEvent.direction * this.getWheelScrollLines(wheelEvent.button),
-				});
+				const lines = this.wheelScroll.next(wheelEvent.direction, now);
+				// SGR mouse button codes use bit 3 (value 8) for the Alt modifier.
+				const wheelDelta =
+					wheelEvent.direction * ((wheelEvent.button & 8) !== 0 ? lines * ALT_WHEEL_SCROLL_MULTIPLIER : lines);
+				const event = this.createMouseEvent("wheel", wheelEvent.button, wheelEvent.x, wheelEvent.y, { wheelDelta });
 				const overlay = this.dispatchMouseToOverlay(event);
 				const result = overlay.result ?? (overlay.hit ? undefined : this.dispatchMouseToLayout(event));
 				if (result) {
 					if (this.applyMouseDispatchResult(event, result)) render = true;
 					continue;
 				}
-				unhandled.push(wheelEvent);
+				unhandled.push({ x: wheelEvent.x, y: wheelEvent.y, delta: wheelDelta });
 			}
 			if (render) this.requestRender();
 			if (unhandled.length === 0) return { consume: true };
@@ -1041,11 +1055,6 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return undefined;
 	}
 
-	private getWheelScrollLines(button: number): number {
-		// SGR mouse button codes use bit 3 (value 8) for the Alt modifier.
-		return (button & 8) !== 0 ? this.wheelScrollLines * ALT_WHEEL_SCROLL_MULTIPLIER : this.wheelScrollLines;
-	}
-
 	private parseWheelEvents(data: string): WheelEvent[] | undefined {
 		const events: WheelEvent[] = [];
 		let offset = 0;
@@ -1072,15 +1081,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return events.length > 0 ? events : undefined;
 	}
 
-	private routeWheel(events: readonly WheelEvent[]): void {
-		const grouped: Array<{ x: number; y: number; delta: number }> = [];
+	private routeWheel(events: readonly WheelDelta[]): void {
+		const grouped: WheelDelta[] = [];
 		for (const event of events) {
 			const previous = grouped[grouped.length - 1];
-			const delta = event.direction * this.getWheelScrollLines(event.button);
 			if (previous && previous.x === event.x && previous.y === event.y) {
-				previous.delta += delta;
+				previous.delta += event.delta;
 			} else {
-				grouped.push({ x: event.x, y: event.y, delta });
+				grouped.push({ ...event });
 			}
 		}
 

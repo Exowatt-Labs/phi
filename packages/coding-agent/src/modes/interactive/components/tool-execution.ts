@@ -33,7 +33,11 @@ export interface ToolRenderers {
 	) => Component;
 }
 
-import { describeJsonShape, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
+import {
+	describeJsonShape,
+	formatToolCallWithArgs,
+	getTextOutput as getRenderedTextOutput,
+} from "../../../core/tools/render-utils.ts";
 import { convertToPng } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
@@ -164,7 +168,7 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private createCallFallback(): Component {
-		return new Text(theme.fg("toolTitle", theme.bold(this.toolName)), 0, 0);
+		return new Text(formatToolCallWithArgs(this.toolName, this.args, theme, this.expanded), 0, 0);
 	}
 
 	/**
