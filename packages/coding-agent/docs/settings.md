@@ -2,6 +2,8 @@
 
 This reference lists user-configurable settings, their types, defaults, and purposes. Project settings override agent-directory settings. Resource lists are combined. See [Configuration](configuration.md) for file locations and trust behavior.
 
+Add `"$schema": "https://pi.dev/schemas/settings.schema.json"` to `settings.json` for editor validation and completion.
+
 ## Model and thinking
 
 <a id="model-cycling"></a>
@@ -133,7 +135,7 @@ See [Compaction Reference](compaction.md) for trigger, summarization, and valida
 | `toolOutputLines` | number | `5` | Output lines shown per tool result while collapsed (0-200). `0` shows only the expand hint. `ctrl+o` always expands to the full output, and this never changes what the model receives. |
 | `toolDisplay` | `"minimal" \| "compact" \| "full"` | `"minimal"` | How much of a tool call/result is shown while collapsed. `"minimal"`: intent line plus a one-line summary. `"compact"`: short previews (upstream pi behavior). `"full"`: same as `"compact"` but sessions start expanded. Errors and running calls always keep their output, and `ctrl+o` always expands. See [Tool Display](tool-display.md). |
 | `autocompleteMaxVisible` | number | `5` | Visible autocomplete entries, from 3 to 20. |
-| `showHardwareCursor` | boolean | `false` | Show the terminal cursor while Pi positions it for input methods. |
+| `showHardwareCursor` | boolean | `false` | Use the terminal cursor instead of Pi's drawn cursor. Pi still positions it for input methods. |
 | `terminal.showImages` | boolean | `true` | Display inline images when supported. |
 | `terminal.imageWidthCells` | number | `60` | Preferred inline image width in terminal cells. |
 | `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when rendered content shrinks. |

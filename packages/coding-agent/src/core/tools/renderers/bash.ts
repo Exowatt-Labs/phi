@@ -12,22 +12,18 @@ import { VisualLinePreview } from "../../../modes/interactive/components/visual-
 import { theme } from "../../../modes/interactive/theme/theme.ts";
 import type { ToolCollapsedDisplay, ToolDefinition, ToolRenderResultOptions } from "../../extensions/types.ts";
 import type { BashToolDetails } from "../bash.ts";
-import { getTextOutput, invalidArgText, str } from "../render-utils.ts";
+import {
+	formatToolDuration,
+	getTextOutput,
+	invalidArgText,
+	startToolTimer,
+	str,
+	toolTimerText,
+} from "../render-utils.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "../truncate.ts";
 
 const BASH_PREVIEW_LINES = 5;
 export const BASH_UPDATE_THROTTLE_MS = 100;
-function formatDuration(ms: number): string {
-	const seconds = ms / 1000;
-	if (seconds < 60) return `${seconds.toFixed(1)}s`;
-
-	const totalSeconds = Math.floor(seconds);
-	const minutes = Math.floor(totalSeconds / 60);
-	const remainder = totalSeconds % 60;
-	if (minutes < 60) return `${minutes}m ${remainder}s`;
-
-	return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${remainder}s`;
-}
 function formatShellCall(
 	args: { command?: string; timeout?: number } | undefined,
 	prompt: string,
@@ -54,8 +50,7 @@ function rebuildBashResultRenderComponent(
 	options: ToolRenderResultOptions,
 	isError: boolean,
 	showImages: boolean,
-	startedAt: number | undefined,
-	endedAt: number | undefined,
+	timerText: string | undefined,
 	durationMs: number | undefined,
 ): void {
 	component.clear();
@@ -72,7 +67,7 @@ function rebuildBashResultRenderComponent(
 
 	if (options.display === "minimal" && !options.expanded && !options.isPartial && !isError) {
 		const summary = output ? `${output.split("\n").length} lines` : "no output";
-		const duration = startedAt !== undefined ? ` · ${formatDuration((endedAt ?? Date.now()) - startedAt)}` : "";
+		const duration = durationMs !== undefined ? ` · ${formatToolDuration(durationMs)}` : "";
 		const truncatedSuffix = truncation?.truncated ? " · truncated" : "";
 		const line = theme.fg("muted", `⎿ ${summary}${duration}${truncatedSuffix}`);
 		const hint = output
@@ -122,26 +117,14 @@ function rebuildBashResultRenderComponent(
 		component.addChild(new Text(`\n${theme.fg("warning", `[${warnings.join(". ")}]`)}`, 0, 0));
 	}
 
-	// A final result's recorded duration wins: it is monotonic and survives reloads. The renderer's own clock is the
-	// fallback for live progress and for results stored without one.
-	if (!options.isPartial && durationMs !== undefined) {
-		component.addChild(new Text(`\n${theme.fg("muted", `Took ${formatDuration(durationMs)}`)}`, 0, 0));
-	} else if (startedAt !== undefined) {
-		const label = options.isPartial ? "Elapsed" : "Took";
-		const endTime = endedAt ?? Date.now();
-		component.addChild(new Text(`\n${theme.fg("muted", `${label} ${formatDuration(endTime - startedAt)}`)}`, 0, 0));
-	}
+	if (timerText) component.addChild(new Text(`\n${theme.fg("muted", timerText)}`, 0, 0));
 }
 
 /** Shell renderers are shared by bash and powershell, which differ only in the prompt they display. */
 export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, any>, "renderCall" | "renderResult"> {
 	return {
 		renderCall(args, _theme, context) {
-			const state = context.state;
-			if (context.executionStarted && state.startedAt === undefined) {
-				state.startedAt = Date.now();
-				state.endedAt = undefined;
-			}
+			startToolTimer(context);
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
 			text.setText(
 				formatShellCall(args as { command?: string; timeout?: number } | undefined, prompt, {
@@ -152,27 +135,21 @@ export function createShellRenderers(prompt: string): Pick<ToolDefinition<any, a
 			return text;
 		},
 		renderResult(result, options, _theme, context) {
-			const state = context.state;
-			if (state.startedAt !== undefined && options.isPartial && !state.interval) {
-				state.interval = setInterval(() => context.invalidate(), 1000);
-			}
-			if (!options.isPartial || context.isError) {
-				state.endedAt ??= Date.now();
-				if (state.interval) {
-					clearInterval(state.interval);
-					state.interval = undefined;
-				}
-			}
+			const timerText = toolTimerText(context, options.isPartial);
 			const component = (context.lastComponent as Container | undefined) ?? new Container();
+			// phi's minimal summary shows the bare duration; same source order as the timer line.
+			const state = context.state;
+			const durationMs =
+				context.durationMs ??
+				(state.startedAt !== undefined ? (state.endedAt ?? Date.now()) - state.startedAt : undefined);
 			rebuildBashResultRenderComponent(
 				component,
 				result as any,
 				options,
 				context.isError,
 				context.showImages,
-				state.startedAt,
-				state.endedAt,
-				context.durationMs,
+				timerText,
+				durationMs,
 			);
 			component.invalidate();
 			return component;

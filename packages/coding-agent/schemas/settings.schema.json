@@ -1,0 +1,1072 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pi.dev/schemas/settings.schema.json",
+  "$comment": "This file is generated from TypeScript source. Do not edit it manually; run npm run generate:schemas.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema reference."
+    },
+    "lastChangelogVersion": {
+      "type": "string"
+    },
+    "defaultProvider": {
+      "type": "string"
+    },
+    "defaultModel": {
+      "type": "string"
+    },
+    "defaultThinkingLevel": {
+      "$ref": "#/$defs/ModelThinkingLevel"
+    },
+    "serviceTier": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "default"
+        },
+        {
+          "type": "string",
+          "const": "flex"
+        },
+        {
+          "type": "string",
+          "const": "fast"
+        },
+        {
+          "type": "string",
+          "const": "ultrafast"
+        }
+      ],
+      "description": "Processing tier: \"fast\", \"default\", OpenAI-only \"flex\", or \"ultrafast\" (sent verbatim). \"fast\" also enables Anthropic fast mode on supported first-party models.",
+      "default": "default"
+    },
+    "modelThinkingLevels": {
+      "type": "object",
+      "patternProperties": {
+        "^.*$": {
+          "$ref": "#/$defs/ModelThinkingLevel"
+        }
+      },
+      "description": "Per-model default thinking level overrides keyed by \"provider/modelId\"."
+    },
+    "transport": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "type": "string",
+          "const": "sse"
+        },
+        {
+          "type": "string",
+          "const": "websocket"
+        },
+        {
+          "type": "string",
+          "const": "websocket-cached"
+        }
+      ],
+      "default": "auto"
+    },
+    "steeringMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "type": "string",
+          "const": "one-at-a-time"
+        }
+      ],
+      "default": "one-at-a-time"
+    },
+    "followUpMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "type": "string",
+          "const": "one-at-a-time"
+        }
+      ],
+      "default": "one-at-a-time"
+    },
+    "theme": {
+      "type": "string"
+    },
+    "compaction": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "reserveTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "default": 16384
+        },
+        "keepRecentTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Recent tokens retained without summarization. Unset means adaptive: max(20000, 10% of the effective context window)."
+        },
+        "softCeilingTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "description": "Caps the context window compaction thresholds use; 0 uses the raw model window. Unset falls back to PI_COMPACTION_SOFT_CEILING_TOKENS. A model's compaction.softCeilingTokens in models.json wins.",
+          "default": 300000
+        },
+        "model": {
+          "type": "string",
+          "description": "Summarization model as \"provider/modelId[:thinkingLevel]\". Default: the session model, or a Sonnet summarizer when the context-aware compaction ladder is on."
+        },
+        "modelOverrides": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {
+              "type": "object",
+              "properties": {
+                "reserveTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "keepRecentTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                }
+              }
+            }
+          },
+          "description": "Per-model overrides keyed by exact \"provider/modelId\" strings."
+        }
+      }
+    },
+    "branchSummary": {
+      "type": "object",
+      "properties": {
+        "reserveTokens": {
+          "type": "number",
+          "description": "Tokens reserved for the prompt and LLM response.",
+          "default": 16384
+        },
+        "skipPrompt": {
+          "type": "boolean",
+          "description": "When true, skips the \"Summarize branch?\" prompt and defaults to no summary.",
+          "default": false
+        }
+      }
+    },
+    "retry": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "maxRetries": {
+          "type": "number",
+          "default": 3
+        },
+        "baseDelayMs": {
+          "type": "number",
+          "description": "Exponential backoff base delay in milliseconds: 2s, 4s, 8s.",
+          "default": 2000
+        },
+        "maxAgentDelayMs": {
+          "type": "number",
+          "default": 60000
+        },
+        "provider": {
+          "type": "object",
+          "properties": {
+            "timeoutMs": {
+              "type": "number",
+              "description": "SDK or provider request timeout in milliseconds."
+            },
+            "maxRetries": {
+              "type": "number",
+              "description": "SDK or provider retry attempts."
+            },
+            "maxRetryDelayMs": {
+              "type": "number",
+              "description": "Maximum server-requested delay before failing.",
+              "default": 60000
+            }
+          }
+        },
+        "maxDelayMs": {
+          "type": "number",
+          "description": "Legacy retry delay setting. Use provider.maxRetryDelayMs instead.",
+          "deprecated": true
+        }
+      }
+    },
+    "subagents": {
+      "type": "object",
+      "properties": {
+        "watchdogEnabled": {
+          "type": "boolean",
+          "description": "Enable semantic liveness supervision. false disables all watchdog and default-budget kills.",
+          "default": true
+        },
+        "stallSoftMinutes": {
+          "type": "number",
+          "description": "Minutes of parsed-event silence while awaiting model output before a run is flagged. Default: 5."
+        },
+        "stallHardMinutes": {
+          "type": "number",
+          "description": "Stream hard fuse in minutes; floored by max(15, 3x streamIdleTimeoutMs), or soft-only when that guard is off. Default: 21."
+        },
+        "toolStallSoftMinutes": {
+          "type": "number",
+          "description": "Parsed-event silence threshold in minutes while a tool execution is outstanding (quiet builds are legitimate). Default: 20."
+        },
+        "toolStallHardMinutes": {
+          "type": "number",
+          "description": "Hard kill threshold in minutes while a tool execution is outstanding. Default: 60."
+        },
+        "maxRunMinutes": {
+          "type": "number",
+          "description": "Default wall-clock budget per subagent run, in minutes. Soft: only idle children are killed; 0 disables. Default: 120."
+        },
+        "toolMaxMinutes": {
+          "type": "number",
+          "description": "Wall-clock ceiling for a single tool call inside a subagent, in minutes, even while it streams output. Floored at toolStallHardMinutes; 0 disables. Default: 90."
+        },
+        "maxHardRunMinutes": {
+          "type": "number",
+          "description": "Absolute wall-clock ceiling for a subagent run without an explicit timeoutSeconds, in minutes. Kills even a producing child; floored at maxRunMinutes; 0 disables. Default: 360."
+        },
+        "childIsolation": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "auto"
+            },
+            {
+              "type": "string",
+              "const": "off"
+            }
+          ],
+          "description": "Run each child in its own systemd-run --user --scope cgroup (Linux only) so a runaway fan-out cannot OOM the parent. \"auto\" uses it whenever the host can; \"off\" spawns children directly.",
+          "default": "auto"
+        },
+        "childMemoryMax": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            }
+          ],
+          "description": "MemoryMax for each child cgroup: bytes, \"8G\", \"512M\", or a share of host RAM like \"25%\". 0 or \"off\" removes the ceiling. Default: 30% of RAM, clamped to 2-16 GiB."
+        },
+        "childCpuCores": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "string",
+              "const": "off"
+            }
+          ],
+          "description": "Whole CPUs each child cgroup may use (CPUQuota); also exported to the child as VITEST_MAX_THREADS and PYTEST_XDIST_AUTO_NUM_WORKERS. 0 or \"off\" removes it. Default: max(4, CPUs / 6)."
+        }
+      },
+      "description": "Liveness watchdog, budgets and isolation for subagent child processes."
+    },
+    "agentMail": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Join other local UI sessions and offer the agent_list and agent_message tools.",
+          "default": true
+        }
+      }
+    },
+    "refusalFallback": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Escalate to the next model in chain when a safety classifier declines a turn.",
+          "default": true
+        },
+        "chain": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Ordered \"provider/modelId\" refs, best model first. Rungs naming an unknown model or a provider without auth are skipped."
+        },
+        "sticky": {
+          "type": "boolean",
+          "description": "Stay on the model that answered for the rest of the session; false restores the head of the chain after each escalated turn.",
+          "default": true
+        }
+      },
+      "description": "Client-side model escalation for safety-classifier refusals."
+    },
+    "errorFallback": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Reroute to the next model in chain when the provider is down, unreachable, or out of quota. Defaults to false when a host UI owns model selection (RPC mode).",
+          "default": true
+        },
+        "chain": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Ordered \"provider/modelId\" refs, best model first. Rungs naming an unknown model or a provider without auth are skipped.",
+          "default": [
+            "anthropic/claude-fable-5",
+            "anthropic/claude-opus-5",
+            "exowatt/claude-opus-5",
+            "exowatt/opus"
+          ]
+        },
+        "sticky": {
+          "type": "boolean",
+          "description": "Stay on the fallback model for the rest of the session; false restores the selected model after each rerouted turn.",
+          "default": false
+        }
+      },
+      "description": "Client-side model rerouting for provider outages."
+    },
+    "hideThinkingBlock": {
+      "type": "boolean",
+      "default": false
+    },
+    "showCacheMissNotices": {
+      "type": "boolean",
+      "description": "Show cache cost and provider recovery notices.",
+      "default": false
+    },
+    "externalEditor": {
+      "type": "string",
+      "description": "Command for Ctrl+G external editor; takes precedence over VISUAL and EDITOR."
+    },
+    "shellPath": {
+      "type": "string",
+      "description": "Custom shell path, for example for Cygwin on Windows, with support for leading ~ expansion."
+    },
+    "quietStartup": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "string",
+          "const": "header"
+        }
+      ],
+      "description": "When true, hide all startup output. When \"header\", keep only the startup header.",
+      "default": false
+    },
+    "defaultProjectTrust": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "ask"
+        },
+        {
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "type": "string",
+          "const": "never"
+        }
+      ],
+      "description": "Global setting only.",
+      "default": "ask"
+    },
+    "shellCommandPrefix": {
+      "type": "string",
+      "description": "Prefix prepended to every bash command, for example to enable shell aliases."
+    },
+    "npmCommand": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Command used for npm package lookup and installation, in argv form such as [\"mise\", \"exec\", \"node@20\", \"--\", \"npm\"]."
+    },
+    "collapseChangelog": {
+      "type": "boolean",
+      "description": "Show the condensed changelog after update; use /changelog for the full changelog.",
+      "default": false
+    },
+    "enableInstallTelemetry": {
+      "type": "boolean",
+      "description": "Send an anonymous version and update ping to pi.dev after changelog-detected updates. Off in phi; PI_TELEMETRY=1 also opts in.",
+      "default": false
+    },
+    "enableAnalytics": {
+      "type": "boolean",
+      "description": "Opt in to analytics data sharing.",
+      "default": false
+    },
+    "trackingId": {
+      "type": "string",
+      "description": "Analytics tracking identifier, generated when analytics is enabled."
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "anyOf": [
+          {
+            "type": "string",
+            "description": "Load all resources from the package."
+          },
+          {
+            "type": "object",
+            "required": [
+              "source"
+            ],
+            "properties": {
+              "source": {
+                "type": "string"
+              },
+              "autoload": {
+                "type": "boolean",
+                "description": "When false, start empty and only apply explicit resource patterns."
+              },
+              "extensions": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "skills": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "prompts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "themes": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        ],
+        "description": "Package source for npm or git packages. Use the string form to load all resources or the object form to filter resources."
+      },
+      "description": "npm or git package sources, as strings or objects with resource filtering."
+    },
+    "extensions": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Local extension file paths or directories."
+    },
+    "deviceId": {
+      "type": "string",
+      "description": "Stable installation UUID, generated when authentication first needs it. Global only."
+    },
+    "skills": {
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "enableSkillCommands": {
+              "type": "boolean"
+            },
+            "customDirectories": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "deprecated": true
+        }
+      ],
+      "description": "Local skill file paths or directories."
+    },
+    "prompts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Local prompt template file paths or directories."
+    },
+    "themes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Local theme file paths or directories."
+    },
+    "enableSkillCommands": {
+      "type": "boolean",
+      "description": "Register skills as /skill:name commands.",
+      "default": true
+    },
+    "terminal": {
+      "type": "object",
+      "properties": {
+        "showImages": {
+          "type": "boolean",
+          "description": "Show images when the terminal supports them.",
+          "default": true
+        },
+        "imageWidthCells": {
+          "type": "number",
+          "description": "Preferred inline image width in terminal cells.",
+          "default": 60
+        },
+        "clearOnShrink": {
+          "type": "boolean",
+          "description": "Clear empty rows when content shrinks.",
+          "default": false
+        },
+        "showTerminalProgress": {
+          "type": "boolean",
+          "description": "Show OSC 9;4 terminal progress indicators.",
+          "default": false
+        },
+        "hyperlinks": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "const": "auto"
+            }
+          ]
+        },
+        "images": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "kitty"
+            },
+            {
+              "type": "string",
+              "const": "iterm2"
+            },
+            {
+              "type": "string",
+              "const": "auto"
+            },
+            {
+              "type": "boolean",
+              "const": false
+            }
+          ]
+        },
+        "trueColor": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "const": "auto"
+            }
+          ]
+        }
+      }
+    },
+    "images": {
+      "type": "object",
+      "properties": {
+        "autoResize": {
+          "type": "boolean",
+          "description": "Fit images to Claude's native resolution (2576px long edge) before sending; smaller images pass through untouched.",
+          "default": true
+        },
+        "blockImages": {
+          "type": "boolean",
+          "description": "When true, prevents all images from being sent to LLM providers.",
+          "default": false
+        }
+      }
+    },
+    "enabledModels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Model patterns for cycling, in the same format as the --models CLI flag."
+    },
+    "defaultTools": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Initial tool selection. Plain names replace the inherited selection; +name and -name entries add or remove tools."
+    },
+    "doubleEscapeAction": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "fork"
+        },
+        {
+          "type": "string",
+          "const": "tree"
+        },
+        {
+          "type": "string",
+          "const": "none"
+        }
+      ],
+      "description": "Action for double-escape with an empty editor.",
+      "default": "tree"
+    },
+    "treeFilterMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "default"
+        },
+        {
+          "type": "string",
+          "const": "no-tools"
+        },
+        {
+          "type": "string",
+          "const": "user-only"
+        },
+        {
+          "type": "string",
+          "const": "labeled-only"
+        },
+        {
+          "type": "string",
+          "const": "all"
+        }
+      ],
+      "description": "Default filter when opening /tree.",
+      "default": "default"
+    },
+    "thinkingBudgets": {
+      "type": "object",
+      "properties": {
+        "minimal": {
+          "type": "number"
+        },
+        "low": {
+          "type": "number"
+        },
+        "medium": {
+          "type": "number"
+        },
+        "high": {
+          "type": "number"
+        }
+      },
+      "description": "Custom token budgets for thinking levels."
+    },
+    "editorPaddingX": {
+      "type": "number",
+      "description": "Horizontal padding for the input editor.",
+      "default": 0
+    },
+    "outputPad": {
+      "anyOf": [
+        {
+          "type": "number",
+          "const": 0
+        },
+        {
+          "type": "number",
+          "const": 1
+        }
+      ],
+      "description": "Horizontal padding for transcript content.",
+      "default": 1
+    },
+    "toolOutputLines": {
+      "type": "number",
+      "description": "Output lines shown per tool result while collapsed, clamped from 0 to 200; 0 shows only the expand hint. ctrl+o always expands.",
+      "default": 5
+    },
+    "toolDisplay": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "minimal"
+        },
+        {
+          "type": "string",
+          "const": "compact"
+        },
+        {
+          "type": "string",
+          "const": "full"
+        }
+      ],
+      "description": "How much of a tool call and result is shown while collapsed. \"minimal\": intent line plus a one-line summary. \"compact\": short previews. \"full\": like compact, but sessions start expanded. ctrl+o always expands.",
+      "default": "minimal"
+    },
+    "autocompleteMaxVisible": {
+      "type": "number",
+      "description": "Maximum visible items in the autocomplete dropdown.",
+      "default": 5
+    },
+    "showHardwareCursor": {
+      "type": "boolean",
+      "description": "Show the terminal cursor while still positioning it for IME."
+    },
+    "markdown": {
+      "type": "object",
+      "properties": {
+        "codeBlockIndent": {
+          "type": "string",
+          "default": "  "
+        },
+        "mermaid": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "off"
+            },
+            {
+              "type": "string",
+              "const": "final"
+            },
+            {
+              "type": "string",
+              "const": "streaming"
+            }
+          ],
+          "default": "streaming"
+        }
+      }
+    },
+    "warnings": {
+      "type": "object",
+      "properties": {
+        "anthropicExtraUsage": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "codemode": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "on"
+            },
+            {
+              "type": "string",
+              "const": "only"
+            }
+          ],
+          "description": "How codemode presents tools. \"on\" keeps direct tools declared and annotates tools callable from scripts; codemode lists only tools without direct exposure. \"only\" lists every script-callable tool in codemode and does not declare active direct tools.",
+          "default": "on"
+        },
+        "inlineBudget": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Estimated tokens available for inline codemode tool declarations.",
+          "default": 3000
+        }
+      }
+    },
+    "sessionDir": {
+      "type": "string",
+      "description": "Custom session storage directory, in the same format as the --session-dir CLI flag."
+    },
+    "httpProxy": {
+      "type": "string",
+      "description": "Proxy URL applied as HTTP_PROXY and HTTPS_PROXY for Pi-managed HTTP clients."
+    },
+    "httpIdleTimeoutMs": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "const": "disabled"
+        }
+      ],
+      "description": "HTTP header or body idle timeout in milliseconds; 0 or \"disabled\" disables it."
+    },
+    "streamIdleTimeoutMs": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2147483647
+        },
+        {
+          "type": "string",
+          "const": "disabled"
+        }
+      ],
+      "description": "Raw model-stream inactivity timeout in milliseconds before the request is aborted and retried; 0 or \"disabled\" disables it.",
+      "default": 420000
+    },
+    "cacheWarming": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "off"
+        },
+        {
+          "type": "string",
+          "const": "streaming"
+        },
+        {
+          "type": "string",
+          "const": "idle"
+        }
+      ],
+      "description": "Cache-warming profile. \"idle\" also warms between agent runs. Global only because each refresh costs money.",
+      "default": "streaming"
+    },
+    "websocketConnectTimeoutMs": {
+      "anyOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "const": "disabled"
+        }
+      ],
+      "description": "WebSocket connect or open handshake timeout in milliseconds; 0 or \"disabled\" disables it."
+    },
+    "tuiMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "regular"
+        },
+        {
+          "type": "string",
+          "const": "fullscreen"
+        }
+      ],
+      "default": "fullscreen"
+    },
+    "uiMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "regular"
+        },
+        {
+          "type": "string",
+          "const": "fullscreen"
+        }
+      ],
+      "description": "Legacy spelling of tuiMode written by phi 0.83 and earlier; read as a fallback.",
+      "deprecated": true
+    },
+    "fullscreenExitOutput": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "transcript"
+        },
+        {
+          "type": "string",
+          "const": "resume-hint"
+        }
+      ],
+      "description": "No effect in regular TUI mode.",
+      "default": "transcript"
+    },
+    "fullscreenScrollbar": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "auto"
+        },
+        {
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "type": "string",
+          "const": "hidden"
+        }
+      ],
+      "description": "No effect in regular TUI mode.",
+      "default": "auto"
+    },
+    "fullscreenCopyOnSelect": {
+      "type": "boolean",
+      "description": "No effect in regular TUI mode.",
+      "default": true
+    },
+    "fullscreenWheelScrollLines": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "string",
+          "const": "auto"
+        }
+      ],
+      "description": "Lines scrolled per wheel event in fullscreen mode; numeric values are clamped from 1 to 100.",
+      "default": "auto"
+    },
+    "btw": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string",
+          "description": "Model for side queries, as \"provider/modelId\" or \"provider/modelId:thinking\". Default: the current session model."
+        },
+        "persist": {
+          "type": "boolean",
+          "description": "Append completed answers to the TUI transcript as non-context entries.",
+          "default": true
+        },
+        "maxHistory": {
+          "type": "number",
+          "description": "Maximum Q&A pairs kept in the in-memory side thread; oldest pairs drop first. Clamped from 1 to 100.",
+          "default": 20
+        }
+      },
+      "description": "Settings for the /btw side-question command."
+    },
+    "loop": {
+      "type": "object",
+      "properties": {
+        "maxIterations": {
+          "type": "number",
+          "description": "Iteration cap, clamped from 1 to 100.",
+          "default": 12
+        },
+        "maxWallTimeMs": {
+          "type": "number",
+          "description": "Wall-time cap in milliseconds, up to 24 hours.",
+          "default": 7200000
+        },
+        "maxCostUsd": {
+          "type": "number",
+          "description": "Spend cap in USD; unset means unlimited."
+        },
+        "checkTimeoutMs": {
+          "type": "number",
+          "description": "Timeout for each --check command in milliseconds.",
+          "default": 600000
+        },
+        "evaluatorModel": {
+          "type": "string",
+          "description": "Model that judges --until conditions. Default: the session model."
+        },
+        "evaluatorConfidence": {
+          "type": "number",
+          "description": "Confidence the evaluator needs to stop the loop, clamped from 0.5 to 1.",
+          "default": 0.85
+        },
+        "maxCheckOutputBytes": {
+          "type": "number",
+          "description": "Check output kept per iteration, clamped from 1 KiB to 1 MiB.",
+          "default": 65536
+        }
+      },
+      "description": "Settings for the /loop command."
+    },
+    "sessionState": {
+      "type": "object",
+      "properties": {
+        "classifier": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "heuristic"
+            },
+            {
+              "type": "string",
+              "const": "llm"
+            }
+          ],
+          "description": "How the end state is classified. \"llm\" spends an isolated side-question call; \"heuristic\" inspects the final message locally and handles side-call failures.",
+          "default": "llm"
+        },
+        "model": {
+          "type": "string",
+          "description": "Model for the \"llm\" classifier, as \"provider/modelId\".",
+          "default": "exowatt/luna"
+        }
+      },
+      "description": "Settings for the workspace-state emitter."
+    },
+    "queueMode": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "all"
+        },
+        {
+          "type": "string",
+          "const": "one-at-a-time"
+        }
+      ],
+      "description": "Legacy setting migrated to steeringMode.",
+      "deprecated": true
+    },
+    "websockets": {
+      "type": "boolean",
+      "description": "Legacy setting migrated to transport.",
+      "deprecated": true
+    }
+  },
+  "additionalProperties": true,
+  "$defs": {
+    "ModelThinkingLevel": {
+      "enum": [
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    }
+  }
+}

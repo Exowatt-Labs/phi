@@ -58,6 +58,7 @@ import {
 	withStreamIdleGuard,
 } from "@earendil-works/pi-ai";
 import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
+import { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";
 import {
 	assertChatModel,
 	assertClassifierInputSupported,
@@ -82,7 +83,7 @@ import {
 	resolveConfiguredModelHeaders,
 	validateExtensionProvider,
 } from "./provider-composer.ts";
-import { withRemoteCatalog } from "./remote-catalog-provider.ts";
+import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
 	createVirtualModel,
@@ -237,18 +238,24 @@ export class ModelRuntime implements Models {
 				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
 				: new InMemoryCodingAgentModelsStore());
 		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
-		// Exowatt fork: the remote catalog overlay defaults to pi.dev upstream. Here
-		// it is only attached when a catalog URL is explicitly configured, so a stock
-		// phi never refreshes models against a public endpoint. See
-		// core/exowatt-hardening.ts.
+		// Exowatt fork: the remote catalog overlay (and OpenRouter's per-key personalization,
+		// which rides on the same remote-catalog path) defaults to pi.dev upstream. Here it
+		// is only attached when a catalog URL is explicitly configured, so a stock phi never
+		// refreshes models against a public endpoint. See core/exowatt-hardening.ts.
 		const catalogBaseUrl = options.catalogBaseUrl ?? getModelCatalogBaseUrl();
-		const providers = builtinProviderCatalog
-			.builtinProviders()
-			.map((provider) =>
-				provider.id === "radius" || !catalogBaseUrl
-					? provider
-					: withRemoteCatalog(provider, catalogBaseUrl, builtinModelDataGeneratedAt),
-			);
+		const providers = builtinProviderCatalog.builtinProviders().map((provider) => {
+			if (provider.id === "radius" || !catalogBaseUrl) return provider;
+			// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
+			if (provider.id === "openrouter") {
+				return withPersonalizedCatalog(
+					provider,
+					personalizeOpenRouterCatalog,
+					catalogBaseUrl,
+					builtinModelDataGeneratedAt,
+				);
+			}
+			return withRemoteCatalog(provider, catalogBaseUrl, builtinModelDataGeneratedAt);
+		});
 		const runtime = new ModelRuntime(
 			credentials,
 			config,

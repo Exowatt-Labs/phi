@@ -138,7 +138,7 @@ import {
 	type TurnStartEvent,
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
-import { emitSessionShutdownEvent } from "./extensions/runner.ts";
+import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { SideQuestionRequest } from "./extensions/types.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
@@ -1694,6 +1694,9 @@ export class AgentSession {
 			this._flushPendingProviderMessages();
 		}
 
+		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
+		// here. agent_start is awaited before the first request.
+		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
 		// Record the calls a tool made through ctx.executeTool() and their usage on its result message.
 		if (this._nestedToolCalls) {
 			if (event.type === "message_start" && event.message.role === "toolResult") {
@@ -2104,6 +2107,7 @@ export class AgentSession {
 			exposure: this._getToolExposure(definition.name),
 			...(definition.namespace ? { namespace: definition.namespace } : {}),
 			...(definition.annotations ? { annotations: { ...definition.annotations } } : {}),
+			...(definition.reachesTools ? { reachesTools: definition.reachesTools } : {}),
 			sourceInfo,
 		}));
 	}
@@ -2446,42 +2450,6 @@ export class AgentSession {
 	// Prompting
 	// =========================================================================
 
-	private async _runAgentPrompt(messages: AgentMessage | AgentMessage[]): Promise<void> {
-		this._agentRunAbortRequested = false;
-		// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
-		this._failedResponse = undefined;
-		this._recordSelection();
-		// The run records the loadout in the transcript; restored tools that did not register by now
-		// are dropped, so a tool that never registers does not stay pending.
-		this._pendingToolNames.clear();
-		this._isAgentRunActive = true;
-		this._skipNextProviderRequestPreflight = this.agent.state.messages.length === 0;
-		try {
-			await this.agent.prompt(messages);
-			while (!this._agentRunAbortRequested) {
-				if (await this._handlePostAgentRun()) {
-					if (this._agentRunAbortRequested) break;
-					await this.agent.continue();
-					continue;
-				}
-				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
-				if (this._agentRunAbortRequested) break;
-				await this.agent.continue();
-			}
-		} finally {
-			this._skipNextProviderRequestPreflight = false;
-			if (this._agentRunAbortRequested) this._finishCancelledRetry();
-			this._failedResponse = undefined;
-			this._runSystemPromptOptions = undefined;
-			this._flushPendingProviderMessages();
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-			await this._finishRefusalFallback();
-			await this._finishErrorFallback();
-			await this._emitAgentSettled();
-		}
-	}
-
 	/**
 	 * Start a continuation run that delivers messages queued while the agent was
 	 * not running (e.g. subagent results that arrived during an idle-time
@@ -2515,14 +2483,81 @@ export class AgentSession {
 	}
 
 	/**
-	 * Shared run-start preparation for prompt() and sendCustomMessage(triggerTurn): refresh the
-	 * runtime prompt sections, run before_agent_start, apply the prompt/tool loadout and return the
-	 * messages to lead the run with (a system update first when the prompt changed).
+	 * Start a run from a user or custom message. The session counts as busy from here on, so
+	 * messages sent while before_agent_start handlers run are queued into this run instead of
+	 * starting another, and an abort requested meanwhile aborts the run as soon as it exists.
+	 * @param onStarted Called once the run's messages are prepared, before the first request.
 	 */
-	private async _prepareAgentStart(prompt: string, images?: ImageContent[]): Promise<AgentMessage[]> {
+	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
+		this._isAgentRunActive = true;
+		this._agentRunAbortRequested = false;
+		let messages: AgentMessage[];
+		try {
+			messages = await this._prepareRun(trigger);
+		} catch (error) {
+			this._isAgentRunActive = false;
+			this._flushPendingBashMessages();
+			this._flushPendingCustomMessages();
+			this._resolveIdleWaitIfIdle();
+			throw error;
+		}
+		// Messages held while the run was starting go before its starting messages, as they would
+		// have while idle. No run exists yet, so they cannot split a tool call from its result.
+		this._flushPendingBashMessages();
+		this._flushPendingCustomMessages();
+		onStarted?.();
+
+		// Compaction before the prompt may have scheduled a retry; the new prompt replaces it.
+		this._failedResponse = undefined;
+		this._recordSelection();
+		// The run records the loadout in the transcript; restored tools that did not register by now
+		// are dropped, so a tool that never registers does not stay pending.
+		this._pendingToolNames.clear();
+		// phi: the first request of an empty session needs no preflight compaction pass.
+		this._skipNextProviderRequestPreflight = this.agent.state.messages.length === 0;
+		try {
+			await this.agent.prompt(messages);
+			while (!this._agentRunAbortRequested) {
+				if (await this._handlePostAgentRun()) {
+					if (this._agentRunAbortRequested) break;
+					await this.agent.continue();
+					continue;
+				}
+				if (this._agentRunAbortRequested || !(await this._runBeforeSettleBoundary())) break;
+				if (this._agentRunAbortRequested) break;
+				await this.agent.continue();
+			}
+		} finally {
+			this._skipNextProviderRequestPreflight = false;
+			if (this._agentRunAbortRequested) this._finishCancelledRetry();
+			this._failedResponse = undefined;
+			this._runSystemPromptOptions = undefined;
+			this._flushPendingProviderMessages();
+			this._flushPendingBashMessages();
+			this._flushPendingCustomMessages();
+			await this._finishRefusalFallback();
+			await this._finishErrorFallback();
+			await this._emitAgentSettled();
+		}
+	}
+
+	/**
+	 * Prepare a run and return its starting messages: refresh the runtime prompt sections (phi),
+	 * compact first when needed, emit before_agent_start, apply the run's prompt options and tool
+	 * loadout, and build the starting message followed by pending nextTurn messages (consumed here)
+	 * and handler messages, with a system patch first when the prompt changed.
+	 */
+	private async _prepareRun(trigger: BeforeAgentStartTrigger): Promise<AgentMessage[]> {
 		this._refreshSystemPrompt();
+		// Check if we need to compact before sending (catches aborted responses).
+		// The starting message is sent below, so do not call agent.continue() here.
+		const lastAssistant = this._findLastAssistantMessage();
+		if (lastAssistant) {
+			await this._checkCompaction(lastAssistant, false);
+		}
+
 		const selectedToolsBefore = this._baseSystemPromptOptions.selectedTools;
-		const result = await this._extensionRunner.emitBeforeAgentStart(prompt, images, this._baseSystemPromptOptions);
+		const result = await this._extensionRunner.emitBeforeAgentStart(trigger, this._baseSystemPromptOptions);
 		// Handlers may edit event.systemPromptOptions.selectedTools or call setActiveTools(),
 		// which updates the live loadout instead. An explicit edit wins; otherwise the live
 		// loadout is authoritative, so a setActiveTools() call is not undone here.
@@ -2530,16 +2565,34 @@ export class AgentSession {
 			result.systemPromptOptions.selectedTools.length !== selectedToolsBefore.length ||
 			result.systemPromptOptions.selectedTools.some((name, index) => name !== selectedToolsBefore[index]);
 		if (!handlerEditedTools) result.systemPromptOptions.selectedTools = this.getActiveToolNames();
-		const messages: AgentMessage[] = result.messages.map((message) => ({
-			role: "custom",
-			customType: message.customType,
-			// Untyped extensions can pass null/missing content; normalize at ingestion.
-			content: message.content ?? [],
-			display: message.display,
-			details: message.details,
-			...(message.ephemeral ? { ephemeral: true } : {}),
-			timestamp: Date.now(),
-		}));
+
+		const messages: AgentMessage[] = [];
+		if (trigger.messageType === "custom") {
+			messages.push(trigger.message);
+		} else {
+			// phi: the prompt flow already fitted supplied images to provider limits and attached
+			// images referenced by path, so the user message is built as-is here.
+			messages.push({
+				role: "user",
+				content: [{ type: "text", text: trigger.prompt }, ...(trigger.images ?? [])],
+				timestamp: Date.now(),
+			});
+		}
+		// Inject any pending "nextTurn" messages as context alongside the starting message
+		messages.push(...this._pendingNextTurnMessages);
+		this._pendingNextTurnMessages = [];
+		for (const msg of result.messages) {
+			messages.push({
+				role: "custom",
+				customType: msg.customType,
+				// Untyped extensions can pass null/missing content; normalize at ingestion.
+				content: msg.content ?? [],
+				display: msg.display,
+				details: msg.details,
+				...(msg.ephemeral ? { ephemeral: true } : {}),
+				timestamp: Date.now(),
+			});
+		}
 		const updateMessage = this._preparePromptAndToolLoadout(result.systemPromptOptions);
 		this._runSystemPromptOptions = result.systemPromptOptions;
 		if (updateMessage) messages.unshift(updateMessage);
@@ -2678,7 +2731,7 @@ export class AgentSession {
 		}
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		const preflightResult = options?.preflightResult;
-		let messages: AgentMessage[] | undefined;
+		let run: Promise<void> | undefined;
 		let starting = false;
 
 		try {
@@ -2796,43 +2849,13 @@ export class AgentSession {
 				return;
 			}
 
-			// Flush any pending bash and custom messages before the new prompt
-			this._flushPendingBashMessages();
-			this._flushPendingCustomMessages();
-
 			// Acknowledge after the cheap validations above, before any work that can await.
 			// Both compaction and before_agent_start extension hooks may involve slow LLM or
 			// network work, so RPC clients must not wait for them before receiving the ack.
 			preflightResult?.("started");
 
-			// Check if we need to compact before sending (catches aborted responses).
-			// The user's new prompt is sent below, so do not call agent.continue() here.
-			const lastAssistant = this._findLastAssistantMessage();
-			if (lastAssistant) {
-				await this._checkCompaction(lastAssistant, false);
-			}
-
-			// Build messages array (custom message if any, then user message)
-			messages = [];
-
-			// Add user message
-			const userContent: (TextContent | ImageContent)[] = [{ type: "text", text: expandedText }];
-			if (currentImages) {
-				userContent.push(...currentImages);
-			}
-			messages.push({
-				role: "user",
-				content: userContent,
-				timestamp: Date.now(),
-			});
-
-			// Inject any pending "nextTurn" messages as context alongside the user message
-			for (const msg of this._pendingNextTurnMessages) {
-				messages.push(msg);
-			}
-			this._pendingNextTurnMessages = [];
-
-			messages.push(...(await this._prepareAgentStart(expandedText, currentImages)));
+			// _startRun marks the run active synchronously, so the handoff from "starting" has no gap.
+			run = this._startRun({ messageType: "user", prompt: expandedText, images: currentImages });
 		} catch (error) {
 			if (starting) {
 				this._promptsStarting--;
@@ -2843,15 +2866,14 @@ export class AgentSession {
 			throw error;
 		}
 
-		if (!messages) {
-			if (starting) this._promptsStarting--;
-			return;
-		}
-
-		// _runAgentPrompt marks the run active synchronously, so the handoff from "starting" has no gap.
-		const run = this._runAgentPrompt(messages);
 		if (starting) this._promptsStarting--;
-		await run;
+		try {
+			await run;
+		} catch (error) {
+			// The run failed before it produced anything; deliver inputs queued behind it.
+			this._maybeStartQueuedRun();
+			throw error;
+		}
 	}
 
 	/**
@@ -3114,9 +3136,8 @@ export class AgentSession {
 				this.agent.steer(appMessage);
 			}
 		} else if (options?.triggerTurn) {
-			const startRun = async () => await this._runAgentPrompt([appMessage, ...(await this._prepareAgentStart(""))]);
 			if (this._isEmittingAgentSettled) {
-				this._deferredSettledActions.push(startRun);
+				this._deferredSettledActions.push(async () => await this.sendCustomMessage(message, options));
 				return;
 			}
 			if (this.isCompacting) {
@@ -3126,7 +3147,7 @@ export class AgentSession {
 				// it; the session flushes the queue when compaction ends.
 				this.agent.followUp(appMessage);
 			} else {
-				await startRun();
+				await this._startRun({ messageType: "custom", message: appMessage });
 			}
 		} else if (this.isStreaming) {
 			// Appending now would put the message between an assistant tool call and its

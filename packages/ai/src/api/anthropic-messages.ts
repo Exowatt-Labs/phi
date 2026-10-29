@@ -879,19 +879,6 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
-			let params = buildParams(model, normalizedContext, isOAuth, options, {
-				fallbacks: resolveFallbacks(model, isOAuth, options),
-				fastMode: fastModeRequested,
-			});
-			// `speed` needs the fast-mode beta; a configured `anthropic-beta` header
-			// that leaves it out keeps the request at standard speed.
-			sendFast &&= params.betas?.includes(FAST_MODE_BETA) === true;
-			if (sendFast) params.speed = "fast";
-			const nextParams = await options?.onPayload?.(params, model);
-			if (nextParams !== undefined) {
-				params = { ...(nextParams as MessageCreateParamsStreaming), stream: true };
-			}
-			sendFast = params.speed === "fast";
 			const requestOptions = {
 				...(options?.signal ? { signal: options.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
@@ -902,42 +889,98 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				maxRetryDelayMs: options?.maxRetryDelayMs,
 				signal: options?.signal,
 			};
-			const send = () => client.beta.messages.create(params, requestOptions).asResponse();
+			const requestFeatures: AnthropicRequestFeatures = {
+				fallbacks: resolveFallbacks(model, isOAuth, options),
+				fastMode: fastModeRequested,
+			};
+			let disablePreferredStrictTools = false;
 			let response: Response;
-			if (sendFast) {
-				try {
-					// A fast-mode rejection is handled below by dropping to standard speed,
-					// not by waiting out the fast-mode limit with the generic backoff.
-					response = await retryProviderRequest(send, {
-						...retryOptions,
-						shouldRetry: (error) =>
-							isRetryableProviderError(error) && classifyFastModeRejection(error) === undefined,
-					});
-				} catch (error) {
-					const rejection = classifyFastModeRejection(error);
-					if (rejection === undefined || options?.signal?.aborted) throw error;
-					const cooldownMs = fastModeCooldownMs(error, rejection);
-					// Only a per-model rejection is scoped to the model; capacity and org
-					// policy apply to every fast-mode model on this provider.
-					fastModeCooldowns.set(
-						rejection === "unsupported" ? fastModeModelKey(model) : fastModeProviderKey(model),
-						Date.now() + cooldownMs,
-					);
-					appendAssistantMessageDiagnostic(
-						output,
-						createAssistantMessageDiagnostic("anthropic_fast_mode_fallback", error, {
-							reason: rejection,
-							status: (error as { status?: number }).status ?? null,
-							message: error instanceof Error ? anthropicErrorMessage(error) : String(error),
-							cooldownMs,
-						}),
-					);
-					delete params.speed;
-					sendFast = false;
-					response = await retryProviderRequest(send, retryOptions);
+			for (;;) {
+				options?.signal?.throwIfAborted();
+				const built = buildParams(
+					model,
+					normalizedContext,
+					isOAuth,
+					options,
+					requestFeatures,
+					disablePreferredStrictTools,
+				);
+				let params = built.params;
+				// `speed` needs the fast-mode beta; a configured `anthropic-beta` header
+				// that leaves it out keeps the request at standard speed.
+				let requestFast = sendFast && params.betas?.includes(FAST_MODE_BETA) === true;
+				if (requestFast) params.speed = "fast";
+				const nextParams = await options?.onPayload?.(params, model);
+				if (nextParams !== undefined) {
+					params = { ...(nextParams as MessageCreateParamsStreaming), stream: true };
 				}
-			} else {
-				response = await retryProviderRequest(send, retryOptions);
+				requestFast = params.speed === "fast";
+				const send = () => client.beta.messages.create(params, requestOptions).asResponse();
+				try {
+					if (requestFast) {
+						try {
+							// A fast-mode rejection is handled below by dropping to standard speed,
+							// not by waiting out the fast-mode limit with the generic backoff.
+							response = await retryProviderRequest(send, {
+								...retryOptions,
+								shouldRetry: (error) =>
+									isRetryableProviderError(error) && classifyFastModeRejection(error) === undefined,
+							});
+						} catch (error) {
+							const rejection = classifyFastModeRejection(error);
+							if (rejection === undefined || options?.signal?.aborted) throw error;
+							const cooldownMs = fastModeCooldownMs(error, rejection);
+							// Only a per-model rejection is scoped to the model; capacity and org
+							// policy apply to every fast-mode model on this provider.
+							fastModeCooldowns.set(
+								rejection === "unsupported" ? fastModeModelKey(model) : fastModeProviderKey(model),
+								Date.now() + cooldownMs,
+							);
+							appendAssistantMessageDiagnostic(
+								output,
+								createAssistantMessageDiagnostic("anthropic_fast_mode_fallback", error, {
+									reason: rejection,
+									status: (error as { status?: number }).status ?? null,
+									message: error instanceof Error ? anthropicErrorMessage(error) : String(error),
+									cooldownMs,
+								}),
+							);
+							delete params.speed;
+							requestFast = false;
+							// A strict-tools rebuild below must not put `speed` back.
+							sendFast = false;
+							response = await retryProviderRequest(send, retryOptions);
+						}
+					} else {
+						response = await retryProviderRequest(send, retryOptions);
+					}
+					sendFast = requestFast;
+					break;
+				} catch (error) {
+					// Only downgrade a rejected request, never an already-started stream.
+					if (
+						options?.signal?.aborted ||
+						disablePreferredStrictTools ||
+						!built.hasPreferredStrictTools ||
+						!(error instanceof Anthropic.APIError) ||
+						error.status !== 400 ||
+						error.type !== "invalid_request_error" ||
+						![
+							"The compiled grammar is too large",
+							"Too many strict tools (",
+							"Schemas contains too many parameters with union types (",
+						].some((message) => error.message.includes(message))
+					) {
+						throw error;
+					}
+					disablePreferredStrictTools = true;
+					appendAssistantMessageDiagnostic(output, {
+						type: "anthropic_strict_tools_fallback",
+						timestamp: Date.now(),
+						error: { message: error.message },
+						details: { reason: "strict_tool_limits_exceeded" },
+					});
+				}
 			}
 			// The response's own `usage.speed` overrides this below when present. Until
 			// then a successful fast request is billed as fast (the API contract), and a
@@ -1495,7 +1538,8 @@ function buildParams(
 	isOAuthToken: boolean,
 	options?: AnthropicOptions,
 	requestFeatures: AnthropicRequestFeatures = {},
-): MessageCreateParamsStreaming {
+	disablePreferredStrictTools = false,
+): { params: MessageCreateParamsStreaming; hasPreferredStrictTools: boolean } {
 	const { cacheControl } = getCacheControl(model, options?.cacheRetention, options?.env);
 	const compat = getAnthropicCompat(model);
 	const initialSystemMessage = getInitialSystemMessage(context.messages);
@@ -1506,6 +1550,26 @@ function buildParams(
 	// by value in a `tool_addition` block, which also expresses same-name redefinitions.
 	// Anthropic rejects a tool list where every tool is deferred, so there must be an initial
 	// active tool to anchor the placeholder. Otherwise the current tool list is sent.
+	let hasPreferredStrictTools = false;
+	const convertToolDefinitions = (tools: Tool[], toolCacheControl?: CacheControlEphemeral): BetaTool[] => {
+		const definitions = convertTools(
+			tools,
+			isOAuthToken,
+			compat.supportsEagerToolInputStreaming,
+			compat.supportsStrictTools,
+			toolCacheControl,
+			disablePreferredStrictTools,
+		);
+		if (
+			definitions.some((definition, index) => {
+				const config = tools[index].constrainedSampling;
+				return definition.strict === true && config && config.type === "json_schema" && config.strict === "prefer";
+			})
+		) {
+			hasPreferredStrictTools = true;
+		}
+		return definitions;
+	};
 	const initialTools = initialSystemMessage?.toolsAdded ?? [];
 	const nativeToolChanges =
 		compat.supportsMidConvoSystemMessages && compat.supportsMidConvoToolChanges && initialTools.length > 0;
@@ -1515,10 +1579,7 @@ function buildParams(
 		cacheControl,
 		compat.allowEmptySignature,
 		model.compat?.supportsMidConvoEffort === true ? model.provider : undefined,
-		nativeToolChanges
-			? (tools) =>
-					convertTools(tools, isOAuthToken, compat.supportsEagerToolInputStreaming, compat.supportsStrictTools)
-			: undefined,
+		nativeToolChanges ? convertToolDefinitions : undefined,
 	);
 	const activeEffort = options?.effort ?? "high";
 	const betaFeatures = getBetaFeatures(model, context, isOAuthToken, nativeToolChanges, options, requestFeatures);
@@ -1576,26 +1637,11 @@ function buildParams(
 		// placeholder. The list never changes afterwards: later tools are defined by value in
 		// `tool_addition` blocks and withdrawn by `tool_removal`, so the cached prefix survives
 		// every tool change.
-		params.tools = [
-			...convertTools(
-				initialTools,
-				isOAuthToken,
-				compat.supportsEagerToolInputStreaming,
-				compat.supportsStrictTools,
-				toolCacheControl,
-			),
-			DEFERRED_TOOL_PLACEHOLDER,
-		];
+		params.tools = [...convertToolDefinitions(initialTools, toolCacheControl), DEFERRED_TOOL_PLACEHOLDER];
 	} else {
 		const tools = getCurrentTools(context.messages);
 		if (tools.length > 0) {
-			params.tools = convertTools(
-				tools,
-				isOAuthToken,
-				compat.supportsEagerToolInputStreaming,
-				compat.supportsStrictTools,
-				toolCacheControl,
-			);
+			params.tools = convertToolDefinitions(tools, toolCacheControl);
 		}
 	}
 
@@ -1653,7 +1699,7 @@ function buildParams(
 		params.fallbacks = requestFeatures.fallbacks;
 	}
 
-	return params;
+	return { params, hasPreferredStrictTools };
 }
 
 // Normalize tool call IDs to match Anthropic's required pattern and length
@@ -1949,11 +1995,16 @@ function convertTools(
 	supportsEagerToolInputStreaming: boolean,
 	supportsStrictTools: boolean,
 	cacheControl?: CacheControlEphemeral,
+	disablePreferredStrictTools = false,
 ): BetaTool[] {
 	if (!tools) return [];
 
 	return tools.map((tool, index) => {
-		const strict = resolveJsonSchemaStrictSampling(tool, supportsStrictTools, isAnthropicStrictUnsupportedKeyword);
+		const config = tool.constrainedSampling;
+		const strict =
+			disablePreferredStrictTools && config && config.type === "json_schema" && config.strict === "prefer"
+				? undefined
+				: resolveJsonSchemaStrictSampling(tool, supportsStrictTools, isAnthropicStrictUnsupportedKeyword);
 		const parameters = getJsonSchemaToolParameters(tool, strict);
 		const schema = parameters as { properties?: unknown; required?: string[] };
 		const legacyInputSchema = {
