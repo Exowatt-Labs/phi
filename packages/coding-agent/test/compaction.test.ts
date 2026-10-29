@@ -726,6 +726,24 @@ describe("context-aware pinned compaction", () => {
 		});
 	});
 
+	it("does not let a checkpoint kept by the previous compaction override its newer summary", () => {
+		const firstUser = createMessageEntry(createUserMessage("original request"));
+		const firstAssistant = createMessageEntry(createAssistantMessage("first response"));
+		const keptUser = createMessageEntry(createUserMessage("kept request"));
+		const checkpoint = createCustomMessageEntry("stale checkpoint notes", "checkpoint");
+		const keptAssistant = createMessageEntry(createAssistantMessage("kept response"));
+		const previous = createCompactionEntry("newer summary", keptUser.id);
+		const laterUser = createMessageEntry(createUserMessage("later request"));
+		const laterAssistant = createMessageEntry(createAssistantMessage("later response"));
+
+		const preparation = prepareCompaction(
+			[firstUser, firstAssistant, keptUser, checkpoint, keptAssistant, previous, laterUser, laterAssistant],
+			settings,
+		);
+
+		expect(preparation?.previousSummary).toBe("newer summary");
+	});
+
 	it("does not collect pinned context when the feature flag is off", () => {
 		withTuiMode(undefined, () => {
 			const firstUser = createMessageEntry(createUserMessage("legacy request"));

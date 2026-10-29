@@ -338,7 +338,11 @@ export function estimateContextTokens(
 	if (!usageInfo) {
 		let estimated =
 			estimateSystemPromptTokens(options.systemPrompt) + estimateToolDefinitionTokens(options.tools ?? []);
+		// The prompt and tool declarations ride on system messages; when they are given here, they are
+		// counted once, above, rather than again from the transcript.
+		const countedSeparately = options.systemPrompt !== undefined || options.tools !== undefined;
 		for (const message of messages) {
+			if (countedSeparately && message.role === "system") continue;
 			estimated += estimateTokens(message);
 		}
 		return {
@@ -931,13 +935,11 @@ function checkpointNotes(entry: SessionEntry): string | undefined {
 	return notes.length > 0 ? notes : undefined;
 }
 
-function firstUserMessage(pathEntries: SessionEntry[]): { index: number; text?: string } {
-	const index = pathEntries.findIndex((entry) => entry.type === "message" && entry.message.role === "user");
-	if (index < 0) return { index };
-	const entry = pathEntries[index];
-	if (entry.type !== "message" || entry.message.role !== "user") return { index };
+function firstUserMessage(pathEntries: SessionEntry[]): { id?: string; text?: string } {
+	const entry = pathEntries.find((candidate) => candidate.type === "message" && candidate.message.role === "user");
+	if (entry?.type !== "message" || entry.message.role !== "user") return {};
 	const text = contentText(entry.message.content, "");
-	return { index, text: text.length > 0 ? text.slice(0, MAX_PINNED_USER_MESSAGE_CHARS) : undefined };
+	return { id: entry.id, text: text.length > 0 ? text.slice(0, MAX_PINNED_USER_MESSAGE_CHARS) : undefined };
 }
 
 /** Remove only the verbatim prefix carried in pinned context from a user message. */
@@ -1117,10 +1119,17 @@ export function prepareCompaction(
 	const prevCompactionIndex = projectedEntries.findIndex(
 		(entry) => entry.sourceEntry.type === "compaction" && entry.messages.length > 0,
 	);
-	let lastCompactionIndex = -1;
-	for (let i = projectedEntries.length - 1; i >= 0; i--) {
-		if (projectedEntries[i].sourceEntry.type === "compaction") {
-			lastCompactionIndex = i;
+	// phi: pinned and checkpoint state is read in session-path order, as before the
+	// projection rewrite. The projection puts the previous compaction ahead of its
+	// retained tail, so projected order would treat entries that compaction already
+	// covered (its kept first request, an older checkpoint) as newer than its summary.
+	let pathPrevCompactionIndex = -1;
+	let pathLastCompactionIndex = -1;
+	for (let i = pathEntries.length - 1; i >= 0; i--) {
+		const entry = pathEntries[i];
+		if (pathLastCompactionIndex < 0 && entry.type === "compaction") pathLastCompactionIndex = i;
+		if (entry.type === "compaction" && !isPruneCompaction(entry)) {
+			pathPrevCompactionIndex = i;
 			break;
 		}
 	}
@@ -1137,39 +1146,53 @@ export function prepareCompaction(
 	// continuation state. Use its notes to seed the next summary update.
 	let latestCheckpointIndex = -1;
 	let latestCheckpointNotes: string | undefined;
-	for (let i = sourceEntries.length - 1; i > prevCompactionIndex; i--) {
-		const entry = sourceEntries[i];
+	for (let i = pathEntries.length - 1; i > pathPrevCompactionIndex; i--) {
+		const entry = pathEntries[i];
 		if (entry.type === "custom_message" && entry.customType === "checkpoint") {
 			latestCheckpointIndex = i;
 			latestCheckpointNotes = checkpointNotes(entry);
 			break;
 		}
 	}
-	if (latestCheckpointIndex > prevCompactionIndex && latestCheckpointNotes !== undefined) {
+	if (latestCheckpointIndex > pathPrevCompactionIndex && latestCheckpointNotes !== undefined) {
 		previousSummary = latestCheckpointNotes;
 	}
 
 	const boundaryEnd = projectedEntries.length;
 	const contextAware = contextAwareCompactionEnabled();
-	const firstUser: { index: number; text?: string } = contextAware ? firstUserMessage(sourceEntries) : { index: -1 };
+	// The session's first request, read from the path. After a compaction, the first
+	// request left in the projection is a message that compaction kept; it is not pinned.
+	const firstUser: { id?: string; text?: string } = contextAware ? firstUserMessage(pathEntries) : {};
 	let pinned = contextAware
 		? mergePinned(
-				prevCompactionIndex >= 0 ? (sourceEntries[prevCompactionIndex] as CompactionEntry).pinned : undefined,
+				pathPrevCompactionIndex >= 0 ? (pathEntries[pathPrevCompactionIndex] as CompactionEntry).pinned : undefined,
 				firstUser.text ? [firstUser.text] : undefined,
 			)
 		: undefined;
 	if (contextAware) {
 		const checkpointPinned: string[] = [];
-		for (let i = lastCompactionIndex + 1; i < sourceEntries.length; i++) {
-			checkpointPinned.push(...checkpointKeep(sourceEntries[i]));
+		for (let i = pathLastCompactionIndex + 1; i < pathEntries.length; i++) {
+			checkpointPinned.push(...checkpointKeep(pathEntries[i]));
 		}
 		pinned = mergePinned(pinned, checkpointPinned);
 	}
 
 	const tokensBefore = estimateProjectedContextTokens(projection, pathEntries).tokens;
 
+	// phi: a prune watermark elides old tool results in the projection (as copies of
+	// their entries). The keep-recent budget and the summary input use the full results,
+	// as before the projection rewrite; measuring the elided heads can shrink the history
+	// under the budget, so a trailing prune would block the summary tier behind it.
+	const rawEntriesById = new Map(pathEntries.map((entry) => [entry.id, entry]));
+	const editedIds = new Set(sourceEntries.flatMap((entry) => (entry.type === "context_edit" ? [entry.targetId] : [])));
+	const unprunedEntries = projectedEntries.map((entry): ProjectedSessionEntry => {
+		const raw = rawEntriesById.get(entry.sourceEntry.id);
+		if (!raw || raw === entry.sourceEntry || editedIds.has(raw.id)) return entry;
+		return { sourceEntry: raw, messages: sessionEntryToContextMessages(raw) };
+	});
+
 	const cutPoint = findProjectedCutPoint(
-		projectedEntries,
+		unprunedEntries,
 		boundaryStart,
 		boundaryEnd,
 		resolveKeepRecentTokens(settings, contextWindow, model),
@@ -1186,12 +1209,12 @@ export function prepareCompaction(
 	const pinnedFallbackMessages: AgentMessage[] = [];
 	const collect = (from: number, to: number, into: AgentMessage[], fallback: AgentMessage[]) => {
 		for (let i = from; i < to; i++) {
-			for (const msg of getMessagesFromProjectedEntryForCompaction(projectedEntries[i])) {
+			const isFirstUser = firstUser.id !== undefined && unprunedEntries[i].sourceEntry.id === firstUser.id;
+			for (const msg of getMessagesFromProjectedEntryForCompaction(unprunedEntries[i])) {
 				if (isEphemeralCustomMessage(msg)) continue;
-				const summaryMessage =
-					i === firstUser.index && firstUser.text ? removePinnedUserPrefix(msg, firstUser.text) : msg;
+				const summaryMessage = isFirstUser && firstUser.text ? removePinnedUserPrefix(msg, firstUser.text) : msg;
 				if (summaryMessage) into.push(summaryMessage);
-				else if (i === firstUser.index) fallback.push(msg);
+				else if (isFirstUser) fallback.push(msg);
 			}
 		}
 	};

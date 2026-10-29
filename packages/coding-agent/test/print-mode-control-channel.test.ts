@@ -7,6 +7,7 @@ import { runPrintMode } from "../src/modes/print-mode.ts";
 const output = vi.hoisted(() => ({ lines: [] as string[] }));
 vi.mock("../src/core/output-guard.js", () => ({
 	flushRawStdout: vi.fn(async () => {}),
+	waitForRawStdoutBackpressure: vi.fn(async () => {}),
 	writeRawStdout: (line: string) => output.lines.push(line),
 }));
 
@@ -28,6 +29,8 @@ function createRuntime() {
 	const session = {
 		isStreaming: false,
 		sessionManager: { getHeader: () => ({ type: "session" }) },
+		// JSON print mode subscribes to the agent for stdout backpressure (upstream v1.x).
+		agent: { subscribe: vi.fn(() => () => {}) },
 		bindExtensions: vi.fn(async () => {}),
 		subscribe: vi.fn((callback: (event: FakeEvent) => void) => {
 			listener = callback;
