@@ -517,24 +517,21 @@ describe("A. network exposure", () => {
 		attachNdjsonReader(stream, (value) => got.push(value));
 		const line = JSON.stringify({ blob: "y".repeat(8 * 1024 * 1024) });
 		// Count the characters the newline search covers instead of timing it: wall-clock
-		// bounds flake on loaded CI runners.
+		// bounds flake on loaded CI runners. A plain wrapper, not vi.spyOn: a spy records every
+		// call's `this`, which retains each flattened multi-MiB buffer and exhausts the heap.
 		let scannedChars = 0;
 		const realIndexOf = String.prototype.indexOf;
-		const spy = vi.spyOn(String.prototype, "indexOf").mockImplementation(function (
-			this: string,
-			search: string,
-			position?: number,
-		) {
+		String.prototype.indexOf = function (this: string, search: string, position?: number) {
 			if (search === "\n") scannedChars += Math.max(0, this.length - Math.max(0, position ?? 0));
 			return realIndexOf.call(this, search, position);
-		});
+		};
 		try {
 			for (let offset = 0; offset < line.length; offset += 16 * 1024)
 				stream.write(line.slice(offset, offset + 16 * 1024));
 			stream.write("\n");
 			await new Promise((resolve) => setImmediate(resolve));
 		} finally {
-			spy.mockRestore();
+			String.prototype.indexOf = realIndexOf;
 		}
 		expect(got).toHaveLength(1);
 		// 512 chunks of an 8 MiB line: a rescan per chunk would cover ~2 GiB; one pass covers ~8 MiB.
