@@ -2676,7 +2676,7 @@ export class AgentSession {
 			// referenced by path were attached in prompt(); they are fitted here with the rest.
 			const normalized = await this._normalizePromptImages(trigger.images);
 			const text =
-				normalized.hints.length > 0 ? `${trigger.prompt}\n\n${normalized.hints.join("\n")}` : trigger.prompt;
+				normalized.failures.length > 0 ? `${trigger.prompt}\n\n${normalized.failures.join("\n")}` : trigger.prompt;
 			messages.push({
 				role: "user",
 				content: [{ type: "text", text }, ...normalized.images],
@@ -2704,26 +2704,30 @@ export class AgentSession {
 		return messages;
 	}
 
+	/**
+	 * Fit prompt images to the selected model's limits (upstream order: after before_agent_start).
+	 * phi: only failures are reported in the prompt text; resize notes are not appended to the
+	 * user's own message (phi fits to Claude's native view, where no coordinate mapping is needed).
+	 */
 	private async _normalizePromptImages(
 		images: ImageContent[] | undefined,
-	): Promise<{ images: ImageContent[]; hints: string[] }> {
-		if (!images) return { images: [], hints: [] };
+	): Promise<{ images: ImageContent[]; failures: string[] }> {
+		if (!images) return { images: [], failures: [] };
 
 		const normalizedImages: ImageContent[] = [];
-		const hints: string[] = [];
+		const failures: string[] = [];
 		for (const image of images) {
 			const processed = await processImage(Buffer.from(image.data, "base64"), image.mimeType, {
 				autoResizeImages: this.settingsManager.getImageAutoResize(),
 				resizeOptions: this._limitsModel()?.inputLimits?.images?.resize,
 			});
 			if (!processed.ok) {
-				hints.push(processed.message);
+				failures.push(processed.message);
 				continue;
 			}
 			normalizedImages.push({ type: "image", data: processed.data, mimeType: processed.mimeType });
-			hints.push(...processed.hints);
 		}
-		return { images: normalizedImages, hints };
+		return { images: normalizedImages, failures };
 	}
 
 	private async _handlePostAgentRun(): Promise<boolean> {
