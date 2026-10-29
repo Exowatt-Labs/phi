@@ -461,3 +461,24 @@ Per-tag decisions:
   `/compact`, background apply at the window boundary) stays.
 - models.json schema: upstream's described fields plus phi's `api` override and per-model `compaction` ceiling.
 - Default models follow upstream (GitHub Copilot `gpt-6.1-sol`, NVIDIA nemotron-3.5-super, Xiaomi mimo-v2.6-pro).
+
+### After the merge (phase 2–4 fixes)
+- phi's built-in `mcp` extension is **not** `replaceable`. Upstream marks its MCP/codemode/tool-search built-ins
+  replaceable so a user extension that registers `/mcp` replaces them; with phi that rule unloaded the whole native
+  MCP runtime whenever the hub's `agent-cli-compat` bundle (Claude Code `/mcp` alias) was installed. Command-name
+  overlap is not a load conflict (only tools and flags are), so both keep loading as in 0.83.
+- `prepareRequest` projection: inputs that land during a run are persisted only when the request goes out (phi's
+  deferral, so they never end up inside a preflight summary). The canonical request context appends them to the
+  session projection, otherwise the virtual-model router saw every prompt as a continuation and the threshold check
+  undercounted the request.
+- `context_window` entries carry the current system message and replay it ahead of the window marker, as
+  compaction entries do, so a rollover keeps the prompt and tool declarations in the transcript-carried model.
+- `estimateContextTokens` counts the prompt and tools once (options or transcript system message, not both); the
+  context breakdown keeps phi's "prompt as last sent" between runs; the estimate counts the session prompt before
+  the first request declares it.
+- Compaction preparation on projected entries: a trailing prune does not hide the cut point (keep-recent is measured
+  on the full tool results the prune shortened), the first user request comes from the session path (a message kept
+  by the previous compaction is not re-pinned), checkpoint/pinned scans run in path order.
+- Tests: upstream-only tests of upstream's MCP runtime (conformance suite, OAuth store, manager view, #10285
+  renderers) were deleted; every phi test that referenced a retired API was rewritten onto the new one (list in the
+  sync PR). `scripts/check-entry-graphs.mjs` budgets allow phi's stream idle guard and OAuth error module.

@@ -24,7 +24,9 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
 	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
 	// phi: the native MCP runtime (extensions/mcp) is phi's own; upstream's built-in MCP is not shipped.
-	{ name: "mcp", factory: mcpExtension, hidden: true, replaceable: true, builtin: true },
+	// Not replaceable: a user extension that aliases `/mcp` (e.g. the hub's agent-cli-compat bundle)
+	// must not silently unload phi's MCP servers and tools, as upstream's replaceable rule would.
+	{ name: "mcp", factory: mcpExtension, hidden: true, builtin: true },
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
 	{ name: "agent-mail", factory: agentMailExtension, hidden: true },
