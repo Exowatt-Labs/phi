@@ -4943,6 +4943,7 @@ export class AgentSession {
 				description: template.description,
 				source: "prompt",
 				sourceInfo: template.sourceInfo,
+				...(template.argumentHint ? { argumentHint: template.argumentHint } : {}),
 			}));
 
 			const skills: SlashCommandInfo[] = this._resourceLoader.getSkills().skills.map((skill) => ({

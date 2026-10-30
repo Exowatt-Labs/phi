@@ -98,6 +98,17 @@ app's recent-directories list shows only directories it could start a session in
 
 Only headless sessions can be closed from the phone. `phi remote stop` ends all of them.
 
+## Slash commands
+
+The app lists a session's slash commands and runs one when you send `/name args`, as if you typed
+it in the terminal. The list has the session's skills (as `skill:<name>`), prompt templates and
+extension commands, plus the built-ins that work without a terminal: `/new`, `/compact`, `/name`,
+`/model` and `/thinking`. Built-ins that need the terminal, such as `/settings` or `/tree`, are
+refused instead of being sent to the model. On the phone you can also type a skill without the
+prefix (`/use-subs ...` runs `/skill:use-subs ...`) when nothing else has that name. The transcript
+shows a skill prompt the way you typed it. See
+[Slash commands](remote-protocol.md#slash-commands-v1-addition) in the protocol.
+
 ## Push notifications
 
 The hub sends pushes directly to Apple Push Notification service (APNs). No third-party service is

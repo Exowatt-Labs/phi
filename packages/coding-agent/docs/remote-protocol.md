@@ -84,6 +84,7 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 | `models.list` | `id`, `sessionId` | `models` |
 | `session.setModel` | `id`, `sessionId`, `provider`, `modelId` | `ack` |
 | `session.setThinking` | `id`, `sessionId`, `level` | `ack` |
+| `commands.list` | `id`, `sessionId` (see [Slash commands](#slash-commands-v1-addition)) | `commands` |
 | `cwds.recent` | `id` | `cwds` |
 | `session.spawn` | `id`, `cwd`, `prompt?`, `provider?`, `modelId?` | `ack` with `sessionId` |
 | `session.close` | `id`, `sessionId` (headless sessions only) | `ack` |
@@ -104,12 +105,13 @@ current tool call, like pressing Enter while phi works). `followUp` queues it un
 | `error` | `re?`, `code`, `message` |
 | `sessions` | `re`, `sessions: SessionSummary[]` |
 | `session.upsert` | `session: SessionSummary` (pushed to every client on any change; throttled ≤ 2/s per session) |
-| `session.remove` | `sessionId` |
+| `session.remove` | `sessionId`, `replacedBy?` (see [Session replacement](#session-replacement-replacedby)) |
 | `session.snapshot` | `re`, `sessionId`, `items: TranscriptItem[]` (oldest → newest), `hasMore`, `state: LiveState` |
 | `session.history` | `re`, `sessionId`, `items`, `hasMore` |
 | `session.event` | `sessionId`, `event: LiveEvent` |
 | `models` | `re`, `models: { provider, id, name, reasoning: boolean }[]`, `current?: { provider, id }`, `thinkingLevel?`, `thinkingLevels: string[]` |
 | `cwds` | `re`, `cwds: string[]` (most recent first, from live + recent sessions, existing dirs only) |
+| `commands` | `re`, `sessionId`, `commands: CommandInfo[]` (see [Slash commands](#slash-commands-v1-addition)) |
 
 Error codes: `not_found`, `bad_request`, `session_offline`, `forbidden`, `internal`.
 
@@ -131,6 +133,7 @@ type SessionSummary = {
   lastText?: string;          // last assistant text, ≤200 chars, single line
   activity?: { tool: string; summary?: string }; // current tool while working
   usage?: { costUsd?: number; contextPercent?: number };
+  commandsVersion?: string;   // v1 addition: see Slash commands
 };
 
 type LiveState = { status: "working" | "idle"; activity?: { tool: string; summary?: string } };
@@ -151,7 +154,8 @@ type TranscriptItem =
 type LiveEvent =
   | { type: "item.upsert"; item: TranscriptItem } // full item; idempotent; streaming text ≤ 8 updates/s
   | { type: "state"; state: LiveState }
-  | { type: "reset" };                            // /new, resume, fork, tree nav, compaction → resubscribe
+  | { type: "reset"; replacedBy?: string };      // /new, resume, fork, tree nav, compaction → resubscribe
+                                                 // (replacedBy: see Session replacement)
 ```
 
 Ordering: an assistant message produces one `assistant` item followed by one `tool` item per tool
@@ -206,3 +210,103 @@ Additive; everything above still holds. Both hub and app follow these.
 13. **Pairing link `url` order**: MagicDNS name first, then Tailscale IPs, then any other bound non-loopback address; `127.0.0.1` only when the hub was explicitly bound to loopback only (Simulator/dev).
 14. **Session removal**: `session.remove` is the only signal; subscribers drop that session's subscription.
 15. **Values**: `session_offline` = the owning session is disconnected or did not answer within 15 s. Image `mimeType` ∈ `image/jpeg`, `image/png`, `image/webp`, `image/gif`. `hubId` is an opaque string (≤ 64 chars). A tool item's `ts` is when the tool call started.
+
+## Slash commands (v1 addition)
+
+Additive. The app can list the slash commands of a session and run one by sending `/name args` as
+a prompt, exactly as typing it in the phi terminal would. A hub or session that predates this
+answers `commands.list` with an error (`bad_request`, or `not_found` / `session_offline` as for any
+request); the app treats any error as "no commands".
+
+### Listing: `commands.list`
+
+| Direction | `t` | fields |
+|---|---|---|
+| client → hub | `commands.list` | `id`, `sessionId` |
+| hub → client | `commands` | `re`, `sessionId`, `commands: CommandInfo[]` |
+
+```ts
+type CommandInfo = {
+  name: string;          // what the user types after the slash: "compact", "skill:use-subs", "mcp"
+  description?: string;  // one line, ≤ 160 chars
+  source: "builtin" | "extension" | "prompt" | "skill";
+  argumentHint?: string; // e.g. "<name>", "[instructions]", a prompt template's argument-hint
+};
+```
+
+- **Order**: `builtin`, then `extension`, `skill`, `prompt`; alphabetical (case-insensitive) within
+  each group. Names are unique. At most 500 entries.
+- **`builtin`**: only the built-ins a session runs without a terminal: `new`, `compact
+  [instructions]`, `name <name>`, `model <provider/model>`, `thinking <level>`. Built-ins that need
+  the terminal (settings, tree, resume, fork, export, fast, reload, login, ...) are never listed.
+- **`skill`**: named `skill:<name>`, the phi terminal's own form (its autocomplete inserts
+  `/skill:use-subs`). Not listed when the user turned skill commands off (`enableSkillCommands:
+  false`).
+- **`extension`**: commands registered by extensions, under the name they are invoked by (e.g.
+  `mcp`; `deploy:1`, `deploy:2` when two extensions register `deploy`). Extension commands and
+  prompt templates that the terminal shadows with a built-in of the same name are not listed, nor
+  is phi remote's own `/remote`.
+- **`prompt`**: prompt templates.
+- **Failures** (success reply is not `ack`, so clarification 2 applies): `error { re, code,
+  message }` with `not_found` (unknown session), `session_offline`, `bad_request`.
+
+### Freshness: `SessionSummary.commandsVersion`
+
+`commandsVersion?: string` is opaque and changes whenever the session's list changes (`/reload`, an
+extension registering a command, skills discovered after startup); it arrives with `session.upsert`
+like any summary change. Compare it for equality with the version the cached list was fetched at,
+and refetch when it differs. Absent: the session predates slash commands.
+
+### Running a command
+
+Send `session.prompt` with `text` = `/name args`. `mode` and `images` work as for any prompt. The
+session routes it as the terminal would, in this order:
+
+1. **Built-ins** run in the session and add no transcript item; their effect shows in
+   `session.upsert` (name, model, thinking level) or as a new session.
+   - `/new` (no arguments) starts a new session; see [Session replacement](#session-replacement-replacedby).
+     `/clear` is accepted as an alias but not listed (the terminal has no `/clear`).
+   - `/compact [instructions]` compacts the context. Only on an idle session; on a working one the
+     ack is `bad_request` (the terminal queues it; a remote request cannot without aborting the run).
+   - `/name <name>`; `/model <provider/model>` (exact reference, from the session's scoped models
+     when it has any, else every available model; unknown → `not_found`); `/thinking <level>` (one
+     of the model's levels).
+   - Missing or invalid arguments → `ack ok:false bad_request` with a usage message. Images with a
+     built-in → `bad_request`.
+2. **Built-ins that need the terminal**, and `/remote` → `ack ok:false bad_request` ("/settings needs
+   the phi terminal; ...") instead of reaching the model as text.
+3. **Extension commands** run (no model needed); **skills** (`/skill:<name> args`) and **prompt
+   templates** (`/<template> args`) expand; the result goes to the model, steered or queued per
+   `mode` like any prompt.
+4. **Bare skill names** (phi remote only; the terminal does not do this): `/<name> args`, when no
+   built-in, extension command or prompt template is called `<name>` but the skill `skill:<name>`
+   exists (and skill commands are on), runs that skill as `/skill:<name> args`.
+5. **Anything else** (an unknown `/foo`) goes to the model as plain text, as in the terminal.
+
+`ack ok:true` means dispatched: the command started, or the prompt started or was queued. For
+`/new` the ack follows the new session's registration; for `/compact` it waits up to 1 s so quick
+failures ("Nothing to compact") come back as `bad_request`, and a compaction still running then is
+acknowledged and lands later as a `reset`.
+
+### Transcript
+
+- An expanded **skill** is a `user` item whose `text` is what the user typed: `/skill:<name> args`
+  (`/skill:<name>` without arguments), also when the user typed the bare name. The terminal shows the
+  same prompt as a collapsed skill block followed by the request. Snapshot, history and live
+  upserts agree; the session name taken from a first prompt uses the same text.
+- A **prompt template** is a `user` item with the expanded text, as the terminal shows it.
+- **Extension commands** and **built-ins** add no `user` item.
+
+### Session replacement (`replacedBy`)
+
+`/new`, and `/resume`, `/fork`, `/clone`, `/import` in the terminal, switch the phi process to a
+session with a new `sessionId`. The process stays connected, and the hub sends, in order:
+
+1. to every client subscribed to the old session: `session.event { sessionId: OLD, event: { type:
+   "reset", replacedBy: NEW } }`;
+2. to every client: `session.remove { sessionId: OLD, replacedBy: NEW }`;
+3. `session.upsert { session: <NEW> }`.
+
+An app that sees `replacedBy` moves the open thread to `NEW` and subscribes to it (`session.subscribe`
+→ snapshot). Without `replacedBy`, `reset` and `session.remove` mean what they always meant: a session
+that disconnects or ends is removed with no successor.
