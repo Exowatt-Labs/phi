@@ -567,6 +567,23 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		super.requestRender(force);
 	}
 
+	/**
+	 * Keyboard input renders through this path, not requestRender(), to skip the frame
+	 * throttle. Input reaching the focused component can change what it draws (the editor
+	 * text above all), so it must drop cached layout lines too; otherwise typed text stays
+	 * invisible until some unrelated requestRender() clears the cache.
+	 */
+	protected override requestImmediateRender(): void {
+		this.layoutRenderCache.clear();
+		super.requestImmediateRender();
+	}
+
+	/** An explicit synchronous flush is a content render, never a scroll-only one. */
+	override renderNow(force = false): void {
+		this.layoutRenderCache.clear();
+		super.renderNow(force);
+	}
+
 	scrollBy(lines: number): void {
 		this.getPrimaryScrollView().scrollBy(lines);
 		this.requestScrollRender();
