@@ -97,8 +97,60 @@ const PRIMARY_ARG: Record<string, readonly string[]> = {
 	find: ["pattern"],
 };
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function nonEmpty(value: unknown): string | undefined {
+	return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+/** A task of the `subagent` tool as one short label: its name, else its agent, else its first line. */
+function subagentTaskLabel(task: Record<string, unknown>): string | undefined {
+	const label = nonEmpty(task.name) ?? nonEmpty(task.agent);
+	if (label) return oneLine(label, 40);
+	const text = nonEmpty(task.task);
+	if (!text) return undefined;
+	const line = text
+		.split("\n")
+		.map((part) => part.trim())
+		.find((part) => part.length > 0);
+	return line ? oneLine(line, 40) : undefined;
+}
+
+/**
+ * The `subagent` tool on one line: `3 subagents: ws-a, ws-b, ws-c`, `2 subagents (chain): a → b`,
+ * `1 subagent: ws-a`, `subagent  status`, `subagent  kill ws-a`, `subagent  message ws-a  <text>`.
+ */
+export function subagentToolSummary(args: unknown): string {
+	if (!isPlainObject(args)) return "subagent";
+	const action = args.action;
+	if (action === "status") return "subagent  status";
+	if (action === "kill" || action === "message") {
+		const target = nonEmpty(args.target);
+		const message = action === "message" ? nonEmpty(args.message) : undefined;
+		const line = `subagent  ${action}${target ? ` ${oneLine(target, 60)}` : ""}${message ? `  ${oneLine(message, SUMMARY_MAX_CHARS)}` : ""}`;
+		return line.length > SUMMARY_MAX_CHARS ? `${line.slice(0, SUMMARY_MAX_CHARS - 1)}…` : line;
+	}
+	const chain = Array.isArray(args.chain) && args.chain.length > 0;
+	const list = chain ? (args.chain as unknown[]) : Array.isArray(args.tasks) ? (args.tasks as unknown[]) : undefined;
+	let line: string;
+	if (list && list.length > 0) {
+		const labels = list.map(
+			(task, index) => (isPlainObject(task) ? subagentTaskLabel(task) : undefined) ?? `task-${index + 1}`,
+		);
+		line = `${list.length} subagent${list.length === 1 ? "" : "s"}${chain ? " (chain)" : ""}: ${labels.join(chain ? " → " : ", ")}`;
+	} else {
+		const label = subagentTaskLabel(args);
+		if (!label) return "subagent";
+		line = `1 subagent: ${label}`;
+	}
+	return line.length > SUMMARY_MAX_CHARS ? `${line.slice(0, SUMMARY_MAX_CHARS - 1)}…` : line;
+}
+
 /** One line: `bash  ls -la`, `read  src/app.ts`, else `<name>  <first string arg>`, else the name. */
 export function toolSummary(name: string, args: unknown): string {
+	if (name === "subagent") return subagentToolSummary(args);
 	let arg: string | undefined;
 	if (args && typeof args === "object" && !Array.isArray(args)) {
 		const record = args as Record<string, unknown>;
@@ -157,6 +209,51 @@ export function clampArgs(args: unknown): unknown {
 	return `${shrunkJson.slice(0, ARGS_MAX_CHARS - 1)}…`;
 }
 
+function fitsArgs(value: unknown): boolean {
+	try {
+		return (JSON.stringify(value)?.length ?? 0) <= ARGS_MAX_CHARS;
+	} catch {
+		return false;
+	}
+}
+
+function cutText(value: unknown, max: number): unknown {
+	if (typeof value !== "string" || value.length <= max) return value;
+	return `${value.slice(0, max)}… [${value.length - max} more chars]`;
+}
+
+/**
+ * `subagent` arguments within ~4 KB that stay an object, so the app can draw its card and match
+ * the child sessions by position: task texts are shortened step by step (names, agents and models
+ * are kept); only when that is not enough does the generic clamp apply.
+ */
+export function clampSubagentArgs(args: unknown): unknown {
+	if (!isPlainObject(args) || fitsArgs(args)) return clampArgs(args);
+	const shrinkTask = (task: unknown, max: number): unknown => {
+		if (!isPlainObject(task)) return task;
+		const out: Record<string, unknown> = {};
+		for (const key of ["name", "agent", "model", "cwd", "timeoutSeconds"]) {
+			if (task[key] !== undefined) out[key] = cutText(task[key], 120);
+		}
+		out.task = cutText(task.task, max);
+		return out;
+	};
+	for (const max of [512, 200, 80, 32]) {
+		const out: Record<string, unknown> = {};
+		for (const [key, value] of Object.entries(args)) {
+			if ((key === "tasks" || key === "chain") && Array.isArray(value)) {
+				out[key] = value.slice(0, 24).map((task) => shrinkTask(task, max));
+			} else if (key === "task" || key === "message") {
+				out[key] = cutText(value, max);
+			} else {
+				out[key] = typeof value === "string" ? cutText(value, 120) : value;
+			}
+		}
+		if (fitsArgs(out)) return out;
+	}
+	return clampArgs(args);
+}
+
 /** Text of a tool result (images counted), head+tail truncated to ~8 KB. */
 export function toolOutput(content: unknown): { output?: string; outputTruncated?: boolean } {
 	const { text, images } = contentParts(content);
@@ -185,7 +282,7 @@ export interface ToolState {
  * is when its calls were issued.
  */
 export function toolItem(call: ToolCallInfo, assistantTs: number, state: ToolState, startedAt = assistantTs): ToolItem {
-	const args = clampArgs(call.arguments);
+	const args = call.name === "subagent" ? clampSubagentArgs(call.arguments) : clampArgs(call.arguments);
 	return {
 		id: itemIds.tool(assistantTs, call.id),
 		ts: startedAt,

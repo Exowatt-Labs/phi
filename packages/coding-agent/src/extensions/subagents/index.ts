@@ -38,6 +38,7 @@ import { isSubagentControlEnabled } from "../../core/subagent-control.ts";
 import { type AgentConfig, discoverAgents } from "./agents.ts";
 import { registerChildMessageTool } from "./child-tools.ts";
 import { SubagentDashboard } from "./dashboard.ts";
+import { SUBAGENT_FEED_CHANNEL, type SubagentFeedControl, type SubagentFeedEvent } from "./feed.ts";
 import {
 	aggregateUsage,
 	formatDuration,
@@ -458,6 +459,10 @@ interface GroupExecutionOptions {
 	onControlReady: (run: SubagentRunSnapshot, control: SubagentRunControl) => void;
 	onRunFinished: (run: SubagentRunSnapshot) => void;
 	onChildMessage: (run: SubagentRunSnapshot, report: SubagentReport) => void;
+	/** A run is about to start (`index`: its position in `prepared`). */
+	onRunStart?: (run: SubagentRunSnapshot, index: number) => void;
+	/** Every parsed record of a run's child JSON stream. */
+	onChildEvent?: (run: SubagentRunSnapshot, event: Record<string, unknown>) => void;
 	/** Parallel runs whose results already reached the parent; the group text omits them. */
 	delivered?: ReadonlySet<SubagentRunSnapshot>;
 }
@@ -467,6 +472,8 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 	const { mode, prepared, runs, onChange, groupUsage } = options;
 	const runStep = async (step: PreparedRun) => {
 		try {
+			options.onRunStart?.(step.run, prepared.indexOf(step));
+			const onChildEvent = options.onChildEvent;
 			await executeRun({
 				defaultCwd: options.defaultCwd,
 				run: step.run,
@@ -483,6 +490,7 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 				parentListening: options.parentListening,
 				onControlReady: (control) => options.onControlReady(step.run, control),
 				onChildMessage: options.onChildMessage,
+				onEvent: onChildEvent ? (event) => onChildEvent(step.run, event) : undefined,
 				env: {
 					PI_SUBAGENT_ID: step.run.runId ?? step.run.id,
 					PI_SUBAGENT_NAME: step.run.name,
@@ -1120,6 +1128,40 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				deliverChildMessage(pi, run, report, background);
 			};
 
+			// Live feed for other built-ins (phi remote shows each run as a child thread).
+			const emitFeed = (event: SubagentFeedEvent): void => {
+				if (launchGeneration !== sessionGeneration) return;
+				try {
+					pi.events.emit(SUBAGENT_FEED_CHANNEL, event);
+				} catch {
+					// Stale session (replaced or shut down): nobody is listening any more.
+				}
+			};
+			const feedControl = (run: SubagentRunSnapshot): SubagentFeedControl => ({
+				send: (command) => controlRegistry.get(run)?.send(command) ?? false,
+				kill: (reason) => {
+					const controller = killRegistry.get(run);
+					if (!controller || !isRunActive(run)) return false;
+					run.killedBy = "kill-action";
+					run.errorMessage = `${reason} (last activity: ${run.activity ?? "unknown"}).`;
+					controller.abort();
+					return true;
+				},
+			});
+			const onRunStart = (run: SubagentRunSnapshot, index: number): void =>
+				emitFeed({
+					type: "start",
+					run,
+					toolCallId,
+					index,
+					mode,
+					background,
+					...(items[index]?.name ? { taskName: items[index].name } : {}),
+					control: feedControl(run),
+				});
+			const onChildEvent = (run: SubagentRunSnapshot, event: Record<string, unknown>): void =>
+				emitFeed({ type: "event", run, event });
+
 			dashboard.register(toolCallId, mode, runs);
 
 			if (background) {
@@ -1166,8 +1208,11 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							groupId: toolCallId,
 							parentListening: background,
 							onControlReady,
+							onRunStart,
+							onChildEvent,
 							onRunFinished: (run) => {
 								controlRegistry.delete(run);
+								emitFeed({ type: "end", run });
 								deliverFinishedRun(run);
 							},
 							delivered: deliveredEarly,
@@ -1282,7 +1327,12 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					groupId: toolCallId,
 					parentListening: background,
 					onControlReady,
-					onRunFinished: (run) => controlRegistry.delete(run),
+					onRunStart,
+					onChildEvent,
+					onRunFinished: (run) => {
+						controlRegistry.delete(run);
+						emitFeed({ type: "end", run });
+					},
 					onChildMessage,
 					watchdog,
 					isolation,

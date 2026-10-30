@@ -25,15 +25,56 @@ export interface ToolActivity {
 	summary?: string;
 }
 
+/** Client capability flags sent in `hello.features` (v1 additions). */
+export const REMOTE_FEATURE_SUBAGENTS = "subagents";
+
+export type SubagentRunStatus = "running" | "done" | "failed" | "killed";
+
+/** `SessionSummary.subagent`: the run behind a `kind: "subagent"` session. */
+export interface SubagentInfo {
+	runId: string;
+	/** The parent's `subagent` tool call that launched this run (its transcript `tool` item). */
+	toolCallId?: string;
+	/** 0-based position in that call's `tasks` / `chain` (0 for a single task). */
+	index?: number;
+	/** The task's explicit `name`, when it had one. */
+	name?: string;
+	/** Named agent definition used, if any. */
+	agent?: string;
+	/** One line, ≤ 200 chars. */
+	task: string;
+	status: SubagentRunStatus;
+	startedAt: number;
+	endedAt?: number;
+	turns?: number;
+	toolCalls?: number;
+	/** Launched with the tool's background mode (the parent turn did not wait for it). */
+	background?: boolean;
+}
+
 export interface SessionSummary {
 	sessionId: string;
-	/** Session name, else first prompt line (≤60), else cwd basename. */
+	/**
+	 * Session name, else the tmux session name (see `tmux`), else first prompt line (≤60), else cwd
+	 * basename. Subagents: task name, else agent, else first task line.
+	 */
 	name: string;
 	cwd: string;
 	host: string;
 	pid: number;
-	/** headless = spawned by the hub via `session.spawn`. */
-	kind: "interactive" | "headless";
+	/**
+	 * headless = spawned by the hub via `session.spawn`. subagent = a run of a session's `subagent`
+	 * tool, served by its parent (only to clients whose `hello.features` has "subagents").
+	 */
+	kind: "interactive" | "headless" | "subagent";
+	/** kind "subagent": the session that launched it. */
+	parentSessionId?: string;
+	/** kind "subagent": the run. */
+	subagent?: SubagentInfo;
+	/** Subagent sessions this session launched and still lists (only when total > 0). */
+	subagents?: { running: number; total: number };
+	/** The tmux session (and window) this phi process runs in, raw values. */
+	tmux?: { session: string; window?: string };
 	status: SessionStatus;
 	model?: { provider: string; id: string; name?: string };
 	thinkingLevel?: string;
@@ -141,7 +182,10 @@ export interface RemoteError {
 // INTERNAL local wire: session <-> hub over hub.sock (NDJSON)
 // ---------------------------------------------------------------------------------------------
 
-/** Operations the hub asks a session to perform. */
+/**
+ * Operations the hub asks a session to perform. A `req` may carry `sessionId`: the session (its own
+ * id, or one of its subagent children's) the operation is for; absent means the session itself.
+ */
 export type SessionOp =
 	| { op: "snapshot"; args: { limit?: number } }
 	| { op: "history"; args: { before: string; limit?: number } }
@@ -171,6 +215,12 @@ export type SessionToHub =
 			spawnId?: string;
 	  }
 	| { t: "upsert"; session: SessionSummary }
+	/**
+	 * Register or update a subagent child session served by this connection (`kind: "subagent"`,
+	 * `parentSessionId` = the registered session). Its events use `event` with the child's id.
+	 */
+	| { t: "child.upsert"; session: SessionSummary }
+	| { t: "child.remove"; sessionId: string }
 	| { t: "event"; sessionId: string; event: LiveEvent }
 	| { t: "reply"; re: string; ok: true; data?: SessionOpReplyData }
 	| { t: "reply"; re: string; ok: false; error: RemoteError };
@@ -178,7 +228,7 @@ export type SessionToHub =
 /** Hub -> session. */
 export type HubToSession =
 	| { t: "registered"; hubId: string }
-	| ({ t: "req"; id: string } & SessionOp)
+	| ({ t: "req"; id: string; sessionId?: string } & SessionOp)
 	| { t: "bye"; reason: string };
 
 /**

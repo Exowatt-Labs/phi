@@ -95,6 +95,8 @@ export interface RunProcessOptions {
 	onControlReady?: (control: SubagentRunControl) => void;
 	/** Fired when a child calls message_parent, including non-interrupting progress. */
 	onChildMessage?: (run: SubagentRunSnapshot, report: SubagentReport) => void;
+	/** Every parsed record of the child's JSON stream, after the run was updated from it. */
+	onEvent?: (event: Record<string, unknown>) => void;
 	env?: Record<string, string>;
 	/** Generic hook invoked before spawn; returned values are merged into env. */
 	onSpawn?: (
@@ -761,7 +763,15 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 				} catch {
 					return;
 				}
+				if (!event || typeof event !== "object" || Array.isArray(event)) return;
 				handleEvent(event);
+				if (options.onEvent) {
+					try {
+						options.onEvent(event);
+					} catch {
+						// Observers never affect the run.
+					}
+				}
 			};
 
 			proc.stdout.on("data", (data) => {

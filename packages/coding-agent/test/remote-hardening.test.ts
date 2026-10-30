@@ -40,6 +40,12 @@ import {
 	buildLaunchdPlist,
 	buildSystemdUnit,
 	installService,
+	isTransientBootstrapError,
+	LAUNCHD_BOOTSTRAP_BACKOFF_MS,
+	LAUNCHD_BOOTSTRAP_RETRIES,
+	LAUNCHD_GONE_POLL_MS,
+	LAUNCHD_GONE_POLLS,
+	ServiceCommandError,
 	type ServiceSpec,
 	uninstallService,
 } from "../src/remote/hub/service.ts";
@@ -1035,26 +1041,28 @@ describe("D. launchd / systemd", () => {
 		expect(() => buildLaunchdPlist({ ...nasty, workingDirectory: "/a\u0000b" })).toThrow(/control/);
 	});
 
-	it("install and uninstall are idempotent and only talk to the service manager through the runner", () => {
+	it("install and uninstall are idempotent and only talk to the service manager through the runner", async () => {
 		for (const platform of ["darwin", "linux"] as const) {
 			const fakeHome = join(tmp, `svc-${platform}`);
 			const calls: string[] = [];
 			const run = (command: string, args: string[]) => {
 				calls.push(`${command} ${args.join(" ")}`);
-				if (args[0] === "bootout" || args.includes("disable")) throw new Error("not loaded");
+				if (args[0] === "bootout" || args[0] === "print" || args.includes("disable")) throw new Error("not loaded");
 			};
-			const deps = { run, home: fakeHome, uid: 501 };
-			const first = installService(nasty, platform, deps);
+			const deps = { run, home: fakeHome, uid: 501, sleep: async () => {} };
+			const first = await installService(nasty, platform, deps);
 			const content = readFileSync(first, "utf8");
-			const second = installService(nasty, platform, deps);
+			const second = await installService(nasty, platform, deps);
 			expect(second).toBe(first);
 			expect(readFileSync(second, "utf8")).toBe(content);
 			expect(first.startsWith(fakeHome)).toBe(true);
 			if (platform === "darwin") {
 				expect(calls).toEqual([
 					"launchctl bootout gui/501/com.exowatt.phi-remote",
+					"launchctl print gui/501/com.exowatt.phi-remote",
 					`launchctl bootstrap gui/501 ${first}`,
 					"launchctl bootout gui/501/com.exowatt.phi-remote",
+					"launchctl print gui/501/com.exowatt.phi-remote",
 					`launchctl bootstrap gui/501 ${first}`,
 				]);
 			} else {
@@ -1071,6 +1079,61 @@ describe("D. launchd / systemd", () => {
 			expect(existsSync(first)).toBe(false);
 			expect(uninstallService(platform, deps)).toBeUndefined();
 		}
+	});
+
+	it("macOS: waits for launchd to let go of the old hub, then retries a transient bootstrap failure", async () => {
+		const fakeHome = join(tmp, "svc-upgrade");
+		const calls: string[] = [];
+		const slept: number[] = [];
+		let stillLoaded = 2; // `print` finds the old instance twice after bootout
+		let bootstrapFailures = 1; // then the first bootstrap still hits EIO
+		const run = (command: string, args: string[]) => {
+			calls.push(`${command} ${args[0]}`);
+			if (args[0] === "print") {
+				if (stillLoaded-- > 0) return;
+				throw new ServiceCommandError("launchctl print failed: Could not find service", 113);
+			}
+			if (args[0] === "bootstrap" && bootstrapFailures-- > 0) {
+				throw new ServiceCommandError("launchctl bootstrap failed: Bootstrap failed: 5: Input/output error", 5);
+			}
+		};
+		const deps = { run, home: fakeHome, uid: 501, sleep: async (ms: number) => void slept.push(ms) };
+		const path = await installService(nasty, "darwin", deps);
+		expect(existsSync(path)).toBe(true);
+		expect(calls).toEqual([
+			"launchctl bootout",
+			"launchctl print",
+			"launchctl print",
+			"launchctl print",
+			"launchctl bootstrap",
+			"launchctl bootstrap",
+		]);
+		expect(slept).toEqual([LAUNCHD_GONE_POLL_MS, LAUNCHD_GONE_POLL_MS, LAUNCHD_BOOTSTRAP_BACKOFF_MS]);
+
+		// Error 37 is transient too; anything else fails at once; retries are bounded.
+		expect(
+			isTransientBootstrapError(
+				new Error("launchctl bootstrap failed: Bootstrap failed: 37: Operation already in progress"),
+			),
+		).toBe(true);
+		const fatal = vi.fn((_command: string, args: string[]) => {
+			if (args[0] === "print") throw new Error("not found");
+			if (args[0] === "bootstrap") throw new ServiceCommandError("Bootstrap failed: 119: Service is disabled", 119);
+		});
+		await expect(installService(nasty, "darwin", { ...deps, run: fatal })).rejects.toThrow(/119/);
+		expect(fatal.mock.calls.filter(([, args]) => args[0] === "bootstrap")).toHaveLength(1);
+		const stuck = vi.fn((_command: string, args: string[]) => {
+			if (args[0] === "print") throw new Error("not found");
+			if (args[0] === "bootstrap") throw new ServiceCommandError("Bootstrap failed: 5: Input/output error", 5);
+		});
+		await expect(installService(nasty, "darwin", { ...deps, run: stuck })).rejects.toThrow(/5: Input\/output/);
+		expect(stuck.mock.calls.filter(([, args]) => args[0] === "bootstrap")).toHaveLength(
+			LAUNCHD_BOOTSTRAP_RETRIES + 1,
+		);
+		// launchd never letting go is bounded too: at most LAUNCHD_GONE_POLLS checks, then bootstrap.
+		const lingering = vi.fn((_command: string, _args: string[]) => {});
+		await installService(nasty, "darwin", { ...deps, run: lingering });
+		expect(lingering.mock.calls.filter(([, args]) => args[0] === "print")).toHaveLength(LAUNCHD_GONE_POLLS);
 	});
 });
 

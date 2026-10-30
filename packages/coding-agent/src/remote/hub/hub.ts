@@ -28,6 +28,7 @@ import {
 	type PromptImage,
 	type PromptMode,
 	REMOTE_DEFAULT_PORT,
+	REMOTE_FEATURE_SUBAGENTS,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
 	type RemoteErrorCode,
@@ -121,6 +122,8 @@ interface SessionConn {
 	/** Set when this connection is a child the hub spawned. */
 	headless?: HeadlessChild;
 	pending: Map<string, PendingRequest>;
+	/** Subagent sessions this connection serves (`child.upsert`), all owned by `sessionId`. */
+	children: Set<string>;
 }
 
 interface SessionEntry {
@@ -143,6 +146,8 @@ interface AppClient {
 	subs: Map<string, "pending" | "active">;
 	focus: string | null;
 	helloTimer?: NodeJS.Timeout;
+	/** `hello.features`: optional protocol additions this app understands. */
+	features: Set<string>;
 }
 
 interface PendingSpawn {
@@ -165,6 +170,17 @@ const ACK_FRAMES = new Set([
 ]);
 
 const MAX_HEADLESS = 16;
+/** Subagent sessions one session connection may serve (the session side keeps 50). */
+const MAX_CHILDREN_PER_SESSION = 64;
+const MAX_FEATURES = 32;
+/** Requests a subagent session does not take. */
+const SUBAGENT_UNSUPPORTED = new Set([
+	"session.close",
+	"models.list",
+	"session.setModel",
+	"session.setThinking",
+	"commands.list",
+]);
 /** `commands.list`: at most this many entries, each description one line of ≤ 160 chars. */
 const MAX_COMMANDS = 500;
 const MAX_COMMAND_DESCRIPTION = 160;
@@ -697,6 +713,7 @@ export class Hub {
 			protocolParam: target.query.get("v") ?? target.query.get("protocol") ?? undefined,
 			subs: new Map(),
 			focus: null,
+			features: new Set(),
 		};
 		this.clients.add(client);
 		client.helloTimer = setTimeout(() => {
@@ -750,6 +767,23 @@ export class Hub {
 	private broadcast(frame: HubFrame): void {
 		const text = JSON.stringify(frame);
 		for (const client of this.clients) if (client.deviceId) client.ws.send(text);
+	}
+
+	/** Whether `client` may see `summary`: subagent sessions only reach apps that asked for them. */
+	private visibleTo(client: AppClient, summary: SessionSummary): boolean {
+		return summary.kind !== "subagent" || client.features.has(REMOTE_FEATURE_SUBAGENTS);
+	}
+
+	/** `session.upsert` / `session.remove` of `summary`, to the apps allowed to see it. */
+	private broadcastSession(summary: SessionSummary, frame: HubFrame): void {
+		if (summary.kind !== "subagent") {
+			this.broadcast(frame);
+			return;
+		}
+		const text = JSON.stringify(frame);
+		for (const client of this.clients) {
+			if (client.deviceId && this.visibleTo(client, summary)) client.ws.send(text);
+		}
 	}
 
 	private onClientMessage(client: AppClient, data: string | Buffer): void {
@@ -808,6 +842,11 @@ export class Hub {
 		}
 		if (client.helloTimer) clearTimeout(client.helloTimer);
 		client.helloTimer = undefined;
+		if (Array.isArray(frame.features)) {
+			for (const feature of frame.features.slice(0, MAX_FEATURES)) {
+				if (typeof feature === "string" && feature.length <= 64) client.features.add(feature);
+			}
+		}
 		client.deviceId = device.id;
 		client.ws.setMaxMessageBytes(MAX_MESSAGE);
 		const deviceName = isObject(frame.device) ? oneLine(str(frame.device.name) ?? "", 80) : "";
@@ -836,7 +875,11 @@ export class Hub {
 				this.send(client, { t: "pong", re: id });
 				return;
 			case "sessions.list":
-				this.send(client, { t: "sessions", re: id, sessions: this.sortedSummaries() });
+				this.send(client, {
+					t: "sessions",
+					re: id,
+					sessions: this.sortedSummaries().filter((summary) => this.visibleTo(client, summary)),
+				});
 				return;
 			case "session.subscribe":
 				this.subscribe(client, id, f);
@@ -889,6 +932,10 @@ export class Hub {
 							: undefined;
 				if (text === undefined || images === null || mode === undefined) {
 					this.fail(client, t, id, { code: "bad_request", message: "invalid prompt" });
+					return;
+				}
+				if (images && images.length > 0 && this.sessions.get(sid)?.summary.kind === "subagent") {
+					this.fail(client, t, id, { code: "bad_request", message: "a subagent takes text only" });
 					return;
 				}
 				const args = { text, mode, ...(images && images.length > 0 ? { images } : {}) };
@@ -1018,8 +1065,13 @@ export class Hub {
 			this.fail(client, t, re, { code: "bad_request", message: "sessionId is required" });
 			return undefined;
 		}
-		if (!this.sessions.has(sid)) {
+		const entry = this.sessions.get(sid);
+		if (!entry || !this.visibleTo(client, entry.summary)) {
 			this.fail(client, t, re, { code: "not_found", message: `no live session ${sid}` });
+			return undefined;
+		}
+		if (entry.summary.kind === "subagent" && SUBAGENT_UNSUPPORTED.has(t)) {
+			this.fail(client, t, re, { code: "bad_request", message: `${t} is not available on a subagent session` });
 			return undefined;
 		}
 		return sid;
@@ -1088,7 +1140,9 @@ export class Hub {
 	}
 
 	private recentCwds(): string[] {
-		const live = this.sortedSummaries().map((s) => s.cwd);
+		const live = this.sortedSummaries()
+			.filter((s) => s.kind !== "subagent")
+			.map((s) => s.cwd);
 		const now = Date.now();
 		if (!this.recentCwdsCache || now - this.recentCwdsCache.at > RECENT_CWDS_CACHE_MS) {
 			let persisted: string[] = [];
@@ -1206,7 +1260,7 @@ export class Hub {
 	private onIpcConnection(socket: Socket): void {
 		socket.on("error", () => {});
 		let kind: "unknown" | "session" | "ctl" | "rejected" = "unknown";
-		const conn: SessionConn = { socket, pending: new Map() };
+		const conn: SessionConn = { socket, pending: new Map(), children: new Set() };
 		const onMessage = (msg: unknown): void => {
 			try {
 				handle(msg);
@@ -1248,6 +1302,7 @@ export class Hub {
 			this.sessionConns.delete(conn);
 			this.failPending(conn, "session disconnected");
 			if (conn.sessionId) this.removeSession(conn.sessionId, conn);
+			for (const childId of [...conn.children]) this.removeSession(childId, conn);
 		});
 	}
 
@@ -1276,6 +1331,8 @@ export class Hub {
 			return;
 		}
 		const conn = entry.conn;
+		// A subagent session is served by its parent's connection: name the target.
+		const target = entry.summary.kind === "subagent" ? { sessionId } : {};
 		const id = `h${++this.reqSeq}`;
 		const timeoutMs = this.opts.requestTimeoutMs ?? 15_000;
 		const timer = setTimeout(() => {
@@ -1286,7 +1343,7 @@ export class Hub {
 			);
 		}, timeoutMs);
 		conn.pending.set(id, { callback, timer });
-		this.writeSession(conn, { t: "req", id, ...op } as HubToSession);
+		this.writeSession(conn, { t: "req", id, ...target, ...op } as HubToSession);
 	}
 
 	private handleRegister(conn: SessionConn, msg: Record<string, unknown>): void {
@@ -1383,12 +1440,58 @@ export class Hub {
 	private removeSession(sessionId: string, conn: SessionConn, replacedBy?: string): void {
 		const entry = this.sessions.get(sessionId);
 		if (!entry || entry.conn !== conn) return;
+		const isChild = entry.summary.kind === "subagent";
+		if (isChild) conn.children.delete(sessionId);
+		else {
+			// A session's subagent threads end with it (never "replaced": the new session has its own).
+			for (const childId of [...conn.children]) {
+				if (this.sessions.get(childId)?.summary.parentSessionId === sessionId) this.removeSession(childId, conn);
+			}
+		}
 		if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
 		if (entry.pushTimer) clearTimeout(entry.pushTimer);
 		this.sessions.delete(sessionId);
 		for (const client of this.clients) client.subs.delete(sessionId);
-		this.log(`session ${sessionId} removed${replacedBy ? ` (replaced by ${replacedBy})` : ""}`);
-		this.broadcast({ t: "session.remove", sessionId, ...(replacedBy ? { replacedBy } : {}) });
+		if (!isChild) this.log(`session ${sessionId} removed${replacedBy ? ` (replaced by ${replacedBy})` : ""}`);
+		this.broadcastSession(entry.summary, {
+			t: "session.remove",
+			sessionId,
+			...(replacedBy && !isChild ? { replacedBy } : {}),
+		});
+	}
+
+	/** `child.upsert`: a subagent session served by `conn`, under the session `conn` registered. */
+	private upsertChild(conn: SessionConn, value: unknown): void {
+		const parentId = conn.sessionId;
+		if (!parentId || !isObject(value) || !isObject(value.subagent)) return;
+		const parent = this.sessions.get(parentId);
+		if (!parent || parent.conn !== conn) return;
+		const childId = str(value.sessionId);
+		// Child ids are derived from the parent's, so one connection can never claim another's.
+		if (!childId || !childId.startsWith(`${parentId}~sa~`) || childId.length > 512) return;
+		const summary = this.normalizeSummary(value, conn);
+		if (!summary) return;
+		summary.kind = "subagent";
+		summary.parentSessionId = parentId;
+		summary.subagent = value.subagent as unknown as SessionSummary["subagent"];
+		delete summary.subagents;
+		delete summary.commandsVersion;
+		const existing = this.sessions.get(childId);
+		if (existing && existing.conn === conn) {
+			this.updateSummary(existing, summary);
+			return;
+		}
+		if (existing) {
+			// A stale connection still lists it; the newest one wins.
+			if (existing.upsertTimer) clearTimeout(existing.upsertTimer);
+			existing.conn.children.delete(childId);
+		} else if (conn.children.size >= MAX_CHILDREN_PER_SESSION) {
+			return;
+		}
+		conn.children.add(childId);
+		const entry: SessionEntry = { conn, summary, status: summary.status, lastUpsertAt: Date.now() };
+		this.sessions.set(childId, entry);
+		this.broadcastSession(summary, { t: "session.upsert", session: summary });
 	}
 
 	private handleSessionMessage(conn: SessionConn, msg: Record<string, unknown>): void {
@@ -1406,6 +1509,14 @@ export class Hub {
 				}
 				const entry = this.sessions.get(summary.sessionId);
 				if (entry && entry.conn === conn) this.updateSummary(entry, summary);
+				return;
+			}
+			case "child.upsert":
+				this.upsertChild(conn, msg.session);
+				return;
+			case "child.remove": {
+				const sid = str(msg.sessionId);
+				if (sid && conn.children.has(sid)) this.removeSession(sid, conn);
 				return;
 			}
 			case "event": {
@@ -1453,6 +1564,9 @@ export class Hub {
 		summary.host = str(value.host) ?? this.hostname;
 		summary.pid = typeof value.pid === "number" ? value.pid : 0;
 		summary.kind = conn.headless ? "headless" : value.kind === "headless" ? "headless" : "interactive";
+		// Only `child.upsert` makes subagent sessions (it sets these after normalizing).
+		delete summary.parentSessionId;
+		delete summary.subagent;
 		summary.status = value.status === "working" ? "working" : "idle";
 		summary.startedAt = typeof value.startedAt === "number" ? value.startedAt : now;
 		summary.lastActivityAt = typeof value.lastActivityAt === "number" ? value.lastActivityAt : now;
@@ -1465,6 +1579,9 @@ export class Hub {
 		if (summary.usage !== undefined && !isObject(summary.usage)) delete summary.usage;
 		if (summary.commandsVersion !== undefined && typeof summary.commandsVersion !== "string")
 			delete summary.commandsVersion;
+		if (summary.subagents !== undefined && !isObject(summary.subagents)) delete summary.subagents;
+		if (summary.tmux !== undefined && (!isObject(summary.tmux) || typeof summary.tmux.session !== "string"))
+			delete summary.tmux;
 		return summary;
 	}
 
@@ -1483,7 +1600,7 @@ export class Hub {
 			entry.upsertTimer = undefined;
 			if (this.sessions.get(entry.summary.sessionId) !== entry) return;
 			entry.lastUpsertAt = Date.now();
-			this.broadcast({ t: "session.upsert", session: entry.summary });
+			this.broadcastSession(entry.summary, { t: "session.upsert", session: entry.summary });
 		};
 		if (wait <= 0) fire();
 		else entry.upsertTimer = setTimeout(fire, wait);
@@ -1520,6 +1637,8 @@ export class Hub {
 	private setStatus(entry: SessionEntry, status: SessionStatus): void {
 		const previous = entry.status;
 		entry.status = status;
+		// Subagent threads never push: their parent's turn is what the user waits on.
+		if (entry.summary.kind === "subagent") return;
 		if (status === "working") {
 			if (entry.pushTimer) clearTimeout(entry.pushTimer);
 			entry.pushTimer = undefined;
