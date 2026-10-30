@@ -59,3 +59,55 @@ Ask one question: **would a user read this string, or would a program parse it?*
 Never publish this fork to public npm. `npm install -g @earendil-works/pi-coding-agent` installs
 **upstream pi**, unbranded; the phi-branded builds come from the internal feed only
 (see [Install phi](../install.md)).
+
+## The logo
+
+phi's logo is a Greek **φ** drawn from the same square blocks as upstream's π icon: a
+5 × 6 grid where each block is 117.36 units, Pi's own block size. `X` is a block:
+
+```
+..X..
+.XXX.
+X.X.X
+X.X.X
+.XXX.
+..X..
+```
+
+![phi logo](../assets/phi-icon.svg){ width="96" }
+
+The glyph is 586.8 × 704.16 units (`viewBox="0 0 586.8 704.16"`); centred in a square it uses
+`viewBox="-58.68 0 704.16 704.16"`. The path is:
+
+```
+M234.72 0H352.08V117.36H234.72ZM117.36 117.36H469.44V234.72H117.36ZM0 234.72H117.36V352.08H0Z
+M234.72 234.72H352.08V352.08H234.72ZM469.44 234.72H586.8V352.08H469.44ZM0 352.08H117.36V469.44H0Z
+M234.72 352.08H352.08V469.44H234.72ZM469.44 352.08H586.8V469.44H469.44Z
+M117.36 469.44H469.44V586.8H117.36ZM234.72 586.8H352.08V704.16H234.72Z
+```
+
+Like Pi's icon it has no brand colour: fill `#F5F5F5` on dark backgrounds and `#0F0F0F` on light
+ones. Where the background is unknown (favicon, Windows icon), the φ sits in a `#0F0F0F` rounded
+tile.
+
+In the terminal it is 5 cells × 3 lines of half blocks:
+
+```
+ ▄█▄
+█ █ █
+ ▀█▀
+```
+
+### Where it is used
+
+| Surface | File | Notes |
+|---|---|---|
+| TUI startup header | `packages/coding-agent/src/modes/interactive/components/pi-logo.ts` (`phiLogoLines`), header in `interactive-mode.ts` | Drawn when `APP_NAME` is `phi`, beside `phi vX` and the key hints. Apple Terminal (`supportsPiLogo()` false) gets the `phi` text wordmark. Upstream builds (no `piConfig.name`) keep the π logo and its click animation; φ has no easter egg. |
+| Docs site logo | `docs/assets/phi-logo.svg` (`theme.logo` in `mkdocs.yml`) | Bare `#F5F5F5` glyph on the gradient header. |
+| Docs favicon | `docs/assets/phi-icon.svg` (`theme.favicon`) | The dark tile. |
+| Windows executables and installer | `installer/windows/phi.ico`, set as `PhiIconPath` in `installer/windows/Directory.Build.props` and as `MUI_ICON`/`MUI_UNICON` in `installer/windows/package/installer.nsi` | 16–256 px, drawn per size with whole-pixel blocks so small sizes stay sharp. A build can still pass its own `-p:PhiIconPath=…`. |
+| P3 Code provider icon | `phiIcon` in Exowatt-Labs/p3code `packages/provider-pi/src/client.ts` | Model picker, thread rows, settings and mobile; upstream Pi keeps Pi's icon. |
+
+To regenerate the `.ico` after a change to the grid, draw each size with ImageMagick: a
+`#0F0F0F` rounded square, then each block as a `#F5F5F5` rectangle of `size / 8` pixels,
+and combine the sizes with `convert ico-16.png … ico-256.png phi.ico`.
