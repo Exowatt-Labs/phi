@@ -25,6 +25,8 @@ VIAddVersionKey "FileDescription" "Phi for Windows setup"
 VIAddVersionKey "LegalCopyright" "Copyright 2026 Exowatt"
 VIAddVersionKey "FileVersion" "${SETUP_VERSION}"
 !define MUI_ABORTWARNING
+!define MUI_ICON "..\phi.ico"
+!define MUI_UNICON "..\phi.ico"
 !define MUI_WELCOMEPAGE_TITLE "Phi for Windows"
 !define MUI_WELCOMEPAGE_TEXT "Install Phi, then connect the LiteLLM key minted for you.$\r$\n$\r$\nYour key belongs to your Windows account. Silent MDM deployment does not ask for it or configure SYSTEM.$\r$\n$\r$\nPrerequisite installation may require a restart. Setup never restarts your computer automatically."
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
