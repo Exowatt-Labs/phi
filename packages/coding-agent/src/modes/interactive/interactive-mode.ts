@@ -159,7 +159,7 @@ import { CustomEntryComponent } from "./components/custom-entry.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
-import { playArmin3d } from "./components/easter-egg-3d.lazy.ts";
+import { playArmin3d, playPiLogo3d } from "./components/easter-egg-3d.lazy.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
@@ -174,6 +174,7 @@ import {
 	formatAuthSelectorProviderType,
 	OAuthSelectorComponent,
 } from "./components/oauth-selector.ts";
+import { phiLogoLines, piLogoLines, piWordmark, supportsPiLogo } from "./components/pi-logo.ts";
 import { createLoginMenuSelector } from "./components/radius-login-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import { SessionSelectorComponent } from "./components/session-selector.ts";
@@ -269,7 +270,7 @@ class ExpandableText extends ThemedText implements Expandable {
 
 /**
  * The built-in header. Clicking its logo (the first two lines, after one column of padding) plays an easter egg.
- * phi shows its APP_NAME wordmark instead of the pi logo, so it never sets `onLogoClick`.
+ * phi draws its φ logo instead of the pi logo and never sets `onLogoClick`.
  */
 class BuiltInHeader extends ExpandableText {
 	onLogoClick: ((column: number, row: number) => void) | undefined;
@@ -1100,10 +1101,30 @@ export class InteractiveMode {
 		// Add header with keybindings from config (unless silenced)
 		if (this.shouldShowStartupHeader()) {
 			const showDetails = this.shouldShowStartupDetails();
-			// Built on demand so the header follows theme changes. phi keeps its APP_NAME wordmark and version
-			// on their own line instead of upstream's pi logo (and its logo-click animation).
-			const withLogo = (hints: string) =>
-				`${theme.bold(theme.fg("accent", APP_NAME))}${theme.fg("dim", ` v${this.version}`)}\n${hints}`;
+			// Built on demand so the header follows theme changes. The logo's first line carries the version,
+			// the next lines the first lines of key hints. Terminals that cannot render the logo get a
+			// wordmark line instead, with the key hints below it. phi draws its φ logo; upstream builds keep
+			// the pi logo and its logo-click animation.
+			const showLogo = supportsPiLogo();
+			const isPhi = APP_NAME === "phi";
+			const withLogo = (hints: string) => {
+				const version = theme.fg("dim", `v${this.version}`);
+				if (isPhi) {
+					const wordmark = `${theme.bold(theme.fg("accent", APP_NAME))} ${version}`;
+					if (!showLogo) return `${wordmark}\n${hints}`;
+					const [top, middle, bottom] = phiLogoLines();
+					const [first = "", second, ...rest] = hints.split("\n");
+					return [
+						`${top} ${wordmark}`,
+						`${middle} ${first}`,
+						second === undefined ? bottom : `${bottom} ${second}`,
+						...rest,
+					].join("\n");
+				}
+				if (!showLogo) return `${piWordmark()} ${version}\n${hints}`;
+				const [top, bottom] = piLogoLines();
+				return `${top} ${version}\n${bottom} ${hints}`;
+			};
 
 			// Build startup instructions using keybinding hint helpers
 			const hint = (keybinding: AppKeybinding, description: string) => keyHint(keybinding, description);
@@ -1158,6 +1179,7 @@ export class InteractiveMode {
 				1,
 				0,
 			);
+			if (showLogo && !isPhi) header.onLogoClick = (column, row) => playPiLogo3d(this.renderer, column, row);
 			this.builtInHeader = header;
 
 			// Setup UI layout
