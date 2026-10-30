@@ -103,6 +103,7 @@ In the terminal it is 5 cells × 3 lines of half blocks:
 | Surface | File | Notes |
 |---|---|---|
 | TUI startup header | `packages/coding-agent/src/modes/interactive/components/pi-logo.ts` (`phiLogoLines`), header in `interactive-mode.ts` | Drawn when `APP_NAME` is `phi`, beside `phi vX` and the key hints. Apple Terminal (`supportsPiLogo()` false) gets the `phi` text wordmark. Upstream builds (no `piConfig.name`) keep the π logo and its click animation; φ has no easter egg. |
+| OAuth callback page | `packages/ai/src/utils/oauth-page.ts` (`LOGO_SVG`) | The page `/login` opens in the browser; `#F5F5F5` on its fixed dark background. `packages/ai` has no app name, so this applies to every build of the fork. |
 | Docs site logo | `docs/assets/phi-logo.svg` (`theme.logo` in `mkdocs.yml`) | Bare `#F5F5F5` glyph on the gradient header. |
 | Docs favicon | `docs/assets/phi-icon.svg` (`theme.favicon`) | The dark tile. |
 | Windows executables and installer | `installer/windows/phi.ico`, set as `PhiIconPath` in `installer/windows/Directory.Build.props` and as `MUI_ICON`/`MUI_UNICON` in `installer/windows/package/installer.nsi` | 16–256 px, drawn per size with whole-pixel blocks so small sizes stay sharp. A build can still pass its own `-p:PhiIconPath=…`. |
