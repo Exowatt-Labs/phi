@@ -1,0 +1,6 @@
+<Project>
+  <!-- Every Windows executable carries the phi icon unless a build overrides PhiIconPath. -->
+  <PropertyGroup>
+    <PhiIconPath Condition="'$(PhiIconPath)' == ''">$(MSBuildThisFileDirectory)phi.ico</PhiIconPath>
+  </PropertyGroup>
+</Project>
