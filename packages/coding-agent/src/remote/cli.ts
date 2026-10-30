@@ -368,10 +368,15 @@ async function status(parsed: ParsedArgs): Promise<number> {
 	out(`  urls       ${s.urls.join("  ") || "(none reachable from a phone; bind a Tailscale or LAN address)"}`);
 	out(`  push       ${s.push ? "configured" : "off (phi remote push setup)"}`);
 	out(`  apps       ${s.apps} connected`);
-	out(`  sessions   ${s.sessions.length}`);
-	for (const session of s.sessions) {
+	// Subagent threads are listed under their parent as a count.
+	const sessions = s.sessions.filter((session) => session.kind !== "subagent");
+	out(`  sessions   ${sessions.length}`);
+	for (const session of sessions) {
 		const state = session.status === "working" ? chalk.yellow("working") : chalk.dim("idle   ");
-		out(`    ${state} ${session.name}  ${chalk.dim(`${session.kind} · ${session.cwd}`)}`);
+		const subagents = session.subagents
+			? ` · ${session.subagents.running}/${session.subagents.total} subagents running`
+			: "";
+		out(`    ${state} ${session.name}  ${chalk.dim(`${session.kind} · ${session.cwd}${subagents}`)}`);
 	}
 	out(`  devices    ${s.devices.length}`);
 	for (const device of s.devices) out(`    ${formatDevice(device)}`);
@@ -534,7 +539,7 @@ async function install(parsed: ParsedArgs): Promise<number> {
 		const deadline = Date.now() + 10_000;
 		while (Date.now() < deadline && (await probeHub())) await sleep(200);
 	}
-	const path = installService({
+	const path = await installService({
 		programArgs,
 		env: serviceEnvironment(),
 		logPath: hubLogPath(),

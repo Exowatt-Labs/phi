@@ -109,6 +109,23 @@ prefix (`/use-subs ...` runs `/skill:use-subs ...`) when nothing else has that n
 shows a skill prompt the way you typed it. See
 [Slash commands](remote-protocol.md#slash-commands-v1-addition) in the protocol.
 
+## Subagents
+
+When a session runs the `subagent` tool, each subagent shows up in the app as a thread of its own
+under that session. You can read its transcript while it works and after it finishes, steer it
+(a prompt is delivered after its current tool call, or after its turn with follow-up), and abort
+it. The session itself serves these threads from the subagents' output, so it does not matter
+whether they run in the background. They stay listed until the session ends or is replaced, at most
+50 per session; the oldest finished ones go first. Subagent threads never send a push, and the app
+sees them only if it says it supports them. See
+[Subagents](remote-protocol.md#subagents-v1-addition) in the protocol.
+
+## tmux names
+
+A session running inside tmux is named after its tmux session, unless you named it with `/name`.
+For a devbox tab (`devbox-<profile>-<n>-<title>`) the name is the tab's title. tmux's default
+numeric names (`0`, `1`, ...) are ignored. A rename shows up in the app within about 30 seconds.
+
 ## Push notifications
 
 The hub sends pushes directly to Apple Push Notification service (APNs). No third-party service is
@@ -161,7 +178,9 @@ Secrets are kept only in these files. phi never uses the macOS keychain for them
 first.
 
 - **macOS:** `~/Library/LaunchAgents/com.exowatt.phi-remote.plist`, loaded with
-  `launchctl bootstrap gui/$UID`.
+  `launchctl bootstrap gui/$UID`. On a reinstall, `install` unloads the old service and waits for
+  launchd to release it before loading the new one, and retries launchd's transient errors (5 and
+  37).
 - **Linux:** `~/.config/systemd/user/phi-remote.service`, enabled with `systemctl --user enable`
   and (re)started with `systemctl --user restart`.
 
@@ -181,8 +200,8 @@ move or reinstall phi.
   Tailscale address, Tailscale is not running on this machine. The hub binds the address within
   30 seconds of Tailscale coming up.
 - **A session is missing from the app.** Sessions connect when the hub's socket exists. Sessions
-  started before the hub connect on their own after a short delay. Nested subagent sessions are
-  never listed.
+  started before the hub connect on their own after a short delay. Subagents appear as threads under
+  the session that launched them, and only in app versions that support them.
 - **Port 7717 is in use.** Start the hub with `--port <n>`. Pairing links carry the port, so pair
   again afterwards.
 - **Logs:** `~/.pi/agent/remote/hub.log` and `headless.log`.

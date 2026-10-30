@@ -154,12 +154,27 @@ WantedBy=default.target
 /** Runs launchctl / systemctl. Injectable so tests never touch the machine's service manager. */
 export type ServiceCommandRunner = (command: string, args: string[]) => void;
 
+/** A failed service-manager command; `status` is its exit status when it ran. */
+export class ServiceCommandError extends Error {
+	readonly status?: number;
+
+	constructor(message: string, status?: number) {
+		super(message);
+		this.name = "ServiceCommandError";
+		this.status = status;
+	}
+}
+
 function execRunner(command: string, args: string[]): void {
 	try {
-		execFileSync(command, args, { stdio: ["ignore", "pipe", "pipe"] });
+		execFileSync(command, args, { stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 });
 	} catch (error) {
 		const stderr = (error as { stderr?: Buffer }).stderr?.toString().trim();
-		throw new Error(`${command} ${args.join(" ")} failed${stderr ? `: ${stderr}` : ""}`);
+		const status = (error as { status?: unknown }).status;
+		throw new ServiceCommandError(
+			`${command} ${args.join(" ")} failed${stderr ? `: ${stderr}` : ""}`,
+			typeof status === "number" ? status : undefined,
+		);
 	}
 }
 
@@ -167,6 +182,31 @@ export interface ServiceDeps {
 	run?: ServiceCommandRunner;
 	home?: string;
 	uid?: number;
+	/** Waits between launchctl polls and retries (tests pass one that does not wait). */
+	sleep?: (ms: number) => Promise<void>;
+}
+
+/** After `bootout`, how often and how many times to check that launchd let go of the old hub. */
+export const LAUNCHD_GONE_POLL_MS = 200;
+export const LAUNCHD_GONE_POLLS = 50;
+/** `bootstrap` retries on a transient launchd error, and the wait before each. */
+export const LAUNCHD_BOOTSTRAP_RETRIES = 5;
+export const LAUNCHD_BOOTSTRAP_BACKOFF_MS = 500;
+
+/**
+ * launchd's transient bootstrap failures: 5 (EIO, the old instance is still being torn down) and
+ * 37 (EALREADY, an operation on the label is in progress). Reported as `Bootstrap failed: 5: …`
+ * and as the exit status.
+ */
+export function isTransientBootstrapError(error: unknown): boolean {
+	const status = (error as { status?: unknown } | undefined)?.status;
+	if (status === 5 || status === 37) return true;
+	const message = error instanceof Error ? error.message : String(error);
+	return /\bfailed: (5|37):/.test(message);
+}
+
+function defaultSleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function runner(deps: ServiceDeps): (command: string, args: string[], ignoreErrors?: boolean) => void {
@@ -193,9 +233,18 @@ export function serviceInstalled(platform = process.platform, home = homedir()):
 /**
  * Write and (re)load the service. Idempotent: running it again replaces the definition and restarts
  * the hub with it (e.g. after phi moved). Returns the definition path.
+ *
+ * macOS: `bootout` returns before launchd has finished tearing the old instance down, and a
+ * `bootstrap` in that window fails with `5: Input/output error` (leaving no hub). So wait until
+ * `launchctl print` no longer finds the service, then bootstrap, retrying transient errors.
  */
-export function installService(spec: ServiceSpec, platform = process.platform, deps: ServiceDeps = {}): string {
+export async function installService(
+	spec: ServiceSpec,
+	platform = process.platform,
+	deps: ServiceDeps = {},
+): Promise<string> {
 	const run = runner(deps);
+	const sleep = deps.sleep ?? defaultSleep;
 	const home = deps.home ?? homedir();
 	const user = deps.uid ?? uid();
 	if (platform === "darwin") {
@@ -203,8 +252,25 @@ export function installService(spec: ServiceSpec, platform = process.platform, d
 		const plist = buildLaunchdPlist(spec);
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, plist, { mode: 0o644 });
-		run("launchctl", ["bootout", `gui/${user}/${LAUNCHD_LABEL}`], true);
-		run("launchctl", ["bootstrap", `gui/${user}`, path]);
+		const target = `gui/${user}/${LAUNCHD_LABEL}`;
+		run("launchctl", ["bootout", target], true);
+		for (let poll = 0; poll < LAUNCHD_GONE_POLLS; poll++) {
+			try {
+				run("launchctl", ["print", target]);
+			} catch {
+				break; // not found: launchd let go of it
+			}
+			await sleep(LAUNCHD_GONE_POLL_MS);
+		}
+		for (let attempt = 0; ; attempt++) {
+			try {
+				run("launchctl", ["bootstrap", `gui/${user}`, path]);
+				break;
+			} catch (error) {
+				if (attempt >= LAUNCHD_BOOTSTRAP_RETRIES || !isTransientBootstrapError(error)) throw error;
+				await sleep(LAUNCHD_BOOTSTRAP_BACKOFF_MS);
+			}
+		}
 		return path;
 	}
 	if (platform === "linux") {

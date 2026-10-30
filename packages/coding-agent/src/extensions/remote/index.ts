@@ -16,6 +16,7 @@ import { hostname } from "node:os";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
 import { hubLogPath, hubSocketPath } from "../../remote/paths.ts";
 import type { DeviceInfo, PairInfo } from "../../remote/protocol.ts";
+import { isSubagentFeedEvent, SUBAGENT_FEED_CHANNEL } from "../subagents/feed.ts";
 import { isNestedSubagent } from "../subagents/index.ts";
 import { SessionBridge } from "./bridge.ts";
 import { canConnect, ctlRequest, ensureHub } from "./control.ts";
@@ -212,6 +213,12 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 	pi.on("session_info_changed", () => guard(() => bridge?.onSummaryChanged()));
 	pi.on("session_compact", () => guard(() => bridge?.onTranscriptRewritten()));
 	pi.on("session_tree", () => guard(() => bridge?.onTranscriptRewritten()));
+	// Subagent runs of this session, served to the hub as its child threads (subagents/feed.ts).
+	pi.events.on(SUBAGENT_FEED_CHANNEL, (data) =>
+		guard(() => {
+			if (isSubagentFeedEvent(data)) bridge?.onSubagentFeed(data);
+		}),
+	);
 
 	pi.registerCommand("remote", {
 		description: "phi remote: pair a phone (QR code), or `devices` / `off`",

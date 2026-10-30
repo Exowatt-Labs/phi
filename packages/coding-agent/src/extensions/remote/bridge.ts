@@ -34,6 +34,7 @@ import type {
 	ToolActivity,
 	TranscriptItem,
 } from "../../remote/protocol.ts";
+import type { SubagentFeedEvent } from "../subagents/feed.ts";
 import {
 	buildCommandList,
 	type CommandListOptions,
@@ -42,6 +43,9 @@ import {
 	resolveSlash,
 } from "./commands.ts";
 import type { LinkLike } from "./link.ts";
+import { type ChildReply, ChildThreads, isChildSessionId } from "./subagents.ts";
+import { ITEM_INTERVAL_MS, STATE_INTERVAL_MS, SUMMARY_INTERVAL_MS } from "./throttle.ts";
+import { type ExecRunner, sessionDisplayName, TmuxNamer } from "./tmux.ts";
 import {
 	assistantItem,
 	assistantLine,
@@ -58,12 +62,7 @@ import {
 	walkBranch,
 } from "./transcript.ts";
 
-/** Item upserts (streaming text, partial tool output): at most 8 per second per item. */
-export const ITEM_INTERVAL_MS = 125;
-/** `state` events: at most 4 per second, trailing edge (the final state is always delivered). */
-export const STATE_INTERVAL_MS = 250;
-/** Session summary upserts: at most 2 per second. */
-export const SUMMARY_INTERVAL_MS = 500;
+export { ITEM_INTERVAL_MS, STATE_INTERVAL_MS, SUMMARY_INTERVAL_MS };
 /** Leaf check for entries that arrive without a live event (bash runs, custom messages, ...). */
 export const RECONCILE_INTERVAL_MS = 1000;
 export const DEFAULT_SNAPSHOT_LIMIT = 120;
@@ -167,6 +166,10 @@ export interface BridgeOptions {
 	 */
 	withCommandContext?: <T>(fn: (ctx: ExtensionCommandContext) => Promise<T>) => Promise<T>;
 	now?: () => number;
+	/** Environment for the tmux lookup (tests); defaults to `process.env`. */
+	env?: NodeJS.ProcessEnv;
+	/** Runs `tmux` (tests); defaults to `execFile`. */
+	execRunner?: ExecRunner;
 }
 
 export class SessionBridge {
@@ -199,6 +202,10 @@ export class SessionBridge {
 	private syncedLeaf: string | null | undefined;
 	private poll: ReturnType<typeof setInterval> | undefined;
 	private disposed = false;
+	/** The hub was reachable at some point in this bridge's life (subagent threads are kept from then on). */
+	private hadConnection = false;
+	private readonly children: ChildThreads;
+	private readonly tmux: TmuxNamer;
 
 	constructor(options: BridgeOptions) {
 		this.pi = options.pi;
@@ -217,6 +224,23 @@ export class SessionBridge {
 		} catch {
 			this.status = "idle";
 		}
+		this.children = new ChildThreads({
+			link: this.link,
+			host: this.host,
+			cwd: () => this.ctx.cwd,
+			parentId: () => this.registeredId,
+			recording: () => this.hadConnection || this.link.connected,
+			onCountsChanged: () => this.pushSummary(),
+			now: this.now,
+			guard: (fn) => this.guard(fn),
+		});
+		this.tmux = new TmuxNamer({
+			env: options.env,
+			run: options.execRunner,
+			now: this.now,
+			onChange: () => this.guard(() => this.pushSummary()),
+		});
+		this.tmux.refresh(true);
 	}
 
 	get kind(): SessionSummary["kind"] {
@@ -242,6 +266,8 @@ export class SessionBridge {
 		this.sentHashes.clear();
 		this.syncedLeaf = this.ctx.sessionManager.getLeafId();
 		const sessionId = this.ctx.sessionManager.getSessionId();
+		// Subagent threads belong to the session that launched them; the hub drops them with its id.
+		if (this.registeredId !== undefined && this.registeredId !== sessionId) this.children.forget();
 		const summary = this.summary(sessionId);
 		this.lastSummaryJson = JSON.stringify(summary);
 		const known = this.registeredId === sessionId;
@@ -255,6 +281,10 @@ export class SessionBridge {
 		// Apps still subscribed to this id from before must fetch a fresh snapshot.
 		if (known) this.link.send({ t: "event", sessionId, event: { type: "reset" } });
 		this.registeredId = sessionId;
+		this.hadConnection = true;
+		// The hub knows a connection's subagent threads only from this registration on.
+		this.children.announce();
+		this.tmux.refresh();
 		if (!this.poll) {
 			this.poll = setInterval(() => this.guard(() => this.tickPoll()), RECONCILE_INTERVAL_MS);
 			this.poll.unref?.();
@@ -264,12 +294,20 @@ export class SessionBridge {
 	onDisconnected(): void {
 		this.stopPoll();
 		this.cancelSlots();
+		this.children.onDisconnected();
 		this.hubId = undefined;
 	}
 
 	/** Droppable frames were lost under backpressure; subscribed apps must resubscribe. */
 	onDropped(): void {
 		this.sendReset();
+		this.children.resetAll();
+	}
+
+	/** A subagent run of this session started, streamed an event, or ended (subagents/feed.ts). */
+	onSubagentFeed(event: SubagentFeedEvent): void {
+		if (this.disposed) return;
+		this.children.onFeed(event);
 	}
 
 	onFrame(frame: HubToSession): void {
@@ -283,6 +321,8 @@ export class SessionBridge {
 
 	dispose(): void {
 		if (this.disposed) return;
+		// Subagent threads live and die with this session (replacement, reload, quit).
+		this.guard(() => this.children.dispose());
 		this.flushSlots();
 		this.disposed = true;
 		this.stopPoll();
@@ -652,6 +692,7 @@ export class SessionBridge {
 			return;
 		}
 		this.reconcile();
+		this.tmux.refresh();
 		this.pushSummary();
 	}
 
@@ -828,13 +869,20 @@ export class SessionBridge {
 		}
 		const activity = this.activity();
 		const commands = this.commandList();
+		const tmux = this.tmux.current;
+		const subagents = this.children.counts();
 		const usage = {
 			...(this.primed ? { costUsd: Math.round(this.costUsd * 10_000) / 10_000 } : {}),
 			...(contextPercent !== undefined ? { contextPercent } : {}),
 		};
 		return {
 			sessionId,
-			name: name ?? this.firstPrompt ?? (basename(cwd) || cwd),
+			name: sessionDisplayName({
+				explicit: name,
+				tmux,
+				firstPrompt: this.firstPrompt,
+				cwdName: basename(cwd) || cwd,
+			}),
 			cwd,
 			host: this.host,
 			pid: process.pid,
@@ -850,6 +898,8 @@ export class SessionBridge {
 			...(activity ? { activity } : {}),
 			...(Object.keys(usage).length > 0 ? { usage } : {}),
 			...(commands ? { commandsVersion: commandsVersion(commands) } : {}),
+			...(subagents ? { subagents } : {}),
+			...(tmux ? { tmux: { session: tmux.session, ...(tmux.window ? { window: tmux.window } : {}) } } : {}),
 		};
 	}
 
@@ -888,6 +938,21 @@ export class SessionBridge {
 	private async handleRequest(frame: ReqFrame): Promise<void> {
 		const id = typeof frame.id === "string" ? frame.id : undefined;
 		if (!id) return;
+		const target = typeof frame.sessionId === "string" ? frame.sessionId : undefined;
+		if (target && target !== this.registeredId && (this.children.has(target) || isChildSessionId(target))) {
+			let reply: ChildReply;
+			try {
+				reply = this.children.perform(target, String(frame.op), isRecord(frame.args) ? frame.args : {});
+			} catch (error) {
+				reply = {
+					ok: false,
+					error: { code: "internal", message: error instanceof Error ? error.message : String(error) },
+				};
+			}
+			if (reply.ok) this.link.send({ t: "reply", re: id, ok: true, data: reply.data });
+			else this.link.send({ t: "reply", re: id, ok: false, error: reply.error });
+			return;
+		}
 		let data: SessionOpReplyData;
 		try {
 			data = await this.perform(frame);

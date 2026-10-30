@@ -73,7 +73,7 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 
 | `t` | fields | reply |
 |---|---|---|
-| `hello` | `token`, `app: { version, build }`, `device?: { name }` | `welcome` or close 4401 |
+| `hello` | `token`, `app: { version, build }`, `device?: { name }`, `features?: string[]` (see [Subagents](#subagents-v1-addition)) | `welcome` or close 4401 |
 | `ping` | `id` | `pong` |
 | `sessions.list` | `id` | `sessions` |
 | `session.subscribe` | `id`, `sessionId`, `limit?` (default 120 items) | `session.snapshot`, then `session.event` stream |
@@ -120,11 +120,12 @@ Error codes: `not_found`, `bad_request`, `session_offline`, `forbidden`, `intern
 ```ts
 type SessionSummary = {
   sessionId: string;          // phi session id
-  name: string;               // session name, else first prompt line (≤60), else cwd basename
+  name: string;               // session name, else tmux session (v1 addition), else first prompt
+                              // line (≤60), else cwd basename
   cwd: string;
   host: string;               // hostname
   pid: number;
-  kind: "interactive" | "headless"; // headless = spawned by the hub
+  kind: "interactive" | "headless"; // headless = spawned by the hub; "subagent": see Subagents
   status: "working" | "idle";
   model?: { provider: string; id: string; name?: string };
   thinkingLevel?: string;
@@ -310,3 +311,117 @@ session with a new `sessionId`. The process stays connected, and the hub sends, 
 An app that sees `replacedBy` moves the open thread to `NEW` and subscribes to it (`session.subscribe`
 → snapshot). Without `replacedBy`, `reset` and `session.remove` mean what they always meant: a session
 that disconnects or ends is removed with no successor.
+
+## Subagents (v1 addition)
+
+Additive. A session's subagent runs (the `subagent` tool: single, parallel and chain tasks, in the
+foreground or in the background) are listed as sessions of their own, `kind: "subagent"`, children of
+the session that launched them. The parent's phi process serves them itself from each child's event
+stream (it already runs and watches every child), so they work while the run is live and after it
+has finished, with no change to the child processes.
+
+### Opt-in: `hello.features`
+
+| Direction | `t` | fields |
+|---|---|---|
+| client → hub | `hello` | ..., `features?: string[]` |
+
+`features` lists optional additions the app understands. With `"subagents"` in it the hub sends
+subagent sessions in `sessions`, `session.upsert` and `session.remove`. Without it the app never sees
+one: they are left out of `sessions`, their upserts and removes are not sent, and any request naming
+one fails as for an unknown session (`not_found`). Unknown features are ignored. At most 32 entries
+of ≤ 64 chars are read.
+
+### `SessionSummary` fields
+
+```ts
+type SessionSummary = {
+  // ...as above, plus:
+  kind: "interactive" | "headless" | "subagent";
+  // kind "subagent" only:
+  parentSessionId?: string;   // the session that launched it
+  subagent?: {
+    runId: string;
+    toolCallId?: string;      // the parent's `subagent` tool call (its transcript `tool` item)
+    index?: number;           // 0-based position in that call's `tasks` / `chain` (0 for `task`)
+    name?: string;            // the task's explicit `name`, when it had one
+    agent?: string;           // named agent definition used
+    task: string;             // one line, ≤ 200 chars
+    status: "running" | "done" | "failed" | "killed";
+    startedAt: number;        // ms epoch
+    endedAt?: number;
+    turns?: number;
+    toolCalls?: number;
+    background?: boolean;     // launched in the background (the parent's turn did not wait)
+  };
+  // any session that launched subagents still listed (absent when none):
+  subagents?: { running: number; total: number };
+};
+```
+
+- `sessionId` of a subagent session: `<parentSessionId>~sa~<runId>` (opaque to the app; use
+  `parentSessionId` to find the parent).
+- `name` = the task's `name` (a name repeated within one call gets ` #2`, ` #3`, as in the
+  terminal), else its `agent`, else the first line of the task (≤ 60 chars).
+- `status` is `working` while the run is running, then `idle`; `subagent.status` says how it ended
+  (`killed` = aborted from the phone, the `/subagents` viewer or the tool's kill action).
+- `cwd`, `host`, `model` (the model the run was launched with; `provider` may be `""` when only an
+  id is known), `thinkingLevel`, `activity`, `lastText`, `usage` (`costUsd`, `contextPercent`),
+  `startedAt` and `lastActivityAt` are filled like any session's. `pid` is the child process's
+  (the parent's until the child has started).
+  `commandsVersion` and `subagents` are never set on a subagent session.
+- Retention: listed until the parent session ends or is replaced; at most 50 per parent, the
+  oldest finished one is removed first (then the oldest).
+- A parent that starts subagents before any hub has seen it does not list those runs.
+
+### Requests on a subagent session
+
+| Request | Effect |
+|---|---|
+| `session.subscribe`, `session.history` | As for any session: snapshot then live `item.upsert` / `state` events, same item kinds, ids and throttles. |
+| `session.prompt` | Running: delivered to the run through its control channel; `auto` and `steer` steer it (after its current tool call), `followUp` queues it after its current turn; a run waiting on a question (`message_parent`) gets the text as the answer. `ack ok:true` = written to the run. Finished: `ack ok:false bad_request "subagent finished"`. `images` → `bad_request`. |
+| `session.abort` | Kills the run (as the tool's kill action does); `ack ok:true`, also when it has already finished. |
+| `session.close`, `models.list`, `session.setModel`, `session.setThinking`, `commands.list` | `bad_request` (in the request's failure shape, clarification 2). |
+
+- No push notification is ever sent for a subagent session.
+- When the parent session ends, disconnects or is replaced (`/new`, `/resume`, ...), each of its
+  subagent sessions gets `session.remove { sessionId }` (no `replacedBy`), before the parent's own
+  `session.remove`.
+
+### Subagent transcript
+
+- The first item is the task: `{ id: "u:task", kind: "user", text: <task> }` (`ts` = run start).
+- Then the child's messages as for any session: `assistant` items (streamed), one `tool` item per
+  tool call (`t:<assistantTs>:<toolCallId>`), `note` items for displayed custom messages and
+  compactions. A prompt sent from the phone appears as a `user` item with the text as typed.
+  Messages from the parent agent (the tool's message action) appear as `user` items starting
+  `[message from your parent agent]`.
+- Kept in memory by the parent process: at most 500 items and about 512 KiB per subagent; beyond that
+  the oldest are dropped and the first item becomes a `note` ("N earlier items are no longer
+  kept."). Tool output is truncated as for any session.
+
+### The `subagent` tool item in the parent's transcript
+
+Unchanged kind (`tool`, `name: "subagent"`), so it renders as a card. `summary` is one line:
+`3 subagents: ws-a, ws-b, scout` (each task's name, else agent, else first line), `2 subagents
+(chain): plan → build`, `1 subagent: <name>`, `subagent  status`, `subagent  kill ws-a`,
+`subagent  message ws-a  <text>`. `args` keeps its shape within the ~4 KB cap: `tasks` / `chain`
+stay an array with every task's `name`, `agent`, `model`, `cwd`, `timeoutSeconds`; only the `task`
+texts are shortened. The child sessions of that call are the ones whose `subagent.toolCallId` is the
+item's `toolCallId`, in `subagent.index` order.
+
+## tmux session names (v1 addition)
+
+Additive. A phi process running inside tmux reports its tmux session:
+
+```ts
+type SessionSummary = {
+  // ...as above, plus:
+  tmux?: { session: string; window?: string };  // raw tmux session and window names
+};
+```
+
+`name` precedence: an explicit session name (`/name`) always wins; else the tmux session name;
+else the first prompt line; else the cwd basename. A tmux session named by a devbox tab
+(`devbox-<profile>-<n>-<title>`) gives `<title>`; tmux's default numeric names (`0`, `1`, ...) are
+not used. Renames reach the app within about 30 s. The app may show `tmux.session` as a subtle tag.
