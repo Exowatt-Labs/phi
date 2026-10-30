@@ -1,6 +1,9 @@
 <p align="center">
-  <a href="https://pi.dev">
-    <img alt="Pi logo" src="https://pi.dev/logo-auto.svg" width="128">
+  <a href="https://phi.docs.exowatt.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/phi-logo.svg">
+      <img alt="phi logo" src="../../docs/assets/phi-logo-light.svg" width="128">
+    </picture>
   </a>
 </p>
 <p align="center">
