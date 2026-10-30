@@ -18,6 +18,7 @@ import { basename } from "node:path";
 import { getSessionsDir, VERSION } from "../../config.ts";
 import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubSocketPath } from "../paths.ts";
 import {
+	type CommandInfo,
 	type ControlToHub,
 	type DeviceInfo,
 	type HubToControl,
@@ -164,6 +165,10 @@ const ACK_FRAMES = new Set([
 ]);
 
 const MAX_HEADLESS = 16;
+/** `commands.list`: at most this many entries, each description one line of ≤ 160 chars. */
+const MAX_COMMANDS = 500;
+const MAX_COMMAND_DESCRIPTION = 160;
+const COMMAND_SOURCES = new Set(["builtin", "extension", "prompt", "skill"]);
 const IMAGE_MIME_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const MAX_PAIR_BODY = 16 * 1024;
 /** Largest frame accepted before `hello` authenticates the socket (the hello itself is tiny). */
@@ -953,6 +958,15 @@ export class Hub {
 				this.forward(client, t, id, sid, { op: "setThinking", args: { level } }, () => this.sendAck(client, id));
 				return;
 			}
+			case "commands.list": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				this.forward(client, t, id, sid, { op: "commands", args: {} }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					this.send(client, { t: "commands", re: id, sessionId: sid, commands: sanitizeCommands(d.commands) });
+				});
+				return;
+			}
 			case "cwds.recent":
 				this.send(client, { t: "cwds", re: id, cwds: this.recentCwds() });
 				return;
@@ -1327,7 +1341,7 @@ export class Hub {
 	 */
 	private adoptSession(conn: SessionConn, summary: SessionSummary): void {
 		const id = summary.sessionId;
-		if (conn.sessionId && conn.sessionId !== id) this.removeSession(conn.sessionId, conn);
+		if (conn.sessionId && conn.sessionId !== id) this.replaceSession(conn.sessionId, id, conn);
 		if (conn.headless) conn.headless.sessionId = id;
 		const existing = this.sessions.get(id);
 		if (existing && existing.conn === conn) {
@@ -1348,15 +1362,33 @@ export class Hub {
 		this.broadcast({ t: "session.upsert", session: summary });
 	}
 
-	private removeSession(sessionId: string, conn: SessionConn): void {
+	/**
+	 * The process behind `conn` switched sessions (/new, /resume, /fork): subscribers of the old id
+	 * get a `reset` naming its successor, then everyone gets the removal with the same pointer.
+	 */
+	private replaceSession(oldId: string, newId: string, conn: SessionConn): void {
+		const entry = this.sessions.get(oldId);
+		if (!entry || entry.conn !== conn) return;
+		const frame = JSON.stringify({
+			t: "session.event",
+			sessionId: oldId,
+			event: { type: "reset", replacedBy: newId },
+		} satisfies HubFrame);
+		for (const client of this.clients) {
+			if (client.deviceId && client.subs.has(oldId)) client.ws.send(frame);
+		}
+		this.removeSession(oldId, conn, newId);
+	}
+
+	private removeSession(sessionId: string, conn: SessionConn, replacedBy?: string): void {
 		const entry = this.sessions.get(sessionId);
 		if (!entry || entry.conn !== conn) return;
 		if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
 		if (entry.pushTimer) clearTimeout(entry.pushTimer);
 		this.sessions.delete(sessionId);
 		for (const client of this.clients) client.subs.delete(sessionId);
-		this.log(`session ${sessionId} removed`);
-		this.broadcast({ t: "session.remove", sessionId });
+		this.log(`session ${sessionId} removed${replacedBy ? ` (replaced by ${replacedBy})` : ""}`);
+		this.broadcast({ t: "session.remove", sessionId, ...(replacedBy ? { replacedBy } : {}) });
 	}
 
 	private handleSessionMessage(conn: SessionConn, msg: Record<string, unknown>): void {
@@ -1431,6 +1463,8 @@ export class Hub {
 		if (summary.activity !== undefined && !isObject(summary.activity)) delete summary.activity;
 		if (summary.model !== undefined && !isObject(summary.model)) delete summary.model;
 		if (summary.usage !== undefined && !isObject(summary.usage)) delete summary.usage;
+		if (summary.commandsVersion !== undefined && typeof summary.commandsVersion !== "string")
+			delete summary.commandsVersion;
 		return summary;
 	}
 
@@ -1710,6 +1744,30 @@ function limitArg(value: unknown): number | null {
 	if (value === undefined || value === null) return 120;
 	if (typeof value !== "number" || !Number.isFinite(value) || value < 1) return null;
 	return Math.min(500, Math.floor(value));
+}
+
+/**
+ * A session's `commands` reply as the contract states it: well-formed entries only, descriptions on
+ * one line of ≤ 160 chars, at most 500 entries.
+ */
+export function sanitizeCommands(value: unknown): CommandInfo[] {
+	if (!Array.isArray(value)) return [];
+	const commands: CommandInfo[] = [];
+	for (const item of value) {
+		if (commands.length >= MAX_COMMANDS) break;
+		if (!isObject(item) || typeof item.name !== "string" || typeof item.source !== "string") continue;
+		const name = item.name.trim();
+		if (!name || /\s/.test(name) || name.length > 200 || !COMMAND_SOURCES.has(item.source)) continue;
+		const description = oneLine(item.description, MAX_COMMAND_DESCRIPTION);
+		const argumentHint = oneLine(item.argumentHint, 80);
+		commands.push({
+			name,
+			...(description ? { description } : {}),
+			source: item.source as CommandInfo["source"],
+			...(argumentHint ? { argumentHint } : {}),
+		});
+	}
+	return commands;
 }
 
 /** Validate prompt images; null when malformed, undefined when absent. */

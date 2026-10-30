@@ -43,6 +43,26 @@ export interface SessionSummary {
 	lastText?: string;
 	activity?: ToolActivity;
 	usage?: { costUsd?: number; contextPercent?: number };
+	/**
+	 * Opaque version of the session's slash-command list (`commands.list`); changes whenever the list
+	 * does (/reload, an extension registering a command, discovered skills). Compare for equality only.
+	 * Absent on sessions that predate slash commands.
+	 */
+	commandsVersion?: string;
+}
+
+/** Where a slash command comes from. */
+export type CommandSource = "builtin" | "extension" | "prompt" | "skill";
+
+/** One slash command the session accepts as `/name args` in `session.prompt`. */
+export interface CommandInfo {
+	/** What the user types after the slash, e.g. `compact`, `skill:use-subs`, `mcp`. */
+	name: string;
+	/** Single line, ≤ 160 chars. */
+	description?: string;
+	source: CommandSource;
+	/** e.g. `<name>`, `[instructions]`. */
+	argumentHint?: string;
 }
 
 export interface LiveState {
@@ -82,7 +102,11 @@ export type TranscriptItem =
 export type LiveEvent =
 	| { type: "item.upsert"; item: TranscriptItem }
 	| { type: "state"; state: LiveState }
-	| { type: "reset" };
+	/**
+	 * Resubscribe. `replacedBy` (hub-generated): this session was replaced by that one on the same
+	 * phi process (/new, /resume, /fork); subscribe to it instead.
+	 */
+	| { type: "reset"; replacedBy?: string };
 
 export interface ModelInfo {
 	provider: string;
@@ -126,12 +150,14 @@ export type SessionOp =
 	| { op: "models"; args: Record<string, never> }
 	| { op: "setModel"; args: { provider: string; modelId: string } }
 	| { op: "setThinking"; args: { level: string } }
+	| { op: "commands"; args: Record<string, never> }
 	| { op: "close"; args: Record<string, never> };
 
 export type SessionOpReplyData =
 	| { items: TranscriptItem[]; hasMore: boolean; state: LiveState } // snapshot
 	| { items: TranscriptItem[]; hasMore: boolean } // history
 	| ModelsPayload // models
+	| { commands: CommandInfo[] } // commands
 	| Record<string, never>; // everything else
 
 /** Session -> hub. */

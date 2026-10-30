@@ -8,6 +8,8 @@ export interface SlashCommandInfo {
 	description?: string;
 	source: SlashCommandSource;
 	sourceInfo: SourceInfo;
+	/** Usage hint for the arguments (prompt templates' `argument-hint`), e.g. `<file>`. */
+	argumentHint?: string;
 }
 
 export interface BuiltinSlashCommand {

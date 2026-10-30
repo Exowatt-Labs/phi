@@ -11,6 +11,7 @@
  * which registers the new session id on the same connection.
  */
 
+import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
 import { hubLogPath, hubSocketPath } from "../../remote/paths.ts";
@@ -23,6 +24,13 @@ import { showDevices, showPairing } from "./ui.ts";
 
 /** How long a parked connection waits for the replacement session before closing. */
 const PARK_MS = 30_000;
+/** How long a bridge action waits for its `/remote` dispatch to start. */
+const ACTION_START_MS = 5_000;
+/**
+ * `/remote <prefix><token>` runs one action the bridge queued (a slash command from the phone that
+ * needs a command context, such as `/new`). Tokens are random and single use.
+ */
+const ACTION_PREFIX = "--bridge-action=";
 
 interface Parked {
 	link: HubLink;
@@ -88,6 +96,47 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 	let sessionCtx: ExtensionContext | undefined;
 	let link: HubLink | undefined;
 	let bridge: SessionBridge | undefined;
+	const actions = new Map<string, (ctx: ExtensionCommandContext) => Promise<void>>();
+
+	/**
+	 * Run `fn` with the command context a slash command typed in the terminal gets: it is dispatched
+	 * as `/remote <token>` through the session's own command path, so session control (newSession)
+	 * behaves exactly as for a command from the terminal, in every mode.
+	 */
+	const withCommandContext = <T>(fn: (ctx: ExtensionCommandContext) => Promise<T>): Promise<T> =>
+		new Promise<T>((resolve, reject) => {
+			// Only while `/remote` is unambiguously this extension's command: with a duplicate it is
+			// renamed `remote:<n>`, and `/remote ...` would reach the model as text.
+			const own = pi.getCommands().some((command) => command.source === "extension" && command.name === "remote");
+			if (!own) {
+				reject(new Error("the /remote command is not available in this session"));
+				return;
+			}
+			const token = randomUUID();
+			const timer = setTimeout(() => {
+				if (actions.delete(token)) reject(new Error("the session did not run the command"));
+			}, ACTION_START_MS);
+			timer.unref();
+			actions.set(token, async (ctx) => {
+				clearTimeout(timer);
+				try {
+					resolve(await fn(ctx));
+				} catch (error) {
+					reject(error);
+				}
+			});
+			pi.sendUserMessage(`/remote ${ACTION_PREFIX}${token}`, { expandPromptTemplates: true });
+		});
+
+	/** The action queued under `args`, removed so it runs once; undefined for any other `/remote` use. */
+	const takeAction = (args: string): ((ctx: ExtensionCommandContext) => Promise<void>) | undefined => {
+		const trimmed = args.trim();
+		if (!trimmed.startsWith(ACTION_PREFIX)) return undefined;
+		const token = trimmed.slice(ACTION_PREFIX.length);
+		const action = actions.get(token);
+		actions.delete(token);
+		return action;
+	};
 
 	const activate = (ctx: ExtensionContext): void => {
 		if (bridge || shared.off || !remoteModeEligible(ctx.mode)) return;
@@ -102,6 +151,7 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 			spawnId: process.env.PHI_REMOTE_SPAWN_ID || undefined,
 			previousSessionId: adopted ? parked?.sessionId : undefined,
 			shutdown: () => shutdownGracefully(ctx),
+			withCommandContext,
 		});
 		link = current;
 		bridge = created;
@@ -171,6 +221,12 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 				{ value: "off", label: "off", description: "Disconnect this session from phi remote until restart" },
 			].filter((item) => item.value.startsWith(prefix.trim().toLowerCase())),
 		handler: async (args, ctx) => {
+			const action = takeAction(args);
+			if (action) {
+				await action(ctx);
+				return;
+			}
+			if (args.trim().startsWith(ACTION_PREFIX)) return; // expired or already used: nothing to do
 			try {
 				await runRemoteCommand(args.trim().toLowerCase(), ctx);
 			} catch (error) {

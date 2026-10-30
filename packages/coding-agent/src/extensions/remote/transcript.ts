@@ -214,8 +214,27 @@ export function toolCallsOf(message: AssistantMessage): ToolCallInfo[] {
 // Messages
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * Same pattern as `parseSkillBlock` (core/agent-session.ts), which renders an expanded `/skill:` prompt
+ * in the TUI; kept here so this pure module does not import the session.
+ */
+const SKILL_BLOCK = /^<skill name="([^"]+)" location="([^"]+)">\n([\s\S]*?)\n<\/skill>(?:\n\n([\s\S]+))?$/;
+
+/**
+ * A user prompt as the user typed it: an expanded skill (`<skill name="x" ...>body</skill>\n\nargs`)
+ * reads `/skill:x args`, the way the TUI shows a collapsed skill block followed by the request.
+ */
+export function typedUserText(text: string): string {
+	if (!text.startsWith("<skill ")) return text;
+	const match = SKILL_BLOCK.exec(text);
+	if (!match) return text;
+	const request = match[4]?.trim();
+	return request ? `/skill:${match[1]} ${request}` : `/skill:${match[1]}`;
+}
+
 export function userItem(message: { content: unknown; timestamp: number }, id?: string): UserItem {
-	const { text, images } = contentParts(message.content);
+	const { text: raw, images } = contentParts(message.content);
+	const text = typedUserText(raw);
 	return {
 		id: id ?? itemIds.user(message.timestamp),
 		ts: message.timestamp,
@@ -262,7 +281,7 @@ export function assistantLine(message: AssistantMessage): string | undefined {
 
 /** First non-empty line of a user message, ≤60 chars. */
 export function promptLine(content: unknown): string | undefined {
-	const { text } = contentParts(content);
+	const text = typedUserText(contentParts(content).text);
 	const line = text
 		.split("\n")
 		.map((part) => part.trim())

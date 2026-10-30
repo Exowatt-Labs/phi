@@ -344,22 +344,162 @@ describe("routing to sessions", () => {
 		await app.sync();
 	});
 
-	it("treats a new register on the same connection as remove(old) + add(new)", async () => {
+	it("treats a new register on the same connection as a replacement: reset(replacedBy) + remove(old) + add(new)", async () => {
+		await startHub();
+		const { token } = await pairDevice();
+		const app = await connectApp(token);
+		const bystander = await connectApp(token);
+		const session = await connectSession();
+		await session.register(summary("old"));
+		await app.messages.next((m) => m.t === "session.upsert" && m.session.sessionId === "old");
+		app.send({ t: "session.subscribe", id: "sub", sessionId: "old" });
+		const snap = await session.nextReq("snapshot");
+		session.reply(snap.id, { items: [], hasMore: false, state: { status: "idle" } });
+		await app.messages.next((m) => m.t === "session.snapshot" && m.re === "sub");
+
+		await session.register(summary("new"));
+		// The subscriber learns the successor first, then everyone sees the removal and the new session.
+		const reset = await app.messages.next((m) => m.t === "session.event");
+		expect(reset).toEqual({
+			t: "session.event",
+			sessionId: "old",
+			event: { type: "reset", replacedBy: "new" },
+		});
+		expect(await app.messages.next((m) => m.t === "session.remove")).toEqual({
+			t: "session.remove",
+			sessionId: "old",
+			replacedBy: "new",
+		});
+		expect(
+			(await app.messages.next((m) => m.t === "session.upsert" && m.session.sessionId === "new")).session,
+		).toMatchObject({
+			sessionId: "new",
+		});
+		const resetAt = app.messages.all.findIndex((m) => m.t === "session.event");
+		expect(resetAt).toBeLessThan(app.messages.all.findIndex((m) => m.t === "session.remove"));
+		// Not subscribed: no reset, but the same removal pointer.
+		expect(await bystander.messages.next((m) => m.t === "session.remove")).toEqual({
+			t: "session.remove",
+			sessionId: "old",
+			replacedBy: "new",
+		});
+		await bystander.sync();
+		expect(bystander.messages.all.some((m) => m.t === "session.event")).toBe(false);
+
+		app.send({ t: "sessions.list", id: "l" });
+		const list = await app.messages.next((m) => m.t === "sessions");
+		expect(list.sessions.map((s: { sessionId: string }) => s.sessionId)).toEqual(["new"]);
+		// A plain disconnect is a removal without a successor.
+		session.close();
+		expect(await app.messages.next((m) => m.t === "session.remove")).toEqual({
+			t: "session.remove",
+			sessionId: "new",
+		});
+	});
+
+	it("routes commands.list to the session, normalises the reply and reports errors as error frames", async () => {
 		await startHub();
 		const { token } = await pairDevice();
 		const app = await connectApp(token);
 		const session = await connectSession();
-		await session.register(summary("old"));
-		await app.messages.next((m) => m.t === "session.upsert" && m.session.sessionId === "old");
-		await session.register(summary("new"));
-		expect(await app.messages.next((m) => m.t === "session.remove")).toEqual({
-			t: "session.remove",
-			sessionId: "old",
+		await session.register(summary("s1", { commandsVersion: "3-abc" }));
+		expect(
+			(await app.messages.next((m) => m.t === "session.upsert" && m.session.sessionId === "s1")).session
+				.commandsVersion,
+		).toBe("3-abc");
+
+		app.send({ t: "commands.list", id: "c1", sessionId: "s1" });
+		const req = await session.nextReq("commands");
+		expect(req.args).toEqual({});
+		const many = Array.from({ length: 600 }, (_, i) => ({ name: `p${i}`, source: "prompt" }));
+		session.reply(req.id, {
+			commands: [
+				{ name: "new", description: "Start a new session", source: "builtin" },
+				{ name: "skill:x", description: `line one\n  line two ${"y".repeat(300)}`, source: "skill" },
+				{ name: "bad name", source: "extension" },
+				{ name: "weird", source: "plugin" },
+				{ name: 42, source: "prompt" },
+				"junk",
+				...many,
+			],
 		});
-		expect((await app.messages.next((m) => m.t === "session.upsert")).session.sessionId).toBe("new");
-		app.send({ t: "sessions.list", id: "l" });
-		const list = await app.messages.next((m) => m.t === "sessions");
-		expect(list.sessions.map((s: { sessionId: string }) => s.sessionId)).toEqual(["new"]);
+		const reply = await app.messages.next((m) => m.re === "c1");
+		expect(reply.t).toBe("commands");
+		expect(reply.sessionId).toBe("s1");
+		expect(reply.commands).toHaveLength(500);
+		expect(reply.commands[0]).toEqual({ name: "new", description: "Start a new session", source: "builtin" });
+		expect(reply.commands[1].name).toBe("skill:x");
+		expect(reply.commands[1].description).toHaveLength(160);
+		expect(reply.commands[1].description.startsWith("line one line two y")).toBe(true);
+		expect(reply.commands[2]).toEqual({ name: "p0", source: "prompt" });
+
+		// The session does not know the op (an older phi): its bad_request comes back as an error frame.
+		app.send({ t: "commands.list", id: "c2", sessionId: "s1" });
+		const old = await session.nextReq("commands");
+		session.send({
+			t: "reply",
+			re: old.id,
+			ok: false,
+			error: { code: "bad_request", message: "unknown op: commands" },
+		});
+		expect(await app.messages.next((m) => m.re === "c2")).toEqual({
+			t: "error",
+			re: "c2",
+			code: "bad_request",
+			message: "unknown op: commands",
+		});
+
+		// A garbage reply is an empty list, not a crash.
+		app.send({ t: "commands.list", id: "c3", sessionId: "s1" });
+		session.reply((await session.nextReq("commands")).id, { commands: "nope" });
+		expect(await app.messages.next((m) => m.re === "c3")).toEqual({
+			t: "commands",
+			re: "c3",
+			sessionId: "s1",
+			commands: [],
+		});
+
+		// Unknown session, missing sessionId, missing id.
+		app.send({ t: "commands.list", id: "c4", sessionId: "nope" });
+		expect(await app.messages.next((m) => m.re === "c4")).toMatchObject({ t: "error", code: "not_found" });
+		app.send({ t: "commands.list", id: "c5" });
+		expect(await app.messages.next((m) => m.re === "c5")).toMatchObject({ t: "error", code: "bad_request" });
+		app.send({ t: "commands.list", sessionId: "s1" });
+		expect(await app.messages.next((m) => m.t === "error" && m.re === undefined)).toMatchObject({
+			code: "bad_request",
+		});
+
+		// No answer in time: session_offline.
+		app.send({ t: "commands.list", id: "c6", sessionId: "s1" });
+		await session.nextReq("commands");
+		expect(await app.messages.next((m) => m.re === "c6", 2000)).toMatchObject({
+			t: "error",
+			code: "session_offline",
+		});
+
+		// A bad commandsVersion type is dropped from the summary.
+		session.send({ t: "upsert", session: summary("s1", { name: "renamed", commandsVersion: 7 as never }) });
+		const upsert = await app.messages.next((m) => m.t === "session.upsert" && m.session.name === "renamed");
+		expect(upsert.session).not.toHaveProperty("commandsVersion");
+	});
+
+	it("answers commands.list for a disconnected session with session_offline and needs a paired client", async () => {
+		await startHub();
+		const { token } = await pairDevice();
+		const app = await connectApp(token);
+		const session = await connectSession();
+		await session.register(summary("s1"));
+		await app.messages.next((m) => m.t === "session.upsert");
+		// Before hello, any frame other than hello closes the socket (4401): no listing without a token.
+		const stranger = await connectApp();
+		stranger.send({ t: "commands.list", id: "x", sessionId: "s1" });
+		expect((await stranger.closed).code).toBe(4401);
+		// The owning connection is gone but the entry is still known for a moment: offline, not found.
+		session.socket.destroy();
+		app.send({ t: "commands.list", id: "o1", sessionId: "s1" });
+		const answer = await app.messages.next((m) => m.re === "o1");
+		expect(answer.t).toBe("error");
+		expect(["session_offline", "not_found"]).toContain(answer.code);
 	});
 
 	it("says bye to an unknown wire version", async () => {

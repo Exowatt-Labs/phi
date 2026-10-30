@@ -16,9 +16,12 @@
 import { basename } from "node:path";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
+import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
+import type { SlashCommandInfo } from "../../core/slash-commands.ts";
 import type {
+	CommandInfo,
 	HubToSession,
 	LiveState,
 	ModelsPayload,
@@ -31,6 +34,13 @@ import type {
 	ToolActivity,
 	TranscriptItem,
 } from "../../remote/protocol.ts";
+import {
+	buildCommandList,
+	type CommandListOptions,
+	commandsVersion,
+	type RemoteBuiltin,
+	resolveSlash,
+} from "./commands.ts";
 import type { LinkLike } from "./link.ts";
 import {
 	assistantItem,
@@ -64,6 +74,8 @@ const MAX_TOOL_STARTS = 4096;
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const DEFAULT_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"];
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
+/** `/compact` from the phone: how long the reply waits for a quick failure ("Nothing to compact"). */
+export const COMPACT_ERROR_WINDOW_MS = 1000;
 
 type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
@@ -138,7 +150,8 @@ function renderRecord(record: LiveRecord): TranscriptItem {
 }
 
 export interface BridgeOptions {
-	pi: Pick<ExtensionAPI, "sendUserMessage" | "setModel" | "setThinkingLevel" | "getThinkingLevel" | "getSessionName">;
+	pi: Pick<ExtensionAPI, "sendUserMessage" | "setModel" | "setThinkingLevel" | "getThinkingLevel" | "getSessionName"> &
+		Partial<Pick<ExtensionAPI, "getCommands" | "getSettings" | "setSessionName">>;
 	ctx: ExtensionContext;
 	link: LinkLike;
 	host: string;
@@ -148,6 +161,11 @@ export interface BridgeOptions {
 	previousSessionId?: string;
 	/** Process shutdown for `close` on headless sessions. */
 	shutdown?: () => void;
+	/**
+	 * Run `fn` with a command context (session control such as `newSession`), as a slash command
+	 * typed in the terminal would. Without it, `/new` from the phone is unavailable.
+	 */
+	withCommandContext?: <T>(fn: (ctx: ExtensionCommandContext) => Promise<T>) => Promise<T>;
 	now?: () => number;
 }
 
@@ -158,6 +176,7 @@ export class SessionBridge {
 	private readonly host: string;
 	private readonly spawnId: string | undefined;
 	private readonly shutdownProcess: () => void;
+	private readonly withCommandContext: BridgeOptions["withCommandContext"];
 	private readonly now: () => number;
 	private readonly startedAt: number;
 	private lastActivityAt: number;
@@ -189,6 +208,7 @@ export class SessionBridge {
 		this.spawnId = options.spawnId;
 		this.registeredId = options.previousSessionId;
 		this.shutdownProcess = options.shutdown ?? (() => this.ctx.shutdown());
+		this.withCommandContext = options.withCommandContext;
 		this.now = options.now ?? Date.now;
 		this.startedAt = this.now();
 		this.lastActivityAt = this.startedAt;
@@ -807,6 +827,7 @@ export class SessionBridge {
 			contextPercent = undefined;
 		}
 		const activity = this.activity();
+		const commands = this.commandList();
 		const usage = {
 			...(this.primed ? { costUsd: Math.round(this.costUsd * 10_000) / 10_000 } : {}),
 			...(contextPercent !== undefined ? { contextPercent } : {}),
@@ -828,7 +849,36 @@ export class SessionBridge {
 			...(this.lastText ? { lastText: this.lastText } : {}),
 			...(activity ? { activity } : {}),
 			...(Object.keys(usage).length > 0 ? { usage } : {}),
+			...(commands ? { commandsVersion: commandsVersion(commands) } : {}),
 		};
+	}
+
+	// -----------------------------------------------------------------------------------------
+	// Slash commands
+	// -----------------------------------------------------------------------------------------
+
+	/** `pi.getCommands()`; empty when the session cannot list them. */
+	private slashCommands(): SlashCommandInfo[] {
+		try {
+			const commands = this.pi.getCommands?.();
+			return Array.isArray(commands) ? commands : [];
+		} catch {
+			return [];
+		}
+	}
+
+	private commandOptions(): CommandListOptions {
+		try {
+			return { skillCommands: this.pi.getSettings?.().enableSkillCommands !== false };
+		} catch {
+			return { skillCommands: true };
+		}
+	}
+
+	/** What `commands.list` returns; undefined when this session cannot list commands at all. */
+	private commandList(): CommandInfo[] | undefined {
+		if (!this.pi.getCommands) return undefined;
+		return buildCommandList(this.slashCommands(), this.commandOptions());
 	}
 
 	// -----------------------------------------------------------------------------------------
@@ -870,6 +920,8 @@ export class SessionBridge {
 				return {};
 			case "models":
 				return this.models();
+			case "commands":
+				return { commands: this.commandList() ?? [] };
 			case "setModel":
 				return this.setModel(args);
 			case "setThinking": {
@@ -929,7 +981,7 @@ export class SessionBridge {
 		return { items: all.items.slice(start, index), hasMore: start > 0 || all.hasMore };
 	}
 
-	private prompt(args: Record<string, unknown>): Record<string, never> {
+	private async prompt(args: Record<string, unknown>): Promise<Record<string, never>> {
 		const text = args.text;
 		if (typeof text !== "string") throw new OpError("bad_request", "text must be a string");
 		let images: PromptImage[] = [];
@@ -950,22 +1002,114 @@ export class SessionBridge {
 		if (mode !== "auto" && mode !== "steer" && mode !== "followUp") {
 			throw new OpError("bad_request", "mode must be auto, steer or followUp");
 		}
-		if (!this.ctx.model) throw new OpError("bad_request", "no model selected in this session");
+		// `/name args`: what typing it in the terminal does (see commands.ts for the two differences).
+		const route = resolveSlash(text, this.slashCommands(), this.commandOptions());
+		if (route?.kind === "refused") {
+			throw new OpError("bad_request", `/${route.name} needs the phi terminal; it is not available from phi remote`);
+		}
+		if (route?.kind === "builtin") {
+			if (images.length > 0) throw new OpError("bad_request", `/${route.name} does not take images`);
+			await this.runBuiltin(route.name, route.args);
+			return {};
+		}
+		// Extension commands run without a model (`/mcp`, `/loop`, ...); everything else reaches it.
+		if (!route?.extensionCommand && !this.ctx.model) {
+			throw new OpError("bad_request", "no model selected in this session");
+		}
+		const outgoing = route ? route.text : text;
 		const content: string | (TextContent | ImageContent)[] =
 			images.length > 0
 				? [
-						{ type: "text", text },
+						{ type: "text", text: outgoing },
 						...images.map(
 							(image): ImageContent => ({ type: "image", data: image.data, mimeType: image.mimeType }),
 						),
 					]
-				: text;
+				: outgoing;
 		// `auto` steers a working session and starts a turn in an idle one: a delivery mode only
 		// applies while the agent is busy, so passing it always is also safe against a prompt that
-		// was typed in the terminal at the same moment.
-		this.pi.sendUserMessage(content, { deliverAs: mode === "followUp" ? "followUp" : "steer" });
+		// was typed in the terminal at the same moment. A slash command dispatches an extension
+		// command, or expands a skill or prompt template, exactly as the terminal does.
+		this.pi.sendUserMessage(content, {
+			deliverAs: mode === "followUp" ? "followUp" : "steer",
+			...(route ? { expandPromptTemplates: true } : {}),
+		});
 		this.touch();
 		return {};
+	}
+
+	/** The remote-safe TUI built-ins (commands.ts `REMOTE_BUILTINS`), run without a terminal. */
+	private async runBuiltin(name: RemoteBuiltin, args: string): Promise<void> {
+		switch (name) {
+			case "new": {
+				if (args) throw new OpError("bad_request", "Usage: /new (no arguments)");
+				const withCommandContext = this.withCommandContext;
+				if (!withCommandContext) throw new OpError("internal", "/new is not available in this session");
+				// Session replacement disposes this bridge; the reply still goes out on the parked
+				// connection, after the new session has registered (the hub sends `reset` with
+				// `replacedBy` to subscribers of this one).
+				const result = await withCommandContext((ctx) => ctx.newSession());
+				if (result?.cancelled) throw new OpError("bad_request", "/new was cancelled by an extension");
+				return;
+			}
+			case "compact": {
+				// The terminal queues a compaction requested mid-run; an extension can only start one,
+				// which would abort the run, so the phone has to wait for idle.
+				if (this.status === "working" || !this.ctx.isIdle()) {
+					throw new OpError("bad_request", "the session is working; send /compact when it is idle");
+				}
+				await new Promise<void>((resolve, reject) => {
+					let settled = false;
+					const settle = (error?: Error) => {
+						if (settled) return;
+						settled = true;
+						clearTimeout(timer);
+						if (error) reject(new OpError("bad_request", `compaction failed: ${error.message}`));
+						else resolve();
+					};
+					// Quick failures (nothing to compact, no model) are reported; a running compaction
+					// is acknowledged and shows up as a `reset` when it lands.
+					const timer = setTimeout(() => settle(), COMPACT_ERROR_WINDOW_MS);
+					timer.unref?.();
+					this.ctx.compact({
+						...(args ? { customInstructions: args } : {}),
+						onComplete: () => settle(),
+						onError: (error) => settle(error),
+					});
+				});
+				return;
+			}
+			case "name": {
+				if (!args) throw new OpError("bad_request", "Usage: /name <name>");
+				if (!this.pi.setSessionName) throw new OpError("internal", "/name is not available in this session");
+				this.pi.setSessionName(args);
+				this.pushSummary();
+				return;
+			}
+			case "model": {
+				if (!args) throw new OpError("bad_request", "Usage: /model <provider/model>");
+				// Same pool as the terminal: the scoped models when the session has any.
+				const scoped = this.ctx.scopedModels ?? [];
+				const pool = scoped.length > 0 ? scoped.map((entry) => entry.model) : this.ctx.modelRegistry.getAvailable();
+				const model = findExactModelReferenceMatch(args, pool);
+				if (!model) throw new OpError("not_found", `no model ${args}`);
+				const ok = await this.pi.setModel(model);
+				if (!ok) throw new OpError("bad_request", `no credentials for ${model.provider}`);
+				this.pushSummary();
+				return;
+			}
+			case "thinking": {
+				const model = this.ctx.model;
+				const levels: string[] = model ? getSupportedThinkingLevels(model) : [...THINKING_LEVELS];
+				const level = levels.find((candidate) => candidate.toLowerCase() === args.toLowerCase());
+				if (!args || !level) {
+					throw new OpError("bad_request", `Usage: /thinking <level> (${levels.join(", ")})`);
+				}
+				this.pi.setThinkingLevel(level as ThinkingLevel);
+				this.pushSummary();
+				return;
+			}
+		}
 	}
 
 	private models(): ModelsPayload {

@@ -5,6 +5,7 @@
  */
 
 import type {
+	CommandInfo,
 	ControlOp,
 	DeviceInfo,
 	LiveEvent,
@@ -48,6 +49,7 @@ export type ClientFrame =
 	| { t: "models.list"; id: string; sessionId: string }
 	| { t: "session.setModel"; id: string; sessionId: string; provider: string; modelId: string }
 	| { t: "session.setThinking"; id: string; sessionId: string; level: string }
+	| { t: "commands.list"; id: string; sessionId: string }
 	| { t: "cwds.recent"; id: string }
 	| { t: "session.spawn"; id: string; cwd: string; prompt?: string; provider?: string; modelId?: string }
 	| { t: "session.close"; id: string; sessionId: string }
@@ -73,7 +75,8 @@ export type HubFrame =
 	| { t: "error"; re?: string; code: RemoteErrorCode; message: string }
 	| { t: "sessions"; re: string; sessions: SessionSummary[] }
 	| { t: "session.upsert"; session: SessionSummary }
-	| { t: "session.remove"; sessionId: string }
+	/** `replacedBy`: the same phi process now runs that session (/new, /resume, /fork). */
+	| { t: "session.remove"; sessionId: string; replacedBy?: string }
 	| {
 			t: "session.snapshot";
 			re: string;
@@ -85,6 +88,7 @@ export type HubFrame =
 	| { t: "session.history"; re: string; sessionId: string; items: TranscriptItem[]; hasMore: boolean }
 	| { t: "session.event"; sessionId: string; event: LiveEvent }
 	| ({ t: "models"; re: string } & ModelsPayload)
+	| { t: "commands"; re: string; sessionId: string; commands: CommandInfo[] }
 	| { t: "cwds"; re: string; cwds: string[] };
 
 /** WebSocket close codes from the contract. */
