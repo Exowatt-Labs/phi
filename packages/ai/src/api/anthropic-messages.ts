@@ -997,6 +997,20 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			// must not be echoed on the next turn (their signatures belong to the
 			// declining model), while its text carries over.
 			let fallbackBoundary = -1;
+			// Non-empty text/thinking carried on content_block_start, keyed by SSE block
+			// index, until that block's first delta arrives. Anthropic always starts a
+			// block empty, but the LiteLLM gateway's Bedrock-Converse translation seeds
+			// content_block_start.thinking with the first chunk AND re-sends that chunk as
+			// the first thinking_delta, which doubled the block ("ByBy design…"). When the
+			// first delta repeats the seed, the delta supersedes it; any other seed is
+			// genuine leading content and is kept.
+			const startSeeds = new Map<number, string>();
+			const appendAfterSeed = (sseIndex: number, current: string, delta: string): string => {
+				const seed = startSeeds.get(sseIndex);
+				if (seed === undefined) return current + delta;
+				startSeeds.delete(sseIndex);
+				return delta.startsWith(seed) && current === seed ? delta : current + delta;
+			};
 
 			for await (const event of iterateAnthropicEvents(response, options?.signal, options?.onStreamActivity)) {
 				await options?.onProviderStreamEvent?.(event, model);
@@ -1041,6 +1055,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 							text: event.content_block.text ?? "",
 							index: event.index,
 						};
+						if (block.text) startSeeds.set(event.index, block.text);
 						output.content.push(block);
 						stream.push({ type: "text_start", contentIndex: output.content.length - 1, partial: output });
 					} else if (event.content_block.type === "thinking") {
@@ -1050,6 +1065,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 							thinkingSignature: event.content_block.signature ?? "",
 							index: event.index,
 						};
+						if (block.thinking) startSeeds.set(event.index, block.thinking);
 						output.content.push(block);
 						stream.push({ type: "thinking_start", contentIndex: output.content.length - 1, partial: output });
 					} else if (event.content_block.type === "redacted_thinking") {
@@ -1095,7 +1111,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						const index = blocks.findIndex((b) => b.index === event.index);
 						const block = blocks[index];
 						if (block && block.type === "text") {
-							block.text += event.delta.text;
+							block.text = appendAfterSeed(event.index, block.text, event.delta.text);
 							stream.push({
 								type: "text_delta",
 								contentIndex: index,
@@ -1107,7 +1123,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 						const index = blocks.findIndex((b) => b.index === event.index);
 						const block = blocks[index];
 						if (block && block.type === "thinking") {
-							block.thinking += event.delta.thinking;
+							block.thinking = appendAfterSeed(event.index, block.thinking, event.delta.thinking);
 							stream.push({
 								type: "thinking_delta",
 								contentIndex: index,

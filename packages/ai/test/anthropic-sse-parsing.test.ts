@@ -567,6 +567,62 @@ describe("Anthropic raw SSE parsing", () => {
 		]);
 	});
 
+	it("does not double a content_block_start seed that the first delta repeats (LiteLLM Bedrock shape)", async () => {
+		// Captured from llm.dev.exowatt.com (LiteLLM, Bedrock Converse → Anthropic):
+		// the first thinking chunk arrives both on content_block_start and as the
+		// first thinking_delta. phi used to store "Counting primCounting primes…".
+		const model = getModel("anthropic", "claude-opus-5");
+		const context = normalizeContext({
+			messages: [{ role: "user", content: "Count primes.", timestamp: Date.now() }],
+		});
+		const delta = (index: number, d: Record<string, string>) => ({
+			event: "content_block_delta",
+			data: JSON.stringify({ type: "content_block_delta", index, delta: d }),
+		});
+		const response = createSseResponse([
+			minimalAnthropicEvents[0],
+			{
+				event: "content_block_start",
+				data: JSON.stringify({
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "thinking", thinking: "Counting prim", signature: "" },
+				}),
+			},
+			delta(0, { type: "thinking_delta", thinking: "Counting prim" }),
+			delta(0, { type: "thinking_delta", thinking: "es below 100" }),
+			delta(0, { type: "signature_delta", signature: "sig" }),
+			{ event: "content_block_stop", data: JSON.stringify({ type: "content_block_stop", index: 0 }) },
+			{
+				event: "content_block_start",
+				data: JSON.stringify({
+					type: "content_block_start",
+					index: 1,
+					content_block: { type: "text", text: "There" },
+				}),
+			},
+			delta(1, { type: "text_delta", text: "There are 25." }),
+			{ event: "content_block_stop", data: JSON.stringify({ type: "content_block_stop", index: 1 }) },
+			...minimalAnthropicEvents.slice(-2),
+		]);
+
+		const stream = streamAnthropic(model, context, { client: createFakeAnthropicClient(response) });
+		const thinkingDeltas: string[] = [];
+		const ends: string[] = [];
+		for await (const event of stream) {
+			if (event.type === "thinking_delta") thinkingDeltas.push(event.delta);
+			if (event.type === "thinking_end" || event.type === "text_end") ends.push(event.content);
+		}
+		const result = await stream.result();
+
+		expect(thinkingDeltas).toEqual(["Counting prim", "es below 100"]);
+		expect(ends).toEqual(["Counting primes below 100", "There are 25."]);
+		expect(result.content).toEqual([
+			{ type: "thinking", thinking: "Counting primes below 100", thinkingSignature: "sig" },
+			{ type: "text", text: "There are 25." },
+		]);
+	});
+
 	it("preserves refusal stop details from message_delta", async () => {
 		const model = getModel("anthropic", "claude-fable-5");
 		const context = normalizeContext({
