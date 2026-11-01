@@ -187,12 +187,33 @@ function trackResponseBody(response: Response, activity: StreamActivity, signal?
 	return trackedResponse;
 }
 
+const isBunRuntime = typeof process !== "undefined" && typeof process.versions?.bun === "string";
+
+/**
+ * Bun's fetch aborts any request whose socket is silent for 300 s with
+ * `TimeoutError: The operation timed out.` — before response headers (surfaced by
+ * the Anthropic SDK as "Request timed out.") and while reading the body. That
+ * hidden limit preempts this guard's longer window (420 s by default, sized for
+ * long silent reasoning), so a model that thinks quietly for 5 minutes fails
+ * with a transport timeout. Once the guard is armed it owns stream idleness:
+ * disable Bun's own idle timeout (`timeout: false`, a Bun-only RequestInit
+ * field) unless the caller set one explicitly. Node ignores the field.
+ */
+export function withoutBunTransportTimeout(
+	init: RequestInit | undefined,
+	isBun = isBunRuntime,
+): RequestInit | undefined {
+	if (!isBun) return init;
+	if (init && "timeout" in init) return init;
+	return { ...init, timeout: false } as RequestInit;
+}
+
 function wrapFetch(fetch: FetchFunction, activity: StreamActivity): FetchFunction {
 	return async (input, init) => {
 		// Invocation proves that this call installed the raw response-body wrapper.
 		// Merely recognizing an API id is not sufficient to arm the watchdog.
 		activity.install();
-		return trackResponseBody(await fetch(input, init), activity, init?.signal);
+		return trackResponseBody(await fetch(input, withoutBunTransportTimeout(init)), activity, init?.signal);
 	};
 }
 

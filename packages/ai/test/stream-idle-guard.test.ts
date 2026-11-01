@@ -12,6 +12,7 @@ import {
 	resolveStreamIdleTimeoutMs,
 	StreamIdleTimeoutError,
 	setDefaultStreamIdleTimeoutMs,
+	withoutBunTransportTimeout,
 	withStreamIdleGuard,
 } from "../src/utils/stream-idle-guard.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
@@ -87,6 +88,53 @@ describe("resolveStreamIdleTimeoutMs", () => {
 			`idleTimeoutMs must be <= ${MAX_STREAM_IDLE_TIMEOUT_MS}`,
 		);
 		expect(() => setDefaultStreamIdleTimeoutMs(MAX_STREAM_IDLE_TIMEOUT_MS + 1)).toThrow(RangeError);
+	});
+});
+
+describe("withoutBunTransportTimeout", () => {
+	it("disables Bun's hidden 300 s fetch timeout so the guard owns idleness", () => {
+		const signal = new AbortController().signal;
+		expect(withoutBunTransportTimeout({ method: "POST", signal }, true)).toEqual({
+			method: "POST",
+			signal,
+			timeout: false,
+		});
+		expect(withoutBunTransportTimeout(undefined, true)).toEqual({ timeout: false });
+	});
+
+	it("keeps an explicit caller timeout and leaves Node untouched", () => {
+		const explicit = { timeout: 5_000 } as RequestInit;
+		expect(withoutBunTransportTimeout(explicit, true)).toBe(explicit);
+		const init = { method: "POST" };
+		expect(withoutBunTransportTimeout(init, false)).toBe(init);
+		expect(withoutBunTransportTimeout(undefined, false)).toBeUndefined();
+	});
+
+	it("is applied to the fetch the guard hands to provider adapters", async () => {
+		const seen: Array<RequestInit | undefined> = [];
+		const source = new AssistantMessageEventStream();
+		const guarded = withStreamIdleGuard<SimpleStreamOptions>(
+			model,
+			{
+				idleTimeoutMs: 1000,
+				fetch: async (_input, init) => {
+					seen.push(init);
+					return new Response("ok");
+				},
+			},
+			(options) => {
+				void (async () => {
+					await options?.fetch?.("https://example.test/stream", { method: "POST" });
+					source.end(assistantMessage());
+				})();
+				return source;
+			},
+		);
+		await guarded.result();
+		expect(seen).toHaveLength(1);
+		const isBun = typeof process.versions.bun === "string";
+		expect((seen[0] as { timeout?: unknown }).timeout).toBe(isBun ? false : undefined);
+		expect(seen[0]?.method).toBe("POST");
 	});
 });
 
