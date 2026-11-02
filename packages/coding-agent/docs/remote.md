@@ -98,6 +98,13 @@ app's recent-directories list shows only directories it could start a session in
 
 Only headless sessions can be closed from the phone. `phi remote stop` ends all of them.
 
+The app can also pick the new session's thinking level; the hub passes it as `--thinking`. There is
+no limit on how many headless sessions a hub runs; each one is a full phi process (about 100 MB of
+memory), so memory is what bounds it in practice. The hub holds about four file descriptors per
+headless session; phi's runtime raises its open-file soft limit at start, also under launchd (256
+soft by default) and systemd, so descriptors do not run out first. Sessions started together share the CPU, so the 30 s connect
+timeout grows by 1 s for every other session still starting.
+
 ## Slash commands
 
 The app lists a session's slash commands and runs one when you send `/name args`, as if you typed

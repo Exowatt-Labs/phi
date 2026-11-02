@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isValidThinkingLevel } from "../../cli/args.ts";
 import type { RemoteError } from "../protocol.ts";
 import type { RotatingLog } from "./files.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
@@ -96,13 +97,29 @@ export function isSafeModelArg(value: unknown): value is string {
 	);
 }
 
-/** Arguments for a headless child: the invocation plus `--mode rpc` and the optional model. */
-export function buildSpawnArgs(base: PhiInvocation, options: { provider?: string; modelId?: string } = {}): string[] {
+/** `session.spawn` `thinkingLevel`: one of phi's thinking levels (what `--thinking` accepts). */
+export function isSpawnThinkingLevel(value: unknown): value is string {
+	return typeof value === "string" && isValidThinkingLevel(value);
+}
+
+export interface SpawnModelOptions {
+	provider?: string;
+	modelId?: string;
+	/** Passed as `--thinking`; the child clamps it to its model's supported levels. */
+	thinkingLevel?: string;
+}
+
+/**
+ * Arguments for a headless child: the invocation plus `--mode rpc`, the optional model and the
+ * optional thinking level. A thinking level that is not one of phi's is dropped, never passed on.
+ */
+export function buildSpawnArgs(base: PhiInvocation, options: SpawnModelOptions = {}): string[] {
 	const args = [...base.args, "--mode", "rpc"];
-	const { provider, modelId } = options;
+	const { provider, modelId, thinkingLevel } = options;
 	if (provider && modelId) args.push("--model", `${provider}/${modelId}`);
 	else if (modelId) args.push("--model", modelId);
 	else if (provider) args.push("--provider", provider);
+	if (thinkingLevel !== undefined && isSpawnThinkingLevel(thinkingLevel)) args.push("--thinking", thinkingLevel);
 	return args;
 }
 
@@ -218,7 +235,7 @@ export class HeadlessManager {
 		return undefined;
 	}
 
-	spawn(options: { cwd: string; provider?: string; modelId?: string }): HeadlessChild {
+	spawn(options: SpawnModelOptions & { cwd: string }): HeadlessChild {
 		const spawnId = randomUUID();
 		const args = buildSpawnArgs(this.invocation, options);
 		const proc = spawn(this.invocation.command, args, {

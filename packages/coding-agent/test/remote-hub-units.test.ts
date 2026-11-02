@@ -39,6 +39,7 @@ import {
 	buildSpawnArgs,
 	cleanChildEnv,
 	isSafeModelArg,
+	isSpawnThinkingLevel,
 	resolvePhiInvocation,
 	rpcAutoResponse,
 	validateSpawnCwd,
@@ -275,6 +276,24 @@ describe("headless spawn", () => {
 			"--provider",
 			"openai",
 		]);
+		expect(
+			buildSpawnArgs(base, { provider: "anthropic", modelId: "claude-opus-5-5", thinkingLevel: "high" }),
+		).toEqual(["/x/cli.js", "--mode", "rpc", "--model", "anthropic/claude-opus-5-5", "--thinking", "high"]);
+		expect(buildSpawnArgs({ command: "/bin/phi", args: [] }, { thinkingLevel: "max" })).toEqual([
+			"--mode",
+			"rpc",
+			"--thinking",
+			"max",
+		]);
+		// Never passed on unless it is one of phi's levels.
+		expect(buildSpawnArgs({ command: "/bin/phi", args: [] }, { thinkingLevel: "--help" })).toEqual(["--mode", "rpc"]);
+		expect(buildSpawnArgs({ command: "/bin/phi", args: [] }, { thinkingLevel: "bogus" })).toEqual(["--mode", "rpc"]);
+		for (const level of ["off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+			expect(isSpawnThinkingLevel(level)).toBe(true);
+		}
+		for (const level of ["bogus", "", "HIGH", " high", "high ", "--thinking", 3, null, undefined, ["high"]]) {
+			expect(isSpawnThinkingLevel(level)).toBe(false);
+		}
 		expect(isSafeModelArg("claude-opus-5-5:high")).toBe(true);
 		expect(isSafeModelArg("--help")).toBe(false);
 		expect(isSafeModelArg("a b")).toBe(false);

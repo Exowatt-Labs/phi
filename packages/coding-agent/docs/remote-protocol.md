@@ -86,7 +86,7 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 | `session.setThinking` | `id`, `sessionId`, `level` | `ack` |
 | `commands.list` | `id`, `sessionId` (see [Slash commands](#slash-commands-v1-addition)) | `commands` |
 | `cwds.recent` | `id` | `cwds` |
-| `session.spawn` | `id`, `cwd`, `prompt?`, `provider?`, `modelId?` | `ack` with `sessionId` |
+| `session.spawn` | `id`, `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` | `ack` with `sessionId` |
 | `session.close` | `id`, `sessionId` (headless sessions only) | `ack` |
 | `push.register` | `id`, `apnsToken`, `env: "sandbox" \| "production"`, `bundleId` | `ack` |
 | `push.unregister` | `id` | `ack` |
@@ -181,6 +181,8 @@ The hub starts `phi --mode rpc` in `cwd` (must exist and be inside `$HOME` unles
 `--allow-root <dir>` was given), keeps its stdio, answers any RPC `extension_ui_request` with a
 cancel, and sends `prompt` (if given) once the child's remote extension registers. The child is a
 normal phi session: persisted, resumable from a terminal later. `session.close` ends it.
+`thinkingLevel` (v1 addition) starts it with that thinking level (`--thinking`); absent, it uses the
+machine's default. There is no limit on how many headless sessions a hub runs.
 
 ## App constants
 
@@ -201,7 +203,7 @@ Additive; everything above still holds. Both hub and app follow these.
 3. **Malformed frames after auth** (bad JSON, unknown `t`, missing `id` on a request): `error { re?, code: "bad_request", message }`; the socket stays open.
 4. **`session.history`**: default `limit` 120, maximum 500 (larger values are clamped). Unknown `before` id → `error not_found`. `session.subscribe` `limit` has the same default and cap.
 5. **`POST /v1/pair`**: every attempt counts toward 5/min/IP. 429 body `{ "error": "rate_limited" }`; malformed body → 400 `{ "error": "bad_request" }`. The app strips spaces/dashes and uppercases before sending; the hub also normalises.
-6. **`session.spawn`**: missing/non-directory `cwd` → `bad_request`; outside allowed roots → `forbidden`; unknown model → `not_found`. The `ack` is sent only after the child has registered (hub-side timeout 30 s → `ack ok:false internal`). A `session.upsert` for the new session may arrive before the `ack`. `cwds.recent` lists only directories `session.spawn` would accept.
+6. **`session.spawn`**: missing/non-directory `cwd` → `bad_request`; outside allowed roots → `forbidden`; unknown model → `not_found`; `thinkingLevel` that is not one of phi's levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, the superset of every `models.list` `thinkingLevels`) → `bad_request` ("invalid thinkingLevel"). A valid level the model does not support is clamped by the session as `--thinking` is (a non-reasoning model reports `off`); hubs that predate `thinkingLevel` ignore it. The number of headless sessions is not capped (hubs before 1.4.0-exo.6 refused the 17th with `forbidden`). The `ack` is sent only after the child has registered (hub-side timeout 30 s, extended by 1 s for every other spawn still pending when it expires, since children started together boot together → `ack ok:false internal`). A `session.upsert` for the new session may arrive before the `ack`. `cwds.recent` lists only directories `session.spawn` would accept.
 7. **`session.setModel`** unknown model → `not_found`. **`session.setThinking`** invalid level → `bad_request`; on a non-reasoning model the level is reported as `off`.
 8. **`models.list`**: `sessionId` is optional. Without it the hub answers from its own model registry (same auth/config as phi on that machine; `current`/`thinkingLevel` are the user's defaults). Used by the new-thread screen.
 9. **`session.abort`** on an idle session → `ack ok:true` (no-op). Effect on the transcript: the streaming assistant item gets `error: "aborted"`, running tool items become `status: "error"`. An abort never triggers a push.

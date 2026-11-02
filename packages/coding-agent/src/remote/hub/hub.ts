@@ -54,7 +54,14 @@ import { attachNdjsonReader, ndjson } from "./ndjson.ts";
 import { displayHostname, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
 import { PairCodes, RateLimiter } from "./pairing.ts";
 import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
-import { type HeadlessChild, HeadlessManager, isSafeModelArg, type PhiInvocation, validateSpawnCwd } from "./spawn.ts";
+import {
+	type HeadlessChild,
+	HeadlessManager,
+	isSafeModelArg,
+	isSpawnThinkingLevel,
+	type PhiInvocation,
+	validateSpawnCwd,
+} from "./spawn.ts";
 import { acceptWebSocket, CLOSE_GOING_AWAY, type WsConnection } from "./ws.ts";
 
 export interface HubOptions {
@@ -91,6 +98,8 @@ export interface HubOptions {
 	pushSender?: PushSender;
 	/** Whether push is configured; defaults to "apns.json is valid". */
 	pushEnabled?: () => boolean;
+	/** Extra time a pending spawn gets per other pending spawn (default 1 s; see spawnSession). */
+	spawnGracePerPendingMs?: number;
 	/** Command used for headless children (tests override). */
 	invocation?: PhiInvocation;
 	/** Models for `models.list` without a session and spawn validation (default: phi's registry). */
@@ -169,10 +178,10 @@ const ACK_FRAMES = new Set([
 	"push.unregister",
 ]);
 
-const MAX_HEADLESS = 16;
 /** Subagent sessions one session connection may serve (the session side keeps 50). */
 const MAX_CHILDREN_PER_SESSION = 64;
 const MAX_FEATURES = 32;
+const SPAWN_GRACE_PER_PENDING_MS = 1000;
 /** Requests a subagent session does not take. */
 const SUBAGENT_UNSUPPORTED = new Set([
 	"session.close",
@@ -192,6 +201,12 @@ const PRE_AUTH_MAX_MESSAGE = 64 * 1024;
 /** Largest frame after `hello` (contract: 12 MiB, prompts may carry images). */
 const MAX_MESSAGE = 12 * 1024 * 1024;
 const DEFAULT_MAX_PENDING_AUTH = 32;
+/**
+ * hub.sock listen backlog: a burst of headless children (hundreds spawned at once) connects while
+ * the hub is still busy spawning. The kernel clamps it (`somaxconn`: 128 on macOS, 4096 on current
+ * Linux); a child refused by a full queue retries with backoff (extensions/remote/link.ts).
+ */
+const IPC_BACKLOG = 4096;
 /** TCP connections per listening address (phones, pairing, probes); far above real use. */
 const MAX_HTTP_CONNECTIONS = 256;
 
@@ -309,6 +324,7 @@ export class Hub {
 	private readonly pairLimiter: RateLimiter;
 	private headless!: HeadlessManager;
 	private readonly pendingSpawns = new Map<string, PendingSpawn>();
+	private readonly spawnGraceMs: number;
 	private readonly apns: ApnsClient | undefined;
 	private readonly pushSender: PushSender;
 	private readonly pushEnabled: () => boolean;
@@ -330,6 +346,7 @@ export class Hub {
 		this.hostname = options.hostname ?? displayHostname();
 		this.version = options.version ?? VERSION;
 		this.pairCodes = new PairCodes(options.pairCodeTtlMs);
+		this.spawnGraceMs = options.spawnGracePerPendingMs ?? SPAWN_GRACE_PER_PENDING_MS;
 		this.models = options.modelCatalog ?? new PhiModelCatalog(this.home);
 		this.pairLimiter = new RateLimiter(options.pairRateLimit?.limit ?? 5, options.pairRateLimit?.windowMs ?? 60_000);
 		if (options.pushSender) {
@@ -538,7 +555,7 @@ export class Hub {
 		const server = createIpcServer((socket) => this.onIpcConnection(socket));
 		await new Promise<void>((resolve, reject) => {
 			server.once("error", reject);
-			server.listen(this.socketPath, () => {
+			server.listen({ path: this.socketPath, backlog: IPC_BACKLOG }, () => {
 				server.off("error", reject);
 				resolve();
 			});
@@ -1176,6 +1193,12 @@ export class Hub {
 		if (f.prompt !== undefined && typeof f.prompt !== "string") {
 			return this.fail(client, t, re, { code: "bad_request", message: "prompt must be a string" });
 		}
+		// Any of phi's thinking levels (a superset of every `models.list` `thinkingLevels`); the child
+		// clamps it to what its model supports, as `--thinking` does.
+		const thinkingLevel = f.thinkingLevel === undefined ? undefined : f.thinkingLevel;
+		if (thinkingLevel !== undefined && !isSpawnThinkingLevel(thinkingLevel)) {
+			return this.fail(client, t, re, { code: "bad_request", message: "invalid thinkingLevel" });
+		}
 		if (provider !== undefined || modelId !== undefined) {
 			let known: boolean;
 			try {
@@ -1192,27 +1215,38 @@ export class Hub {
 				return this.fail(client, t, re, { code: "not_found", message: `unknown model ${label}` });
 			}
 		}
-		if (this.headless.size >= MAX_HEADLESS) {
-			return this.fail(client, t, re, { code: "forbidden", message: `at most ${MAX_HEADLESS} headless sessions` });
-		}
 		let child: HeadlessChild;
 		try {
-			child = this.headless.spawn({ cwd: checked.cwd, provider, modelId });
+			child = this.headless.spawn({ cwd: checked.cwd, provider, modelId, thinkingLevel });
 		} catch (error) {
 			return this.fail(client, t, re, { code: "internal", message: `spawn failed: ${(error as Error).message}` });
 		}
-		const timer = setTimeout(() => {
-			if (!this.pendingSpawns.delete(child.spawnId)) return;
+		// Children spawned together boot together and share the CPU: 80 at once on a 10-core Mac all
+		// register after ~18 s, a few hundred would all pass a fixed 30 s. So a deadline that fires
+		// while other spawns are still pending is extended by SPAWN_GRACE_PER_PENDING_MS per other
+		// pending spawn; once the burst drains, a child that never connects gets the base timeout.
+		const base = this.opts.spawnTimeoutMs ?? 30_000;
+		const startedAt = Date.now();
+		const expire = () => {
+			if (this.pendingSpawns.get(child.spawnId) !== pending) return;
+			const allowed = base + this.spawnGraceMs * (this.pendingSpawns.size - 1);
+			const left = startedAt + allowed - Date.now();
+			if (left > 0) {
+				pending.timer = setTimeout(expire, left);
+				return;
+			}
+			this.pendingSpawns.delete(child.spawnId);
 			this.sendAck(client, re, { code: "internal", message: "headless session did not connect in time" });
 			void this.headless.end(child);
-		}, this.opts.spawnTimeoutMs ?? 30_000);
-		this.pendingSpawns.set(child.spawnId, {
+		};
+		const pending: PendingSpawn = {
 			client,
 			re,
 			prompt: typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined,
 			child,
-			timer,
-		});
+			timer: setTimeout(expire, base),
+		};
+		this.pendingSpawns.set(child.spawnId, pending);
 		this.log(`spawned headless session pid=${child.pid ?? "?"} in ${checked.cwd}`);
 	}
 

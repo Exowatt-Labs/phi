@@ -742,6 +742,143 @@ process.stdin.on("end", () => { sock.end(); process.exit(0); });
 		});
 	});
 
+	it("has no cap on headless sessions: 48 concurrent spawns all ack ok and are listed", async () => {
+		const script = join(tmp, "fake-child.mjs");
+		writeFileSync(script, FAKE_CHILD);
+		await startHub({ invocation: { command: process.execPath, args: [script] }, spawnTimeoutMs: 60_000 });
+		const { token } = await pairDevice();
+		const app = await connectApp(token);
+		const n = 48;
+		for (let i = 0; i < n; i++) app.send({ t: "session.spawn", id: `m${i}`, cwd: join(home, "project") });
+		const acks = await Promise.all(
+			Array.from({ length: n }, (_, i) => app.messages.next((m) => m.t === "ack" && m.re === `m${i}`, 60_000)),
+		);
+		for (const ack of acks)
+			expect(ack).toMatchObject({ ok: true, sessionId: expect.stringMatching(/^headless-\d+$/) });
+		expect(new Set(acks.map((a) => a.sessionId)).size).toBe(n);
+		app.send({ t: "sessions.list", id: "l" });
+		const list = await app.messages.next((m) => m.t === "sessions");
+		const listed = new Set(list.sessions.filter((s: any) => s.kind === "headless").map((s: any) => s.sessionId));
+		for (const ack of acks) expect(listed.has(ack.sessionId)).toBe(true);
+		expect(hub!.status().sessions.filter((s) => s.kind === "headless").length).toBe(n);
+	}, 120_000);
+
+	/**
+	 * A light stand-in (perl, a few MB each) so hundreds of children fit on a laptop: registers
+	 * with its spawn id and stays until the hub closes its stdin.
+	 */
+	const PERL_CHILD = `
+use strict; use IO::Socket::UNIX;
+# Like the real session link: a refused connect (full listen queue) is retried after a pause.
+my $sock;
+for my $try (1 .. 100) { $sock = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => "$ENV{PI_REMOTE_DIR}/hub.sock") and last; select(undef, undef, undef, 0.2); }
+die "connect: $!" unless $sock;
+my $id = "headless-$$"; my $cwd = $ENV{PWD} // "/";
+print $sock qq({"t":"register","v":1,"spawnId":"$ENV{PHI_REMOTE_SPAWN_ID}","session":{"sessionId":"$id","name":"h","cwd":"/tmp","host":"h","pid":$$,"kind":"headless","status":"idle","startedAt":1,"lastActivityAt":2}}\n);
+$sock->flush;
+while (<STDIN>) {}
+close $sock; exit 0;
+`;
+	const SCALE = Number(process.env.PHI_REMOTE_SCALE_CHILDREN || 0);
+
+	it.runIf(SCALE > 0)(
+		"scale: hundreds of concurrent headless children all register (PHI_REMOTE_SCALE_CHILDREN)",
+		async () => {
+			const script = join(tmp, "child.pl");
+			writeFileSync(script, PERL_CHILD);
+			await startHub({ invocation: { command: "perl", args: [script] }, spawnTimeoutMs: 120_000 });
+			const { token } = await pairDevice();
+			const app = await connectApp(token);
+			const started = Date.now();
+			for (let i = 0; i < SCALE; i++) app.send({ t: "session.spawn", id: `s${i}`, cwd: join(home, "project") });
+			const acks = await Promise.all(
+				Array.from({ length: SCALE }, (_, i) =>
+					app.messages.next((m) => m.t === "ack" && m.re === `s${i}`, 120_000),
+				),
+			);
+			const failed = acks.filter((a) => !a.ok);
+			expect(failed).toEqual([]);
+			expect(hub!.status().sessions.filter((s) => s.kind === "headless").length).toBe(SCALE);
+			console.log(`${SCALE} headless children registered in ${Date.now() - started} ms`);
+		},
+		300_000,
+	);
+
+	it("times out a child that never connects, extending the deadline while other spawns are pending", async () => {
+		const script = join(tmp, "silent-child.mjs");
+		// Never connects; exits when the hub closes its stdin.
+		writeFileSync(script, 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0));\n');
+		await startHub({
+			invocation: { command: process.execPath, args: [script] },
+			spawnTimeoutMs: 300,
+			spawnGracePerPendingMs: 1000,
+		});
+		const { token } = await pairDevice();
+		const app = await connectApp(token);
+		const cwd = join(home, "project");
+		const started = Date.now();
+		app.send({ t: "session.spawn", id: "alone", cwd });
+		expect(await app.messages.next((m) => m.re === "alone", 3000)).toMatchObject({
+			ok: false,
+			error: { code: "internal", message: "headless session did not connect in time" },
+		});
+		expect(Date.now() - started).toBeLessThan(1500);
+		// Three at once: 300 ms + 2 × 1 s each, not 300 ms.
+		const burst = Date.now();
+		for (const id of ["b1", "b2", "b3"]) app.send({ t: "session.spawn", id, cwd });
+		await sleep(1200);
+		expect(app.messages.pending((m) => m.t === "ack")).toEqual([]);
+		for (const id of ["b1", "b2", "b3"]) {
+			expect(await app.messages.next((m) => m.re === id, 5000)).toMatchObject({
+				ok: false,
+				error: { code: "internal" },
+			});
+		}
+		expect(Date.now() - burst).toBeGreaterThanOrEqual(2200);
+	});
+
+	it("passes a valid thinkingLevel to the child as --thinking and refuses an invalid one", async () => {
+		const script = join(tmp, "argv-child.mjs");
+		// Registers with its argv's --thinking as the summary's thinkingLevel.
+		writeFileSync(
+			script,
+			FAKE_CHILD.replace(
+				'kind: "headless",',
+				'kind: "headless", ...(process.argv.includes("--thinking") ? { thinkingLevel: process.argv[process.argv.indexOf("--thinking") + 1] } : {}),',
+			),
+		);
+		await startHub({ invocation: { command: process.execPath, args: [script] } });
+		const { token } = await pairDevice();
+		const app = await connectApp(token);
+		const cwd = join(home, "project");
+		app.send({ t: "session.spawn", id: "th", cwd, thinkingLevel: "high" });
+		const ack = await app.messages.next((m) => m.re === "th", 10_000);
+		expect(ack).toMatchObject({ ok: true });
+		app.send({ t: "session.spawn", id: "none", cwd });
+		const plain = await app.messages.next((m) => m.re === "none", 10_000);
+		expect(plain).toMatchObject({ ok: true });
+		app.send({ t: "sessions.list", id: "l" });
+		const list = await app.messages.next((m) => m.t === "sessions");
+		const byId = new Map(list.sessions.map((s: any) => [s.sessionId, s]));
+		expect((byId.get(ack.sessionId) as any).thinkingLevel).toBe("high");
+		expect((byId.get(plain.sessionId) as any).thinkingLevel).toBeUndefined();
+		for (const [id, bad] of [
+			["b1", "bogus"],
+			["b2", "--help"],
+			["b3", 7],
+			["b4", ""],
+			["b5", null],
+		] as const) {
+			app.send({ t: "session.spawn", id, cwd, thinkingLevel: bad });
+			expect(await app.messages.next((m) => m.re === id)).toMatchObject({
+				t: "ack",
+				ok: false,
+				error: { code: "bad_request", message: "invalid thinkingLevel" },
+			});
+		}
+		expect(hub!.status().sessions.filter((s) => s.kind === "headless").length).toBe(2);
+	});
+
 	it("validates cwd and model before spawning", async () => {
 		const script = join(tmp, "exit3.mjs");
 		writeFileSync(script, "process.exit(3);\n");
