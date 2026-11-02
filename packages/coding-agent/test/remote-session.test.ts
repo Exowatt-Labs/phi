@@ -15,7 +15,12 @@ import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/ex
 import { builtInExtensions } from "../src/extensions/index.ts";
 import remoteExtension, { resetRemoteState } from "../src/extensions/remote/index.ts";
 import type { TranscriptItem } from "../src/remote/protocol.ts";
-import { createHarnessWithExtensions, type FauxResponseInput, type Harness } from "./test-harness.ts";
+import {
+	createHarnessWithExtensions,
+	type FauxResponseInput,
+	type Harness,
+	type HarnessOptions,
+} from "./test-harness.ts";
 
 type Frame = any;
 
@@ -24,6 +29,8 @@ class FakeHub {
 	private server!: Server;
 	private nextId = 0;
 	readonly path: string;
+	/** Called with every frame a session sends, after it is recorded. */
+	onFrame?: (frame: Frame) => void;
 
 	constructor(dir: string) {
 		this.path = join(dir, "hub.sock");
@@ -44,6 +51,7 @@ class FakeHub {
 					newline = buffer.indexOf("\n");
 					const frame = JSON.parse(line);
 					connection.frames.push(frame);
+					this.onFrame?.(frame);
 					if (frame.t === "register") socket.write(`${JSON.stringify({ t: "registered", hubId: "hub-test" })}\n`);
 				}
 			});
@@ -108,12 +116,17 @@ const bashTool: AgentTool = {
 	},
 };
 
-async function startSession(responses: FauxResponseInput[], mode: "rpc" | "print" | "tui" = "rpc"): Promise<Harness> {
+async function startSession(
+	responses: FauxResponseInput[],
+	mode: "rpc" | "print" | "tui" = "rpc",
+	options: Pick<HarnessOptions, "settings" | "extensionFactories"> = {},
+): Promise<Harness> {
 	const harness = await createHarnessWithExtensions({
 		responses,
 		tools: [readTool, bashTool],
 		baseToolsOverride: { read: readTool, bash: bashTool },
-		extensionFactories: [{ name: "remote", factory: remoteExtension }],
+		...(options.settings ? { settings: options.settings } : {}),
+		extensionFactories: [{ name: "remote", factory: remoteExtension }, ...(options.extensionFactories ?? [])],
 	});
 	await harness.session.bindExtensions({ mode });
 	return harness;
@@ -247,6 +260,98 @@ describe("phi remote session extension", () => {
 			ok: false,
 			error: { code: "not_found" },
 		});
+	});
+
+	it("keeps the final reply of a run that compacted mid-run and then answered a follow-up", async () => {
+		// Session 01a19e0c: tool work, a threshold compaction before the next model call, the final
+		// reply, then a displayed custom message (subagent results) that triggered one more reply.
+		await hub.listen();
+		const resyncs = new Set<string>();
+		let resets = 0;
+		hub.onFrame = (frame) => {
+			if (frame.t !== "event" || frame.event.type !== "reset") return;
+			resets++;
+			void hub.request("snapshot", {}).then((reply) => resyncs.add(reply.re));
+		};
+		let sentFollowUp = false;
+		harness = await startSession(
+			[
+				{
+					text: "It worked. Doing the second image.",
+					toolCalls: [{ id: "call_bash", name: "bash", args: { command: "ls" } }],
+					usage: { input: 125_000 },
+				},
+				"Breakdown: Sarah Jr. is fine.",
+				"That message is just the screenshot helper.",
+			],
+			"rpc",
+			{
+				settings: { compaction: { keepRecentTokens: 1 } },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", (event) => ({
+							compaction: {
+								summary: "## Goal\nInvestigate Sarah's errors.",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: event.preparation.tokensBefore,
+							},
+						}));
+						pi.on("message_end", (event) => {
+							const message = event.message as { role?: string; stopReason?: string };
+							if (sentFollowUp || message.role !== "assistant" || message.stopReason !== "stop") return;
+							sentFollowUp = true;
+							pi.sendMessage(
+								{ customType: "subagent-results", content: "[subagent results]", display: true },
+								{ deliverAs: "followUp", triggerTurn: true },
+							);
+						});
+					},
+				],
+			},
+		);
+		await waitFor(() => hub.frames.find((frame) => frame.t === "register"));
+		await harness.session.prompt("Look at Sarah's errors");
+		await harness.session.waitForIdle();
+		await waitFor(() =>
+			hub.frames.some(
+				(frame) => frame.t === "event" && frame.event.type === "state" && frame.event.state.status === "idle",
+			),
+		);
+		expect(harness.sessionManager.getBranch().some((entry) => entry.type === "compaction")).toBe(true);
+		expect(harness.faux.callCount).toBe(3);
+		// The compaction rewrote the transcript: subscribers were told to resubscribe.
+		expect(hub.frames.some((frame) => frame.t === "event" && frame.event.type === "reset")).toBe(true);
+
+		const shape = (items: TranscriptItem[]) =>
+			items.map(
+				(item) => `${item.kind}:${item.kind === "note" ? item.label : "text" in item ? item.text : item.name}`,
+			);
+		const expected = [
+			"user:Look at Sarah's errors",
+			"assistant:It worked. Doing the second image.",
+			"tool:bash",
+			"note:compaction",
+			"assistant:Breakdown: Sarah Jr. is fine.",
+			"note:subagent-results",
+			"assistant:That message is just the screenshot helper.",
+		];
+		const snapshot = await hub.request("snapshot", {});
+		const items: TranscriptItem[] = snapshot.data.items;
+		expect(shape(items)).toEqual(expected);
+		expect(new Set(items.map((item) => item.id)).size).toBe(items.length);
+		// Live, as the app sees it: upserts keyed by id (unknown ids append), and a fresh snapshot
+		// for every reset (the compaction note itself arrives with that snapshot).
+		await waitFor(() => resyncs.size === resets);
+		const view = new Map<string, TranscriptItem>();
+		for (const frame of hub.frames) {
+			if (frame.t === "reply" && resyncs.has(frame.re)) {
+				view.clear();
+				for (const item of frame.data.items) view.set(item.id, item);
+			} else if (frame.t === "event" && frame.event.type === "item.upsert") {
+				view.set(frame.event.item.id, frame.event.item);
+			}
+		}
+		expect([...view.values()]).toEqual(items);
 	});
 
 	it("steers a working session and routes followUp", async () => {
