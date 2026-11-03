@@ -544,6 +544,23 @@ export interface WalkResult {
 	seen: Set<string>;
 }
 
+/** Options of a page of a stored session's transcript (`session.transcript`). */
+export interface StoredPageOptions {
+	limit: number;
+	/** Items strictly older than this item id. */
+	before?: string;
+}
+
+/**
+ * A page of a session's persisted transcript, rendered exactly as that session's own bridge renders
+ * it once resumed and idle: the same `walkBranch` over the same branch, with no in-flight records
+ * and a tool call without a persisted result shown as `error`. The hub serves stored sessions
+ * (`session.transcript`) with it, so the app can swap to the resumed live transcript by id.
+ */
+export function storedTranscript(branch: readonly SessionEntry[], options: StoredPageOptions): WalkResult {
+	return walkBranch(branch, { limit: options.limit, before: options.before, orphanStatus: "error" });
+}
+
 /**
  * Walk a branch (root -> leaf order) backwards from the leaf and collect the newest `limit` items
  * (older than `before`, when given). Walking backwards meets tool results before the calls they

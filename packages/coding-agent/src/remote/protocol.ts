@@ -28,6 +28,40 @@ export interface ToolActivity {
 /** Client capability flags sent in `hello.features` (v1 additions). */
 export const REMOTE_FEATURE_SUBAGENTS = "subagents";
 
+/**
+ * Hub capability flags sent in `welcome.host.features` (v1 additions). `history`: the hub answers
+ * `sessions.past`, `session.transcript` and `session.resume` (docs/remote-protocol.md, "Session
+ * history").
+ */
+export const REMOTE_HOST_FEATURE_HISTORY = "history";
+
+/** One stored phi session in `sessions.past` (newest `modifiedAt` first). */
+export interface PastSession {
+	/** phi session id (the session file header id). */
+	sessionId: string;
+	/** session_info name, else first user message line (≤ 120 chars), else cwd basename. */
+	title: string;
+	/** True when `title` came from a session_info name. */
+	named: boolean;
+	/** "" for very old sessions. */
+	cwd: string;
+	/** Epoch ms. */
+	createdAt: number;
+	/** Epoch ms (last entry, else file mtime). */
+	modifiedAt: number;
+	/** User + assistant messages. */
+	messageCount: number;
+	/** Last assistant reply text, one line, ≤ 200 chars. */
+	preview?: string;
+	/** Last model used. */
+	model?: { provider: string; id: string };
+	/** A session with this id is registered with the hub right now. */
+	live: boolean;
+	liveKind?: "interactive" | "headless";
+	/** False when cwd is outside the hub's allowed roots or the file is unreadable. */
+	resumable: boolean;
+}
+
 export type SubagentRunStatus = "running" | "done" | "failed" | "killed";
 
 /** `SessionSummary.subagent`: the run behind a `kind: "subagent"` session. */

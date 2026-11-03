@@ -105,6 +105,29 @@ headless session; phi's runtime raises its open-file soft limit at start, also u
 soft by default) and systemd, so descriptors do not run out first. Sessions started together share the CPU, so the 30 s connect
 timeout grows by 1 s for every other session still starting.
 
+## Past sessions and resume
+
+The app lists every phi session stored on each paired computer, not only the running ones, and
+merges them into one list. On this machine that is every session under `~/.pi/agent/sessions`
+(what `phi --resume` shows with the "all" scope), newest first, with its title (its `/name`, else
+its first prompt line), folder, message count, last reply and model. Empty sessions and subagent
+runs are not listed. You can search titles, folders and the text of your prompts and phi's replies.
+
+Open one to read its transcript. Resume it and phi continues that same session, in its folder, with
+its whole context: the hub runs `phi --mode rpc --session <file>` (as a headless session), and the
+session keeps its id and keeps writing to the same file, so `phi --resume` in a terminal shows it
+too. If the session is already running (in a terminal or as a headless session), resume just opens
+it; no second process starts. A session whose folder is outside the allowed roots (see
+`--allow-root` above) can be read but not resumed; one whose folder was deleted cannot be resumed
+either.
+
+The hub builds its index of stored sessions when it starts (about 2 seconds for 2,400 sessions) and
+then only re-reads files that changed, from where it left off. It keeps the listing fields and the
+searchable prompt and reply text in memory, never whole transcripts. Older hubs do not have this;
+the app then shows "Update phi on <host> to see its past sessions": update phi with the install
+command and run `phi remote install`. See
+[Session history](remote-protocol.md#session-history-v1-addition) in the protocol.
+
 ## Slash commands
 
 The app lists a session's slash commands and runs one when you send `/name args`, as if you typed
@@ -209,6 +232,9 @@ move or reinstall phi.
 - **A session is missing from the app.** Sessions connect when the hub's socket exists. Sessions
   started before the hub connect on their own after a short delay. Subagents appear as threads under
   the session that launched them, and only in app versions that support them.
+- **A past session is missing or out of date.** The list is at most a couple of seconds old.
+  Sessions with no messages are not listed. `phi remote status --json` shows the index (`history`:
+  files, sessions, build time).
 - **Port 7717 is in use.** Start the hub with `--port <n>`. Pairing links carry the port, so pair
   again afterwards.
 - **Logs:** `~/.pi/agent/remote/hub.log` and `headless.log`.

@@ -88,6 +88,9 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 | `cwds.recent` | `id` | `cwds` |
 | `session.spawn` | `id`, `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` | `ack` with `sessionId` |
 | `session.close` | `id`, `sessionId` (headless sessions only) | `ack` |
+| `sessions.past` | `id`, `limit?`, `cursor?`, `query?`, `cwd?` (see [Session history](#session-history-v1-addition)) | `sessions.past` |
+| `session.transcript` | `id`, `sessionId`, `before?`, `limit?` (see [Session history](#session-history-v1-addition)) | `session.transcript` |
+| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` (see [Session history](#session-history-v1-addition)) | `ack` with `sessionId` |
 | `push.register` | `id`, `apnsToken`, `env: "sandbox" \| "production"`, `bundleId` | `ack` |
 | `push.unregister` | `id` | `ack` |
 | `focus` | `sessionId \| null` (what the app has on screen in the foreground; suppresses pushes for it) | — |
@@ -99,7 +102,7 @@ current tool call, like pressing Enter while phi works). `followUp` queues it un
 
 | `t` | fields |
 |---|---|
-| `welcome` | `host: { name, hubId, hubVersion, protocol: 1 }`, `deviceId` |
+| `welcome` | `host: { name, hubId, hubVersion, protocol: 1, features?: string[] }`, `deviceId` (`features`: see [Session history](#session-history-v1-addition)) |
 | `pong` | `re` |
 | `ack` | `re`, `ok: boolean`, `error?: { code, message }`, `sessionId?` |
 | `error` | `re?`, `code`, `message` |
@@ -112,6 +115,8 @@ current tool call, like pressing Enter while phi works). `followUp` queues it un
 | `models` | `re`, `models: { provider, id, name, reasoning: boolean }[]`, `current?: { provider, id }`, `thinkingLevel?`, `thinkingLevels: string[]` |
 | `cwds` | `re`, `cwds: string[]` (most recent first, from live + recent sessions, existing dirs only) |
 | `commands` | `re`, `sessionId`, `commands: CommandInfo[]` (see [Slash commands](#slash-commands-v1-addition)) |
+| `sessions.past` | `re`, `sessions: PastSession[]`, `nextCursor?`, `indexing?` (see [Session history](#session-history-v1-addition)) |
+| `session.transcript` | `re`, `sessionId`, `items: TranscriptItem[]`, `hasMore` (see [Session history](#session-history-v1-addition)) |
 
 Error codes: `not_found`, `bad_request`, `session_offline`, `forbidden`, `internal`.
 
@@ -427,3 +432,132 @@ type SessionSummary = {
 else the first prompt line; else the cwd basename. A tmux session named by a devbox tab
 (`devbox-<profile>-<n>-<title>`) gives `<title>`; tmux's default numeric names (`0`, `1`, ...) are
 not used. Renames reach the app within about 30 s. The app may show `tmux.session` as a subtle tag.
+
+## Session history (v1 addition)
+
+Both the hub (phi, Exowatt-Labs/phi) and the app (Exowatt-Labs/phi-remote) build against this
+text. Additive to protocol v1; everything above still holds. Hubs since phi 1.4.0-exo.7 implement it.
+
+### Capability
+
+`welcome.host` gains `features?: string[]`. A hub that implements this section includes
+`"history"`. The app shows past sessions and Resume only for hubs that advertise it; for an
+older hub it shows one quiet line: "Update phi on <host> to see its past sessions"
+(`curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh`, then
+`phi remote install`). Unknown requests to old hubs already fail with `error bad_request`.
+
+### Requests (client -> hub)
+
+| `t` | fields | reply |
+|---|---|---|
+| `sessions.past` | `id`, `limit?` (default 50, max 200), `cursor?` (opaque string from the previous reply), `query?` (string <= 200 chars), `cwd?` (exact cwd filter) | `sessions.past` |
+| `session.transcript` | `id`, `sessionId`, `before?` (item id), `limit?` (default 120, max 500) | `session.transcript` |
+| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` | `ack` with `sessionId` |
+
+### Replies (hub -> client)
+
+| `t` | fields |
+|---|---|
+| `sessions.past` | `re`, `sessions: PastSession[]` (newest `modifiedAt` first), `nextCursor?: string` (absent = end), `indexing?: boolean` (true while the hub is still building its index; the app may re-request) |
+| `session.transcript` | `re`, `sessionId`, `items: TranscriptItem[]` (oldest -> newest, the newest page when `before` is absent), `hasMore: boolean` |
+
+Failures use clarification 2: `sessions.past` / `session.transcript` fail with
+`error { re, code, message }`; `session.resume` fails with `ack { re, ok: false, error }`.
+
+```ts
+type PastSession = {
+  sessionId: string;        // phi session id (the session file header id)
+  title: string;            // session_info name, else first user message line (<= 120 chars), else cwd basename
+  named: boolean;           // true when title came from a session_info name
+  cwd: string;              // "" for very old sessions
+  createdAt: number;        // epoch ms
+  modifiedAt: number;       // epoch ms (last entry / file mtime)
+  messageCount: number;     // user + assistant messages
+  preview?: string;         // last assistant reply text, one line, <= 200 chars
+  model?: { provider: string; id: string };   // last model used
+  live: boolean;            // a session with this id is registered with the hub right now
+  liveKind?: "interactive" | "headless";      // when live
+  resumable: boolean;       // false when cwd is outside the hub's allowed roots or the file is unreadable
+};
+```
+
+### Semantics
+
+1. **Which sessions.** Every stored phi session on that machine (all project dirs under the
+   phi sessions dir, i.e. what `phi --resume`'s "all" scope shows), excluding: sessions with 0
+   messages, subagent child sessions, and anything that is not a valid phi session file.
+   Live sessions ARE included (with `live: true`) so the list is complete.
+2. **Search.** `query` is a case-insensitive substring match over title, cwd and the session's
+   message text (user + assistant text, like phi's /resume search). Cursor pagination applies
+   to the filtered result.
+3. **Transcript.** `session.transcript` works for any listed session, live or not. Items are
+   built by the SAME transcript code the live session bridge uses for `session.snapshot` /
+   `session.history`, so the ids and shapes match exactly what that session will produce once
+   resumed (the app swaps from the stored transcript to the live one without duplicates or
+   gaps). For a live session the hub may forward to the session (`snapshot`/`history`).
+   Unknown `sessionId` -> `not_found`; unknown `before` -> `not_found`.
+4. **Resume.** If the session is live, ack at once with its `sessionId` (no new process); a
+   `prompt` is then delivered like `session.prompt` mode `auto`. Otherwise the hub starts a
+   headless `phi --mode rpc --session <that session file>` (plus `--model` / `--thinking`
+   when given, validated exactly as `session.spawn` validates them) in the session's cwd, and
+   acks after the child registers (same 30 s + burst grace as spawn). The resumed live session
+   keeps the SAME `sessionId` and continues the SAME file, with its full context. `prompt`
+   (if given) is sent once the child registers. Errors: unknown session -> `not_found`;
+   cwd missing -> `bad_request` ("folder no longer exists: <cwd>"); cwd outside allowed roots
+   -> `forbidden`; a second concurrent resume of the same session joins the first (both ack
+   with the same id; one process).
+5. **Cost.** The hub keeps an index (cached by path + size + mtime, refreshed incrementally,
+   warmed at hub start) so `sessions.past` answers in well under 500 ms once warm on a machine
+   with ~2,500 session files / 2 GB. While cold it answers with what it has and `indexing: true`.
+6. **Privacy.** Same trust as live sessions: only authenticated (paired) devices. Nothing
+   leaves the machine except to the paired phone.
+
+### App side ("one central place")
+
+The app is the central place: it merges `sessions.past` from every paired computer into ONE
+list (newest first), and persists that merged index plus the transcripts the user has opened
+(bounded cache) on the phone, so sessions of an offline computer (e.g. a stopped devbox) are
+still listed and readable. Resume needs that computer online.
+
+### How phi's hub implements it
+
+Informative; the contract above is what binds.
+
+- **Index.** Built in the background at hub start (`src/remote/hub/history.ts`), newest files
+  first, yielding to the event loop every ~8 ms. A file is re-read only when its size, mtime or
+  inode changed, and then only from the last line already folded in (session files are
+  append-only; a shrunk or replaced file is read again). Tool results and entry types the listing
+  does not use are recognized from their first 256 bytes and never decoded; image payloads are
+  dropped before parsing. Per session the hub keeps the listing fields and the lower-cased
+  user + assistant text (skill prompts as typed, `/skill:name args`), never transcripts.
+  `sessions.past` refreshes first when the index is older than 2 s (a no-change refresh stats
+  every file: ~15 ms for 2,400 files). Measured on a laptop with 2,404 files / 2.2 GB: first build
+  ~2 s; warm `sessions.past` p50 0.7 ms without a query, 4–10 ms with one (max ~35 ms, when it
+  includes the refresh); about 15 MB of search text, ~65 MB more hub RSS.
+- **Fields.** `title` is the latest `session_info` name, else the first non-empty line of the
+  first user message, else the cwd basename (else the first 8 chars of the id). `modifiedAt` is
+  the newest entry timestamp in the file (never before `createdAt`); `model` is the latest of the
+  assistant messages' model and `model_change` entries; `preview` is the text of the last
+  assistant message that has text. Two files claiming one session id: the most recently active
+  one is listed. `resumable` is false when `cwd` is empty or outside the allowed roots (real path
+  when the folder exists, lexical when it is gone); a missing folder stays `resumable: true` and
+  the resume reports `folder no longer exists`.
+- **Subagents.** phi's `subagent` tool runs its children with `--no-session`, so no child session
+  is ever stored; their live threads (`kind: "subagent"`) are never listed. A session file whose
+  header carries a `subagent` marker is excluded as well.
+- **Transcript.** A stored page is `storedTranscript()` (`src/extensions/remote/transcript.ts`):
+  the bridge's own `walkBranch` over the branch the session manager would resume (leaf = last
+  entry), with no in-flight records and a tool call that has no result shown as `error` — exactly
+  what the resumed session's bridge renders while idle. Only the lines a page needs are parsed
+  (ids and parents come from each line's first bytes; entries are parsed backwards from the leaf
+  in growing windows). At most two stored transcripts are read at once. A live session is asked
+  for its own `snapshot` / `history` (so in-flight items are included); if it goes away while
+  asked, its file answers.
+- **Resume.** The child is `phi --mode rpc --session <file> [--model p/id] [--thinking level]` in
+  the session's real cwd, with the same environment rules as `session.spawn`. A live session's
+  resume ignores `provider` / `modelId` / `thinkingLevel` (use `session.setModel` /
+  `session.setThinking`); a joining resume's model arguments are ignored too (the first one
+  started the child), but each joining `prompt` is delivered, in order. For the first 10 s after
+  the hub starts, a resume of a session that is not live waits (up to the rest of those 10 s) for
+  it to re-register: sessions that ran before a hub restart reconnect within ~5 s, and resuming
+  one of them before that would start a second process on its file.

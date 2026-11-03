@@ -11,10 +11,20 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	openSync,
+	readFileSync,
+	realpathSync,
+	statSync,
+	unlinkSync,
+	writeSync,
+} from "node:fs";
 import { connect as connectIpc, createServer as createIpcServer, type Socket } from "node:net";
 import { homedir, type NetworkInterfaceInfo } from "node:os";
-import { basename } from "node:path";
+import { basename, isAbsolute, resolve } from "node:path";
 import { getSessionsDir, VERSION } from "../../config.ts";
 import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubSocketPath } from "../paths.ts";
 import {
@@ -25,10 +35,12 @@ import {
 	type HubToSession,
 	type LiveEvent,
 	type PairInfo,
+	type PastSession,
 	type PromptImage,
 	type PromptMode,
 	REMOTE_DEFAULT_PORT,
 	REMOTE_FEATURE_SUBAGENTS,
+	REMOTE_HOST_FEATURE_HISTORY,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
 	type RemoteErrorCode,
@@ -48,6 +60,15 @@ import {
 	type HubStatus,
 	type PushTestResult,
 } from "./frames.ts";
+import {
+	decodeCursor,
+	type IndexedSession,
+	NotASessionError,
+	pageAfter,
+	readStoredTranscript,
+	SessionHistoryIndex,
+	UnknownItemError,
+} from "./history.ts";
 import { createHttpLiteServer, type HttpHead, type HttpReply, type HttpRequest } from "./http.ts";
 import { type ModelCatalog, PhiModelCatalog } from "./models.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
@@ -57,9 +78,12 @@ import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
 import {
 	type HeadlessChild,
 	HeadlessManager,
+	isInside,
 	isSafeModelArg,
 	isSpawnThinkingLevel,
 	type PhiInvocation,
+	realOrResolved,
+	type SpawnModelOptions,
 	validateSpawnCwd,
 } from "./spawn.ts";
 import { acceptWebSocket, CLOSE_GOING_AWAY, type WsConnection } from "./ws.ts";
@@ -74,8 +98,16 @@ export interface HubOptions {
 	home?: string;
 	hostname?: string;
 	version?: string;
-	/** Directory with persisted sessions, for `cwds.recent`. */
+	/** Directory with persisted sessions, for `cwds.recent` and session history. */
 	sessionsDir?: string;
+	/** `sessions.past` refreshes the history index first when it is older than this (default 2 s). */
+	historyMaxAgeMs?: number;
+	/**
+	 * `session.resume` of a session that is not live waits until the hub has been up this long
+	 * (default 10 s): sessions that ran before the hub (re)started re-register within a few seconds,
+	 * and resuming one of them before it does would start a second process on its file.
+	 */
+	resumeLiveGraceMs?: number;
 	pingIntervalMs?: number;
 	helloTimeoutMs?: number;
 	requestTimeoutMs?: number;
@@ -159,12 +191,31 @@ interface AppClient {
 	features: Set<string>;
 }
 
-interface PendingSpawn {
+interface Waiter {
 	client: AppClient;
 	re: string;
-	prompt?: string;
+}
+
+interface PendingSpawn {
+	/** Requests acked when the child registers (several when resumes of one session joined). */
+	waiters: Waiter[];
+	/** Sent in order once the child registers. */
+	prompts: string[];
 	child: HeadlessChild;
 	timer: NodeJS.Timeout;
+	/** `session.resume`: the session this child continues. */
+	resumeOf?: string;
+}
+
+/** A `session.resume` of a session that is not live, from the request until its child registers. */
+interface PendingResume {
+	sessionId: string;
+	/** Shared with the PendingSpawn once the child is started, so later resumes can still join. */
+	waiters: Waiter[];
+	prompts: string[];
+	spawnId?: string;
+	/** Ends the startup-grace wait early (the session registered). */
+	wake?: () => void;
 }
 
 const ACK_FRAMES = new Set([
@@ -173,6 +224,7 @@ const ACK_FRAMES = new Set([
 	"session.setModel",
 	"session.setThinking",
 	"session.spawn",
+	"session.resume",
 	"session.close",
 	"push.register",
 	"push.unregister",
@@ -213,6 +265,16 @@ const MAX_HTTP_CONNECTIONS = 256;
 type HttpLiteServer = ReturnType<typeof createHttpLiteServer>;
 const RECENT_CWDS_CACHE_MS = 30_000;
 const MAGIC_DNS_CACHE_MS = 60_000;
+/** `sessions.past`: default and largest page. */
+const PAST_DEFAULT_LIMIT = 50;
+const PAST_MAX_LIMIT = 200;
+const PAST_MAX_QUERY = 200;
+const HISTORY_MAX_AGE_MS = 2000;
+const RESUME_LIVE_GRACE_MS = 10_000;
+/** Whether a cwd is inside the allowed roots, cached per cwd. */
+const CWD_ALLOWED_CACHE_MS = 30_000;
+/** Stored transcripts read at once (each may parse a large part of a big session file). */
+const MAX_TRANSCRIPT_READS = 2;
 
 export function buildPairLink(info: { code: string; name: string; hubId: string; urls: readonly string[] }): string {
 	const parts = [
@@ -324,6 +386,12 @@ export class Hub {
 	private readonly pairLimiter: RateLimiter;
 	private headless!: HeadlessManager;
 	private readonly pendingSpawns = new Map<string, PendingSpawn>();
+	/** `session.resume`s in progress by session id; a second resume of one session joins the first. */
+	private readonly resumes = new Map<string, PendingResume>();
+	private readonly history: SessionHistoryIndex;
+	private readonly cwdAllowedCache = new Map<string, { at: number; ok: boolean }>();
+	private transcriptReads = 0;
+	private readonly transcriptQueue: (() => void)[] = [];
 	private readonly spawnGraceMs: number;
 	private readonly apns: ApnsClient | undefined;
 	private readonly pushSender: PushSender;
@@ -348,6 +416,10 @@ export class Hub {
 		this.pairCodes = new PairCodes(options.pairCodeTtlMs);
 		this.spawnGraceMs = options.spawnGracePerPendingMs ?? SPAWN_GRACE_PER_PENDING_MS;
 		this.models = options.modelCatalog ?? new PhiModelCatalog(this.home);
+		this.history = new SessionHistoryIndex({
+			sessionsDir: options.sessionsDir ?? getSessionsDir(),
+			log: (line) => this.log(line),
+		});
 		this.pairLimiter = new RateLimiter(options.pairRateLimit?.limit ?? 5, options.pairRateLimit?.windowMs ?? 60_000);
 		if (options.pushSender) {
 			this.apns = undefined;
@@ -402,6 +474,13 @@ export class Hub {
 		}
 		this.startedAt = Date.now();
 		this.writeHubJson();
+		// Warm the session history index in the background; `sessions.past` answers with what it has
+		// (and `indexing: true`) until the first build is done.
+		this.history
+			.refresh()
+			.catch((error: unknown) =>
+				this.log(`history index failed: ${error instanceof Error ? error.message : String(error)}`),
+			);
 		if (!this.explicitBinds) {
 			this.rescanTimer = setInterval(() => void this.rescan(), this.opts.rescanIntervalMs ?? 30_000);
 			this.rescanTimer.unref?.();
@@ -428,11 +507,18 @@ export class Hub {
 
 	private async doStop(): Promise<void> {
 		if (this.rescanTimer) clearInterval(this.rescanTimer);
+		const shuttingDown: RemoteError = { code: "internal", message: "hub is shutting down" };
 		for (const pending of this.pendingSpawns.values()) {
 			clearTimeout(pending.timer);
-			this.sendAck(pending.client, pending.re, { code: "internal", message: "hub is shutting down" });
+			this.ackWaiters(pending.waiters, shuttingDown);
 		}
 		this.pendingSpawns.clear();
+		for (const resume of this.resumes.values()) {
+			this.ackWaiters(resume.waiters, shuttingDown);
+			resume.wake?.();
+		}
+		this.resumes.clear();
+		const historyClosed = this.history.close();
 		for (const client of this.clients) client.ws.close(CLOSE_GOING_AWAY, "hub shutting down");
 		for (const entry of this.sessions.values()) {
 			if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
@@ -443,6 +529,7 @@ export class Hub {
 			conn.socket.end();
 		}
 		for (const socket of this.ctlSockets) socket.end();
+		await historyClosed;
 		await this.headless?.stopAll();
 		await this.closeServers();
 		for (const client of this.clients) client.ws.terminate();
@@ -873,7 +960,13 @@ export class Hub {
 		});
 		this.send(client, {
 			t: "welcome",
-			host: { name: this.hostname, hubId: this.hubId, hubVersion: this.version, protocol: REMOTE_PROTOCOL_VERSION },
+			host: {
+				name: this.hostname,
+				hubId: this.hubId,
+				hubVersion: this.version,
+				protocol: REMOTE_PROTOCOL_VERSION,
+				features: [REMOTE_HOST_FEATURE_HISTORY],
+			},
 			deviceId: device.id,
 		});
 	}
@@ -1045,6 +1138,23 @@ export class Hub {
 			case "session.close":
 				this.closeSession(client, id, f);
 				return;
+			case "sessions.past":
+			case "session.transcript":
+			case "session.resume": {
+				const run =
+					t === "sessions.past"
+						? this.pastSessions(client, id, f)
+						: t === "session.transcript"
+							? this.sessionTranscript(client, id, f)
+							: this.resumeSession(client, id, f);
+				run.catch((error: unknown) =>
+					this.fail(client, t, id, {
+						code: "internal",
+						message: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				return;
+			}
 			case "push.register": {
 				const apnsToken = str(f.apnsToken)?.trim();
 				const env = f.env;
@@ -1178,26 +1288,28 @@ export class Hub {
 	// Headless sessions
 	// ----------------------------------------------------------------------------------------
 
-	private async spawnSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
-		const t = "session.spawn";
-		const checked = validateSpawnCwd(f.cwd, this.allowRoots, this.home);
-		if ("error" in checked) return this.fail(client, t, re, checked.error);
+	/**
+	 * Model arguments of `session.spawn` / `session.resume`: safe strings the model registry knows, and
+	 * one of phi's thinking levels (a superset of every `models.list` `thinkingLevels`; the child clamps
+	 * it to what its model supports, as `--thinking` does).
+	 */
+	private async checkModelArgs(
+		f: Record<string, unknown>,
+	): Promise<{ args: Omit<SpawnModelOptions, "sessionFile"> } | { error: RemoteError }> {
 		const provider = f.provider === undefined ? undefined : f.provider;
 		const modelId = f.modelId === undefined ? undefined : f.modelId;
 		if (
 			(provider !== undefined && !isSafeModelArg(provider)) ||
 			(modelId !== undefined && !isSafeModelArg(modelId))
 		) {
-			return this.fail(client, t, re, { code: "bad_request", message: "invalid provider or modelId" });
+			return { error: { code: "bad_request", message: "invalid provider or modelId" } };
 		}
 		if (f.prompt !== undefined && typeof f.prompt !== "string") {
-			return this.fail(client, t, re, { code: "bad_request", message: "prompt must be a string" });
+			return { error: { code: "bad_request", message: "prompt must be a string" } };
 		}
-		// Any of phi's thinking levels (a superset of every `models.list` `thinkingLevels`); the child
-		// clamps it to what its model supports, as `--thinking` does.
 		const thinkingLevel = f.thinkingLevel === undefined ? undefined : f.thinkingLevel;
 		if (thinkingLevel !== undefined && !isSpawnThinkingLevel(thinkingLevel)) {
-			return this.fail(client, t, re, { code: "bad_request", message: "invalid thinkingLevel" });
+			return { error: { code: "bad_request", message: "invalid thinkingLevel" } };
 		}
 		if (provider !== undefined || modelId !== undefined) {
 			let known: boolean;
@@ -1205,22 +1317,40 @@ export class Hub {
 				known = await this.models.has(provider, modelId);
 			} catch (error) {
 				// Fail closed: only strings the registry vouches for become child arguments.
-				return this.fail(client, t, re, {
-					code: "internal",
-					message: `could not check the model: ${error instanceof Error ? error.message : String(error)}`,
-				});
+				return {
+					error: {
+						code: "internal",
+						message: `could not check the model: ${error instanceof Error ? error.message : String(error)}`,
+					},
+				};
 			}
 			if (!known) {
 				const label = provider && modelId ? `${provider}/${modelId}` : (modelId ?? provider);
-				return this.fail(client, t, re, { code: "not_found", message: `unknown model ${label}` });
+				return { error: { code: "not_found", message: `unknown model ${label}` } };
 			}
 		}
+		return { args: { provider, modelId, thinkingLevel } };
+	}
+
+	private async spawnSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.spawn";
+		const checked = validateSpawnCwd(f.cwd, this.allowRoots, this.home);
+		if ("error" in checked) return this.fail(client, t, re, checked.error);
+		const model = await this.checkModelArgs(f);
+		if ("error" in model) return this.fail(client, t, re, model.error);
 		let child: HeadlessChild;
 		try {
-			child = this.headless.spawn({ cwd: checked.cwd, provider, modelId, thinkingLevel });
+			child = this.headless.spawn({ cwd: checked.cwd, ...model.args });
 		} catch (error) {
 			return this.fail(client, t, re, { code: "internal", message: `spawn failed: ${(error as Error).message}` });
 		}
+		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
+		this.trackSpawn(child, [{ client, re }], prompt ? [prompt] : []);
+		this.log(`spawned headless session pid=${child.pid ?? "?"} in ${checked.cwd}`);
+	}
+
+	/** Wait for `child` to register: then ack `waiters` with its session id and send `prompts`. */
+	private trackSpawn(child: HeadlessChild, waiters: Waiter[], prompts: string[], resumeOf?: string): void {
 		// Children spawned together boot together and share the CPU: 80 at once on a 10-core Mac all
 		// register after ~18 s, a few hundred would all pass a fixed 30 s. So a deadline that fires
 		// while other spawns are still pending is extended by SPAWN_GRACE_PER_PENDING_MS per other
@@ -1236,18 +1366,28 @@ export class Hub {
 				return;
 			}
 			this.pendingSpawns.delete(child.spawnId);
-			this.sendAck(client, re, { code: "internal", message: "headless session did not connect in time" });
+			this.forgetResume(pending);
+			this.ackWaiters(pending.waiters, { code: "internal", message: "headless session did not connect in time" });
 			void this.headless.end(child);
 		};
 		const pending: PendingSpawn = {
-			client,
-			re,
-			prompt: typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined,
+			waiters,
+			prompts,
 			child,
 			timer: setTimeout(expire, base),
+			...(resumeOf ? { resumeOf } : {}),
 		};
 		this.pendingSpawns.set(child.spawnId, pending);
-		this.log(`spawned headless session pid=${child.pid ?? "?"} in ${checked.cwd}`);
+	}
+
+	private ackWaiters(waiters: readonly Waiter[], error?: RemoteError, sessionId?: string): void {
+		for (const waiter of waiters) this.sendAck(waiter.client, waiter.re, error, sessionId);
+	}
+
+	private forgetResume(pending: PendingSpawn): void {
+		if (pending.resumeOf && this.resumes.get(pending.resumeOf)?.spawnId === pending.child.spawnId) {
+			this.resumes.delete(pending.resumeOf);
+		}
 	}
 
 	private onHeadlessExit(child: HeadlessChild): void {
@@ -1255,11 +1395,281 @@ export class Hub {
 		if (!pending) return;
 		this.pendingSpawns.delete(child.spawnId);
 		clearTimeout(pending.timer);
+		this.forgetResume(pending);
 		const tail = child.stderrTail.trim().split("\n").pop() ?? "";
-		this.sendAck(pending.client, pending.re, {
+		this.ackWaiters(pending.waiters, {
 			code: "internal",
 			message: `headless session exited (code ${child.exitCode ?? "signal"})${tail ? `: ${oneLine(tail, 300)}` : ""}`,
 		});
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Session history: sessions.past, session.transcript, session.resume
+	// ----------------------------------------------------------------------------------------
+
+	/** The live (registered, non-subagent) session with this id. */
+	private liveSession(sessionId: string): SessionEntry | undefined {
+		const entry = this.sessions.get(sessionId);
+		return entry && entry.summary.kind !== "subagent" && !entry.conn.socket.destroyed ? entry : undefined;
+	}
+
+	/**
+	 * Whether `cwd` lies inside an allowed root: by its real path when it exists (a symlink cannot
+	 * escape), lexically when it is gone.
+	 */
+	private cwdAllowed(cwd: string): boolean {
+		if (!cwd || !isAbsolute(cwd)) return false;
+		const now = Date.now();
+		const cached = this.cwdAllowedCache.get(cwd);
+		if (cached && now - cached.at < CWD_ALLOWED_CACHE_MS) return cached.ok;
+		const path = resolve(cwd);
+		let real: string | undefined;
+		try {
+			real = realpathSync(path);
+		} catch {
+			real = undefined;
+		}
+		const ok = this.allowRoots.some((root) =>
+			real !== undefined
+				? isInside(real, realOrResolved(root))
+				: isInside(path, realOrResolved(root)) || isInside(path, resolve(root)),
+		);
+		if (this.cwdAllowedCache.size > 4096) this.cwdAllowedCache.clear();
+		this.cwdAllowedCache.set(cwd, { at: now, ok });
+		return ok;
+	}
+
+	private pastSession(session: IndexedSession): PastSession {
+		const live = this.liveSession(session.sessionId);
+		return {
+			sessionId: session.sessionId,
+			title: session.title,
+			named: session.named,
+			cwd: session.cwd,
+			createdAt: session.createdAt,
+			modifiedAt: session.modifiedAt,
+			messageCount: session.messageCount,
+			...(session.preview ? { preview: session.preview } : {}),
+			...(session.model ? { model: session.model } : {}),
+			live: live !== undefined,
+			...(live
+				? { liveKind: live.summary.kind === "headless" ? ("headless" as const) : ("interactive" as const) }
+				: {}),
+			resumable: this.cwdAllowed(session.cwd),
+		};
+	}
+
+	private async pastSessions(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "sessions.past";
+		const bad = (message: string) => this.fail(client, t, re, { code: "bad_request", message });
+		let limit = PAST_DEFAULT_LIMIT;
+		if (f.limit !== undefined && f.limit !== null) {
+			if (typeof f.limit !== "number" || !Number.isFinite(f.limit) || f.limit < 1) {
+				return bad("limit must be a number >= 1");
+			}
+			limit = Math.min(PAST_MAX_LIMIT, Math.floor(f.limit));
+		}
+		let cursor: ReturnType<typeof decodeCursor>;
+		if (f.cursor !== undefined && f.cursor !== null) {
+			cursor = typeof f.cursor === "string" ? decodeCursor(f.cursor) : undefined;
+			if (!cursor) return bad("invalid cursor");
+		}
+		if (
+			f.query !== undefined &&
+			f.query !== null &&
+			(typeof f.query !== "string" || f.query.length > PAST_MAX_QUERY)
+		) {
+			return bad(`query must be a string of at most ${PAST_MAX_QUERY} characters`);
+		}
+		if (f.cwd !== undefined && f.cwd !== null && typeof f.cwd !== "string") return bad("cwd must be a string");
+		await this.history.fresh(this.opts.historyMaxAgeMs ?? HISTORY_MAX_AGE_MS);
+		const matching = this.history.list({
+			query: typeof f.query === "string" ? f.query : undefined,
+			cwd: typeof f.cwd === "string" ? f.cwd : undefined,
+		});
+		const { page, nextCursor } = pageAfter(matching, limit, cursor);
+		this.send(client, {
+			t: "sessions.past",
+			re,
+			sessions: page.map((session) => this.pastSession(session)),
+			...(nextCursor ? { nextCursor } : {}),
+			...(this.history.indexing ? { indexing: true } : {}),
+		});
+	}
+
+	private async sessionTranscript(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.transcript";
+		const sid = str(f.sessionId);
+		if (!sid) return this.fail(client, t, re, { code: "bad_request", message: "sessionId is required" });
+		if (f.before !== undefined && f.before !== null && (typeof f.before !== "string" || f.before.length === 0)) {
+			return this.fail(client, t, re, { code: "bad_request", message: "before must be an item id" });
+		}
+		const before = typeof f.before === "string" ? f.before : undefined;
+		const limit = limitArg(f.limit);
+		if (limit === null) {
+			return this.fail(client, t, re, { code: "bad_request", message: "limit must be a number >= 1" });
+		}
+		const reply = (items: unknown, hasMore: unknown) =>
+			this.send(client, {
+				t: "session.transcript",
+				re,
+				sessionId: sid,
+				items: Array.isArray(items) ? items : [],
+				hasMore: hasMore === true,
+			});
+		if (this.liveSession(sid)) {
+			// The session renders its own transcript, in-flight items included.
+			const op: SessionOp = before
+				? { op: "history", args: { before, limit } }
+				: { op: "snapshot", args: { limit } };
+			const live = await new Promise<{ error?: RemoteError; data?: SessionOpReplyData }>((done) =>
+				this.requestSession(sid, op, (error, data) => done({ error, data })),
+			);
+			if (!live.error) {
+				const d = (isObject(live.data) ? live.data : {}) as Record<string, unknown>;
+				return reply(d.items, d.hasMore);
+			}
+			// Gone while asking: its file is the transcript now.
+			if (live.error.code !== "session_offline") return this.fail(client, t, re, live.error);
+		}
+		const session = await this.history.lookup(sid);
+		if (!session) return this.fail(client, t, re, { code: "not_found", message: `no session ${sid}` });
+		await this.acquireTranscriptRead();
+		try {
+			const page = await readStoredTranscript(session.path, { limit, before });
+			reply(page.items, page.hasMore);
+		} catch (error) {
+			if (error instanceof UnknownItemError) {
+				return this.fail(client, t, re, { code: "not_found", message: error.message });
+			}
+			const message = error instanceof Error ? error.message : String(error);
+			const gone = error instanceof NotASessionError || (error as NodeJS.ErrnoException).code === "ENOENT";
+			return this.fail(client, t, re, {
+				code: gone ? "not_found" : "internal",
+				message: `could not read session ${sid}: ${message}`,
+			});
+		} finally {
+			this.releaseTranscriptRead();
+		}
+	}
+
+	private acquireTranscriptRead(): Promise<void> {
+		if (this.transcriptReads < MAX_TRANSCRIPT_READS) {
+			this.transcriptReads++;
+			return Promise.resolve();
+		}
+		return new Promise((resolve) => this.transcriptQueue.push(resolve));
+	}
+
+	private releaseTranscriptRead(): void {
+		const next = this.transcriptQueue.shift();
+		if (next) next();
+		else this.transcriptReads--;
+	}
+
+	/**
+	 * `session.resume`: a live session acks at once (no new process) and gets the prompt like
+	 * `session.prompt` mode `auto`; any other listed session is continued by a headless
+	 * `phi --mode rpc --session <file>` in its cwd, acked once it registers (same id, same file). A
+	 * second resume of a session whose resume is in progress joins it.
+	 */
+	private async resumeSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.resume";
+		const sid = str(f.sessionId);
+		if (!sid) return this.fail(client, t, re, { code: "bad_request", message: "sessionId is required" });
+		const model = await this.checkModelArgs(f);
+		if ("error" in model) return this.fail(client, t, re, model.error);
+		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
+		if (this.stopping) return this.fail(client, t, re, { code: "internal", message: "hub is shutting down" });
+		// Synchronous from here until the resume is registered, so concurrent resumes cannot both start.
+		if (this.liveSession(sid)) {
+			this.sendAck(client, re, undefined, sid);
+			if (prompt) this.promptSession(sid, [prompt]);
+			return;
+		}
+		const joined = this.resumes.get(sid);
+		if (joined) {
+			joined.waiters.push({ client, re });
+			if (prompt) joined.prompts.push(prompt);
+			return;
+		}
+		const pending: PendingResume = { sessionId: sid, waiters: [{ client, re }], prompts: prompt ? [prompt] : [] };
+		this.resumes.set(sid, pending);
+		// Whoever takes `pending` out of `resumes` (registration, exit, shutdown, this) acks its waiters.
+		let error: RemoteError | undefined;
+		try {
+			error = await this.startResume(pending, model.args);
+		} catch (thrown) {
+			error = { code: "internal", message: thrown instanceof Error ? thrown.message : String(thrown) };
+		}
+		if (error && this.resumes.get(sid) === pending && !pending.spawnId) {
+			this.resumes.delete(sid);
+			this.ackWaiters(pending.waiters, error);
+		}
+	}
+
+	/** Start the child for `pending`, or settle it as live; returns the error to ack with, if any. */
+	private async startResume(
+		pending: PendingResume,
+		model: Omit<SpawnModelOptions, "sessionFile">,
+	): Promise<RemoteError | undefined> {
+		const sid = pending.sessionId;
+		const settledLive = (): boolean => {
+			if (!this.liveSession(sid)) return false;
+			this.resumes.delete(sid);
+			this.ackWaiters(pending.waiters, undefined, sid);
+			if (pending.prompts.length > 0) this.promptSession(sid, pending.prompts);
+			return true;
+		};
+		const graceLeft = this.startedAt + (this.opts.resumeLiveGraceMs ?? RESUME_LIVE_GRACE_MS) - Date.now();
+		if (graceLeft > 0) {
+			await new Promise<void>((done) => {
+				const timer = setTimeout(done, graceLeft);
+				pending.wake = () => {
+					clearTimeout(timer);
+					done();
+				};
+			});
+			pending.wake = undefined;
+		}
+		if (this.stopping) return { code: "internal", message: "hub is shutting down" };
+		if (settledLive()) return undefined;
+		const session = await this.history.lookup(sid);
+		if (this.stopping) return { code: "internal", message: "hub is shutting down" };
+		if (settledLive()) return undefined;
+		if (!session) return { code: "not_found", message: `no session ${sid}` };
+		if (!session.cwd) return { code: "bad_request", message: "this session has no folder to resume in" };
+		if (!this.cwdAllowed(session.cwd)) {
+			return { code: "forbidden", message: `${session.cwd} is outside the allowed roots` };
+		}
+		let isDirectory = false;
+		try {
+			isDirectory = existsSync(session.cwd) && statSync(session.cwd).isDirectory();
+		} catch {
+			isDirectory = false;
+		}
+		if (!isDirectory) return { code: "bad_request", message: `folder no longer exists: ${session.cwd}` };
+		const checked = validateSpawnCwd(session.cwd, this.allowRoots, this.home);
+		if ("error" in checked) return checked.error;
+		let child: HeadlessChild;
+		try {
+			child = this.headless.spawn({ cwd: checked.cwd, ...model, sessionFile: session.path });
+		} catch (error) {
+			return { code: "internal", message: `spawn failed: ${(error as Error).message}` };
+		}
+		pending.spawnId = child.spawnId;
+		this.trackSpawn(child, pending.waiters, pending.prompts, sid);
+		this.log(`resuming session ${sid} pid=${child.pid ?? "?"} in ${checked.cwd}`);
+		return undefined;
+	}
+
+	/** Send prompts to a session in order, mode `auto` (failures are logged; the request was acked). */
+	private promptSession(sessionId: string, prompts: readonly string[]): void {
+		for (const text of prompts) {
+			this.requestSession(sessionId, { op: "prompt", args: { text, mode: "auto" } }, (error) => {
+				if (error) this.log(`prompt for ${sessionId} failed: ${error.message}`);
+			});
+		}
 	}
 
 	private closeSession(client: AppClient, re: string, f: Record<string, unknown>): void {
@@ -1412,16 +1822,12 @@ export class Hub {
 			if (pending) {
 				this.pendingSpawns.delete(spawnId);
 				clearTimeout(pending.timer);
-				this.sendAck(pending.client, pending.re, undefined, summary.sessionId);
-				if (pending.prompt) {
-					this.requestSession(
-						summary.sessionId,
-						{ op: "prompt", args: { text: pending.prompt, mode: "auto" } },
-						(error) => {
-							if (error) this.log(`initial prompt for ${summary.sessionId} failed: ${error.message}`);
-						},
-					);
+				this.forgetResume(pending);
+				if (pending.resumeOf && pending.resumeOf !== summary.sessionId) {
+					this.log(`resume of ${pending.resumeOf} registered as ${summary.sessionId}`);
 				}
+				this.ackWaiters(pending.waiters, undefined, summary.sessionId);
+				if (pending.prompts.length > 0) this.promptSession(summary.sessionId, pending.prompts);
 			}
 		}
 	}
@@ -1451,6 +1857,9 @@ export class Hub {
 		this.sessions.set(id, entry);
 		if (!existing) this.log(`session ${id} registered (${summary.kind}, ${summary.cwd})`);
 		this.broadcast({ t: "session.upsert", session: summary });
+		// A resume waiting out the startup grace: the session is live after all.
+		const resume = this.resumes.get(id);
+		if (resume && !resume.spawnId) resume.wake?.();
 	}
 
 	/**
@@ -1785,6 +2194,7 @@ export class Hub {
 			apps: [...this.clients].filter((c) => c.deviceId).length,
 			push: this.pushEnabled(),
 			allowRoots: this.allowRoots,
+			history: this.history.stats(),
 		};
 	}
 

@@ -11,6 +11,7 @@ import type {
 	LiveEvent,
 	LiveState,
 	ModelsPayload,
+	PastSession,
 	PromptImage,
 	PromptMode,
 	RemoteError,
@@ -53,6 +54,18 @@ export type ClientFrame =
 	| { t: "cwds.recent"; id: string }
 	| { t: "session.spawn"; id: string; cwd: string; prompt?: string; provider?: string; modelId?: string }
 	| { t: "session.close"; id: string; sessionId: string }
+	// Session history (v1 addition; hubs advertise it with welcome.host.features "history").
+	| { t: "sessions.past"; id: string; limit?: number; cursor?: string; query?: string; cwd?: string }
+	| { t: "session.transcript"; id: string; sessionId: string; before?: string; limit?: number }
+	| {
+			t: "session.resume";
+			id: string;
+			sessionId: string;
+			prompt?: string;
+			provider?: string;
+			modelId?: string;
+			thinkingLevel?: string;
+	  }
 	| { t: "push.register"; id: string; apnsToken: string; env: "sandbox" | "production"; bundleId: string }
 	| { t: "push.unregister"; id: string }
 	| { t: "focus"; sessionId: string | null };
@@ -66,6 +79,8 @@ export interface HostInfo {
 	hubId: string;
 	hubVersion: string;
 	protocol: 1;
+	/** Optional protocol additions this hub implements (v1 additions), e.g. "history". */
+	features?: string[];
 }
 
 export type HubFrame =
@@ -89,7 +104,9 @@ export type HubFrame =
 	| { t: "session.event"; sessionId: string; event: LiveEvent }
 	| ({ t: "models"; re: string } & ModelsPayload)
 	| { t: "commands"; re: string; sessionId: string; commands: CommandInfo[] }
-	| { t: "cwds"; re: string; cwds: string[] };
+	| { t: "cwds"; re: string; cwds: string[] }
+	| { t: "sessions.past"; re: string; sessions: PastSession[]; nextCursor?: string; indexing?: boolean }
+	| { t: "session.transcript"; re: string; sessionId: string; items: TranscriptItem[]; hasMore: boolean };
 
 /** WebSocket close codes from the contract. */
 export const CLOSE_UNAUTHORIZED = 4401;
@@ -117,6 +134,15 @@ export interface HubStatus {
 	apps: number;
 	push: boolean;
 	allowRoots: string[];
+	/** Session history index (`sessions.past`); absent from older hubs. */
+	history?: {
+		files: number;
+		sessions: number;
+		indexing: boolean;
+		builtInMs?: number;
+		lastRefreshMs?: number;
+		searchChars: number;
+	};
 }
 
 /** `push.test` reply data. */

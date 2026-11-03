@@ -12,8 +12,10 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
+import { SessionManager } from "../src/core/session-manager.ts";
 import { builtInExtensions } from "../src/extensions/index.ts";
 import remoteExtension, { resetRemoteState } from "../src/extensions/remote/index.ts";
+import { readStoredTranscript } from "../src/remote/hub/history.ts";
 import type { TranscriptItem } from "../src/remote/protocol.ts";
 import {
 	createHarnessWithExtensions,
@@ -119,13 +121,14 @@ const bashTool: AgentTool = {
 async function startSession(
 	responses: FauxResponseInput[],
 	mode: "rpc" | "print" | "tui" = "rpc",
-	options: Pick<HarnessOptions, "settings" | "extensionFactories"> = {},
+	options: Pick<HarnessOptions, "settings" | "extensionFactories" | "sessionManager"> = {},
 ): Promise<Harness> {
 	const harness = await createHarnessWithExtensions({
 		responses,
 		tools: [readTool, bashTool],
 		baseToolsOverride: { read: readTool, bash: bashTool },
 		...(options.settings ? { settings: options.settings } : {}),
+		...(options.sessionManager ? { sessionManager: options.sessionManager } : {}),
 		extensionFactories: [{ name: "remote", factory: remoteExtension }, ...(options.extensionFactories ?? [])],
 	});
 	await harness.session.bindExtensions({ mode });
@@ -260,6 +263,80 @@ describe("phi remote session extension", () => {
 			ok: false,
 			error: { code: "not_found" },
 		});
+	});
+
+	it("a stored transcript (hub) has the ids and shapes the resumed session's snapshot has", async () => {
+		await hub.listen();
+		const sessionDir = join(dir, "sessions");
+		const first = SessionManager.create(join(dir, "work"), sessionDir);
+		harness = await startSession(
+			[
+				{
+					thinking: "Look first.",
+					text: "Checking two things.",
+					toolCalls: [
+						{ id: "call_read", name: "read", args: { path: "src/app.ts" } },
+						{ id: "call_bash", name: "bash", args: { command: "ls -la" } },
+					],
+				},
+				"The code word is PELICAN.",
+				"Second answer.",
+			],
+			"rpc",
+			{ sessionManager: first },
+		);
+		const sessionId = harness.session.sessionId;
+		const idle = async (index: number) =>
+			waitFor(() =>
+				hub.connections[index]?.frames.some(
+					(frame) => frame.t === "event" && frame.event.type === "state" && frame.event.state.status === "idle",
+				),
+			);
+		await waitFor(() => hub.frames.find((frame) => frame.t === "register"));
+		expect(await hub.request("prompt", { text: "Look at app.ts", mode: "auto" })).toMatchObject({ ok: true });
+		await waitFor(() => hub.upserts().some((item) => item.kind === "assistant" && item.text.includes("PELICAN")));
+		await idle(0);
+		const original = (await hub.request("snapshot", {})).data.items as TranscriptItem[];
+		const file = first.getSessionFile() as string;
+
+		// The process ends; the phone reads the stored file through the hub.
+		await harness.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+		harness.cleanup();
+		harness = undefined;
+		resetRemoteState();
+		const stored = await readStoredTranscript(file, { limit: 120 });
+		expect(stored.hasMore).toBe(false);
+		expect(stored.items.map((item) => item.id)).toEqual(original.map((item) => item.id));
+		expect(stored.items.map((item) => item.kind)).toEqual(["user", "assistant", "tool", "tool", "assistant"]);
+
+		// Resumed from that file: same session id, and its snapshot is the stored transcript exactly.
+		harness = await startSession(["Second answer."], "rpc", {
+			sessionManager: SessionManager.open(file, sessionDir),
+		});
+		const register = await waitFor(() => hub.connections[1]?.frames.find((frame) => frame.t === "register"));
+		expect(register.session.sessionId).toBe(sessionId);
+		const resumed = await hub.request("snapshot", {}, 1);
+		expect(resumed.data.items).toEqual(stored.items);
+		const older = await readStoredTranscript(file, { limit: 2, before: stored.items[3].id });
+		expect((await hub.request("history", { before: stored.items[3].id, limit: 2 }, 1)).data).toEqual(older);
+
+		// A new turn continues the same file: the stored items stay the snapshot's prefix.
+		expect(await hub.request("prompt", { text: "And now?", mode: "auto" }, 1)).toMatchObject({ ok: true });
+		await waitFor(() =>
+			hub.connections[1].frames.some(
+				(frame) =>
+					frame.t === "event" && frame.event.type === "item.upsert" && frame.event.item.text === "Second answer.",
+			),
+		);
+		for (let tries = 0; (await readStoredTranscript(file, { limit: 120 })).items.length < 7; tries++) {
+			if (tries > 200) throw new Error("the new turn was not persisted");
+			await new Promise((resolve) => setTimeout(resolve, 10));
+		}
+		const after = (await hub.request("snapshot", {}, 1)).data.items as TranscriptItem[];
+		expect(after.slice(0, stored.items.length)).toEqual(stored.items);
+		expect(after.slice(stored.items.length).map((item) => item.kind)).toEqual(["user", "assistant"]);
+		expect((await readStoredTranscript(file, { limit: 120 })).items).toEqual(after);
+		expect(harness.session.sessionManager.getSessionFile()).toBe(file);
 	});
 
 	it("keeps the final reply of a run that compacted mid-run and then answered a follow-up", async () => {

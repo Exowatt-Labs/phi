@@ -107,6 +107,11 @@ export interface SpawnModelOptions {
 	modelId?: string;
 	/** Passed as `--thinking`; the child clamps it to its model's supported levels. */
 	thinkingLevel?: string;
+	/**
+	 * `session.resume`: continue this stored session file (`--session <file>`, same id, same file).
+	 * Must be an absolute path; anything else is dropped, never passed on.
+	 */
+	sessionFile?: string;
 }
 
 /**
@@ -115,7 +120,10 @@ export interface SpawnModelOptions {
  */
 export function buildSpawnArgs(base: PhiInvocation, options: SpawnModelOptions = {}): string[] {
 	const args = [...base.args, "--mode", "rpc"];
-	const { provider, modelId, thinkingLevel } = options;
+	const { provider, modelId, thinkingLevel, sessionFile } = options;
+	if (sessionFile !== undefined && isAbsolute(sessionFile) && !sessionFile.startsWith("-")) {
+		args.push("--session", sessionFile);
+	}
 	if (provider && modelId) args.push("--model", `${provider}/${modelId}`);
 	else if (modelId) args.push("--model", modelId);
 	else if (provider) args.push("--provider", provider);
@@ -123,12 +131,12 @@ export function buildSpawnArgs(base: PhiInvocation, options: SpawnModelOptions =
 	return args;
 }
 
-function isInside(path: string, root: string): boolean {
+export function isInside(path: string, root: string): boolean {
 	const rel = relative(root, path);
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-function realOrResolved(path: string): string {
+export function realOrResolved(path: string): string {
 	try {
 		return realpathSync(path);
 	} catch {
@@ -261,7 +269,9 @@ export class HeadlessManager {
 		};
 		this.children.set(spawnId, child);
 		const tag = spawnId.slice(0, 8);
-		this.log?.write(`[${new Date().toISOString()} ${tag}] spawn pid=${proc.pid ?? "?"} cwd=${options.cwd}\n`);
+		this.log?.write(
+			`[${new Date().toISOString()} ${tag}] spawn pid=${proc.pid ?? "?"} cwd=${options.cwd}${options.sessionFile ? ` session=${options.sessionFile}` : ""}\n`,
+		);
 
 		proc.stdin?.on("error", () => {});
 		if (proc.stdout) {

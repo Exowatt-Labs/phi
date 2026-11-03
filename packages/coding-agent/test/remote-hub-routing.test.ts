@@ -181,7 +181,7 @@ describe("hello auth", () => {
 		const welcome = await app.hello(token);
 		expect(welcome).toEqual({
 			t: "welcome",
-			host: { name: "test-host", hubId: hub!.hubId, hubVersion: "9.9.9", protocol: 1 },
+			host: { name: "test-host", hubId: hub!.hubId, hubVersion: "9.9.9", protocol: 1, features: ["history"] },
 			deviceId,
 		});
 		const ctl = await ControlClient.connect();
@@ -585,7 +585,14 @@ describe("models, cwds and control", () => {
 
 	it("refuses a second hub on the same socket and reports status", async () => {
 		await startHub();
-		const second = new Hub({ port: 0, binds: ["127.0.0.1"], home, log: () => {}, modelCatalog: catalog });
+		const second = new Hub({
+			port: 0,
+			binds: ["127.0.0.1"],
+			home,
+			sessionsDir: join(tmp, "sessions"),
+			log: () => {},
+			modelCatalog: catalog,
+		});
 		await expect(second.start()).rejects.toBeInstanceOf(HubAlreadyRunningError);
 		const ctl = await ControlClient.connect();
 		cleanups.push(() => ctl.close());
