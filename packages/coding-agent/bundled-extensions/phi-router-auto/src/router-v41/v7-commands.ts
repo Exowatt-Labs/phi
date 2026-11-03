@@ -79,7 +79,7 @@ export function pinExclusion(pin: ExactAction, messages: readonly UserMessageTex
   const base = baseLine(table, line);
   const ex = [...scan.excluded].find((l) => baseLine(table, l) === base);
   if (ex !== undefined) return { refused: true, line: ex, why: "user_excluded" };
-  const amb = scan.ambiguous.find((a) => a.negated && a.lines.some((l) => baseLine(table, l) === base));
+  const amb = scan.ambiguous.find((a) => (a.negated || a.cause === "unresolved_negation") && a.lines.some((l) => baseLine(table, l) === base));
   if (amb !== undefined) return { refused: true, line, why: "user_excluded_ambiguous" };
   if (scan.unknown.length > 0) return { refused: true, line, why: "pin_unknown (a user message could not be read)" };
   return { refused: false };

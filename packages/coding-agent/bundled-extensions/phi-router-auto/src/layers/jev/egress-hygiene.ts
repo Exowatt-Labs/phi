@@ -13,6 +13,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { fileKeyLiterals } from "./api-key.ts";
+import { openAIKeyLiterals } from "../openai/api-key.ts";
 import { JevEgressRefused } from "./egress-error.ts";
 import { detectSecrets, redactText, secretEnvLiterals, type RedactOptions } from "./redact.ts";
 
@@ -51,7 +52,7 @@ export function assertRealSessionJevEnabled(env?: Readonly<Record<string, string
 // ---------- redaction of a whole state ----------
 
 export function redactOptions(env: Readonly<Record<string, string | undefined>> = process.env): RedactOptions {
-  return { literals: [...secretEnvLiterals(env), ...fileKeyLiterals(env)], home: homedir() };
+  return { literals: [...secretEnvLiterals(env), ...fileKeyLiterals(env), ...openAIKeyLiterals(env)], home: homedir() };
 }
 
 type Json = string | number | boolean | null | readonly Json[] | { readonly [k: string]: Json };
@@ -116,7 +117,7 @@ export function scanState(state: unknown, options: RedactOptions): string[] {
  * string of a JSON state; returns the input object itself when nothing matched, so public benchmark states (which never
  * contain them) keep their exact bytes.
  */
-export function redactLiterals<T>(state: T, literals: readonly string[] = [...secretEnvLiterals(process.env), ...fileKeyLiterals()]): { readonly state: T; readonly hits: number } {
+export function redactLiterals<T>(state: T, literals: readonly string[] = [...secretEnvLiterals(process.env), ...fileKeyLiterals(), ...openAIKeyLiterals()]): { readonly state: T; readonly hits: number } {
   if (literals.length === 0) return { state, hits: 0 };
   let hits = 0;
   const walk = (v: unknown): unknown => {
@@ -169,7 +170,7 @@ function rotateIfNeeded(path: string, incoming: number, maxBytes: number, keep: 
 export function writeEgressAudit(row: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env): string {
   const path = auditPath(env);
   const line = `${JSON.stringify({ schema: "phi-router.jev-egress-audit.v2", at: new Date().toISOString(), cwd: process.cwd(), ...row })}\n`;
-  for (const lit of [...secretEnvLiterals(env), ...fileKeyLiterals(env)]) if (line.includes(lit)) throw new JevEgressRefused("audit row would contain a secret env value");
+  for (const lit of [...secretEnvLiterals(env), ...fileKeyLiterals(env), ...openAIKeyLiterals(env)]) if (line.includes(lit)) throw new JevEgressRefused("audit row would contain a secret env value");
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   rotateIfNeeded(path, Buffer.byteLength(line), JEV_EGRESS_AUDIT.maxBytes, JEV_EGRESS_AUDIT.keep);
   appendFileSync(path, line, { mode: 0o600 });

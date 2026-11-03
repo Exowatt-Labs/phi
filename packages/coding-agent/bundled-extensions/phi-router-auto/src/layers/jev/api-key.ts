@@ -51,6 +51,17 @@ function heldKey(): HeldKey | null {
   return JEV_OFF;
 }
 
+/**
+ * One-way, process-global Jev off switch: /auto calls it when the saved key file was removed or changed after the key was
+ * kept in this process (the holder cannot be replaced, so a new key needs a restart). Any property under this symbol,
+ * whatever its value, counts as revoked (fail closed).
+ */
+export const JEV_KEY_REVOKED = Symbol.for("phi-router.jev-key.v1.revoked");
+export const jevKeyRevoked = (): boolean => Object.getOwnPropertyDescriptor(globalThis, JEV_KEY_REVOKED) !== undefined;
+export function revokeJevKeyForProcess(): void {
+  if (!jevKeyRevoked()) Object.defineProperty(globalThis, JEV_KEY_REVOKED, { value: true, enumerable: false, configurable: false, writable: false });
+}
+
 /** Write the holder once; a later write is ignored (the first resolution in the process wins, including "" = Jev off). */
 function holdKey(h: HeldKey): HeldKey {
   const prior = heldKey();
@@ -66,7 +77,9 @@ export function keyFromEnvFile(text: string): string {
     const m = /^\s*(?:export\s+)?TYPESAFE_API_KEY\s*=\s*(.*)$/.exec(line);
     if (m === null) continue;
     let v = m[1]!.trim();
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    // A quoted value, then an optional trailing comment (`"value" # note`); unquoted, a ` #` starts the comment.
+    const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(v);
+    if (quoted !== null) v = quoted[2]!;
     else v = v.replace(/\s+#.*$/, "");
     return v;
   }
@@ -75,9 +88,11 @@ export function keyFromEnvFile(text: string): string {
 
 /**
  * The Jev API key: env first, else the key file named by PHI_ROUTER_JEV_KEY_FILE (read once per path), else — only for
- * the default env (process.env) with neither variable present — the key kept by hideJevKeyFromEnvironment; "" when none.
+ * the default env (process.env) with neither variable present — the key kept by hideJevKeyFromEnvironment; "" when none,
+ * and always "" for process.env once revokeJevKeyForProcess ran.
  */
 export function resolveJevApiKey(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  if (env === process.env && jevKeyRevoked()) return "";
   const direct = env[JEV_KEY_ENV_NAME] ?? "";
   if (direct !== "") return direct;
   const raw = env[JEV_KEY_FILE_ENV];

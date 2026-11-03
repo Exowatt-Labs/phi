@@ -414,14 +414,47 @@ export function v7TurnDetail(d: TurnDecision, x: V7RowContext): V7TurnDetail {
   };
 }
 
-/** Footer text of the v7 status line (shadow: what the router would run). */
+const PLAIN_TIER: Readonly<Record<string, string>> = { cheap: "quick task", balanced: "everyday task", strong: "hard task" };
+/** `exowatt/opus@medium` → `opus`: users see the model, not provider or effort. */
+const plainModel = (spec: string): string => spec.slice(spec.indexOf("/") + 1).split("@")[0]!;
+
+/**
+ * Footer text of the v7 status line. Applied sessions get plain words for non-technical users (`Auto: opus · hard task`);
+ * shadow keeps the operator detail (what the router would run, and why).
+ */
 export function v7StatusText(shadow: boolean, d: TurnDecision, applied: V7ApplyKind | null): string {
+  if (shadow || applied === "shadow_suppressed") return v7OperatorStatusText(shadow, d, applied);
+  const kind = d.task?.oneTurn != null ? "question" : PLAIN_TIER[d.task?.tier ?? ""];
+  if (d.reason === "user_hold") return d.from === null ? "Auto: paused (you picked the model)" : `Auto: paused (you picked ${plainModel(d.from)})`;
+  // A switch that did not happen keeps the action in force; the proposal (and its tier) is not shown as active.
+  const held = !d.apply || applied === "rejected" || applied === "refused" || applied === "liveab_held";
+  const model = held ? d.from : d.proposed ?? d.from;
+  if (model === null) return "Auto: on";
+  return held && d.apply ? `Auto: ${plainModel(model)}` : `Auto: ${plainModel(model)}${kind === undefined ? "" : ` · ${kind}`}`;
+}
+
+/**
+ * The notice shown when a switch is applied. Applied sessions get plain words (never silent: the user can still pin);
+ * shadow keeps the engine's operator note.
+ */
+export function v7SwitchNote(shadow: boolean, d: TurnDecision): string | null {
+  if (d.note === null || shadow || d.proposed === null) return d.note;
+  const model = plainModel(d.proposed);
+  if (d.reason === "one_turn_return") return `Auto switched back to ${model} for this task.`;
+  if (d.task?.oneTurn != null) return `Auto is using ${model} for this question.`;
+  const kind = PLAIN_TIER[d.task?.tier ?? ""];
+  return `Auto switched to ${model} for this ${kind ?? "task"}. To choose a model yourself, type /router use <model>.`;
+}
+
+function v7OperatorStatusText(shadow: boolean, d: TurnDecision, applied: V7ApplyKind | null): string {
   const tier = d.task?.oneTurn != null ? `${d.task.oneTurn.reason === "simple_question" ? "question" : "quick question"}` : d.task?.tier ?? "unknown";
   const action = d.proposed ?? d.from ?? "unknown";
   const short = action.slice(action.indexOf("/") + 1);
   const head = shadow ? "router v7 shadow" : "router v7";
   if (d.reason === "user_hold") return `${head}: held by your selection (${d.from === null ? "unknown" : d.from.slice(d.from.indexOf("/") + 1)})`;
   if (!d.apply) return `${head}: ${tier} — stays on ${d.from === null ? "unknown" : d.from.slice(d.from.indexOf("/") + 1)} (${d.reason})`;
+  // A switch that did not happen keeps the action in force; the proposal (and its tier) is not shown as active.
+  if (applied === "rejected" || applied === "refused" || applied === "liveab_held") return `${head}: stays on ${d.from === null ? "unknown" : d.from.slice(d.from.indexOf("/") + 1)} (${d.reason}; switch ${applied})`;
   return shadow || applied === "shadow_suppressed" ? `${head}: would use ${short} (${tier}); nothing applied` : `${head}: ${short} (${tier})`;
 }
 

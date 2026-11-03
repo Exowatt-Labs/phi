@@ -72,14 +72,22 @@ export function validateChoiceReply(a: JevAnswer | undefined, options: readonly 
   return { ok: true, probabilities: a.probabilities };
 }
 
-/** Average of the valid rotations (each rotation's reply validated); none valid → probabilities null. */
-export function averageRotations(answers: readonly (JevAnswer | undefined)[], options: readonly string[]): { readonly probabilities: Readonly<Record<string, number>> | null; readonly valid: number; readonly invalid: readonly string[] } {
+/** Average valid rotations. Categorical indicators average to vote shares, NOT probabilities/confidence. */
+export function averageRotations(answers: readonly (JevAnswer | undefined)[], options: readonly string[]): { readonly probabilities: Readonly<Record<string, number>> | null; readonly valid: number; readonly invalid: readonly string[]; readonly semantics: "vote_share" | "provider_distribution" | "mixed" | "none" } {
+  const kinds = new Set<"vote_share" | "provider_distribution">();
   const ok: Readonly<Record<string, number>>[] = [];
   const invalid: string[] = [];
-  answers.forEach((a, i) => { const v = validateChoiceReply(a, options); if (v.ok) ok.push(v.probabilities); else invalid.push(`rotation ${i}: ${v.why}`); });
-  if (ok.length === 0) return { probabilities: null, valid: 0, invalid };
+  answers.forEach((a, i) => {
+    const v = validateChoiceReply(a, options);
+    if (v.ok) {
+      ok.push(v.probabilities);
+      kinds.add(a !== undefined && "semantics" in a && a.semantics === "decision_indicator" ? "vote_share" : "provider_distribution");
+    } else invalid.push(`rotation ${i}: ${v.why}`);
+  });
+  const semantics = kinds.size === 0 ? "none" : kinds.size > 1 ? "mixed" : kinds.has("vote_share") ? "vote_share" : "provider_distribution";
+  if (ok.length === 0) return { probabilities: null, valid: 0, invalid, semantics };
   const probabilities = Object.freeze(Object.fromEntries(options.map((o) => [o, ok.reduce((s, p) => s + p[o]!, 0) / ok.length])));
-  return { probabilities, valid: ok.length, invalid };
+  return { probabilities, valid: ok.length, invalid, semantics };
 }
 
 /** argmax over the tiers; ties → the cheaper tier. No threshold (§v7.5 decision rule). */

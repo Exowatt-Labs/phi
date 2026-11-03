@@ -7,7 +7,7 @@
 import { EFFORT_LEVELS, type Digest, type EffortLevel, type Evidence, type ExactAction } from "../contracts/core.ts";
 import { digestOf, isDigest } from "../contracts/digest.ts";
 import { formatActionSpec, parseActionSpec } from "../catalogue/selectable.ts";
-import { estimateLedgerTokens } from "../continuity/ledger-steer.ts";
+import { estimateLedgerTokens } from "../continuity/ledger-tokens.ts";
 import { OUTCOME_PROXY_VERSION, PROXY_LABELS, PROXY_SIGNAL_KINDS } from "./outcome-proxy-types.ts";
 import { HUMAN_FEEDBACK_KEY_SOURCES, HUMAN_FEEDBACK_MAX_TEXT, HUMAN_FEEDBACK_VERSION } from "./human-feedback-types.ts";
 import {
@@ -1028,7 +1028,27 @@ function actionTriple(v: unknown, w: string): void {
 function jevCalls(v: unknown, w: string): void {
   arr(v, w).forEach((c, i) => {
     const ww = `${w}[${i}]`;
-    const o = obj(c, ww, ["purpose", "pinnedModel", "requestedModel", "returnedModel", "endpoint", "questionSetDigest", "inputDigest", "itemId", "outcome", "answers", "usage", "latencyMs", "attempts", "costUsd"], ["presentation", "requestBodySha256", "refusalReason"]);
+    const o = obj(c, ww, ["purpose", "pinnedModel", "requestedModel", "returnedModel", "endpoint", "questionSetDigest", "inputDigest", "itemId", "outcome", "answers", "usage", "latencyMs", "attempts", "costUsd"], ["presentation", "requestBodySha256", "refusalReason", "provider", "answerSemantics", "adapterRevision", "classifierConfigDigest", "outputSchemaDigest"]);
+    if (o.provider !== undefined) {
+      oneOf(o.provider, ["openai"] as const, `${ww}.provider`);
+      if (o.endpoint !== "https://api.openai.com/v1/responses") throw new RouterV41ContractError(`${ww}.endpoint`, "OpenAI calls require the fixed Responses endpoint");
+      for (const key of ["requestedModel", "pinnedModel"] as const) if (typeof o[key] !== "string" || o[key].length > 128 || !/^[a-z0-9][a-z0-9.-]*-\d{4}-\d{2}-\d{2}$/.test(o[key])) throw new RouterV41ContractError(`${ww}.${key}`, "must be a bounded exact dated snapshot");
+      if (o.returnedModel !== null && (typeof o.returnedModel !== "string" || !/^[a-z0-9][a-z0-9._:-]{0,127}$/.test(o.returnedModel))) throw new RouterV41ContractError(`${ww}.returnedModel`, "must be a bounded observed identity or null");
+      if (o.itemId !== null && (typeof o.itemId !== "string" || o.itemId.length > 256 || /[\u0000-\u001f]/.test(o.itemId))) throw new RouterV41ContractError(`${ww}.itemId`, "must be a bounded item ID or null");
+      int(o.attempts, `${ww}.attempts`, 0, 1);
+      oneOf(o.outcome, ["ok", "unauthorized", "invalid_request", "rate_limited", "network", "timeout", "http_error", "malformed_response", "refusal", "incomplete", "model_mismatch", "deadline", "egress_refused"] as const, `${ww}.outcome`);
+      oneOf(o.answerSemantics, ["decision_indicator"] as const, `${ww}.answerSemantics`);
+      oneOf(o.adapterRevision, ["openai-responses/v1", "openai-responses/v2"] as const, `${ww}.adapterRevision`);
+      digest(o.classifierConfigDigest, `${ww}.classifierConfigDigest`);
+      digest(o.outputSchemaDigest, `${ww}.outputSchemaDigest`);
+      if (o.usage !== null) {
+        const u = obj(o.usage, `${ww}.usage`, ["inputTokens", "outputTokens"], ["cachedInputTokens"]);
+        const input = int(u.inputTokens, `${ww}.usage.inputTokens`, 0, Number.MAX_SAFE_INTEGER);
+        int(u.outputTokens, `${ww}.usage.outputTokens`, 0, Number.MAX_SAFE_INTEGER);
+        if (u.cachedInputTokens !== undefined) int(u.cachedInputTokens, `${ww}.usage.cachedInputTokens`, 0, input);
+      }
+      if ((o.costUsd as Obj)?.state === "known") throw new RouterV41ContractError(`${ww}.costUsd`, "OpenAI price source is not pinned; cost must stay unknown");
+    } else if ([o.answerSemantics, o.adapterRevision, o.classifierConfigDigest, o.outputSchemaDigest].some((v) => v !== undefined)) throw new RouterV41ContractError(`${ww}.answerSemantics`, "OpenAI metadata requires provider identity");
     if (o.refusalReason !== undefined && (o.outcome !== "egress_refused" || typeof o.refusalReason !== "string" || !/^[a-z_]+(?::[A-Z0-9_,]{1,100})?$/.test(o.refusalReason))) {
       throw new RouterV41ContractError(`${ww}.refusalReason`, "only on egress_refused calls: a closed code (e.g. off_switch, unredactable:EMAIL)");
     }
@@ -1042,7 +1062,26 @@ function jevCalls(v: unknown, w: string): void {
     str(o.outcome, `${ww}.outcome`);
     if (o.outcome === "ok" && o.answers === null) throw new RouterV41ContractError(`${ww}.answers`, "an ok call must carry its full answers");
     if (o.outcome === "ok" && o.returnedModel !== o.pinnedModel) throw new RouterV41ContractError(`${ww}.outcome`, "ok requires returnedModel == pinnedModel");
-    if (o.answers !== null) plainRecord(o.answers, `${ww}.answers`);
+    if (o.answers !== null) {
+      const answers = plainRecord(o.answers, `${ww}.answers`);
+      if (o.provider === "openai") for (const [id, raw] of Object.entries(answers)) {
+        const aw = `${ww}.answers.${id}`;
+        const a = obj(raw, aw, ["type", "semantics"], ["choice", "score", "probabilities", "noul"]);
+        oneOf(a.semantics, ["decision_indicator"] as const, `${aw}.semantics`);
+        if (a.type === "noul") {
+          if (a.noul !== 0 && a.noul !== 1) throw new RouterV41ContractError(`${aw}.noul`, "must be a Boolean decision indicator (0 or 1)");
+          if (Object.keys(a).sort().join(",") !== "noul,semantics,type") throw new RouterV41ContractError(aw, "Boolean indicator has extra fields");
+        } else {
+          const type = oneOf(a.type, ["choice", "score"] as const, `${aw}.type`);
+          const selected = type === "choice" ? str(a.choice, `${aw}.choice`) : String(int(a.score, `${aw}.score`, 0, 10000));
+          if (Object.keys(a).sort().join(",") !== (type === "choice" ? "choice,probabilities,semantics,type" : "probabilities,score,semantics,type")) throw new RouterV41ContractError(aw, "indicator has extra fields");
+          const ps = plainRecord(a.probabilities, `${aw}.probabilities`);
+          for (const [key, value] of Object.entries(ps)) if (value !== (key === selected ? 1 : 0)) throw new RouterV41ContractError(`${aw}.probabilities`, "decision indicators must be one-hot, not confidence/distributions");
+          if (ps[selected] !== 1) throw new RouterV41ContractError(aw, "selected indicator missing");
+        }
+      }
+    }
+    if (o.provider === "openai" && o.outcome === "ok" && o.returnedModel !== o.requestedModel) throw new RouterV41ContractError(ww, "successful OpenAI row must match requested exact pin");
     parseEvidence(o.costUsd, `${ww}.costUsd`, (x, www) => num(x, www, 0, 1e6));
     if (o.usage === null && (o.costUsd as Obj).state === "known") throw new RouterV41ContractError(`${ww}.costUsd`, "cost cannot be known without usage");
     num(o.latencyMs, `${ww}.latencyMs`, 0, 1e9);

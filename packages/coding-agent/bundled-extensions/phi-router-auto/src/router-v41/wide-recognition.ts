@@ -18,7 +18,7 @@ import { jevCallLog } from "./decision-log.ts";
 import { askWithDeadline } from "./gate-jev.ts";
 import { averageTaskChoice, recognizeTaskSignals, type TaskSignalsInput } from "./task-recognition.ts";
 import type { JevCallLog } from "./types.ts";
-import { decisionMargin, type DecisionMargin } from "./v6.ts";
+import { decisionMargin, type DecisionMargin } from "./v6-shared.ts";
 import { NO_SESSION_CONTEXT, sessionContextSignals, type RepoKind, type SessionContextSignals } from "./session-context-signals.ts";
 import { WIDE_OTHER, domainOf, isWideDomain, isWideType, typesOf, type ContextFeature, type Definition, type WideSimpleQuestion, type WideTypesBundle, type WideTypesParams } from "./wide-types.ts";
 

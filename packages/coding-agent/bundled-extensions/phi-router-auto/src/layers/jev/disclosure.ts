@@ -11,16 +11,17 @@
  * gate sends nothing on v7 arms (params.v7.switches.codingGateJev false). Opt-in params.v7.userChannel (absent from every
  * generated arm): a listed tool's successful returned text (the answer plus any question/options the tool echoes) is a
  * message (same wave and limits; later answers in a step: the follow-up wave). MCP tools are named mcp_<server>_<tool> by
- * mcp-bridge. v6-next (rollback): REAL_SESSION_TEXT_CHARS 30,000, SWEBENCH_STEP_LIMITS (windowChars 16,000, outputChars
- * 3,000) and the gate transcript SWEBENCH_LIMITS (public-state.ts tagSwebenchLiveTrajectory: 2,000 per item, 120,000 per
- * request).
+ * mcp-bridge. v6-next runs only in the research gate, not through /auto.
  * v3 (user decision 2026-10-19): the redaction sentence names only what the redactor catches (src/layers/jev/redact.ts; the
  * claims are checked against the redactor in test/layers/jev/disclosure.test.ts); v2 agreements are asked again.
  * v4 (user decision 2026-10-20, phir retired): the same content, naming /auto instead of phir; v3 agreements are asked again.
+ * v4 text amended 2026-10-22 (PR95 review): the guide pointer is its hosted URL (Phi's built-in copy ships no docs/); the
+ * sha256 changes, so agreements to the earlier v4 text are asked again.
+ * v5 (user decision 2026-10-22): removes the obsolete /auto rollback disclosure; v4 agreements are asked again.
  */
 import { createHash } from "node:crypto";
 
-export const JEV_DISCLOSURE_VERSION = "v4";
+export const JEV_DISCLOSURE_VERSION = "v5";
 
 /** The GitHub token prefix the text names, built so the source holds no token-like literal (the Phi hub refuses to publish a file containing one). */
 const GITHUB_TOKEN_PREFIX = ["gh", "p_"].join("");
@@ -42,11 +43,7 @@ models; nothing else is sent:
   digits (password: hunter22x). A password written in plain words, or a short or letters-only one, is not
   caught: don't paste secrets. If anything still looks like a secret after redaction, nothing is sent. Each
   request is recorded in ~/.local/state/phi-router/jev-egress-audit.jsonl. Your decision log stays on this machine.
-  Rollback (PHI_ROUTER_V7=off phi) runs router:v6-next, which sends more: the first message of each task (up to
-  30,000 characters), several questions about each message, on every tool step the last few messages (up to
-  16,000 characters) with the step's commands and output (3,000 characters each), and on safety-gate steps a
-  transcript of the session including tool results (2,000 characters per item, up to 120,000 per request).
-  See docs/guides/auto.md.`;
+  Guide: https://github.com/Exowatt-Labs/phi-router/blob/main/docs/guides/auto.md`;
 
 /** sha256 prefix (12 hex) of the exact disclosure text; an agreement records it. */
 export function jevDisclosureSha(text: string = JEV_DISCLOSURE): string {

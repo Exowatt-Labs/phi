@@ -40,10 +40,17 @@ export type JevQuestion =
 
 export type JevQuestionSet = Readonly<Record<string, JevQuestion>>;
 
-export type JevAnswer =
-  | { readonly type: "choice"; readonly choice: string; readonly probabilities: Readonly<Record<string, number>>; readonly confidence: number }
-  | { readonly type: "score"; readonly score: number; readonly probabilities: Readonly<Record<string, number>>; readonly confidence: number }
+export type CategoricalAnswer =
+  | { readonly type: "choice"; readonly semantics: "decision_indicator"; readonly choice: string; readonly probabilities: Readonly<Record<string, number>>; readonly confidence?: never }
+  | { readonly type: "score"; readonly semantics: "decision_indicator"; readonly score: number; readonly probabilities: Readonly<Record<string, number>>; readonly confidence?: never }
+  | { readonly type: "noul"; readonly semantics: "decision_indicator"; readonly noul: 0 | 1 };
+
+/** Distinct legacy distributions and decision indicators; neither represents calibrated correctness. */
+export type LegacyJevAnswer =
+  | { readonly type: "choice"; readonly choice: string; readonly probabilities: Readonly<Record<string, number>>; readonly confidence: number; readonly semantics?: "provider_distribution" }
+  | { readonly type: "score"; readonly score: number; readonly probabilities: Readonly<Record<string, number>>; readonly confidence: number; readonly semantics?: "provider_distribution" }
   | { readonly type: "noul"; readonly noul: number };
+export type JevAnswer = LegacyJevAnswer | CategoricalAnswer;
 
 /** Validate a question set locally (documented limits) and return its digest. Throws on violation. */
 export function questionSetDigest(questions: JevQuestionSet): Digest {
@@ -74,6 +81,9 @@ export type JevFailureKind =
   | "timeout"
   | "network"
   | "malformed_response"
+  | "refusal"
+  | "incomplete"
+  | "model_mismatch"
   /** No request sent: the circuit breaker (circuit-breaker.ts) is open or its half-open probe is in flight. */
   | "circuit_open";
 
@@ -123,6 +133,12 @@ function buildOrderJson(value: unknown): string {
 
 export interface JevCallProvenance {
   readonly endpoint: string;
+  /** Absent on legacy Jev evidence. */
+  readonly provider?: "openai";
+  readonly answerSemantics?: "decision_indicator";
+  readonly adapterRevision?: "openai-responses/v1" | "openai-responses/v2";
+  readonly classifierConfigDigest?: Digest;
+  readonly outputSchemaDigest?: Digest;
   readonly requestedModel: string;
   /** Versioned id the API reported (`model`); null when no valid response body. */
   readonly returnedModel: string | null;
@@ -130,7 +146,7 @@ export interface JevCallProvenance {
   readonly inputDigest: Digest;
   readonly source: JevSourceLabel;
   readonly itemId: string;
-  readonly usage: { readonly inputTokens: number; readonly outputTokens: number } | null;
+  readonly usage: { readonly inputTokens: number; readonly outputTokens: number; readonly cachedInputTokens?: number } | null;
   /** Wall time of the whole call including retries and backoff. */
   readonly latencyMs: number;
   /** Status of the last HTTP attempt; null when no response was received. */
@@ -144,9 +160,11 @@ export interface JevCallProvenance {
   readonly requestBodySha256?: string | null;
 }
 
-export type JevCallResult =
-  | { readonly ok: true; readonly answers: Readonly<Record<string, JevAnswer>>; readonly provenance: JevCallProvenance }
+export type JevCallResult<Answer extends JevAnswer = JevAnswer> =
+  | { readonly ok: true; readonly answers: Readonly<Record<string, Answer>>; readonly provenance: JevCallProvenance }
   | { readonly ok: false; readonly failure: JevFailureKind; readonly detail: string; readonly provenance: JevCallProvenance };
+
+export type LegacyJevCallResult = JevCallResult<LegacyJevAnswer>;
 
 export interface JevClientOptions {
   /** Defaults to `process.env.TYPESAFE_API_KEY`. `ask` fails `unauthorized` without network if absent. */
@@ -172,6 +190,11 @@ export interface JevClient {
   readonly endpoint: string;
   /** Ask `questions` about a minted state; untagged input is minted (redacted, audited) first. */
   ask(state: PublicBenchmarkState | JevStateValue, questions: JevQuestionSet): Promise<JevCallResult>;
+}
+
+/** Hosted Jev cannot produce categorical indicators; live routing accepts both variants. */
+export interface LegacyJevClient extends JevClient {
+  ask(state: PublicBenchmarkState | JevStateValue, questions: JevQuestionSet): Promise<LegacyJevCallResult>;
 }
 
 // ---------- validation ----------
@@ -202,7 +225,7 @@ function validateProbabilities(p: unknown, expectedKeys: readonly string[], wher
 export function parseJevResponse(
   body: unknown,
   questions: JevQuestionSet,
-): { model: string; answers: Record<string, JevAnswer>; usage: { inputTokens: number; outputTokens: number } } {
+): { model: string; answers: Record<string, LegacyJevAnswer>; usage: { inputTokens: number; outputTokens: number } } {
   if (typeof body !== "object" || body === null) throw new TypeError("response is not an object");
   const root = body as Record<string, unknown>;
   if (typeof root.model !== "string" || root.model === "") throw new TypeError("response.model missing");
@@ -215,7 +238,7 @@ export function parseJevResponse(
   const rawAnswers = raw as Record<string, unknown>;
   const extra = Object.keys(rawAnswers).filter((k) => !Object.hasOwn(questions, k));
   if (extra.length > 0) throw new TypeError(`unexpected answer keys: ${extra.join(",")}`);
-  const answers: Record<string, JevAnswer> = {};
+  const answers: Record<string, LegacyJevAnswer> = {};
   for (const [key, q] of Object.entries(questions)) {
     const a = rawAnswers[key] as Record<string, unknown> | undefined;
     if (typeof a !== "object" || a === null) throw new TypeError(`${key}: answer missing`);
@@ -257,7 +280,7 @@ function scrub(text: string, secret: string): string {
   return secret ? text.split(secret).join("[redacted]") : text;
 }
 
-export function createJevClient(options: JevClientOptions = {}): JevClient {
+export function createJevClient(options: JevClientOptions = {}): LegacyJevClient {
   const endpoint = options.endpoint ?? JEV_ENDPOINT;
   const model = options.model ?? JEV_DEFAULT_MODEL;
   const timeoutMs = options.timeoutMs ?? 20_000;
@@ -270,7 +293,7 @@ export function createJevClient(options: JevClientOptions = {}): JevClient {
   const presentation = options.presentation ?? JEV_DEFAULT_PRESENTATION;
   if (!JEV_REQUEST_PRESENTATIONS.includes(presentation)) throw new TypeError(`unknown Jev request presentation ${String(presentation)}`);
 
-  async function ask(input: PublicBenchmarkState | JevStateValue, questions: JevQuestionSet): Promise<JevCallResult> {
+  async function ask(input: PublicBenchmarkState | JevStateValue, questions: JevQuestionSet): Promise<LegacyJevCallResult> {
     // Hygiene first: untagged input is redacted and audited (throws → nothing below runs).
     const state = asJevState(input);
     const qsDigest = questionSetDigest(questions);
@@ -296,7 +319,7 @@ export function createJevClient(options: JevClientOptions = {}): JevClient {
       requestBodySha256: bodySha,
       ...extra,
     });
-    const fail = (failure: JevFailureKind, detail: string): JevCallResult => ({ ok: false, failure, detail: scrub(detail, apiKey), provenance: prov({ outcome: failure }) });
+    const fail = (failure: JevFailureKind, detail: string): LegacyJevCallResult => ({ ok: false, failure, detail: scrub(detail, apiKey), provenance: prov({ outcome: failure }) });
     if (!apiKey) return fail("unauthorized", `${JEV_API_KEY_ENV} not set; no request sent`);
 
     const body = jevRequestBody(presentation, model, questions, state.state);

@@ -12,7 +12,7 @@ import type { Digest } from "../contracts/core.ts";
 import { digestOf } from "../contracts/digest.ts";
 import type { ContinuityEconomics, QualityEstimate } from "../optimization/continuity/gate.ts";
 import type { Tau2NominalRate } from "../eval/tau2/rate-card.ts";
-import { gateDwellForPolicyHold } from "./boundary-gate.ts";
+import { gateDwellForPolicyHold } from "./boundary-gate-policy.ts";
 import { PATH_INVARIANT_CATEGORIES, validateGateCostParams, type GateCostParams } from "./gate-costs.ts";
 import { parsePrefixWarm, type PrefixWarmParams } from "./gate-costs-prefix-warm.ts";
 import { FRONTIER_START_THEN_CHEAP_V1, parseSwitchPolicyParams, sameAction, type SwitchPolicyParams } from "./switch-policy.ts";

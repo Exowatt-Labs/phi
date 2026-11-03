@@ -250,13 +250,14 @@ export interface V7UserChannelParams { readonly revision: typeof V7_USER_CHANNEL
 /**
  * Rollback (§v7.2): `PHI_ROUTER_V7=off` in the phir process makes the extension load the pinned router:v6-next params
  * instead of a v7 arm (a shadow v7 arm rolls back to router:v6-next-shadow, so a rollback never turns shadow into live).
- * The digests are pins: a rollback whose file no longer has this digest fails closed (plain Phi).
+ * The digests are pins: a rollback whose file no longer has this digest fails closed (plain Phi). Re-pinned when router:v6-next's
+ * stall deadline moved from 90 s to Phi's 420 s transport guard (PR #95 review; was 771c08b3… / 0a2e96a5…).
  */
 export const V7_ROLLBACK_ENV = "PHI_ROUTER_V7" as const;
 export const V7_ROLLBACK_CONTROL = "rollback_v6next" as const;
 export const V7_ROLLBACK_TARGETS = Object.freeze({
-  live: Object.freeze({ armId: "v6-next", file: "params-v6-next.json", digest: "sha256:771c08b37ef171ae3fb265c9833ea9ced34c458a83b8f2d32ab8042d0a780dc0" }),
-  shadow: Object.freeze({ armId: "v6-next-shadow", file: "params-v6-next-shadow.json", digest: "sha256:0a2e96a5425d27dc8ad04ed55d2d438ce403cd582ea9bc9f249a657d9cb25cc5" }),
+  live: Object.freeze({ armId: "v6-next", file: "params-v6-next.json", digest: "sha256:e5e751bc15c2f79dd66d72ad4a89aa574d2e25ec007b8928f0ae3fb63f211cf5" }),
+  shadow: Object.freeze({ armId: "v6-next-shadow", file: "params-v6-next-shadow.json", digest: "sha256:004ef72676bf72183634439e65c2bd3561085ef6eb22254b407358dd71d9338f" }),
 });
 
 /**
