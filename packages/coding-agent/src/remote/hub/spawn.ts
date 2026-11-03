@@ -112,6 +112,11 @@ export interface SpawnModelOptions {
 	 * Must be an absolute path; anything else is dropped, never passed on.
 	 */
 	sessionFile?: string;
+	/**
+	 * With `sessionFile`: run the session in this folder instead of its recorded cwd
+	 * (`--session-cwd <dir>`; same id, same file). Must be absolute; anything else is dropped.
+	 */
+	sessionCwd?: string;
 }
 
 /**
@@ -120,9 +125,10 @@ export interface SpawnModelOptions {
  */
 export function buildSpawnArgs(base: PhiInvocation, options: SpawnModelOptions = {}): string[] {
 	const args = [...base.args, "--mode", "rpc"];
-	const { provider, modelId, thinkingLevel, sessionFile } = options;
+	const { provider, modelId, thinkingLevel, sessionFile, sessionCwd } = options;
 	if (sessionFile !== undefined && isAbsolute(sessionFile) && !sessionFile.startsWith("-")) {
 		args.push("--session", sessionFile);
+		if (sessionCwd !== undefined && isAbsolute(sessionCwd)) args.push("--session-cwd", sessionCwd);
 	}
 	if (provider && modelId) args.push("--model", `${provider}/${modelId}`);
 	else if (modelId) args.push("--model", modelId);
@@ -175,6 +181,37 @@ export function validateSpawnCwd(
 		return { error: { code: "forbidden", message: `${path} is outside the allowed roots` } };
 	}
 	return { cwd: real };
+}
+
+function isDirectory(path: string): boolean {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The folder a stored session is resumed in (`session.resume`; allowed roots do not apply, the
+ * file is already on this machine): (a) the recorded cwd if it is a directory; (b) the same path
+ * re-rooted from another home (`/Users/<u>/X` or `/home/<u>/X` → `$HOME/X`); (c) the nearest
+ * existing ancestor of the recorded cwd other than `/`; (d) `$HOME`. `fallback` is true when the
+ * result is not the recorded cwd.
+ */
+export function resolveResumeCwd(recorded: string, home = homedir()): { cwd: string; fallback: boolean } {
+	if (recorded && isAbsolute(recorded)) {
+		if (isDirectory(recorded)) return { cwd: recorded, fallback: false };
+		const path = resolve(recorded);
+		const match = /^\/(?:Users|home)\/[^/]+(\/.*)?$/.exec(path);
+		if (match) {
+			const rerooted = resolve(join(home, match[1] ?? ""));
+			if (rerooted !== path && isDirectory(rerooted)) return { cwd: rerooted, fallback: true };
+		}
+		for (let dir = resolve(path, ".."); dir !== resolve(dir, ".."); dir = resolve(dir, "..")) {
+			if (isDirectory(dir)) return { cwd: dir, fallback: true };
+		}
+	}
+	return { cwd: home, fallback: recorded !== home };
 }
 
 /** RPC extension UI methods that do not wait for an answer; everything else gets a cancel. */

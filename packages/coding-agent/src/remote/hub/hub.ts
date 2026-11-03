@@ -12,19 +12,18 @@
 
 import { randomBytes } from "node:crypto";
 import {
+	accessSync,
 	chmodSync,
 	closeSync,
-	existsSync,
+	constants as fsConstants,
 	openSync,
 	readFileSync,
-	realpathSync,
-	statSync,
 	unlinkSync,
 	writeSync,
 } from "node:fs";
 import { connect as connectIpc, createServer as createIpcServer, type Socket } from "node:net";
 import { homedir, type NetworkInterfaceInfo } from "node:os";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename } from "node:path";
 import { getSessionsDir, VERSION } from "../../config.ts";
 import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubSocketPath } from "../paths.ts";
 import {
@@ -78,11 +77,10 @@ import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
 import {
 	type HeadlessChild,
 	HeadlessManager,
-	isInside,
 	isSafeModelArg,
 	isSpawnThinkingLevel,
 	type PhiInvocation,
-	realOrResolved,
+	resolveResumeCwd,
 	type SpawnModelOptions,
 	validateSpawnCwd,
 } from "./spawn.ts";
@@ -205,6 +203,14 @@ interface PendingSpawn {
 	timer: NodeJS.Timeout;
 	/** `session.resume`: the session this child continues. */
 	resumeOf?: string;
+	/** `session.resume`: the folder it runs in, for the ack. */
+	ackCwd?: AckCwd;
+}
+
+/** `session.resume` ack fields: the folder used, and whether it differs from the recorded one. */
+interface AckCwd {
+	cwd: string;
+	cwdFallback?: true;
 }
 
 /** A `session.resume` of a session that is not live, from the request until its child registers. */
@@ -271,8 +277,6 @@ const PAST_MAX_LIMIT = 200;
 const PAST_MAX_QUERY = 200;
 const HISTORY_MAX_AGE_MS = 2000;
 const RESUME_LIVE_GRACE_MS = 10_000;
-/** Whether a cwd is inside the allowed roots, cached per cwd. */
-const CWD_ALLOWED_CACHE_MS = 30_000;
 /** Stored transcripts read at once (each may parse a large part of a big session file). */
 const MAX_TRANSCRIPT_READS = 2;
 
@@ -295,6 +299,11 @@ function oneLine(text: unknown, max: number): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The ack `cwd` of a live session resumed in place: where it already runs. */
+function liveCwd(entry: SessionEntry): AckCwd | undefined {
+	return entry.summary.cwd ? { cwd: entry.summary.cwd } : undefined;
 }
 
 function str(value: unknown): string | undefined {
@@ -389,7 +398,6 @@ export class Hub {
 	/** `session.resume`s in progress by session id; a second resume of one session joins the first. */
 	private readonly resumes = new Map<string, PendingResume>();
 	private readonly history: SessionHistoryIndex;
-	private readonly cwdAllowedCache = new Map<string, { at: number; ok: boolean }>();
 	private transcriptReads = 0;
 	private readonly transcriptQueue: (() => void)[] = [];
 	private readonly spawnGraceMs: number;
@@ -852,13 +860,14 @@ export class Hub {
 		this.send(client, { t: "error", ...(re !== undefined ? { re } : {}), code, message });
 	}
 
-	private sendAck(client: AppClient, re: string, error?: RemoteError, sessionId?: string): void {
+	private sendAck(client: AppClient, re: string, error?: RemoteError, sessionId?: string, cwd?: AckCwd): void {
 		this.send(client, {
 			t: "ack",
 			re,
 			ok: !error,
 			...(error ? { error } : {}),
 			...(sessionId ? { sessionId } : {}),
+			...(!error && cwd ? cwd : {}),
 		});
 	}
 
@@ -1350,7 +1359,13 @@ export class Hub {
 	}
 
 	/** Wait for `child` to register: then ack `waiters` with its session id and send `prompts`. */
-	private trackSpawn(child: HeadlessChild, waiters: Waiter[], prompts: string[], resumeOf?: string): void {
+	private trackSpawn(
+		child: HeadlessChild,
+		waiters: Waiter[],
+		prompts: string[],
+		resumeOf?: string,
+		ackCwd?: AckCwd,
+	): void {
 		// Children spawned together boot together and share the CPU: 80 at once on a 10-core Mac all
 		// register after ~18 s, a few hundred would all pass a fixed 30 s. So a deadline that fires
 		// while other spawns are still pending is extended by SPAWN_GRACE_PER_PENDING_MS per other
@@ -1376,12 +1391,13 @@ export class Hub {
 			child,
 			timer: setTimeout(expire, base),
 			...(resumeOf ? { resumeOf } : {}),
+			...(ackCwd ? { ackCwd } : {}),
 		};
 		this.pendingSpawns.set(child.spawnId, pending);
 	}
 
-	private ackWaiters(waiters: readonly Waiter[], error?: RemoteError, sessionId?: string): void {
-		for (const waiter of waiters) this.sendAck(waiter.client, waiter.re, error, sessionId);
+	private ackWaiters(waiters: readonly Waiter[], error?: RemoteError, sessionId?: string, cwd?: AckCwd): void {
+		for (const waiter of waiters) this.sendAck(waiter.client, waiter.re, error, sessionId, cwd);
 	}
 
 	private forgetResume(pending: PendingSpawn): void {
@@ -1413,30 +1429,14 @@ export class Hub {
 		return entry && entry.summary.kind !== "subagent" && !entry.conn.socket.destroyed ? entry : undefined;
 	}
 
-	/**
-	 * Whether `cwd` lies inside an allowed root: by its real path when it exists (a symlink cannot
-	 * escape), lexically when it is gone.
-	 */
-	private cwdAllowed(cwd: string): boolean {
-		if (!cwd || !isAbsolute(cwd)) return false;
-		const now = Date.now();
-		const cached = this.cwdAllowedCache.get(cwd);
-		if (cached && now - cached.at < CWD_ALLOWED_CACHE_MS) return cached.ok;
-		const path = resolve(cwd);
-		let real: string | undefined;
+	/** A stored session can be resumed when its file can still be read (the index parsed it). */
+	private sessionReadable(path: string): boolean {
 		try {
-			real = realpathSync(path);
+			accessSync(path, fsConstants.R_OK);
+			return true;
 		} catch {
-			real = undefined;
+			return false;
 		}
-		const ok = this.allowRoots.some((root) =>
-			real !== undefined
-				? isInside(real, realOrResolved(root))
-				: isInside(path, realOrResolved(root)) || isInside(path, resolve(root)),
-		);
-		if (this.cwdAllowedCache.size > 4096) this.cwdAllowedCache.clear();
-		this.cwdAllowedCache.set(cwd, { at: now, ok });
-		return ok;
 	}
 
 	private pastSession(session: IndexedSession): PastSession {
@@ -1455,7 +1455,7 @@ export class Hub {
 			...(live
 				? { liveKind: live.summary.kind === "headless" ? ("headless" as const) : ("interactive" as const) }
 				: {}),
-			resumable: this.cwdAllowed(session.cwd),
+			resumable: this.sessionReadable(session.path),
 		};
 	}
 
@@ -1582,8 +1582,9 @@ export class Hub {
 		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
 		if (this.stopping) return this.fail(client, t, re, { code: "internal", message: "hub is shutting down" });
 		// Synchronous from here until the resume is registered, so concurrent resumes cannot both start.
-		if (this.liveSession(sid)) {
-			this.sendAck(client, re, undefined, sid);
+		const live = this.liveSession(sid);
+		if (live) {
+			this.sendAck(client, re, undefined, sid, liveCwd(live));
 			if (prompt) this.promptSession(sid, [prompt]);
 			return;
 		}
@@ -1615,9 +1616,10 @@ export class Hub {
 	): Promise<RemoteError | undefined> {
 		const sid = pending.sessionId;
 		const settledLive = (): boolean => {
-			if (!this.liveSession(sid)) return false;
+			const live = this.liveSession(sid);
+			if (!live) return false;
 			this.resumes.delete(sid);
-			this.ackWaiters(pending.waiters, undefined, sid);
+			this.ackWaiters(pending.waiters, undefined, sid, liveCwd(live));
 			if (pending.prompts.length > 0) this.promptSession(sid, pending.prompts);
 			return true;
 		};
@@ -1638,28 +1640,23 @@ export class Hub {
 		if (this.stopping) return { code: "internal", message: "hub is shutting down" };
 		if (settledLive()) return undefined;
 		if (!session) return { code: "not_found", message: `no session ${sid}` };
-		if (!session.cwd) return { code: "bad_request", message: "this session has no folder to resume in" };
-		if (!this.cwdAllowed(session.cwd)) {
-			return { code: "forbidden", message: `${session.cwd} is outside the allowed roots` };
-		}
-		let isDirectory = false;
-		try {
-			isDirectory = existsSync(session.cwd) && statSync(session.cwd).isDirectory();
-		} catch {
-			isDirectory = false;
-		}
-		if (!isDirectory) return { code: "bad_request", message: `folder no longer exists: ${session.cwd}` };
-		const checked = validateSpawnCwd(session.cwd, this.allowRoots, this.home);
-		if ("error" in checked) return checked.error;
+		// Allowed roots are for fresh spawns only: this file is already on this machine, so it is
+		// resumed wherever its folder is, or the nearest folder that still exists.
+		const { cwd, fallback } = resolveResumeCwd(session.cwd, this.home);
 		let child: HeadlessChild;
 		try {
-			child = this.headless.spawn({ cwd: checked.cwd, ...model, sessionFile: session.path });
+			child = this.headless.spawn({ cwd, ...model, sessionFile: session.path, sessionCwd: cwd });
 		} catch (error) {
 			return { code: "internal", message: `spawn failed: ${(error as Error).message}` };
 		}
 		pending.spawnId = child.spawnId;
-		this.trackSpawn(child, pending.waiters, pending.prompts, sid);
-		this.log(`resuming session ${sid} pid=${child.pid ?? "?"} in ${checked.cwd}`);
+		this.trackSpawn(child, pending.waiters, pending.prompts, sid, {
+			cwd,
+			...(fallback ? { cwdFallback: true } : {}),
+		});
+		this.log(
+			`resuming session ${sid} pid=${child.pid ?? "?"} in ${cwd}${fallback ? ` (recorded ${session.cwd || "no folder"})` : ""}`,
+		);
 		return undefined;
 	}
 
@@ -1826,7 +1823,7 @@ export class Hub {
 				if (pending.resumeOf && pending.resumeOf !== summary.sessionId) {
 					this.log(`resume of ${pending.resumeOf} registered as ${summary.sessionId}`);
 				}
-				this.ackWaiters(pending.waiters, undefined, summary.sessionId);
+				this.ackWaiters(pending.waiters, undefined, summary.sessionId, pending.ackCwd);
 				if (pending.prompts.length > 0) this.promptSession(summary.sessionId, pending.prompts);
 			}
 		}

@@ -117,9 +117,11 @@ Open one to read its transcript. Resume it and phi continues that same session, 
 its whole context: the hub runs `phi --mode rpc --session <file>` (as a headless session), and the
 session keeps its id and keeps writing to the same file, so `phi --resume` in a terminal shows it
 too. If the session is already running (in a terminal or as a headless session), resume just opens
-it; no second process starts. A session whose folder is outside the allowed roots (see
-`--allow-root` above) can be read but not resumed; one whose folder was deleted cannot be resumed
-either.
+it; no second process starts. Every listed session can be resumed: the allowed roots
+(`--allow-root` above) only limit new sessions started from the phone. If a session's folder no
+longer exists (a removed worktree, a `/tmp` folder, a path from another machine), it resumes in
+the same path under this machine's home if that exists (`/Users/<you>/X` -> `$HOME/X`), else in
+the nearest parent folder that still exists, else in `$HOME`, and the app is told where.
 
 The hub builds its index of stored sessions when it starts (about 2 seconds for 2,400 sessions) and
 then only re-reads files that changed, from where it left off. It keeps the listing fields and the

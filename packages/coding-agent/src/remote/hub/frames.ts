@@ -86,7 +86,7 @@ export interface HostInfo {
 export type HubFrame =
 	| { t: "welcome"; host: HostInfo; deviceId: string }
 	| { t: "pong"; re: string }
-	| { t: "ack"; re: string; ok: boolean; error?: RemoteError; sessionId?: string }
+	| { t: "ack"; re: string; ok: boolean; error?: RemoteError; sessionId?: string; cwd?: string; cwdFallback?: true }
 	| { t: "error"; re?: string; code: RemoteErrorCode; message: string }
 	| { t: "sessions"; re: string; sessions: SessionSummary[] }
 	| { t: "session.upsert"; session: SessionSummary }

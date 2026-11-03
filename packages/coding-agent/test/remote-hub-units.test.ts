@@ -285,6 +285,14 @@ describe("headless spawn", () => {
 			"--thinking",
 			"max",
 		]);
+		// session.resume: the file, then the folder to run it in; never without the file, never relative.
+		expect(
+			buildSpawnArgs({ command: "/bin/phi", args: [] }, { sessionFile: "/s/a.jsonl", sessionCwd: "/home/u/x" }),
+		).toEqual(["--mode", "rpc", "--session", "/s/a.jsonl", "--session-cwd", "/home/u/x"]);
+		expect(buildSpawnArgs({ command: "/bin/phi", args: [] }, { sessionCwd: "/home/u/x" })).toEqual(["--mode", "rpc"]);
+		expect(
+			buildSpawnArgs({ command: "/bin/phi", args: [] }, { sessionFile: "/s/a.jsonl", sessionCwd: "rel" }),
+		).toEqual(["--mode", "rpc", "--session", "/s/a.jsonl"]);
 		// Never passed on unless it is one of phi's levels.
 		expect(buildSpawnArgs({ command: "/bin/phi", args: [] }, { thinkingLevel: "--help" })).toEqual(["--mode", "rpc"]);
 		expect(buildSpawnArgs({ command: "/bin/phi", args: [] }, { thinkingLevel: "bogus" })).toEqual(["--mode", "rpc"]);

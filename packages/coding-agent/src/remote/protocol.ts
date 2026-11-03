@@ -58,7 +58,7 @@ export interface PastSession {
 	/** A session with this id is registered with the hub right now. */
 	live: boolean;
 	liveKind?: "interactive" | "headless";
-	/** False when cwd is outside the hub's allowed roots or the file is unreadable. */
+	/** False only when the session file can no longer be read (the folder is not consulted). */
 	resumable: boolean;
 }
 

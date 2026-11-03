@@ -27,6 +27,8 @@ export interface Args {
 	name?: string;
 	noSession?: boolean;
 	session?: string;
+	/** With `--session`: run the opened session in this folder instead of its recorded cwd. */
+	sessionCwd?: string;
 	sessionId?: string;
 	fork?: string;
 	sessionDir?: string;
@@ -136,6 +138,8 @@ export function parseArgs(args: string[]): Args {
 			result.noSession = true;
 		} else if (arg === "--session" && i + 1 < args.length) {
 			result.session = args[++i];
+		} else if (arg === "--session-cwd" && i + 1 < args.length) {
+			result.sessionCwd = args[++i];
 		} else if (arg === "--session-id" && i + 1 < args.length) {
 			result.sessionId = args[++i];
 		} else if (arg === "--fork" && i + 1 < args.length) {
@@ -324,6 +328,7 @@ ${chalk.bold("Options:")}
   --continue, -c                 Continue previous session
   --resume, -r                   Select a session to resume
   --session <path|id>            Use specific session file or partial UUID
+  --session-cwd <dir>            With --session: run the session in <dir> instead of its recorded cwd
   --session-id <id>              Use exact project session ID, creating it if missing
   --fork <path|id>               Fork specific session file or partial UUID into a new session
   --session-dir <dir>            Directory for session storage and lookup

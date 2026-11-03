@@ -351,9 +351,9 @@ function validateSessionIdFlags(parsed: Args): void {
 	}
 }
 
-function openSessionOrExit(path: string, sessionDir?: string): SessionManager {
+function openSessionOrExit(path: string, sessionDir?: string, cwdOverride?: string): SessionManager {
 	try {
-		return SessionManager.open(path, sessionDir);
+		return SessionManager.open(path, sessionDir, cwdOverride);
 	} catch (error: unknown) {
 		const message = error instanceof Error ? error.message : String(error);
 		console.error(chalk.red(`Error: ${message}`));
@@ -411,9 +411,18 @@ export async function createSessionManager(
 		switch (resolved.type) {
 			case "path":
 			case "local":
-				return openSessionOrExit(resolved.path, sessionDir);
+				// --session-cwd keeps the session's id and file and only moves where it runs (phi remote
+				// resumes a stored session whose folder is gone or lives on another machine's path).
+				return openSessionOrExit(
+					resolved.path,
+					sessionDir,
+					parsed.sessionCwd ? resolvePath(parsed.sessionCwd, cwd) : undefined,
+				);
 
 			case "global": {
+				if (parsed.sessionCwd) {
+					return openSessionOrExit(resolved.path, sessionDir, resolvePath(parsed.sessionCwd, cwd));
+				}
 				await withStartupProgressPaused(startupProgress, async () => {
 					console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
 					const shouldFork = await promptConfirm("Fork this session into current directory?");

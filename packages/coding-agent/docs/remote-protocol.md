@@ -90,7 +90,7 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 | `session.close` | `id`, `sessionId` (headless sessions only) | `ack` |
 | `sessions.past` | `id`, `limit?`, `cursor?`, `query?`, `cwd?` (see [Session history](#session-history-v1-addition)) | `sessions.past` |
 | `session.transcript` | `id`, `sessionId`, `before?`, `limit?` (see [Session history](#session-history-v1-addition)) | `session.transcript` |
-| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` (see [Session history](#session-history-v1-addition)) | `ack` with `sessionId` |
+| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` (see [Session history](#session-history-v1-addition)) | `ack` with `sessionId`, `cwd?`, `cwdFallback?` |
 | `push.register` | `id`, `apnsToken`, `env: "sandbox" \| "production"`, `bundleId` | `ack` |
 | `push.unregister` | `id` | `ack` |
 | `focus` | `sessionId \| null` (what the app has on screen in the foreground; suppresses pushes for it) | — |
@@ -452,7 +452,7 @@ older hub it shows one quiet line: "Update phi on <host> to see its past session
 |---|---|---|
 | `sessions.past` | `id`, `limit?` (default 50, max 200), `cursor?` (opaque string from the previous reply), `query?` (string <= 200 chars), `cwd?` (exact cwd filter) | `sessions.past` |
 | `session.transcript` | `id`, `sessionId`, `before?` (item id), `limit?` (default 120, max 500) | `session.transcript` |
-| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` | `ack` with `sessionId` |
+| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` | `ack` with `sessionId`, `cwd?`, `cwdFallback?` |
 
 ### Replies (hub -> client)
 
@@ -477,7 +477,7 @@ type PastSession = {
   model?: { provider: string; id: string };   // last model used
   live: boolean;            // a session with this id is registered with the hub right now
   liveKind?: "interactive" | "headless";      // when live
-  resumable: boolean;       // false when cwd is outside the hub's allowed roots or the file is unreadable
+  resumable: boolean;       // false only when the session file can no longer be read
 };
 ```
 
@@ -496,16 +496,25 @@ type PastSession = {
    resumed (the app swaps from the stored transcript to the live one without duplicates or
    gaps). For a live session the hub may forward to the session (`snapshot`/`history`).
    Unknown `sessionId` -> `not_found`; unknown `before` -> `not_found`.
-4. **Resume.** If the session is live, ack at once with its `sessionId` (no new process); a
-   `prompt` is then delivered like `session.prompt` mode `auto`. Otherwise the hub starts a
-   headless `phi --mode rpc --session <that session file>` (plus `--model` / `--thinking`
-   when given, validated exactly as `session.spawn` validates them) in the session's cwd, and
-   acks after the child registers (same 30 s + burst grace as spawn). The resumed live session
-   keeps the SAME `sessionId` and continues the SAME file, with its full context. `prompt`
-   (if given) is sent once the child registers. Errors: unknown session -> `not_found`;
-   cwd missing -> `bad_request` ("folder no longer exists: <cwd>"); cwd outside allowed roots
-   -> `forbidden`; a second concurrent resume of the same session joins the first (both ack
-   with the same id; one process).
+4. **Resume.** If the session is live, ack at once with its `sessionId` and `cwd` (no new
+   process); a `prompt` is then delivered like `session.prompt` mode `auto`. Otherwise the hub
+   starts a headless `phi --mode rpc --session <that session file>` (plus `--model` /
+   `--thinking` when given, validated exactly as `session.spawn` validates them) and acks after
+   the child registers (same 30 s + burst grace as spawn). The resumed live session keeps the
+   SAME `sessionId` and continues the SAME file, with its full context. `prompt` (if given) is
+   sent once the child registers. **Any listed session can be resumed, wherever its folder is:**
+   the hub's allowed roots (`$HOME`, `--allow-root`) limit `session.spawn` only, never resume,
+   because the session file is already on that machine. A missing folder never blocks a resume
+   either; the hub runs the session in the first of: (a) the recorded `cwd`, if it is a
+   directory; (b) that path re-rooted from another home (`/Users/<u>/X` or `/home/<u>/X` ->
+   `$HOME/X`; sessions synced from another machine), if it is a directory; (c) the nearest
+   existing ancestor of the recorded `cwd` other than `/`; (d) `$HOME`. The ack's `cwd` is the
+   folder used, and `cwdFallback: true` is set when it differs from the recorded one (the app
+   may show a quiet note such as "Resumed in ~/X: the original folder is gone"). Hubs before
+   1.4.0-exo.8 omit both and refuse such resumes. Errors: unknown session -> `not_found`;
+   a session file that can no longer be read -> `internal` (the child exits); a second
+   concurrent resume of the same session joins the first (all ack with the same id, `cwd` and
+   `cwdFallback`; one process).
 5. **Cost.** The hub keeps an index (cached by path + size + mtime, refreshed incrementally,
    warmed at hub start) so `sessions.past` answers in well under 500 ms once warm on a machine
    with ~2,500 session files / 2 GB. While cold it answers with what it has and `indexing: true`.
@@ -539,9 +548,9 @@ Informative; the contract above is what binds.
   the newest entry timestamp in the file (never before `createdAt`); `model` is the latest of the
   assistant messages' model and `model_change` entries; `preview` is the text of the last
   assistant message that has text. Two files claiming one session id: the most recently active
-  one is listed. `resumable` is false when `cwd` is empty or outside the allowed roots (real path
-  when the folder exists, lexical when it is gone); a missing folder stays `resumable: true` and
-  the resume reports `folder no longer exists`.
+  one is listed. `resumable` is false only when the file can no longer be read (a listed file
+  always parsed); the folder is not consulted (hubs before 1.4.0-exo.8 also set it false outside
+  the allowed roots).
 - **Subagents.** phi's `subagent` tool runs its children with `--no-session`, so no child session
   is ever stored; their live threads (`kind: "subagent"`) are never listed. A session file whose
   header carries a `subagent` marker is excluded as well.
@@ -553,8 +562,11 @@ Informative; the contract above is what binds.
   in growing windows). At most two stored transcripts are read at once. A live session is asked
   for its own `snapshot` / `history` (so in-flight items are included); if it goes away while
   asked, its file answers.
-- **Resume.** The child is `phi --mode rpc --session <file> [--model p/id] [--thinking level]` in
-  the session's real cwd, with the same environment rules as `session.spawn`. A live session's
+- **Resume.** The child is `phi --mode rpc --session <file> --session-cwd <dir> [--model p/id]
+  [--thinking level]`, started in `<dir>` (the folder chosen above), with the same environment
+  rules as `session.spawn`. `--session-cwd` makes phi keep the session's id and file and run it
+  in `<dir>` instead of the header's cwd: without it phi in rpc mode exits when the recorded
+  folder is gone (`Stored session working directory does not exist`). A live session's
   resume ignores `provider` / `modelId` / `thinkingLevel` (use `session.setModel` /
   `session.setThinking`); a joining resume's model arguments are ignored too (the first one
   started the child), but each joining `prompt` is delivered, in order. For the first 10 s after

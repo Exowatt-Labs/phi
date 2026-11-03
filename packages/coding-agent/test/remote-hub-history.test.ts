@@ -4,7 +4,16 @@
  * headless children for resumes.
  */
 
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -252,9 +261,27 @@ describe("sessions.past", () => {
 			resumable: true,
 		});
 		expect(byId.get(b.id)).toMatchObject({ live: true, liveKind: "interactive", resumable: true });
-		expect(byId.get(outside.id)).toMatchObject({ live: false, resumable: false });
-		// A folder that is gone is still inside the roots: resumable, and resume says why it fails.
+		// The folder is not consulted: outside the allowed roots or gone, it can be resumed.
+		expect(byId.get(outside.id)).toMatchObject({ live: false, resumable: true });
 		expect(byId.get(gone.id)).toMatchObject({ resumable: true });
+	});
+
+	it("is not resumable only when the session file can no longer be read", async () => {
+		const locked = storeSession(join(home, "project"), "locked away");
+		const fine = storeSession(join(home, "project"), "readable");
+		await startHub();
+		const { app } = await connectApp();
+		const first = await request(app, { t: "sessions.past" });
+		expect(first.sessions.map((s: any) => [s.sessionId, s.resumable])).toEqual([
+			[fine.id, true],
+			[locked.id, true],
+		]);
+		chmodSync(locked.path, 0o000);
+		cleanups.push(() => chmodSync(locked.path, 0o600));
+		const past = await request(app, { t: "sessions.past" });
+		const byId = new Map(past.sessions.map((s: any) => [s.sessionId, s]));
+		expect(byId.get(locked.id)).toMatchObject({ resumable: false });
+		expect(byId.get(fine.id)).toMatchObject({ resumable: true });
 	});
 
 	it("pages with an opaque cursor, searches, filters by cwd, and validates arguments", async () => {
@@ -432,7 +459,7 @@ describe("session.resume", () => {
 			{ t: "session.resume", sessionId: s.id, modelId: "claude-test", thinkingLevel: "high" },
 			10_000,
 		);
-		expect(ack).toEqual({ t: "ack", re: ack.re, ok: true, sessionId: s.id });
+		expect(ack).toEqual({ t: "ack", re: ack.re, ok: true, sessionId: s.id, cwd: join(home, "project") });
 		const spawns = spawnLog();
 		expect(spawns).toHaveLength(1);
 		expect(spawns[0].argv).toEqual([
@@ -440,6 +467,8 @@ describe("session.resume", () => {
 			"rpc",
 			"--session",
 			s.path,
+			"--session-cwd",
+			join(home, "project"),
 			"--model",
 			"claude-test",
 			"--thinking",
@@ -501,7 +530,13 @@ describe("session.resume", () => {
 		await live.register(summary(s.id, { cwd: join(home, "project") }));
 		const { app } = await connectApp();
 		app.send({ t: "session.resume", id: "lv", sessionId: s.id, prompt: "keep going" });
-		expect(await app.messages.next((m) => m.re === "lv")).toEqual({ t: "ack", re: "lv", ok: true, sessionId: s.id });
+		expect(await app.messages.next((m) => m.re === "lv")).toEqual({
+			t: "ack",
+			re: "lv",
+			ok: true,
+			sessionId: s.id,
+			cwd: join(home, "project"),
+		});
 		const req = await live.nextReq("prompt");
 		expect(req.args).toEqual({ text: "keep going", mode: "auto" });
 		expect(spawnLog()).toEqual([]);
@@ -536,22 +571,91 @@ describe("session.resume", () => {
 		expect(spawnLog()).toEqual([]);
 	});
 
+	it("resumes a session whose folder is outside the allowed roots, in that folder", async () => {
+		const outsideDir = join(tmp, "elsewhere");
+		mkdirSync(outsideDir, { recursive: true });
+		const s = storeSession(outsideDir, "outside", "other");
+		await startResumeHub();
+		const { app } = await connectApp();
+		// Fresh spawns there stay refused.
+		expect(await request(app, { t: "session.spawn", cwd: outsideDir })).toMatchObject({
+			ok: false,
+			error: { code: "forbidden" },
+		});
+		const ack = await request(app, { t: "session.resume", sessionId: s.id }, 10_000);
+		expect(ack).toEqual({ t: "ack", re: ack.re, ok: true, sessionId: s.id, cwd: outsideDir });
+		const [spawn] = spawnLog();
+		expect(spawn.cwd).toBe(realpathSync(outsideDir));
+		expect(spawn.argv.slice(2, 6)).toEqual(["--session", s.path, "--session-cwd", outsideDir]);
+	});
+
+	it("resumes a session whose folder is gone in the first folder that exists, and says so", async () => {
+		const user = `phi-test-nobody-${process.pid}`;
+		mkdirSync(join(home, "mirrored", "repo"), { recursive: true });
+		mkdirSync(join(tmp, "parent"), { recursive: true });
+		const cases = [
+			// (b) the same path under this machine's home, from a macOS or a Linux home.
+			{ recorded: `/Users/${user}/mirrored/repo`, used: join(home, "mirrored", "repo") },
+			{ recorded: `/home/${user}/mirrored/repo`, used: join(home, "mirrored", "repo") },
+			// (c) the nearest existing ancestor (a removed worktree, a cleaned /tmp folder).
+			{ recorded: join(tmp, "parent", "worktree", "deep"), used: join(tmp, "parent") },
+			// (d) $HOME: nothing but / exists, or the session never recorded a folder.
+			{ recorded: `/phi-test-missing-${process.pid}/a/b`, used: home },
+		];
+		const stored = cases.map((c, i) => ({ ...c, ...storeSession(c.recorded, `case ${i}`, `case${i}`) }));
+		// A very old session with no cwd in its header.
+		const noFolder = storeSession(join(home, "project"), "no folder", "legacy");
+		const [header, ...rest] = readFileSync(noFolder.path, "utf8").split("\n");
+		const { cwd: _dropped, ...headerWithoutCwd } = JSON.parse(header);
+		writeFileSync(noFolder.path, [JSON.stringify(headerWithoutCwd), ...rest].join("\n"));
+		stored.push({ recorded: "", used: home, ...noFolder });
+		await startResumeHub();
+		const { app } = await connectApp();
+		for (const c of stored) {
+			const ack = await request(app, { t: "session.resume", sessionId: c.id }, 10_000);
+			expect(ack).toEqual({ t: "ack", re: ack.re, ok: true, sessionId: c.id, cwd: c.used, cwdFallback: true });
+		}
+		const spawns = spawnLog();
+		expect(spawns.map((sp) => sp.cwd)).toEqual(stored.map((c) => realpathSync(c.used)));
+		expect(spawns.map((sp) => sp.argv.slice(2, 6))).toEqual(
+			stored.map((c) => ["--session", c.path, "--session-cwd", c.used]),
+		);
+	});
+
+	it("prefers the recorded folder when it exists, even when the home path also does", async () => {
+		mkdirSync(join(tmp, "kept"), { recursive: true });
+		const s = storeSession(join(tmp, "kept"), "kept");
+		await startResumeHub();
+		const { app } = await connectApp();
+		const ack = await request(app, { t: "session.resume", sessionId: s.id }, 10_000);
+		expect(ack).toEqual({ t: "ack", re: ack.re, ok: true, sessionId: s.id, cwd: join(tmp, "kept") });
+	});
+
+	it("acks every joined resume of a moved session with the same cwd and cwdFallback", async () => {
+		const s = storeSession(join(home, "deleted-folder"), "ghost", "gone");
+		vi.stubEnv("FAKE_REGISTER_DELAY_MS", "300");
+		await startResumeHub();
+		const { app } = await connectApp();
+		app.send({ t: "session.resume", id: "m1", sessionId: s.id });
+		app.send({ t: "session.resume", id: "m2", sessionId: s.id });
+		for (const re of ["m1", "m2"]) {
+			expect(await app.messages.next((m) => m.re === re, 10_000)).toEqual({
+				t: "ack",
+				re,
+				ok: true,
+				sessionId: s.id,
+				cwd: home,
+				cwdFallback: true,
+			});
+		}
+		expect(spawnLog()).toHaveLength(1);
+	});
+
 	it("refuses what it cannot resume, as acks", async () => {
-		const forbidden = storeSession(join(tmp, "elsewhere"), "outside", "other");
-		const gone = storeSession(join(home, "deleted-folder"), "ghost", "gone");
 		const ok = storeSession(join(home, "project"), "fine");
 		await startResumeHub();
 		const { app } = await connectApp();
 		const ack = (frame: Record<string, unknown>) => request(app, { t: "session.resume", ...frame }, 10_000);
-		expect(await ack({ sessionId: forbidden.id })).toMatchObject({
-			t: "ack",
-			ok: false,
-			error: { code: "forbidden" },
-		});
-		expect(await ack({ sessionId: gone.id })).toMatchObject({
-			ok: false,
-			error: { code: "bad_request", message: `folder no longer exists: ${join(home, "deleted-folder")}` },
-		});
 		expect(await ack({ sessionId: "nope" })).toMatchObject({ ok: false, error: { code: "not_found" } });
 		expect(await ack({})).toMatchObject({ ok: false, error: { code: "bad_request" } });
 		expect(await ack({ sessionId: ok.id, modelId: "no-such-model" })).toMatchObject({
