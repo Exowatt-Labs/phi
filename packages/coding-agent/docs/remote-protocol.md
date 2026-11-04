@@ -433,6 +433,24 @@ else the first prompt line; else the cwd basename. A tmux session named by a dev
 (`devbox-<profile>-<n>-<title>`) gives `<title>`; tmux's default numeric names (`0`, `1`, ...) are
 not used. Renames reach the app within about 30 s. The app may show `tmux.session` as a subtle tag.
 
+## Overseer threads and last error (v1 addition)
+
+Additive. Two optional summary fields, set by phi sessions that know them; apps may ignore both:
+
+```ts
+type SessionSummary = {
+  // ...as above, plus:
+  overseer?: { sessionId: string; name?: string; thread?: string }; // the phi session that started
+                              // this one (an "overseer"), its display name, and this thread's name
+  lastError?: string;         // error of the last assistant message, ≤200 chars, single line; absent
+                              // once a later assistant message ends without one (an abort is not one)
+};
+```
+
+Neither changes any frame or any other field. Sessions started by an overseer may be interactive or
+headless; `kind` keeps its meaning. See "Local control for agents (overseer)" in
+[phi remote](remote.md).
+
 ## Session history (v1 addition)
 
 Both the hub (phi, Exowatt-Labs/phi) and the app (Exowatt-Labs/phi-remote) build against this

@@ -131,6 +131,17 @@ export function listMailRecords(dir: string): MailRecord[] {
 	return records.sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
 }
 
+/** Members started in this process and not yet closed. */
+const startedMembers = new Set<AgentMailMember>();
+
+/**
+ * Agent-mail members this process runs (normally at most one per live session). Other built-ins
+ * that send on the session's behalf (an overseer thread's `report_to_overseer`) reuse its identity.
+ */
+export function liveMailMembers(): AgentMailMember[] {
+	return [...startedMembers];
+}
+
 function singleLine(text: string): string {
 	return text.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, " ");
 }
@@ -201,6 +212,7 @@ export class AgentMailMember {
 				writeFileSync(entry, JSON.stringify(this.record), { mode: 0o600, flag: "wx" });
 				this.server = server;
 				process.on("exit", this.onExit);
+				startedMembers.add(this);
 				return;
 			} catch (error) {
 				await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -233,6 +245,7 @@ export class AgentMailMember {
 	async close(): Promise<void> {
 		if (this.closing) return;
 		this.closing = true;
+		startedMembers.delete(this);
 		process.off("exit", this.onExit);
 		for (const client of this.sockets) client.destroy();
 		if (this.server) await new Promise<void>((resolve) => this.server!.close(() => resolve()));

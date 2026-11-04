@@ -294,6 +294,8 @@ The `subagent` tool supervises each child process with a liveness watchdog and, 
 | `subagents.childIsolation` | `"auto" \| "off"` | `"auto"` | Run each child in its own cgroup when the host can. `PI_SUBAGENT_ISOLATION=off` disables it for a process tree. |
 | `subagents.childMemoryMax` | string \| number | 30% of RAM, clamped to 2–16 GiB | `MemoryMax` for each child cgroup: bytes, `"8G"`, `"512M"`, or `"25%"`. `0`/`"off"` removes the ceiling. |
 | `subagents.childCpuCores` | number \| `"off"` | `max(4, CPUs / 6)` | Whole CPUs per child cgroup; also exported as test-runner worker caps. |
+| `subagents.models.default` | string | none | Model for tasks that name none and whose agent definition names none, e.g. `"exowatt/luna:max"`. `PHI_SUBAGENT_MODEL_DEFAULT` overrides it. |
+| `subagents.models.allow` | string[] | none | Model patterns subagents may use (`provider/id`, `provider/id:level`, `provider/id:l1\|l2`, `*` globs). A call with any task outside the list is refused. `PHI_SUBAGENT_MODEL_ALLOW` (comma-separated) overrides it. See "Pinning subagent models" in `docs/fork/subagents.md`. |
 | `agentMail.enabled` | boolean | `true` | Join other local UI sessions and offer the `agent_list` / `agent_message` tools. |
 
 ### /loop

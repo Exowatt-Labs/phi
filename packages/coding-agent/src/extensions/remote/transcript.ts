@@ -376,6 +376,16 @@ export function assistantLine(message: AssistantMessage): string | undefined {
 	return line || undefined;
 }
 
+/**
+ * `SessionSummary.lastError` of a finished assistant message: its error (`stopReason: "error"`),
+ * one line, ≤200 chars; undefined for any other stop reason (an abort is not an error).
+ */
+export function assistantError(message: AssistantMessage): string | undefined {
+	if (message.stopReason !== "error") return undefined;
+	const text = typeof message.errorMessage === "string" ? oneLine(message.errorMessage, SUMMARY_MAX_CHARS) : "";
+	return text || "Error";
+}
+
 /** First non-empty line of a user message, ≤60 chars. */
 export function promptLine(content: unknown): string | undefined {
 	const text = typedUserText(contentParts(content).text);

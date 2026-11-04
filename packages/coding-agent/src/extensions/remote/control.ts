@@ -9,6 +9,7 @@ import { closeSync, openSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { StringDecoder } from "node:string_decoder";
+import { HubControlError } from "../../remote/hub/control.ts";
 import { restrictFileMode, secureRemoteDir } from "../../remote/hub/files.ts";
 import { cleanChildEnv, resolvePhiInvocation } from "../../remote/hub/spawn.ts";
 import { hubLogPath, hubSocketPath } from "../../remote/paths.ts";
@@ -81,7 +82,11 @@ export async function ensureHub(timeoutMs = 5000): Promise<"running" | "started"
 	return "failed";
 }
 
-/** One `ctl` request on its own connection; resolves with `data`, rejects with the hub's error. */
+/**
+ * One `ctl` request on its own connection; resolves with `data`. Rejects with a `HubControlError`
+ * carrying the hub's error `code` (`not_found`, `bad_request`, `forbidden`, `session_offline`,
+ * `internal`) and message, or with a plain `Error` when the hub cannot be reached or does not answer.
+ */
 export function ctlRequest<T = unknown>(op: ControlOp, timeoutMs = 5000): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
 		const id = randomUUID();
@@ -114,7 +119,10 @@ export function ctlRequest<T = unknown>(op: ControlOp, timeoutMs = 5000): Promis
 				}
 				if (!frame || frame.t !== "ctl.reply" || frame.re !== id) continue;
 				if (frame.ok) finish(undefined, frame.data);
-				else finish(new Error(frame.error?.message || frame.error?.code || "request failed"));
+				else {
+					const message = frame.error?.message || frame.error?.code || "request failed";
+					finish(new HubControlError(frame.error?.code || "internal", message));
+				}
 				return;
 			}
 		});

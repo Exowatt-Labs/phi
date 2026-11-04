@@ -1,0 +1,325 @@
+# Overseer: sessions that manage sessions
+
+A `subagent` run is short-lived: one task, one result, gone. Long workstreams need more:
+their own context and subagent waves, a terminal the user can look at and type into, and
+a way to survive the manager's compaction or restart. The **overseer** feature lets the
+phi session you are talking to (the **overseer**) start other full phi sessions
+(**threads**) with a pinned model, thinking level and subagent model policy, then manage
+them: list, monitor, read, talk to, abort, re-model, close, resume and adopt. Threads
+report back with `report_to_overseer`. The `/overseer` skill holds the operating
+discipline; this page is the reference. For short tasks see [Subagents and
+watchdog](subagents.md); for messaging between independent sessions see [Agent
+messaging](agent-messaging.md).
+
+## Architecture
+
+```text
+overseer session                       phi remote hub (login service)          threads
+┌──────────────────────┐   hub.sock    ┌──────────────────────────────┐        ┌───────────────┐
+│ overseer extension   │──ctl frames──▶│ handleCtl: sessions.list,    │◀─reg──▶│ phi session   │
+│  tool `overseer`     │◀─ctl.reply────│ session.spawn/prompt/abort/  │        │ FORCA / tmux /│
+│  monitor (15 s poll) │               │ setModel/close/snapshot/...  │        │ headless      │
+│  registry file       │               └──────────────────────────────┘        └──────┬────────┘
+│  /threads            │◀──────────── agent mail: report_to_overseer ─────────────────┘
+└──────────────────────┘
+```
+
+- **Control plane.** The [phi remote hub](https://github.com/Exowatt-Labs/phi/blob/main/packages/coding-agent/docs/remote.md)
+  already registers every phi session on the machine (interactive and headless) and
+  proxies prompt, abort, model, thinking, snapshot and history to them for the phone. The
+  overseer uses the same paths through local **ctl** frames on
+  `~/.pi/agent/remote/hub.sock` (`PI_REMOTE_DIR` overrides the directory). Reads share one
+  connection (re-opened once if it dropped); every change runs on its own connection and is
+  never retried. If no hub is running, a tool action starts it the way `/remote` does and
+  connects once more; `list` without `all`, `/threads` and the monitor never start a hub.
+  A hub older than this phi answers the session ops with `unknown control op`: restart it.
+- **Manager side.** A built-in, hidden extension
+  (`packages/coding-agent/src/extensions/overseer/`) registers the `overseer` tool, the
+  monitor, the registry and the `/threads` command. It is off in subagent children
+  (`PI_SUBAGENT_ID` set) and when `PHI_OVERSEER=0`.
+- **Thread side.** The same extension, in a session started with
+  `PHI_OVERSEER_SESSION_ID`, adds an `overseer_thread` system-prompt section (it is thread
+  `<thread>` of overseer `<name>`; messages headed `[overseer …]` come from the overseer
+  acting for the user; report with `report_to_overseer`; do not stop to wait unless
+  blocked; its final reply also reaches the overseer; the subagent policy if one is set)
+  and registers `report_to_overseer`. The session's remote bridge fills
+  `SessionSummary.overseer` from the env, so the hub and the overseer can tell which
+  sessions belong to whom.
+
+## The `overseer` tool
+
+One tool, selected by `action`. `target` is a thread name (case-insensitive), a session ID,
+or a unique ID prefix. `send`, `abort`, `model`, `close`, `resume` and `watch` resolve only
+threads in this overseer's registry (spawned or adopted; `resume` also closed ones);
+`read` falls back to any live hub session.
+
+| Action | Parameters | Does |
+|---|---|---|
+| `spawn` | `name`, `prompt`, `cwd?`, `model?`, `thinking?`, `backend?`, `subagentModels?`, `appendSystemPrompt?`, `watch?` | Start a thread; returns its record |
+| `list` | `all?` | This overseer's threads; `all` lists every hub session (subagents excluded) |
+| `read` | `target`, `limit?` (20, 1–200) | Compact transcript tail (live snapshot; the stored transcript when not live) |
+| `send` | `target`, `message`, `mode?` | Prompt the thread (refused for an exited thread: resume it) |
+| `abort` | `target` | Abort the current turn |
+| `model` | `target`, `model?`, `thinking?` | Switch model and/or thinking level, from the next turn |
+| `close` | `target` | End a session owned by this overseer and its known tab/tmux session; otherwise abort if working and stop watching |
+| `resume` | `target`, `prompt?` | Resume a closed or exited thread, always headless, with its env |
+| `adopt` | `target`, `name?`, `watch?` | Monitor a live hub session not in the registry |
+| `watch` | `target?` (default `"all"`), `watch?` | Change monitoring for one or all threads; without `watch`, show it |
+
+`spawn` details:
+
+- `name`: 1–64 characters, no control characters, not starting with `-`, not `all`, unique
+  (case-insensitive) among this overseer's unclosed threads. It becomes `--name`, the
+  FORCA tab title, the base of the tmux session name, and `PHI_OVERSEER_THREAD`.
+- `prompt` is required, at most 256 KiB.
+- `cwd` defaults to the overseer's cwd; `~` and relative paths are accepted; it must exist.
+- `model` is `provider/id` or `provider/id:thinking` (a bare id works when exactly one
+  provider has it), checked against the overseer's model registry. `thinking` overrides a
+  `:level` suffix. Without `model` the thread gets the overseer's model and thinking level.
+  Both are pinned with `--model` / `--thinking` on the thread's command line.
+- `backend`: `auto` (default), `forca`, `tmux` or `headless` (see below).
+- `subagentModels`: `{ default?: string, allow?: string[] }`, passed as
+  `PHI_SUBAGENT_MODEL_DEFAULT` / `PHI_SUBAGENT_MODEL_ALLOW` (joined with commas). The
+  default must be a known model; patterns cannot contain spaces or commas.
+- `appendSystemPrompt`: passed as `--append-system-prompt` (FORCA/tmux: written to a 0600
+  file whose path is passed).
+- `watch`: `{ onIdle?: boolean = true, stallMinutes?: number = 15, heartbeatMinutes?: number = 0 }`
+  (minutes ≥ 0; 0 turns that check off).
+
+```json
+{"action":"spawn","name":"api-filters","cwd":"/home/me/work/api-filters",
+ "model":"anthropic/claude-opus-5-5:high",
+ "subagentModels":{"default":"exowatt/luna:max","allow":["exowatt/luna:max","anthropic/claude-sonnet-5:medium"]},
+ "watch":{"onIdle":true,"stallMinutes":15},
+ "prompt":"Add filter params to GET /items. Done when `npm test -- items` passes."}
+```
+
+`list` prints one row per unclosed thread: name, short ID, backend (`*` = adopted), status
+(working/idle), health (`ok`, `starting`, `stalled`, `error`, `exited`, `missing`), model
+and thinking, cost, context %, age and time since last activity, then a line with the
+current tool, the last error or the last reply. Closed threads are counted, not shown.
+
+### Sending
+
+`send` maps to ctl `session.prompt`. A message that starts with `/` (after leading
+whitespace) goes raw, so slash commands work exactly as from the phone: `/compact
+[instructions]`, `/model`, `/thinking`, `/name`, extension commands, `/skill:<name> args`
+and prompt templates. Built-ins that need a terminal are refused. Avoid `/new`: it replaces
+the thread's session and its ID. Any other message gets a first line
+`[overseer <overseer name> (<first 8 chars of its session ID>)]`.
+
+`mode` is `auto` (default: steer a working thread, start a turn in an idle one), `steer`
+(after the current tool call or response) or `followUp` (after the current turn). The
+reply arrives as an `idle` event.
+
+### Closing
+
+`close` checks the live session's `summary.overseer.sessionId`. Only when it equals this
+overseer's ID does `close` end the session, headless or interactive: it aborts a working
+turn, sends ctl `session.close` with that ID, waits up to 5 s for the session to leave the
+hub, then closes its known FORCA tab (`forca terminal close --terminal <handle> --tab
+--json`) or tmux session (`tmux kill-session -t =<session>`). For every other live session
+(adopted, phone-started or another overseer's), it only aborts a working turn and stops
+watching; it never ends that session or closes its terminal. Its record stays in the
+registry as `closed` and its launch files are deleted; `resume` can bring it back once it
+is no longer live.
+
+## Backends
+
+| Backend | How the thread runs |
+|---|---|
+| `headless` | Hub ctl `session.spawn`: a `phi --mode rpc` child of the hub, env filtered by the allowlist. Visible on the phone and in `list` only. |
+| `forca` | A tab in FORCA, opened in the background (never `--focus`). |
+| `tmux` | A detached tmux session `phi-<name>` in `cwd`. |
+| `auto` | `forca` when `PHI_CLIENT=forca`, `forca` is on `PATH` and `forca status --json` reports the runtime ready within ~3 s; else `tmux` if on `PATH`; else `headless`. |
+
+An explicit `forca` or `tmux` only requires the CLI on `PATH`. For `forca` and `tmux` the
+overseer pre-generates the thread's session ID and writes a launcher script,
+`<agentDir>/overseer/launch/<sessionId>.sh` (mode 0700; prompt in `<sessionId>.prompt`,
+0600). It `cd`s to `cwd`, unsets the overseer's session metadata (`PI_PROVIDER`,
+`PI_MODEL`, `PI_REASONING_LEVEL`, `PI_TUI_MODE`, `PHI_REMOTE`, `PHI_REMOTE_SPAWN_ID`,
+`PHI_REMOTE_SERVICE`, `PI_SESSION_*`,
+`PI_SUBAGENT_*`, `PHI_OVERSEER_*`, `PHI_SUBAGENT_MODEL_*`), exports the thread env and
+these `CARRIED_ENV_KEYS` when set: `PI_REMOTE_DIR`, `PHI_CODING_AGENT_DIR`,
+`PI_CODING_AGENT_DIR`, `PHI_CODING_AGENT_SESSION_DIR`,
+`PI_CODING_AGENT_SESSION_DIR`. Relative paths resolve to absolute paths against the
+overseer's process cwd, so the thread reaches the same hub, agent mail and session
+directory. It `exec`s the same phi invocation as the overseer
+with `--session-id <id> --model … --thinking … --name <name>` and `-- "$(cat <prompt
+file>)"`. Then:
+
+```sh
+forca terminal create --worktree path:<cwd> --title <name> --command "sh <launcher>" --json
+# on failure, retried with --worktree active
+tmux new-session -d -s phi-<name> -c <cwd> "sh <launcher>"
+# the name keeps [A-Za-z0-9_-] (40 chars); a duplicate is retried as phi-<name>-<last 6 of id>
+```
+
+The overseer records the thread, then waits up to 60 s for the session ID to register with
+the hub (a tmux session that disappears first fails the spawn as "exited before
+registering"). On timeout the record is kept and the error names the inspect command; a
+late registration is picked up by the monitor. A ctl `session.spawn` (headless) replies
+only after the child registers, fails or times out (the overseer waits up to 90 s), with
+`{ sessionId, cwd, pid }`.
+
+## Monitor and `overseer_event`
+
+While the overseer has unclosed threads, it polls ctl `sessions.list` every 15 s (one local
+socket call). At `session_start`, a session with history also re-matches once, even if its
+registry is empty; a brand-new session never contacts or starts the hub. Each poll tracks
+thread transitions:
+
+| Event | When |
+|---|---|
+| `idle` | working → idle, or a turn that started and ended between polls; with the last reply (≤ 1,500 chars); only when `watch.onIdle`; not for an idle the overseer caused (`abort`, `close`) |
+| `error` | the thread's `lastError` appears (the last turn ended in an error); once per distinct error |
+| `stalled` | still working and `lastActivityAt` has not moved for `stallMinutes`; once per stall |
+| `exited` | a thread that registered before left the hub and its process (pid) is gone |
+| `heartbeat` | a board digest every `heartbeatMinutes` (smallest across threads; opt-in) while any thread is working |
+
+Events within ~3 s are coalesced into **one** custom message (`customType:
+"overseer_event"`, delivered as a follow-up with `triggerTurn: true`; the latest event per
+thread and kind wins), so the overseer can end its turn and be woken when something needs
+it. Its content:
+
+```text
+[overseer] 2 thread updates
+── api-filters · error · the last turn ended in an error (anthropic/claude-opus-5-5:high)
+<error text>
+── docs · idle · turn finished · exowatt/luna:max · $0.42
+<last reply>
+Reply with overseer {action:"send", target:"<thread>", message}; inspect with overseer {action:"read", target:"<thread>"}. These are thread reports, not user messages.
+```
+
+Updates sort `error`, `stalled`, `exited`, `idle`; a heartbeat adds `── heartbeat · N
+threads (M working)` and the board (alone, the first line is `[overseer] heartbeat · …`).
+With a UI, the footer shows a status such as `threads 2 working · 1 idle` (or `threads N ·
+hub offline`); `/threads` prints the board.
+
+## Registry
+
+Threads are recorded in `<agentDir>/overseer/<overseerSessionId>.json` (normally
+`~/.pi/agent/overseer/`; file 0600, directory 0700, written atomically). On
+`session_start` the overseer restores it and, if this session has history, does one
+non-starting `sessions.list` re-match (an immediate monitor poll if threads are already
+recorded). A brand-new session never touches or starts the hub. The default `list` and
+`/threads` also re-match against a fresh `sessions.list`, adding back live sessions whose
+`summary.overseer.sessionId` names this overseer even if the registry file was lost. A
+new overseer session (different ID) does not inherit an old registry: `adopt` the sessions
+it should watch.
+
+## Thread environment
+
+| Variable | Meaning |
+|---|---|
+| `PHI_OVERSEER_SESSION_ID` | The overseer's phi session ID |
+| `PHI_OVERSEER_NAME` | The overseer's display name (session name or cwd basename) |
+| `PHI_OVERSEER_THREAD` | This thread's name as given at spawn |
+| `PHI_SUBAGENT_MODEL_DEFAULT` | Model for `subagent` tasks that name none, e.g. `exowatt/luna:max` |
+| `PHI_SUBAGENT_MODEL_ALLOW` | Comma-separated subagent model patterns; empty or unset = `subagents.models.allow` from settings applies |
+
+The hub's ctl `session.spawn` and `session.resume` pass only keys in `THREAD_ENV_KEYS`
+or starting with a `THREAD_ENV_PREFIXES` prefix (`PHI_OVERSEER_`, `PHI_SUBAGENT_MODEL_`),
+values ≤ 4,096 characters; everything else is dropped.
+
+## Subagent model pinning
+
+A thread's `subagent` tool follows the policy in `PHI_SUBAGENT_MODEL_*`: tasks without a
+model (directly or through their agent) use the default, and with a non-empty allowlist a
+`subagent` call in which any task's effective model does not match a pattern is refused
+whole. Patterns: `provider/id`, `provider/id:level`, `provider/id:l1|l2`, `*` globs, and
+slash-less `id[:level]` for any provider. Subagent children never get the `subagent` tool,
+so there are no nested subagent calls. The env pin binds the thread process itself (and
+any phi process started with that env), not children recursively. The env is fixed for
+the thread's process; `model` changes only the thread's own model; `resume` re-applies
+the recorded policy. See
+[Pinning subagent models](subagents.md#pinning-subagent-models).
+
+## Reporting back: `report_to_overseer`
+
+```json
+{"message":"Two schemas exist; implementing v2 unless told otherwise.","kind":"question"}
+```
+
+`kind` is `question`, `blocker`, `progress` or `done`; `message` is at most 8,192
+characters. The report travels by [agent mail](agent-messaging.md#cross-thread-agent-mail)
+to the (oldest) live member whose session ID is the overseer's, framed `[thread <name> ·
+<kind>] …`. It is sent from the thread's own agent-mail member, or, when the thread has
+none, from a temporary member (same session ID, name and cwd) started for the send and
+closed after it. The receipt says `delivered` (overseer busy: seen after its current step;
+idle: starts its turn) or `Overseer not reachable (<reason>); your final reply will reach
+it when you go idle.` The overseer needs agent mail on. The thread does not wait for an
+answer unless blocked; the overseer answers with `send`.
+
+## `phi remote ctl`
+
+Every ctl session op is also available from the shell, for scripts and for other
+machines' hubs over ssh. `phi remote ctl '<json>'` (or `-` to read the JSON from stdin)
+prints the reply `data` as JSON and exits 0; on failure it prints `{"code","message"}` on
+stderr and exits 1 (`hub_offline` when no hub runs; `bad_request` for invalid JSON); a
+missing or extra argument prints usage and exits 2. It waits 90 s for `session.spawn` and
+`session.resume`, 15 s for other ops.
+
+```sh
+phi remote ctl '{"op":"sessions.list"}'
+phi remote ctl '{"op":"session.spawn","cwd":"/home/me/repo","name":"lint","provider":"anthropic","modelId":"claude-opus-5-5","thinkingLevel":"high","env":{"PHI_SUBAGENT_MODEL_DEFAULT":"exowatt/luna:max"},"prompt":"Fix lint errors in src/."}'
+phi remote ctl '{"op":"session.prompt","sessionId":"<id>","text":"/compact","mode":"auto"}'
+phi remote ctl '{"op":"session.close","sessionId":"<id>"}'   # headless; interactive needs "overseer"
+```
+
+| Op | Arguments | Reply `data` |
+|---|---|---|
+| `sessions.list` | `subagents?` | `{ sessions: SessionSummary[] }` |
+| `session.spawn` | `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `name?`, `appendSystemPrompt?`, `env?` | `{ sessionId, cwd, pid? }` |
+| `session.prompt` | `sessionId`, `text`, `mode?` | `{}` once accepted; `/…` runs as a slash command |
+| `session.abort` | `sessionId` | `{}` |
+| `session.setModel` | `sessionId`, `provider`, `modelId` | `{}` |
+| `session.setThinking` | `sessionId`, `level` | `{}` |
+| `session.close` | `sessionId`, `overseer?` | `{}` |
+| `session.snapshot` | `sessionId`, `limit?` | `{ items, hasMore, state, summary }` |
+| `session.history` | `sessionId`, `before`, `limit?` | `{ items, hasMore }` (older live items) |
+| `session.transcript` | `sessionId`, `before?`, `limit?` | `{ items, hasMore }` (stored, live or not) |
+| `session.resume` | `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `env?` | `{ sessionId, cwd, pid?, cwdFallback? }` |
+
+Errors use the remote error codes (`not_found`, `bad_request`, `session_offline`,
+`forbidden`, `internal`). `SessionSummary` gains two additive fields: `overseer`
+(`{ sessionId, name?, thread? }`) and `lastError` (one line, ≤ 200 chars).
+
+## Trust model
+
+- `hub.sock` is mode 0600 in a 0700 directory: only the same OS user can send ctl frames.
+  That is the whole authentication, as for `phi remote stop` or `pair`; no device token.
+- ctl `session.spawn` requires an existing directory but skips the phone's allowed-roots
+  check.
+- Env passed to threads through the hub is allowlisted (above); the overseer cannot inject
+  arbitrary env through the hub.
+- An interactive session accepts a ctl close only from its own overseer. Any ctl client may
+  close a headless session, as the phone may.
+- `report_to_overseer` rides agent mail: same user, same agent directory, 0600 sockets.
+- A message headed `[overseer …]` is followed by the thread as coming from the user's
+  agent; that header is a convention, not an authentication boundary. Any process of the
+  same user could send one.
+
+## Limits and known gaps
+
+- **Same machine only.** The tool and the monitor talk to the local hub. On other hosts use
+  `ssh <host> phi remote ctl '<op>'` against that host's hub; those threads are not in the
+  registry, are not monitored, and cannot `report_to_overseer` (agent mail is local).
+- `resume` brings a thread back **headless**, even if it started in FORCA or tmux. It
+  closes the old FORCA tab once, forgets the old tmux session name without killing it (the
+  name may belong to a newer thread), removes launch files and clears the record's
+  terminal/tmux/launcher fields.
+- `/new` sent to a thread replaces its session; the overseer loses track of it.
+- `stalled` means no activity timestamp change, not a hang: a long tool call
+  (test suite, build) can trip it.
+- The monitor only runs while the overseer session is alive; events during a gap are not
+  replayed, but `list` shows the current state.
+- A thread re-added from the hub keeps its launcher if the file is still on disk, but a
+  FORCA tab handle cannot be recovered: its backend shows as `external`, and `close` cannot
+  close that tab.
+- The agent-mail note suggests replying with `agent_message`; for threads, reply with
+  `overseer send` instead.
+- `/quit` over ctl is refused (`needs the phi terminal`); use `close` to end a FORCA thread.
+- When a FORCA thread's phi dies, its tab stays open until `close` or `resume` cleans it up.
+- The tmux backend has unit tests only; it has not been live-tested.
+- The subagent policy is fixed per thread process; changing it means close and spawn.

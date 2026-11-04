@@ -11,10 +11,10 @@ import { resolve } from "node:path";
 import chalk from "chalk";
 import { ApnsClient, loadApnsConfig, setupApns } from "./hub/apns.ts";
 import { formatDuration } from "./hub/conn-log.ts";
-import { ControlClient } from "./hub/control.ts";
+import { ControlClient, HubControlError } from "./hub/control.ts";
 import { DeviceStore } from "./hub/devices.ts";
 import { restrictFileMode, secureRemoteDir } from "./hub/files.ts";
-import type { AppConnectionInfo, HubStatus, PushTestResult } from "./hub/frames.ts";
+import type { AppConnectionInfo, HubControlOp, HubStatus, PushTestResult } from "./hub/frames.ts";
 import { Hub, HubAlreadyRunningError, probeHub, runPushTest } from "./hub/hub.ts";
 import { displayHostname } from "./hub/network.ts";
 import { installService, SERVICE_ENV, serviceEnvironment, serviceInstalled, uninstallService } from "./hub/service.ts";
@@ -40,6 +40,9 @@ Commands:
   push setup --key <AuthKey.p8> --key-id <id> --team-id <id> --bundle-id <id>
                                                      Enable push notifications (APNs)
   push test [--device <id>]                          Send a test notification
+  ctl '<json>' | ctl -                               Send one control op to the hub (JSON argument, or
+                                                     stdin with -) and print the reply data as JSON,
+                                                     e.g. phi remote ctl '{"op":"sessions.list"}'
 
 Options:
   --port N          HTTP/WebSocket port (default 7717)
@@ -145,6 +148,8 @@ const err = (line: string) => process.stderr.write(`${line}\n`);
 
 /** Run `phi remote <args>`; resolves to the process exit code. */
 export async function runRemoteCommand(args: readonly string[]): Promise<number> {
+	// A JSON argument (or `-`) is taken verbatim, never parsed as flags.
+	if (args[0] === "ctl") return ctl(args.slice(1));
 	let parsed: ParsedArgs;
 	try {
 		parsed = parseRemoteArgs(args);
@@ -647,6 +652,83 @@ async function pushTest(parsed: ParsedArgs): Promise<number> {
 		);
 	}
 	return ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// ctl
+// ---------------------------------------------------------------------------------------------
+
+export const REMOTE_CTL_USAGE = `Usage: phi remote ctl '<json>'
+       phi remote ctl -          (read the JSON from stdin)
+
+Send one control op to the running hub over hub.sock and print the reply data as JSON on stdout
+(exit 0), or the error as JSON {"code","message"} on stderr (exit 1). Examples:
+  phi remote ctl '{"op":"sessions.list"}'
+  phi remote ctl '{"op":"session.snapshot","sessionId":"<id>","limit":20}'
+  phi remote ctl '{"op":"session.spawn","cwd":"~/src/app","prompt":"run the tests"}'
+
+Ops and replies: docs/remote.md, "Local control for agents (overseer)".`;
+
+/** Ops that answer only once a session has started and registered. */
+const CTL_SLOW_OPS = new Set(["session.spawn", "session.resume"]);
+export const CTL_SLOW_TIMEOUT_MS = 90_000;
+export const CTL_TIMEOUT_MS = 15_000;
+
+/** Write and wait until it is handed to the OS: `process.exit` follows, and a pipe may be async. */
+function writeFully(stream: NodeJS.WriteStream, text: string): Promise<void> {
+	return new Promise((resolve) => {
+		stream.write(text, () => resolve());
+	});
+}
+
+async function readStdin(): Promise<string> {
+	const chunks: Buffer[] = [];
+	for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+	return Buffer.concat(chunks).toString("utf8");
+}
+
+/** `phi remote ctl <json|->`: one control op, reply data as JSON. */
+async function ctl(args: readonly string[]): Promise<number> {
+	const [raw, ...extra] = args;
+	if (raw === "-h" || raw === "--help") {
+		out(REMOTE_CTL_USAGE);
+		return 0;
+	}
+	if (raw === undefined || extra.length > 0) {
+		err(REMOTE_CTL_USAGE);
+		return 2;
+	}
+	const fail = async (code: string, message: string): Promise<number> => {
+		await writeFully(process.stderr, `${JSON.stringify({ code, message })}\n`);
+		return 1;
+	};
+	let request: unknown;
+	try {
+		request = JSON.parse(raw === "-" ? await readStdin() : raw);
+	} catch (error) {
+		return fail("bad_request", `invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	if (!request || typeof request !== "object" || Array.isArray(request)) {
+		return fail("bad_request", 'expected a JSON object with an "op" field, e.g. {"op":"sessions.list"}');
+	}
+	// The frame's own `t` and `id` are set by the client.
+	const { t: _t, id: _id, ...op } = request as Record<string, unknown>;
+	if (typeof op.op !== "string" || !op.op) {
+		return fail("bad_request", 'expected a JSON object with an "op" field, e.g. {"op":"sessions.list"}');
+	}
+	const client = await ControlClient.tryConnect();
+	if (!client) return fail("hub_offline", "the phi remote hub is not running (start it with `phi remote start`)");
+	try {
+		const timeoutMs = CTL_SLOW_OPS.has(op.op) ? CTL_SLOW_TIMEOUT_MS : CTL_TIMEOUT_MS;
+		const data = await client.request(op as unknown as HubControlOp, timeoutMs);
+		await writeFully(process.stdout, `${JSON.stringify(data ?? {}, null, 2)}\n`);
+		return 0;
+	} catch (error) {
+		const code = error instanceof HubControlError ? error.code : "internal";
+		return fail(code, error instanceof Error ? error.message : String(error));
+	} finally {
+		client.close();
+	}
 }
 
 function sleep(ms: number): Promise<void> {

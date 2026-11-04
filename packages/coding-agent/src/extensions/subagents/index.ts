@@ -53,6 +53,14 @@ import {
 	installParentLivenessGuard,
 	resolveChildIsolation,
 } from "./isolation.ts";
+import {
+	checkModelPolicy,
+	describeModelPolicy,
+	modelPolicyEnv,
+	resolveSubagentModelPolicy,
+	type SubagentModelPolicy,
+	type SubagentModelSource,
+} from "./model-policy.ts";
 import { SubagentStatusPublisher } from "./publisher.ts";
 import {
 	buildBoardLines,
@@ -192,6 +200,8 @@ interface PreparedRun {
 	systemPrompt?: string;
 	/** Wall-clock budget for this run (ms). Undefined = use the watchdog config default. */
 	maxRuntimeMs?: number;
+	/** Where the run's model came from (for the model policy check). */
+	modelSource?: SubagentModelSource;
 }
 
 /** Human/model-facing text for a watchdog verdict on a live run. Exported for tests. */
@@ -366,6 +376,7 @@ function prepareRun(
 	step: number | undefined,
 	agents: AgentConfig[],
 	ctx: ExtensionContext,
+	policyDefault?: string,
 ): PreparedRun | string {
 	let agent: AgentConfig | undefined;
 	if (item.agent) {
@@ -395,7 +406,17 @@ function prepareRun(
 		finalText: "",
 	};
 
-	const modelSpec = item.model ?? agent?.model;
+	// Precedence: task model, then the agent definition's, then the pinned policy default, then inherit.
+	const taskModel = item.model?.trim();
+	const agentModel = agent?.model?.trim();
+	const modelSource: SubagentModelSource | undefined = taskModel
+		? "task"
+		: agentModel
+			? "agent"
+			: policyDefault
+				? "default"
+				: undefined;
+	const modelSpec = taskModel || agentModel || policyDefault;
 	if (modelSpec) {
 		const available = ctx.modelRegistry.getAvailable();
 		// Strict suffix handling: an unknown `:suffix` stays part of the id and fails instead of
@@ -410,6 +431,9 @@ function prepareRun(
 				? { model: resolved.model, thinkingLevel: resolved.thinkingLevel }
 				: { model: undefined, thinkingLevel: undefined };
 		if (!parsed.model) {
+			if (modelSource === "default") {
+				return `Unknown model "${modelSpec}" (the pinned subagent default from subagents.models.default or PHI_SUBAGENT_MODEL_DEFAULT). Set "model" on the task or fix the default.`;
+			}
 			return `Unknown model "${modelSpec}". Use "provider/modelId" with an optional ":thinkingLevel" suffix (off, minimal, low, medium, high, xhigh, max).`;
 		}
 		const suffix = parsed.thinkingLevel ? `:${parsed.thinkingLevel}` : "";
@@ -418,7 +442,13 @@ function prepareRun(
 		run.contextWindow = parsed.model.contextWindow;
 		run.modelLabel = shortModelLabel(run.model, parsed.thinkingLevel);
 		if (!item.name && !agent) run.name = run.modelLabel ?? run.name;
-		return { run, modelArg: `${run.model}${suffix}`, tools: agent?.tools, systemPrompt: agent?.systemPrompt };
+		return {
+			run,
+			modelArg: `${run.model}${suffix}`,
+			tools: agent?.tools,
+			systemPrompt: agent?.systemPrompt,
+			modelSource,
+		};
 	}
 
 	// No explicit model: inherit the parent session's current model.
@@ -433,6 +463,7 @@ function prepareRun(
 			modelArg: `${run.model}${level ? `:${level}` : ""}`,
 			tools: agent?.tools,
 			systemPrompt: agent?.systemPrompt,
+			modelSource: "inherited",
 		};
 	}
 
@@ -699,6 +730,18 @@ export function deliverChildMessage(
 	);
 }
 
+const SUBAGENT_TOOL_DESCRIPTION = [
+	"Delegate tasks to subagents running in isolated child processes with fresh context.",
+	"Modes: single (task at top level), parallel (tasks array), chain (sequential; {previous} placeholder carries the prior step's output).",
+	'Each task can use a named agent definition ("agent"), a direct model reference ("model": "provider/modelId[:thinkingLevel]"), or neither to inherit the session model.',
+	"Give every task a short descriptive name so the live dashboard is readable.",
+	"Progress, per-agent token/cost/context usage and a step timeline are shown live and preserved in the result.",
+	"Runs are supervised by a liveness watchdog: a child that goes silent is flagged and killed only if it stays idle; the default run budget kills only idle children; a single tool call running past subagents.toolMaxMinutes (90) is killed even if it keeps printing; runs without timeoutSeconds have an absolute subagents.maxHardRunMinutes (360) cap; an explicit timeoutSeconds is a hard cap; a killed run's partial output is returned.",
+	"A background run that stalls, goes over budget, or is killed wakes you once with a short watchdog note; each run of a background parallel group delivers its result as soon as it finishes.",
+	"On Linux each child runs in its own memory- and CPU-capped cgroup; a child whose process group hits its memory ceiling reports that in its result. Tasks that run tests or builds should still pin explicit worker caps (jest --maxWorkers=4, vitest --maxWorkers=4, pytest -n 4, make -j4) rather than the repo's bare `npm test`.",
+	'Manage in-flight runs with action:"status" (live board), action:"message" + target + message, and action:"kill" + target — never hunt subagent PIDs with ps/kill.',
+].join(" ");
+
 export default function subagentsExtension(pi: ExtensionAPI): void {
 	// A subagent is already an isolated child process. Letting it register this
 	// tool again permits unbounded recursive spawning: each descendant also
@@ -716,6 +759,8 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 
 	const dashboard = new SubagentDashboard();
 	let publisher: SubagentStatusPublisher | undefined;
+	// Cwd of the live session, for reading the model policy outside a tool call.
+	let policyCwd: string | undefined;
 	// Kill handles for every launched run (background or blocking), so the
 	// /subagents viewer can abort an individual agent and shutdown kills all.
 	const killRegistry = new Map<SubagentRunSnapshot, AbortController>();
@@ -759,6 +804,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.on("session_start", (_event, ctx) => {
+		policyCwd = ctx.cwd;
 		dashboard.attach(ctx.ui, (run) => openViewer(ctx, run));
 		publisher?.dispose();
 		publisher = new SubagentStatusPublisher({
@@ -816,20 +862,26 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		);
 	});
 
+	const currentModelPolicy = (): SubagentModelPolicy | undefined => {
+		try {
+			const settings = SettingsManager.create(policyCwd ?? process.cwd(), getAgentDir());
+			return resolveSubagentModelPolicy(settings.getSubagentsSettings(), process.env);
+		} catch {
+			return undefined;
+		}
+	};
+
 	pi.registerTool<typeof SubagentParams, SubagentToolDetails>({
 		name: "subagent",
 		label: "Subagent",
-		description: [
-			"Delegate tasks to subagents running in isolated child processes with fresh context.",
-			"Modes: single (task at top level), parallel (tasks array), chain (sequential; {previous} placeholder carries the prior step's output).",
-			'Each task can use a named agent definition ("agent"), a direct model reference ("model": "provider/modelId[:thinkingLevel]"), or neither to inherit the session model.',
-			"Give every task a short descriptive name so the live dashboard is readable.",
-			"Progress, per-agent token/cost/context usage and a step timeline are shown live and preserved in the result.",
-			"Runs are supervised by a liveness watchdog: a child that goes silent is flagged and killed only if it stays idle; the default run budget kills only idle children; a single tool call running past subagents.toolMaxMinutes (90) is killed even if it keeps printing; runs without timeoutSeconds have an absolute subagents.maxHardRunMinutes (360) cap; an explicit timeoutSeconds is a hard cap; a killed run's partial output is returned.",
-			"A background run that stalls, goes over budget, or is killed wakes you once with a short watchdog note; each run of a background parallel group delivers its result as soon as it finishes.",
-			"On Linux each child runs in its own memory- and CPU-capped cgroup; a child whose process group hits its memory ceiling reports that in its result. Tasks that run tests or builds should still pin explicit worker caps (jest --maxWorkers=4, vitest --maxWorkers=4, pytest -n 4, make -j4) rather than the repo's bare `npm test`.",
-			'Manage in-flight runs with action:"status" (live board), action:"message" + target + message, and action:"kill" + target — never hunt subagent PIDs with ps/kill.',
-		].join(" "),
+		description: SUBAGENT_TOOL_DESCRIPTION,
+		// Only when a model policy is set, tell the model the pinned models up front so it
+		// picks allowed ones instead of learning them from a refusal.
+		prepareLoadout: () => {
+			const policy = currentModelPolicy();
+			const line = policy ? describeModelPolicy(policy) : undefined;
+			return line ? { descriptions: { subagent: `${SUBAGENT_TOOL_DESCRIPTION} ${line}` } } : undefined;
+		},
 		promptSnippet: "Delegate independent tasks to parallel subagents with isolated context",
 		promptGuidelines: [
 			"Use subagent with a tasks array to parallelize independent chunks of work, or a single task to isolate large exploration from this context. Give each task a short name and a self-contained prompt; results come back as each agent's final answer.",
@@ -989,20 +1041,47 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				return fail(`Too many tasks (${items.length}). Max is ${MAX_PARALLEL_TASKS}.`);
 			}
 
+			// Settings are read fresh per launch so settings.json edits apply without a restart.
+			const settings = SettingsManager.create(ctx.cwd, getAgentDir());
+			const modelPolicy = resolveSubagentModelPolicy(settings.getSubagentsSettings(), process.env);
+
 			// Prepare all runs up front so a bad agent/model fails before anything spawns.
 			const prepared: PreparedRun[] = [];
 			for (let i = 0; i < items.length; i++) {
-				const result = prepareRun(items[i], i, hasChain ? i + 1 : undefined, discovery.agents, ctx);
+				const result = prepareRun(
+					items[i],
+					i,
+					hasChain ? i + 1 : undefined,
+					discovery.agents,
+					ctx,
+					modelPolicy.default,
+				);
 				if (typeof result === "string") return fail(`Task ${i + 1}: ${result}`);
 				prepared.push(result);
 			}
 			const runs = prepared.map((p) => p.run);
 			uniquifyNames(runs);
 
-			// Liveness watchdog + budgets: thresholds come from settings (read fresh
-			// per launch so settings.json edits apply without a restart); per-task
+			// Model policy: every task's effective model must be allowed, or nothing launches.
+			const refusal = checkModelPolicy(
+				modelPolicy,
+				prepared.map((p) => ({
+					name: p.run.name,
+					model: p.run.model,
+					thinkingLevel: p.run.thinkingLevel,
+					source: p.modelSource,
+				})),
+			);
+			if (refusal) throw new Error(refusal);
+			// This process enforces the pin; children cannot call subagent. The env also
+			// carries it to any phi process started with those variables.
+			const policyEnv = modelPolicyEnv(modelPolicy);
+			if (Object.keys(policyEnv).length > 0) {
+				for (const p of prepared) p.env = { ...p.env, ...policyEnv };
+			}
+
+			// Liveness watchdog + budgets: thresholds come from settings; per-task
 			// timeoutSeconds overrides the budget for that run only.
-			const settings = SettingsManager.create(ctx.cwd, getAgentDir());
 			const watchdog = resolveWatchdogConfig(settings.getSubagentsSettings(), settings.getStreamIdleTimeoutMs());
 			const isolation = resolveChildIsolation(settings.getSubagentsSettings(), process.env, hostFacts());
 			for (let i = 0; i < prepared.length; i++) {

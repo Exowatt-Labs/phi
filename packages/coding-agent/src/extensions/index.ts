@@ -8,6 +8,7 @@ import llamaExtension from "./llama/index.ts";
 import loopExtension from "./loop/index.ts";
 import mcpExtension from "./mcp/index.ts";
 import memoryExtension from "./memory/index.ts";
+import overseerExtension from "./overseer/index.ts";
 import phiRouterAutoExtension from "./phi-router-auto.ts";
 import remoteExtension from "./remote/index.ts";
 import stallGuardExtension from "./stall-guard/index.ts";
@@ -31,6 +32,7 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
 	{ name: "agent-mail", factory: agentMailExtension, hidden: true },
+	{ name: "overseer", factory: overseerExtension, hidden: true },
 	{ name: "stall-guard", factory: stallGuardExtension, hidden: true },
 	{ name: "context-budget", factory: contextBudgetExtension, hidden: true },
 	// Before superview-feed: handlers for one event run in registration order, so the emitter

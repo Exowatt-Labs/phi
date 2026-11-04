@@ -124,7 +124,35 @@ export interface SessionSummary {
 	 * Absent on sessions that predate slash commands.
 	 */
 	commandsVersion?: string;
+	/**
+	 * Set when an overseer session started this one (env `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`,
+	 * `PHI_OVERSEER_THREAD`). Lets an overseer find its threads again after a restart. Additive.
+	 */
+	overseer?: OverseerLink;
+	/**
+	 * Error of the last assistant message (one line, ≤ 200 chars) when the last turn ended in an error;
+	 * cleared by the next assistant message without one. Additive.
+	 */
+	lastError?: string;
 }
+
+/** `SessionSummary.overseer`: the overseer that owns this session (a "thread"). */
+export interface OverseerLink {
+	/** The overseer's phi session id. */
+	sessionId: string;
+	/** The overseer's display name, if known. */
+	name?: string;
+	/** This thread's name as given at spawn. */
+	thread?: string;
+}
+
+/**
+ * Environment variables that pass from an overseer to a thread it starts. The hub's control-wire
+ * `session.spawn` / `session.resume` accept only keys in this list or starting with one of the
+ * prefixes; anything else is dropped. Values are strings ≤ 4 KiB.
+ */
+export const THREAD_ENV_KEYS = ["PHI_OVERSEER_SESSION_ID", "PHI_OVERSEER_NAME", "PHI_OVERSEER_THREAD"] as const;
+export const THREAD_ENV_PREFIXES = ["PHI_OVERSEER_", "PHI_SUBAGENT_MODEL_"] as const;
 
 /** Where a slash command comes from. */
 export type CommandSource = "builtin" | "extension" | "prompt" | "skill";
@@ -229,7 +257,8 @@ export type SessionOp =
 	| { op: "setModel"; args: { provider: string; modelId: string } }
 	| { op: "setThinking"; args: { level: string } }
 	| { op: "commands"; args: Record<string, never> }
-	| { op: "close"; args: Record<string, never> };
+	/** `overseer`: set by a control-wire close; an interactive session closes only for its own overseer. */
+	| { op: "close"; args: { overseer?: string } };
 
 export type SessionOpReplyData =
 	| { items: TranscriptItem[]; hasMore: boolean; state: LiveState } // snapshot
@@ -274,7 +303,78 @@ export type ControlOp =
 	| { op: "pair.create" } // -> PairInfo
 	| { op: "devices.list" } // -> { devices: DeviceInfo[] }
 	| { op: "devices.revoke"; deviceId: string }
-	| { op: "shutdown" };
+	| { op: "shutdown" }
+	// --- Session control for local agents (the overseer). Same trust as the rest of hub.sock (0600,
+	// this user only), so no device token and no allowed-roots check for spawns.
+	| CtlSessionOp;
+
+/**
+ * Local-control session operations (overseer). Each mirrors the phone frame of the same name; the
+ * reply `data` is the matching `CtlSessionReply` member. Errors use the usual `RemoteError` codes.
+ */
+export type CtlSessionOp =
+	/** -> CtlSessionsData. `subagents: true` also lists subagent child sessions. */
+	| { op: "sessions.list"; subagents?: boolean }
+	/**
+	 * Start a headless `phi --mode rpc` in `cwd` (must exist; no allowed-roots check). Replies once the
+	 * child registers -> CtlSpawnData. `name` -> `--name`; `appendSystemPrompt` -> `--append-system-prompt`;
+	 * `env` filtered by THREAD_ENV_KEYS / THREAD_ENV_PREFIXES.
+	 */
+	| {
+			op: "session.spawn";
+			cwd: string;
+			prompt?: string;
+			provider?: string;
+			modelId?: string;
+			thinkingLevel?: string;
+			name?: string;
+			appendSystemPrompt?: string;
+			env?: Record<string, string>;
+	  }
+	/** -> {} once the session accepted it. A text starting with `/` runs as a slash command. */
+	| { op: "session.prompt"; sessionId: string; text: string; mode?: PromptMode }
+	| { op: "session.abort"; sessionId: string }
+	| { op: "session.setModel"; sessionId: string; provider: string; modelId: string }
+	| { op: "session.setThinking"; sessionId: string; level: string }
+	/**
+	 * End a session. Headless: as from the phone. Interactive: allowed only when the session's
+	 * `summary.overseer.sessionId === overseer` (the session shuts itself down; its terminal stays).
+	 */
+	| { op: "session.close"; sessionId: string; overseer?: string }
+	/** Live transcript tail + state + summary -> CtlSnapshotData. */
+	| { op: "session.snapshot"; sessionId: string; limit?: number }
+	/** Older live transcript items -> { items, hasMore }. */
+	| { op: "session.history"; sessionId: string; before: string; limit?: number }
+	/** Stored transcript of any session on disk (live or not) -> { items, hasMore }. */
+	| { op: "session.transcript"; sessionId: string; before?: string; limit?: number }
+	/** Resume a stored session headless (as `session.resume` from the phone) -> CtlSpawnData. */
+	| {
+			op: "session.resume";
+			sessionId: string;
+			prompt?: string;
+			provider?: string;
+			modelId?: string;
+			thinkingLevel?: string;
+			env?: Record<string, string>;
+	  };
+
+export interface CtlSessionsData {
+	sessions: SessionSummary[];
+}
+
+export interface CtlSpawnData {
+	sessionId: string;
+	cwd: string;
+	pid?: number;
+	cwdFallback?: true;
+}
+
+export interface CtlSnapshotData {
+	items: TranscriptItem[];
+	hasMore: boolean;
+	state: LiveState;
+	summary: SessionSummary;
+}
 
 export interface PairInfo {
 	code: string;

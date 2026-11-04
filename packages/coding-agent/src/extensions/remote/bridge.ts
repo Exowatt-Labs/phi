@@ -25,6 +25,7 @@ import type {
 	HubToSession,
 	LiveState,
 	ModelsPayload,
+	OverseerLink,
 	PromptImage,
 	RemoteError,
 	SessionOpReplyData,
@@ -47,11 +48,13 @@ import { type ChildReply, ChildThreads, isChildSessionId } from "./subagents.ts"
 import { ITEM_INTERVAL_MS, STATE_INTERVAL_MS, SUMMARY_INTERVAL_MS } from "./throttle.ts";
 import { type ExecRunner, sessionDisplayName, TmuxNamer } from "./tmux.ts";
 import {
+	assistantError,
 	assistantItem,
 	assistantLine,
 	entryItems,
 	entryTs,
 	itemIds,
+	oneLine,
 	promptLine,
 	type ToolCallInfo,
 	type ToolItem,
@@ -148,6 +151,18 @@ function renderRecord(record: LiveRecord): TranscriptItem {
 	}
 }
 
+/**
+ * `SessionSummary.overseer` from this process's environment: set when an overseer started it
+ * (`PHI_OVERSEER_SESSION_ID`, plus `PHI_OVERSEER_NAME` / `PHI_OVERSEER_THREAD` when present).
+ */
+export function overseerFromEnv(env: NodeJS.ProcessEnv): OverseerLink | undefined {
+	const sessionId = oneLine(env.PHI_OVERSEER_SESSION_ID ?? "", 200);
+	if (!sessionId) return undefined;
+	const name = oneLine(env.PHI_OVERSEER_NAME ?? "", 200);
+	const thread = oneLine(env.PHI_OVERSEER_THREAD ?? "", 200);
+	return { sessionId, ...(name ? { name } : {}), ...(thread ? { thread } : {}) };
+}
+
 export interface BridgeOptions {
 	pi: Pick<ExtensionAPI, "sendUserMessage" | "setModel" | "setThinkingLevel" | "getThinkingLevel" | "getSessionName"> &
 		Partial<Pick<ExtensionAPI, "getCommands" | "getSettings" | "setSessionName">>;
@@ -158,7 +173,7 @@ export interface BridgeOptions {
 	spawnId?: string;
 	/** Session id this link last registered under (session replacement on the same connection). */
 	previousSessionId?: string;
-	/** Process shutdown for `close` on headless sessions. */
+	/** Process shutdown for an accepted `close` (headless sessions, or a thread closed by its overseer). */
 	shutdown?: () => void;
 	/**
 	 * Run `fn` with a command context (session control such as `newSession`), as a slash command
@@ -166,7 +181,7 @@ export interface BridgeOptions {
 	 */
 	withCommandContext?: <T>(fn: (ctx: ExtensionCommandContext) => Promise<T>) => Promise<T>;
 	now?: () => number;
-	/** Environment for the tmux lookup (tests); defaults to `process.env`. */
+	/** Environment for the tmux lookup and the overseer link (tests); defaults to `process.env`. */
 	env?: NodeJS.ProcessEnv;
 	/** Runs `tmux` (tests); defaults to `execFile`. */
 	execRunner?: ExecRunner;
@@ -187,6 +202,12 @@ export class SessionBridge {
 	private readonly running = new Map<string, ToolActivity>();
 	private firstPrompt: string | undefined;
 	private lastText: string | undefined;
+	/** `summary.lastError`: the last assistant message's error, if it ended in one. */
+	private lastError: string | undefined;
+	/** An assistant message ended in this process (priming must not overwrite `lastError` then). */
+	private assistantEnded = false;
+	/** The overseer that started this session, from the environment (fixed for the process). */
+	private readonly overseer: OverseerLink | undefined;
 	private costUsd = 0;
 	private primed = false;
 	private readonly records = new Map<string, LiveRecord>();
@@ -216,6 +237,7 @@ export class SessionBridge {
 		this.registeredId = options.previousSessionId;
 		this.shutdownProcess = options.shutdown ?? (() => this.ctx.shutdown());
 		this.withCommandContext = options.withCommandContext;
+		this.overseer = overseerFromEnv(options.env ?? process.env);
 		this.now = options.now ?? Date.now;
 		this.startedAt = this.now();
 		this.lastActivityAt = this.startedAt;
@@ -404,6 +426,8 @@ export class SessionBridge {
 			if (!record) return;
 			this.lastAssistantTs = record.ts;
 			this.lastText = assistantLine(assistant) ?? this.lastText;
+			this.lastError = assistantError(assistant);
+			this.assistantEnded = true;
 			if (this.primed) this.costUsd += Number(assistant.usage?.cost?.total) || 0;
 			for (const call of toolCallsOf(assistant)) {
 				const tool: LiveTool = {
@@ -835,6 +859,16 @@ export class SessionBridge {
 				}
 			}
 		}
+		if (!this.assistantEnded) {
+			// A resumed session whose last turn failed still reports it until the next reply.
+			for (let index = branch.length - 1; index >= 0; index--) {
+				const entry = branch[index];
+				if (entry.type === "message" && entry.message.role === "assistant") {
+					this.lastError = assistantError(entry.message);
+					break;
+				}
+			}
+		}
 		if (this.lastText === undefined) {
 			for (let index = branch.length - 1; index >= 0; index--) {
 				const entry = branch[index];
@@ -895,11 +929,13 @@ export class SessionBridge {
 			startedAt: this.startedAt,
 			lastActivityAt: this.lastActivityAt,
 			...(this.lastText ? { lastText: this.lastText } : {}),
+			...(this.lastError ? { lastError: this.lastError } : {}),
 			...(activity ? { activity } : {}),
 			...(Object.keys(usage).length > 0 ? { usage } : {}),
 			...(commands ? { commandsVersion: commandsVersion(commands) } : {}),
 			...(subagents ? { subagents } : {}),
 			...(tmux ? { tmux: { session: tmux.session, ...(tmux.window ? { window: tmux.window } : {}) } } : {}),
+			...(this.overseer ? { overseer: this.overseer } : {}),
 		};
 	}
 
@@ -999,8 +1035,14 @@ export class SessionBridge {
 				return {};
 			}
 			case "close":
-				if (this.kind !== "headless")
+				// A headless session closes for anyone on the hub; an interactive one only for the
+				// overseer that started it (its PHI_OVERSEER_SESSION_ID), and then exits as /quit does.
+				if (
+					this.kind !== "headless" &&
+					!(this.overseer && typeof args.overseer === "string" && args.overseer === this.overseer.sessionId)
+				) {
 					throw new OpError("forbidden", "only headless sessions can be closed remotely");
+				}
 				return {};
 			default:
 				throw new OpError("bad_request", `unknown op: ${String(frame.op)}`);

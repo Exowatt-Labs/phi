@@ -52,6 +52,7 @@ You can also start pairing from inside a session with `/remote`.
 | `phi remote revoke <device-id>` | Unpair a device and close its connections at once. |
 | `phi remote install [flags]` / `uninstall` | Run the hub at login (launchd on macOS, `systemd --user` on Linux). |
 | `phi remote push setup ...` / `push test` | Configure and test push notifications (see below). |
+| `phi remote ctl '<json>'` / `ctl -` | Send one control op to the hub and print the reply as JSON (see [Local control for agents](#local-control-for-agents-overseer)). |
 
 Only one hub runs per user. `serve` and `start` report the existing hub if one is already running.
 
@@ -85,9 +86,9 @@ When the app starts a new session, the hub runs `phi --mode rpc` in the chosen d
 the same phi executable as the hub. The command runs without a shell, and the hub checks the model
 against the model registry before passing it on. The new session is a normal, persisted phi session
 that you can resume from a terminal later. It does not inherit the hub's session variables
-(`PI_SESSION_*`, `PI_SUBAGENT_*`, `PHI_REMOTE*`). Nobody is at its terminal, so the hub cancels any
-extension dialog (confirm, select, input, editor) that the session opens. The session's stderr goes
-to `headless.log`, which rotates at 5 MB.
+(`PI_SESSION_*`, `PI_SUBAGENT_*`, `PHI_REMOTE*`, `PHI_OVERSEER_*`, `PHI_SUBAGENT_MODEL_*`). Nobody is
+at its terminal, so the hub cancels any extension dialog (confirm, select, input, editor) that the
+session opens. The session's stderr goes to `headless.log`, which rotates at 5 MB.
 
 Headless sessions end with the hub. When the hub stops, crashes or gets a signal, it signals them.
 If the hub is killed outright, their stdin closes and they exit on their own.
@@ -158,6 +159,111 @@ A session running inside tmux is named after its tmux session, unless you named 
 For a devbox tab (`devbox-<profile>-<n>-<title>`) the name is the tab's title. tmux's default
 numeric names (`0`, `1`, ...) are ignored. A rename shows up in the app within about 30 seconds.
 
+## Local control for agents (overseer)
+
+A program on this machine can drive sessions through the hub too, without the phone. The overseer
+(a phi session that starts and manages other phi sessions, its threads) works this way, and so can
+any script or agent, through `phi remote ctl`. Requests go over `hub.sock` as control frames, the
+same newline-delimited JSON the `phi remote` commands use:
+
+```
+-> {"t":"ctl","id":"c1","op":"sessions.list"}
+<- {"t":"ctl.reply","re":"c1","ok":true,"data":{"sessions":[...]}}
+<- {"t":"ctl.reply","re":"c2","ok":false,"error":{"code":"not_found","message":"no live session ..."}}
+```
+
+Every request gets exactly one reply. Error codes are the protocol's: `not_found`, `bad_request`,
+`forbidden`, `session_offline` (the session did not answer within 15 seconds, or disconnected while
+asked) and `internal`. The types are `CtlSessionOp`, `CtlSessionsData`, `CtlSpawnData` and
+`CtlSnapshotData` in `src/remote/protocol.ts`. A hub older than this phi answers the session ops
+with `bad_request` `unknown control op: ...`; restart it (`phi remote stop`, then `phi remote start`).
+
+**Trust.** `hub.sock` is mode 0600 in a 0700 directory, so only your user can connect. That is the
+same trust as `phi remote stop` or minting a pairing code. A control client needs no device token,
+sees every session (also those the phone does not), and can start sessions in any existing
+directory: the allowed roots (`--allow-root`) apply to the phone only.
+
+| Op | Fields | Reply `data` |
+|---|---|---|
+| `sessions.list` | `subagents?` | `{ sessions }`, most recently active first. Subagent threads only with `subagents: true`. |
+| `session.spawn` | `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `name?`, `appendSystemPrompt?`, `env?` | `{ sessionId, cwd, pid? }`, once the new session has registered. |
+| `session.prompt` | `sessionId`, `text`, `mode?` (`auto`, `steer`, `followUp`; default `auto`) | `{}` once the session accepted it. |
+| `session.abort` | `sessionId` | `{}` |
+| `session.setModel` | `sessionId`, `provider`, `modelId` | `{}` |
+| `session.setThinking` | `sessionId`, `level` | `{}` |
+| `session.snapshot` | `sessionId`, `limit?` (default 120, at most 500) | `{ items, hasMore, state, summary }`: the live transcript tail, the session's state and its summary. |
+| `session.history` | `sessionId`, `before` (an item id), `limit?` (default 120, at most 500) | `{ items, hasMore }`: live items before `before`. |
+| `session.transcript` | `sessionId`, `before?`, `limit?` (default 120, at most 500) | `{ items, hasMore }` of any stored session, live or not. |
+| `session.resume` | `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `env?` | `{ sessionId, cwd, pid?, cwdFallback? }`, once the session is live. |
+| `session.close` | `sessionId`, `overseer?` | `{}` |
+
+The `status`, `pair.create`, `devices.list`, `devices.revoke`, `push.test` and `shutdown` ops of the
+`phi remote` commands use the same wire.
+
+**`session.spawn`** starts a headless `phi --mode rpc`, as a phone spawn does: the same executable,
+no shell, the model checked against the model registry, `thinkingLevel` passed as `--thinking`.
+`cwd` is absolute or `~/...`, must exist and be a directory, and has its symlinks resolved; the
+session runs in that real path, which the reply returns as `cwd`. `name` becomes `--name` (one line,
+at most 200 characters) and `appendSystemPrompt` becomes `--append-system-prompt` (at most 64 KiB;
+phi reads it as a file when the text is the path of an existing file). `prompt` is sent once the
+session has registered, as for the phone. The reply waits for the registration, normally a few
+seconds. It fails with `internal` when the process exits first (`headless session exited (code N):
+<last stderr line>`), or when it has not registered within 30 seconds, plus 1 second for every other
+spawn still starting (`headless session did not connect in time`; the process is then ended).
+Invalid arguments fail with `bad_request` (an unknown model with `not_found`) and start nothing.
+
+**Thread environment.** `env` on `session.spawn` and `session.resume` passes overseer variables to
+the new process: `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`, `PHI_OVERSEER_THREAD`, any other
+`PHI_OVERSEER_*`, and `PHI_SUBAGENT_MODEL_*` (such as `PHI_SUBAGENT_MODEL_DEFAULT` and
+`PHI_SUBAGENT_MODEL_ALLOW`). Values must be strings of at most 4096 characters. Every other key or
+value is dropped without an error; an `env` that is not an object is a `bad_request`. The variables
+are added after the hub removes inherited session variables, so `env` cannot change `PATH`, the spawn
+id or anything else. The hub never passes its own `PHI_OVERSEER_*` or `PHI_SUBAGENT_MODEL_*` to a
+child: a hub started from inside a thread would otherwise make every session it starts a thread too.
+
+**`session.prompt`** delivers text as the phone does. Text that starts with `/` runs as a slash
+command (see [Slash commands](#slash-commands)). `auto` steers a working session and starts a turn
+in an idle one; `followUp` holds it until a working session's current turn ends.
+
+**`session.resume`** works as from the phone (see [Past sessions and resume](#past-sessions-and-resume)).
+A live session replies at once, gets the prompt, and starts no process; `env` is then ignored.
+Any other stored session is continued by a headless `phi --mode rpc --session <file>`, and the reply
+waits until it has registered. Resumes of one session that overlap share one process, started with
+the first request's `env`. `cwdFallback: true` means the recorded folder no longer exists and `cwd`
+is the folder used instead. In the first 10 seconds after the hub starts, a resume first waits for
+sessions that ran before the hub to register again.
+
+**`session.close`.** A headless session closes as from the phone: it is asked to close, its process
+is ended, and it leaves `sessions.list` when the process exits. An interactive session closes only
+for its own overseer: `overseer` must equal the session's `summary.overseer.sessionId`. The hub
+checks this and forwards the close; the session checks it again against its own
+`PHI_OVERSEER_SESSION_ID`, replies, aborts a running turn and exits the way `/quit` does. The
+terminal it ran in stays open. Any other interactive close is `forbidden`. Subagent threads cannot be
+closed (`bad_request`).
+
+**Summary fields.** A session started with `PHI_OVERSEER_SESSION_ID` in its environment reports
+`overseer: { sessionId, name?, thread? }` (from `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`,
+`PHI_OVERSEER_THREAD`), so an overseer can find its threads again after a restart. Every session
+reports `lastError` when its last assistant message ended in an error: one line of at most 200
+characters, gone once a later assistant message ends without one. An abort is not an error.
+
+### `phi remote ctl`
+
+`phi remote ctl '<json>'` sends one op and prints the reply `data` as JSON on stdout (exit 0). The
+JSON is the request object without `t` and `id`, which the command adds. On failure it prints
+`{"code": ..., "message": ...}` on stderr and exits 1; `code` is the hub's error code,
+`hub_offline` when no hub is running, or `bad_request` when the input is not a JSON object with an
+`op`. A missing or extra argument prints the usage and exits 2. With `-` it reads the JSON from
+stdin, for long prompts or for use over ssh. It waits up to 90 seconds for `session.spawn` and `session.resume`, 15 seconds for
+any other op.
+
+```bash
+phi remote ctl '{"op":"sessions.list"}'
+phi remote ctl '{"op":"session.spawn","cwd":"~/src/app","name":"tests","prompt":"Run the tests and fix failures"}'
+phi remote ctl '{"op":"session.snapshot","sessionId":"<id>","limit":20}'
+echo '{"op":"session.prompt","sessionId":"<id>","text":"/compact"}' | ssh box phi remote ctl -
+```
+
 ## Push notifications
 
 The hub sends pushes directly to Apple Push Notification service (APNs). No third-party service is
@@ -193,7 +299,7 @@ files are written atomically: a temp file, then a rename.
 
 | File | Content |
 |---|---|
-| `hub.sock` | Local socket used by sessions and by the `phi remote` commands (0600). |
+| `hub.sock` | Local socket used by sessions, the `phi remote` commands and other local control clients (0600). |
 | `hub.json` | The running hub: `hubId`, pid, port, bound addresses, start time, version (0600). |
 | `hub-id` | The hub's stable id, created once (0600). |
 | `hub.lock` | Held by the running hub so that two hubs cannot start at the same time (0600). |
