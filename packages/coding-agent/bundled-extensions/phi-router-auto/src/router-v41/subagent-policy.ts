@@ -191,7 +191,8 @@ function phiParseModel(pattern: string, registry: readonly PhiModelLike[], exact
 export function validateRef(ref: string, registry: readonly PhiModelLike[], mode: "hint" | "router"): RefCheck {
   const r = ref.trim();
   if (r === "") return { ok: false, why: "empty model ref" };
-  const parsed = phiParseModel(r, registry, mode === "router");
+  // Phi's subagent tool resolves with `fuzzy: false`, so a hint is held to the same exact rules.
+  const parsed = phiParseModel(r, registry, true);
   if (parsed === null) return { ok: false, why: `${r} is not a model Phi resolves in the live registry` };
   if (mode === "router") {
     const { model, level } = parsed;

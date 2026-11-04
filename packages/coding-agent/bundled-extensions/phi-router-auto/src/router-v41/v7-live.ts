@@ -443,7 +443,7 @@ export function v7SwitchNote(shadow: boolean, d: TurnDecision): string | null {
   if (d.reason === "one_turn_return") return `Auto switched back to ${model} for this task.`;
   if (d.task?.oneTurn != null) return `Auto is using ${model} for this question.`;
   const kind = PLAIN_TIER[d.task?.tier ?? ""];
-  return `Auto switched to ${model} for this ${kind ?? "task"}. To choose a model yourself, type /router use <model>.`;
+  return `Auto switched to ${model} for this ${kind ?? "task"}.`;
 }
 
 function v7OperatorStatusText(shadow: boolean, d: TurnDecision, applied: V7ApplyKind | null): string {

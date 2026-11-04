@@ -54,7 +54,9 @@ export function keyFromEnvFile(text: string): string {
     const m = /^\s*(?:export\s+)?OPENAI_API_KEY\s*=\s*(.*)$/.exec(line);
     if (m === null) continue;
     let value = m[1]!.trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+    // As the Jev parser (src/layers/jev/api-key.ts): a quoted value, then an optional trailing comment.
+    const quoted = /^(["'])(.*?)\1\s*(?:#.*)?$/.exec(value);
+    if (quoted !== null) value = quoted[2]!;
     else value = value.replace(/\s+#.*$/, "");
     return value;
   }
