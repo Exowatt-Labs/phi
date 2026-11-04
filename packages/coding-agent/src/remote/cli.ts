@@ -10,10 +10,11 @@ import { homedir } from "node:os";
 import { resolve } from "node:path";
 import chalk from "chalk";
 import { ApnsClient, loadApnsConfig, setupApns } from "./hub/apns.ts";
+import { formatDuration } from "./hub/conn-log.ts";
 import { ControlClient } from "./hub/control.ts";
 import { DeviceStore } from "./hub/devices.ts";
 import { restrictFileMode, secureRemoteDir } from "./hub/files.ts";
-import type { HubStatus, PushTestResult } from "./hub/frames.ts";
+import type { AppConnectionInfo, HubStatus, PushTestResult } from "./hub/frames.ts";
 import { Hub, HubAlreadyRunningError, probeHub, runPushTest } from "./hub/hub.ts";
 import { displayHostname } from "./hub/network.ts";
 import { installService, SERVICE_ENV, serviceEnvironment, serviceInstalled, uninstallService } from "./hub/service.ts";
@@ -368,6 +369,7 @@ async function status(parsed: ParsedArgs): Promise<number> {
 	out(`  urls       ${s.urls.join("  ") || "(none reachable from a phone; bind a Tailscale or LAN address)"}`);
 	out(`  push       ${s.push ? "configured" : "off (phi remote push setup)"}`);
 	out(`  apps       ${s.apps} connected`);
+	for (const app of s.appConnections ?? []) out(`    ${formatAppConnection(app, Date.now())}`);
 	// Subagent threads are listed under their parent as a count.
 	const sessions = s.sessions.filter((session) => session.kind !== "subagent");
 	out(`  sessions   ${sessions.length}`);
@@ -458,6 +460,13 @@ function relativeTime(ms: number | undefined): string {
 	if (s < 3600) return `${Math.round(s / 60)}m ago`;
 	if (s < 86_400) return `${Math.round(s / 3600)}h ago`;
 	return `${Math.round(s / 86_400)}d ago`;
+}
+
+/** `Felipe's iPhone  100.64.0.5:53122  #12, connected 4m05s (16:30:02), last pong 3.1s ago` */
+export function formatAppConnection(app: AppConnectionInfo, now: number): string {
+	const since = new Date(app.connectedAt).toLocaleTimeString([], { hour12: false });
+	const pong = app.lastPongAt === undefined ? "no pong yet" : `last pong ${formatDuration(now - app.lastPongAt)} ago`;
+	return `${app.name || app.deviceId}  ${app.remote}  ${chalk.dim(`#${app.conn}, connected ${formatDuration(now - app.connectedAt)} (${since}), ${pong}`)}`;
 }
 
 function formatDevice(d: DeviceInfo): string {

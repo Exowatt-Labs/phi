@@ -25,7 +25,7 @@ import { connect as connectIpc, createServer as createIpcServer, type Socket } f
 import { homedir, type NetworkInterfaceInfo } from "node:os";
 import { basename } from "node:path";
 import { getSessionsDir, VERSION } from "../../config.ts";
-import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubSocketPath } from "../paths.ts";
+import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubLogPath, hubSocketPath } from "../paths.ts";
 import {
 	type CommandInfo,
 	type ControlToHub,
@@ -49,9 +49,19 @@ import {
 	type SessionSummary,
 } from "../protocol.ts";
 import { ApnsClient, type PushAlert, type PushSender } from "./apns.ts";
+import { ConnLog, formatAddr, formatDuration, logValue, plainIp } from "./conn-log.ts";
 import { DeviceStore } from "./devices.ts";
-import { RotatingLog, readJsonFile, removeFile, secureRemoteDir, writeJsonFile, writePrivateFile } from "./files.ts";
 import {
+	capLogFile,
+	RotatingLog,
+	readJsonFile,
+	removeFile,
+	secureRemoteDir,
+	writeJsonFile,
+	writePrivateFile,
+} from "./files.ts";
+import {
+	type AppConnectionInfo,
 	CLOSE_PROTOCOL_MISMATCH,
 	CLOSE_UNAUTHORIZED,
 	type HubControlOp,
@@ -140,6 +150,8 @@ export interface HubOptions {
 	/** Called when a local client asks the hub to shut down. Default: `stop()`. */
 	onShutdownRequested?: () => void;
 	log?: (line: string) => void;
+	/** App-connection log lines of one kind from one IP within this window are folded (default 1 s). */
+	connLogWindowMs?: number;
 }
 
 export class HubAlreadyRunningError extends Error {
@@ -179,6 +191,17 @@ interface SessionEntry {
 
 interface AppClient {
 	ws: WsConnection;
+	/** Per-hub sequence number, ties the log lines of one connection together. */
+	conn: number;
+	/** Epoch ms of the upgrade. */
+	acceptedAt: number;
+	/** `performance.now()` at the upgrade, for the time to `welcome`. */
+	acceptedMono: number;
+	/** `dev_x "name"` once authenticated; kept after a revoke so the close line still names it. */
+	label?: string;
+	deviceName?: string;
+	/** A hello failure was logged; the close line would only repeat it. */
+	failLogged?: boolean;
 	deviceId?: string;
 	/** `?v=` query parameter of the upgrade request, if any. */
 	protocolParam?: string;
@@ -259,6 +282,9 @@ const PRE_AUTH_MAX_MESSAGE = 64 * 1024;
 /** Largest frame after `hello` (contract: 12 MiB, prompts may carry images). */
 const MAX_MESSAGE = 12 * 1024 * 1024;
 const DEFAULT_MAX_PENDING_AUTH = 32;
+/** hub.log is copied to hub.log.1 and truncated past this size, checked every 64 KiB logged. */
+const HUB_LOG_MAX_BYTES = 5 * 1024 * 1024;
+const HUB_LOG_CHECK_BYTES = 64 * 1024;
 /**
  * hub.sock listen backlog: a burst of headless children (hundreds spawned at once) connects while
  * the hub is still busy spawning. The kernel clamps it (`somaxconn`: 128 on macOS, 4096 on current
@@ -412,6 +438,8 @@ export class Hub {
 	private lockHeld = false;
 	private stopping: Promise<void> | undefined;
 	private readonly log: (line: string) => void;
+	private readonly connLog: ConnLog;
+	private connSeq = 0;
 
 	constructor(options: HubOptions = {}) {
 		this.opts = options;
@@ -439,11 +467,22 @@ export class Hub {
 			this.pushSender = apns.send;
 			this.pushEnabled = options.pushEnabled ?? (() => apns.config() !== undefined);
 		}
-		this.log =
-			options.log ??
-			((line: string) => {
-				process.stderr.write(`[${new Date().toISOString()}] ${line}\n`);
-			});
+		if (options.log) {
+			this.log = options.log;
+		} else {
+			// stderr is hub.log under launchd / systemd / `phi remote start`; keep it bounded.
+			let sinceCheck = Number.POSITIVE_INFINITY;
+			this.log = (line: string) => {
+				const text = `[${new Date().toISOString()}] ${line}\n`;
+				if (sinceCheck > HUB_LOG_CHECK_BYTES) {
+					sinceCheck = 0;
+					capLogFile(hubLogPath(), HUB_LOG_MAX_BYTES);
+				}
+				sinceCheck += text.length;
+				process.stderr.write(text);
+			};
+		}
+		this.connLog = new ConnLog((line) => this.log(line), { windowMs: options.connLogWindowMs });
 	}
 
 	/** Addresses currently listening. */
@@ -800,41 +839,72 @@ export class Hub {
 
 	private upgrade(req: HttpHead, socket: Socket, head: Buffer): void {
 		const target = requestTarget(req.url);
-		const refuse = (status: string) => {
+		const ip = plainIp(socket.remoteAddress);
+		const from = formatAddr(socket.remoteAddress, socket.remotePort);
+		const refuse = (status: string, why: string) => {
+			this.connLog.line("fail", ip, `app upgrade refused from ${from}: ${status} (${why})`);
 			socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 			setTimeout(() => socket.destroy(), 2000).unref();
 		};
 		if (target?.path !== "/v1/ws") {
-			refuse("404 Not Found");
+			refuse("404 Not Found", "not /v1/ws");
 			return;
 		}
 		let pendingAuth = 0;
 		for (const c of this.clients) if (!c.deviceId) pendingAuth++;
 		if (pendingAuth >= (this.opts.maxPendingAuth ?? DEFAULT_MAX_PENDING_AUTH)) {
 			// Unauthenticated sockets hold memory until their hello deadline; cap how many may wait.
-			refuse("503 Service Unavailable");
+			refuse("503 Service Unavailable", `${pendingAuth} sockets already waiting for hello`);
 			return;
 		}
 		const ws = acceptWebSocket(req, socket, head, {
 			pingIntervalMs: this.opts.pingIntervalMs ?? 20_000,
 			maxMessageBytes: PRE_AUTH_MAX_MESSAGE,
 		});
-		if (!ws) return;
+		if (!ws) {
+			this.connLog.line("fail", ip, `app upgrade refused from ${from}: bad WebSocket handshake`);
+			return;
+		}
 		const client: AppClient = {
 			ws,
+			conn: ++this.connSeq,
+			acceptedAt: Date.now(),
+			acceptedMono: performance.now(),
 			protocolParam: target.query.get("v") ?? target.query.get("protocol") ?? undefined,
 			subs: new Map(),
 			focus: null,
 			features: new Set(),
 		};
 		this.clients.add(client);
+		this.connLog.line(
+			"connect",
+			ip,
+			`app #${client.conn} connected from ${from} on ${formatAddr(ws.localAddress, ws.localPort)}`,
+		);
+		const helloTimeoutMs = this.opts.helloTimeoutMs ?? 5000;
 		client.helloTimer = setTimeout(() => {
-			if (!client.deviceId) ws.close(CLOSE_UNAUTHORIZED, "hello required");
-		}, this.opts.helloTimeoutMs ?? 5000);
+			if (!client.deviceId)
+				this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", `no hello in ${helloTimeoutMs}ms`);
+		}, helloTimeoutMs);
 		ws.on("message", (data) => this.onClientMessage(client, data));
-		ws.on("close", () => {
+		ws.on("missedPong", (missed, max) => {
+			this.connLog.line(
+				"pong",
+				ip,
+				`app #${client.conn} missed pong ${missed}/${max}${client.label ? ` (${client.label})` : ""} from ${from}, last pong ${ws.lastPongAt ? `${formatDuration(Date.now() - ws.lastPongAt)} ago` : "never"}`,
+			);
+		});
+		ws.on("close", (code, reason) => {
 			if (client.helloTimer) clearTimeout(client.helloTimer);
 			this.clients.delete(client);
+			if (!client.failLogged) {
+				const who = client.label ? client.label : `before hello, from ${from}`;
+				this.connLog.line(
+					"close",
+					ip,
+					`app #${client.conn} closed by ${ws.closedBy ?? "?"}: ${who}, code ${code}${reason ? ` "${logValue(reason, 80)}"` : ""}, after ${formatDuration(Date.now() - client.acceptedAt)}`,
+				);
+			}
 			if (client.deviceId && !this.stopping) {
 				const now = Date.now();
 				try {
@@ -907,7 +977,7 @@ export class Hub {
 			frame = undefined;
 		}
 		if (!isObject(frame) || typeof frame.t !== "string") {
-			if (!client.deviceId) client.ws.close(CLOSE_UNAUTHORIZED, "hello required");
+			if (!client.deviceId) this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", "first frame is not JSON");
 			else {
 				const re = isObject(frame) ? str(frame.id) : undefined;
 				this.sendError(client, re, "bad_request", "frames must be JSON objects with a `t` field");
@@ -916,14 +986,18 @@ export class Hub {
 		}
 		if (!client.deviceId) {
 			if (frame.t !== "hello") {
-				client.ws.close(CLOSE_UNAUTHORIZED, "hello required");
+				this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", `first frame is "${logValue(frame.t)}"`);
 				return;
 			}
 			try {
 				this.handleHello(client, frame);
 			} catch (error) {
-				this.log(`hello failed: ${error instanceof Error ? error.message : String(error)}`);
-				client.ws.close(1011, "internal error");
+				this.failHello(
+					client,
+					1011,
+					"internal error",
+					`internal error: ${error instanceof Error ? error.message : String(error)}`,
+				);
 			}
 			return;
 		}
@@ -945,12 +1019,18 @@ export class Hub {
 			(protocol !== undefined && protocol !== REMOTE_PROTOCOL_VERSION) ||
 			(client.protocolParam !== undefined && client.protocolParam !== String(REMOTE_PROTOCOL_VERSION))
 		) {
-			client.ws.close(CLOSE_PROTOCOL_MISMATCH, `protocol ${REMOTE_PROTOCOL_VERSION} required`);
+			this.failHello(
+				client,
+				CLOSE_PROTOCOL_MISMATCH,
+				`protocol ${REMOTE_PROTOCOL_VERSION} required`,
+				`protocol mismatch (hello ${logValue(protocol)}, url ${logValue(client.protocolParam)})`,
+			);
 			return;
 		}
 		const device = this.devices.verify(frame.token);
 		if (!device) {
-			client.ws.close(CLOSE_UNAUTHORIZED, "unauthorized");
+			const why = typeof frame.token === "string" && frame.token ? "unknown device token" : "no token";
+			this.failHello(client, CLOSE_UNAUTHORIZED, "unauthorized", why);
 			return;
 		}
 		if (client.helloTimer) clearTimeout(client.helloTimer);
@@ -978,6 +1058,26 @@ export class Hub {
 			},
 			deviceId: device.id,
 		});
+		client.deviceName = deviceName || device.name;
+		client.label = `${device.id} "${logValue(client.deviceName, 80)}"`;
+		const app = isObject(frame.app) ? frame.app : {};
+		this.connLog.line(
+			"hello",
+			plainIp(client.ws.remoteAddress),
+			`app #${client.conn} hello ok: ${client.label}, app ${logValue(app.version)} (${logValue(app.build)}), protocol ${logValue(protocol ?? client.protocolParam ?? REMOTE_PROTOCOL_VERSION)}, welcome in ${Math.round(performance.now() - client.acceptedMono)}ms`,
+		);
+	}
+
+	/** Refuse an unauthenticated socket: one log line (never the token), then the close frame. */
+	private failHello(client: AppClient, code: number, reason: string, why: string): void {
+		client.failLogged = true;
+		const from = formatAddr(client.ws.remoteAddress, client.ws.remotePort);
+		this.connLog.line(
+			"fail",
+			plainIp(client.ws.remoteAddress),
+			`app #${client.conn} hello failed from ${from}: ${why}, close ${code}, after ${formatDuration(performance.now() - client.acceptedMono)}`,
+		);
+		client.ws.close(code, reason);
 	}
 
 	private dispatch(client: AppClient, t: string, re: string | undefined, f: Record<string, unknown>): void {
@@ -2189,10 +2289,28 @@ export class Hub {
 			sessions: this.sortedSummaries(),
 			devices: this.deviceInfos(),
 			apps: [...this.clients].filter((c) => c.deviceId).length,
+			appConnections: this.appConnections(),
 			push: this.pushEnabled(),
 			allowRoots: this.allowRoots,
 			history: this.history.stats(),
 		};
+	}
+
+	private appConnections(): AppConnectionInfo[] {
+		const out: AppConnectionInfo[] = [];
+		for (const client of this.clients) {
+			if (!client.deviceId) continue;
+			out.push({
+				conn: client.conn,
+				deviceId: client.deviceId,
+				name: client.deviceName ?? "",
+				remote: formatAddr(client.ws.remoteAddress, client.ws.remotePort),
+				local: formatAddr(client.ws.localAddress, client.ws.localPort),
+				connectedAt: client.acceptedAt,
+				...(client.ws.lastPongAt !== undefined ? { lastPongAt: client.ws.lastPongAt } : {}),
+			});
+		}
+		return out;
 	}
 
 	async createPair(): Promise<PairInfo> {

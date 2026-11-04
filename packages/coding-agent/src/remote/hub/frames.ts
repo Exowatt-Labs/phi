@@ -132,6 +132,8 @@ export interface HubStatus {
 	sessions: SessionSummary[];
 	devices: DeviceInfo[];
 	apps: number;
+	/** The authenticated app connections behind `apps`; absent from older hubs. */
+	appConnections?: AppConnectionInfo[];
 	push: boolean;
 	allowRoots: string[];
 	/** Session history index (`sessions.past`); absent from older hubs. */
@@ -143,6 +145,22 @@ export interface HubStatus {
 		lastRefreshMs?: number;
 		searchChars: number;
 	};
+}
+
+/** One authenticated app connection in `status`. */
+export interface AppConnectionInfo {
+	/** Per-hub connection number, as in hub.log (`app #12 ...`). */
+	conn: number;
+	deviceId: string;
+	name: string;
+	/** `ip:port` of the phone. */
+	remote: string;
+	/** `ip:port` of the hub address it connected to. */
+	local: string;
+	/** Epoch ms of the WebSocket upgrade. */
+	connectedAt: number;
+	/** Epoch ms of the last keepalive pong, if any yet. */
+	lastPongAt?: number;
 }
 
 /** `push.test` reply data. */

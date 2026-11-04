@@ -199,7 +199,7 @@ files are written atomically: a temp file, then a rename.
 | `hub.lock` | Held by the running hub so that two hubs cannot start at the same time (0600). |
 | `devices.json` | Paired devices: names, token hashes, push registrations (0600). |
 | `apns.json`, `apns/` | Push configuration and the copied `.p8` key (0600). |
-| `hub.log` | Hub output when started with `start`, `install` or `/remote` (0600). |
+| `hub.log` | Hub output when started with `start`, `install` or `/remote` (0600). Past 5 MiB it is copied to `hub.log.1` and truncated. |
 | `headless.log` | stderr of the headless sessions the hub started (0600). |
 
 Secrets are kept only in these files. phi never uses the macOS keychain for them.
@@ -239,4 +239,14 @@ move or reinstall phi.
   files, sessions, build time).
 - **Port 7717 is in use.** Start the hub with `--port <n>`. Pairing links carry the port, so pair
   again afterwards.
+- **The app shows this computer offline.** `phi remote status` lists each connected app with its
+  address, how long it has been connected and its last keepalive pong. `hub.log` has one line per
+  app connection event, numbered per connection (`app #12`): `connected from <phone ip:port> on
+  <hub ip:port>`, `hello ok` (device, app version and build, protocol, time to `welcome`), `hello
+  failed` (reason and close code, e.g. `unknown device token, close 4401`), `missed pong n/3`, and
+  `closed by client|server|ping-timeout|lost` (code, reason, duration; `lost` means TCP ended with no
+  close frame). No line in `hub.log` for a phone's attempt means it never reached the hub (Tailscale,
+  DNS, the phone's network). Per address, failures and missed pongs are written at most once a
+  second and other lines at most 4 times a second; the next line written says how many were folded
+  (`+N suppressed`). Tokens and headers are never logged.
 - **Logs:** `~/.pi/agent/remote/hub.log` and `headless.log`.
