@@ -34,6 +34,12 @@ export const REMOTE_FEATURE_SUBAGENTS = "subagents";
  * history").
  */
 export const REMOTE_HOST_FEATURE_HISTORY = "history";
+/**
+ * `overseer`: the hub reports `isOverseer` / `threadCounts` on summaries, `overseer` / `isOverseer` on
+ * past sessions, answers `overseer.board`, and takes `name` on `session.spawn` (docs/remote-protocol.md,
+ * "Overseers").
+ */
+export const REMOTE_HOST_FEATURE_OVERSEER = "overseer";
 
 /** One stored phi session in `sessions.past` (newest `modifiedAt` first). */
 export interface PastSession {
@@ -60,6 +66,63 @@ export interface PastSession {
 	liveKind?: "interactive" | "headless";
 	/** False only when the session file can no longer be read (the folder is not consulted). */
 	resumable: boolean;
+	/** The overseer that started (or adopted) this session: the live summary's link, else the registry files'. */
+	overseer?: OverseerLink;
+	/** This session is an overseer (registry file with at least one thread, or a live thread naming it). */
+	isOverseer?: true;
+}
+
+/** `SessionSummary.threadCounts`: an overseer's threads by state. The six buckets are disjoint and sum to `total`. */
+export interface ThreadCounts {
+	total: number;
+	/** Live and working. */
+	working: number;
+	/** Live, not working, no error. */
+	idle: number;
+	/** Live, not working, with `lastError`. */
+	error: number;
+	/** Not live and not closed (registry state exited, or running but not registered with the hub). */
+	exited: number;
+	/** Not live, registry state closed. */
+	closed: number;
+}
+
+/** One thread of an overseer in `overseer.board` (registry record merged with the live summary). */
+export interface BoardThread {
+	name: string;
+	sessionId: string;
+	backend: "forca" | "tmux" | "headless" | "external";
+	adopted?: boolean;
+	cwd: string;
+	/** `provider/id`. */
+	model?: string;
+	thinking?: string;
+	/** Registry state ("running" for a live thread the registry does not list yet). */
+	state: "running" | "exited" | "closed";
+	/** Registered with the hub right now. */
+	live: boolean;
+	/** Live summary status, when live. */
+	status?: SessionStatus;
+	/** Live summary activity as one line (`tool summary`), when live and busy. */
+	activity?: string;
+	lastText?: string;
+	lastError?: string;
+	costUsd?: number;
+	contextPercent?: number;
+	createdAt: number;
+	lastActivityAt?: number;
+	exitedAt?: number;
+	closedAt?: number;
+	subagentModels?: { default?: string; allow?: string[] };
+}
+
+/** `overseer.board` reply (app frame without `t`/`re`; ctl reply data). */
+export interface OverseerBoardData {
+	sessionId: string;
+	/** The overseer's session name, when known. */
+	name?: string;
+	/** Registry order (createdAt ascending), then live threads the registry does not list. */
+	threads: BoardThread[];
 }
 
 export type SubagentRunStatus = "running" | "done" | "failed" | "killed";
@@ -134,6 +197,13 @@ export interface SessionSummary {
 	 * cleared by the next assistant message without one. Additive.
 	 */
 	lastError?: string;
+	/**
+	 * Set by the hub (never by a session): this session is an overseer — it has a registry file with at
+	 * least one thread, or a live session names it in `overseer.sessionId`. Additive.
+	 */
+	isOverseer?: true;
+	/** Set by the hub on overseers only: their threads by state (registry + live summaries). Additive. */
+	threadCounts?: ThreadCounts;
 }
 
 /** `SessionSummary.overseer`: the overseer that owns this session (a "thread"). */
@@ -356,7 +426,9 @@ export type CtlSessionOp =
 			modelId?: string;
 			thinkingLevel?: string;
 			env?: Record<string, string>;
-	  };
+	  }
+	/** An overseer's threads (registry + live) -> OverseerBoardData, as the app's `overseer.board`. */
+	| { op: "overseer.board"; sessionId: string };
 
 export interface CtlSessionsData {
 	sessions: SessionSummary[];

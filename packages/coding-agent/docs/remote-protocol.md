@@ -591,3 +591,120 @@ Informative; the contract above is what binds.
   the hub starts, a resume of a session that is not live waits (up to the rest of those 10 s) for
   it to re-register: sessions that ran before a hub restart reconnect within ~5 s, and resuming
   one of them before that would start a second process on its file.
+
+## Overseers (v1 addition)
+
+The hub (phi, Exowatt-Labs/phi) and the app (Exowatt-Labs/phi-remote) build against this text. It is
+additive to protocol v1; everything above still holds. Hubs since phi 1.4.0-exo.12 implement it.
+
+An overseer is a phi session that starts and manages other phi sessions, its **threads**, with the
+`overseer` tool. Thread sessions report `summary.overseer = { sessionId, name?, thread? }` (see
+"Overseer threads and last error" above). Each overseer keeps a registry file
+`<agentDir>/overseer/<overseerSessionId>.json` (`src/extensions/overseer/registry.ts`, `types.ts`
+`ThreadRecord`) that lists every thread it started or adopted: running, exited and closed.
+
+### Capability
+
+`welcome.host.features` includes `"overseer"` on hubs that implement this section. The app shows
+overseer UI only for those hubs. For older hubs it may still group live threads by
+`summary.overseer`, but it does not offer starting an overseer from the phone.
+
+### Summary fields
+
+```ts
+type SessionSummary = { /* existing fields, plus: */
+  isOverseer?: true;   // this session has an overseer registry file with at least one thread,
+                       // or a live session names it in summary.overseer.sessionId
+  threadCounts?: { total: number; working: number; idle: number; error: number; exited: number; closed: number };
+                       // on overseers only; computed by the hub from the registry plus live summaries.
+                       // "error": live threads with lastError. "exited": state exited, or registered but not
+                       // live. "closed": state closed.
+};
+type PastSession = { /* existing fields, plus: */
+  overseer?: { sessionId: string; name?: string; thread?: string };  // from the registry files (inverse index)
+  isOverseer?: true;
+};
+```
+
+When a registry file changes, the hub sends a `session.upsert` for the overseer, so its
+`threadCounts` stay fresh. Watch `<agentDir>/overseer/` (fs.watch, debounced) or refresh it on the
+existing 30 s rescan. It must never be slower than one update every 5 s while a thread is working.
+
+### Requests
+
+| `t` | fields | reply |
+|---|---|---|
+| `overseer.board` | `id`, `sessionId` (the overseer) | `overseer.board` |
+| `session.spawn` | adds optional `name?: string` (one line, at most 200 chars, passed as `--name`, as the ctl spawn already does) | unchanged |
+
+```ts
+// hub -> client
+type OverseerBoard = {
+  t: "overseer.board"; re: string; sessionId: string; name?: string;  // the overseer's session name
+  threads: BoardThread[];  // registry order (createdAt ascending)
+};
+type BoardThread = {
+  name: string; sessionId: string;
+  backend: "forca" | "tmux" | "headless" | "external"; adopted?: boolean;
+  cwd: string; model?: string; thinking?: string;            // model = "provider/id"
+  state: "running" | "exited" | "closed";                    // registry state
+  live: boolean;                                             // registered with the hub right now
+  status?: "working" | "idle";                               // live summary status when live
+  activity?: string;                                         // live summary activity (current tool, etc.)
+  lastText?: string; lastError?: string;                     // live summary first, else registry
+  costUsd?: number; contextPercent?: number;
+  createdAt: number; lastActivityAt?: number; exitedAt?: number; closedAt?: number;
+  subagentModels?: { default?: string; allow?: string[] };
+};
+```
+
+An unknown overseer (no registry file and no live thread naming it) gets `error not_found`. A
+corrupt registry file gets `error internal` with a short message; never crash the hub. Also add
+`overseer.board` with the same reply `data` to the ctl op table, if cheap.
+
+### Starting an overseer from the phone (app behaviour; no extra hub op)
+
+The app spawns a headless session (`session.spawn`) with `name: "Overseer · <goal, first ~40 chars>"`
+and a first `prompt` that invokes the overseer skill with the goal. Use the command the hub's
+`commands.list` reports for the overseer skill (e.g. `/skill:overseer` or `/overseer`). If none is
+listed, send plain text that starts with "Act as overseer (use the overseer tool): ". The app
+appends the user's thread defaults to that prompt in plain words: thread model and thinking,
+thread window (`auto` or `headless`), subagent model policy, how many threads at most.
+"Add a thread" on an existing overseer sends that overseer a normal `session.prompt`
+(mode `auto`): "Start a new thread: <description>" plus the same defaults.
+
+### How phi's hub implements it
+
+Informative; the contract above is what binds.
+
+- **Registry index** (`src/remote/hub/overseers.ts`). The hub watches `<agentDir>/overseer/`
+  (fs.watch, 150 ms debounce) and also re-scans it every 5 s, which picks up a directory created
+  after the hub started. A scan stats every `<id>.json` (temp files `<id>.json.<hex>.tmp` are
+  skipped) and reads a file only when its mtime, size or inode changed; all I/O is async, one scan
+  runs at a time, and files over 8 MiB are not read. Records the overseer itself would reject
+  (no `sessionId`, unknown `backend` / `state`) are skipped; text fields are cut to one line.
+  `overseer.board` re-reads the requested file first if it changed.
+- **Corrupt files.** A file that does not parse is logged once in `hub.log`, keeps its last good
+  threads for `isOverseer`, `threadCounts` and past-session links, and makes `overseer.board`
+  answer `internal` (`overseer registry of <id> is unreadable: not valid JSON`) until it parses again.
+- **Counts.** The six buckets are disjoint and sum to `total`. Live status beats registry state: a
+  live thread counts as `working` (status working), else `error` (has `lastError`), else `idle`,
+  whatever its registry state. A thread that is not live counts as `closed` (registry state closed)
+  or `exited` (anything else). Live sessions naming the overseer that its registry does not list
+  yet count as live threads. The overseer's `session.upsert` is re-sent (throttled like any upsert,
+  500 ms) whenever its counts change: a thread registers, leaves, changes status or error, or the
+  registry file changes. A session cannot set `isOverseer` / `threadCounts` itself; the hub drops
+  them from what it sends. The control wire's `sessions.list`, `session.snapshot` and `status`
+  carry the same fields.
+- **Board.** A live thread's `cwd`, `model`, `thinking`, `status`, `activity` (`"<tool> <summary>"`,
+  only while working), `lastText`, `costUsd`, `contextPercent` and `lastActivityAt` come from its
+  live summary, and its `lastError` only from the live summary (a live thread without one has
+  none). Threads the registry does not list yet follow the registry's threads, oldest first, with
+  `state: "running"`. `name` is the overseer's live session name, else its stored session's title,
+  else the `overseer.name` a live thread reports.
+- **Past sessions.** `PastSession.overseer` is the live session's own `summary.overseer` when it
+  is live, else the registry that lists it (a thread in two registries: an open record beats a
+  closed one, then the newest); `name` is filled in as for the board.
+- **Spawn `name`.** Validated as for the control wire (one non-blank line of at most 200
+  characters, trimmed); anything else is `ack` `bad_request` and starts nothing. Apps still cannot
+  pass `appendSystemPrompt` or `env`.

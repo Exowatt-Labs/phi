@@ -181,7 +181,13 @@ describe("hello auth", () => {
 		const welcome = await app.hello(token);
 		expect(welcome).toEqual({
 			t: "welcome",
-			host: { name: "test-host", hubId: hub!.hubId, hubVersion: "9.9.9", protocol: 1, features: ["history"] },
+			host: {
+				name: "test-host",
+				hubId: hub!.hubId,
+				hubVersion: "9.9.9",
+				protocol: 1,
+				features: ["history", "overseer"],
+			},
 			deviceId,
 		});
 		const ctl = await ControlClient.connect();

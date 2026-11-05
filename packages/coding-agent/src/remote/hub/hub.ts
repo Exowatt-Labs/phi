@@ -23,8 +23,8 @@ import {
 } from "node:fs";
 import { connect as connectIpc, createServer as createIpcServer, type Socket } from "node:net";
 import { homedir, type NetworkInterfaceInfo } from "node:os";
-import { basename } from "node:path";
-import { getSessionsDir, VERSION } from "../../config.ts";
+import { basename, dirname, join } from "node:path";
+import { getAgentDir, getSessionsDir, VERSION } from "../../config.ts";
 import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubLogPath, hubSocketPath } from "../paths.ts";
 import {
 	type CommandInfo,
@@ -36,6 +36,7 @@ import {
 	type HubToControl,
 	type HubToSession,
 	type LiveEvent,
+	type OverseerBoardData,
 	type PairInfo,
 	type PastSession,
 	type PromptImage,
@@ -43,6 +44,7 @@ import {
 	REMOTE_DEFAULT_PORT,
 	REMOTE_FEATURE_SUBAGENTS,
 	REMOTE_HOST_FEATURE_HISTORY,
+	REMOTE_HOST_FEATURE_OVERSEER,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
 	type RemoteErrorCode,
@@ -86,6 +88,7 @@ import { createHttpLiteServer, type HttpHead, type HttpReply, type HttpRequest }
 import { type ModelCatalog, PhiModelCatalog } from "./models.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
 import { displayHostname, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
+import { boardData, boardThreads, countThreads, OverseerIndex, registryLink } from "./overseers.ts";
 import { PairCodes, RateLimiter } from "./pairing.ts";
 import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
 import {
@@ -117,6 +120,13 @@ export interface HubOptions {
 	version?: string;
 	/** Directory with persisted sessions, for `cwds.recent` and session history. */
 	sessionsDir?: string;
+	/**
+	 * Overseer registry files, for overseer summaries and `overseer.board`. Default: `overseer` next to
+	 * `sessionsDir` when that is set, else `<agentDir>/overseer`.
+	 */
+	overseerDir?: string;
+	/** Fallback poll of `overseerDir` besides fs.watch (default 5 s). */
+	overseerPollMs?: number;
 	/** `sessions.past` refreshes the history index first when it is older than this (default 2 s). */
 	historyMaxAgeMs?: number;
 	/**
@@ -196,6 +206,8 @@ interface SessionEntry {
 	pushTimer?: NodeJS.Timeout;
 	/** An app aborted the current run; the coming working → idle must not push. */
 	abortRequested?: boolean;
+	/** `threadCounts` of the last `session.upsert` broadcast ("" when it was not an overseer). */
+	overseerKey?: string;
 }
 
 interface AppClient {
@@ -450,6 +462,7 @@ export class Hub {
 	/** `session.resume`s in progress by session id; a second resume of one session joins the first. */
 	private readonly resumes = new Map<string, PendingResume>();
 	private readonly history: SessionHistoryIndex;
+	private readonly overseers: OverseerIndex;
 	private transcriptReads = 0;
 	private readonly transcriptQueue: (() => void)[] = [];
 	private readonly spawnGraceMs: number;
@@ -480,6 +493,13 @@ export class Hub {
 		this.models = options.modelCatalog ?? new PhiModelCatalog(this.home);
 		this.history = new SessionHistoryIndex({
 			sessionsDir: options.sessionsDir ?? getSessionsDir(),
+			log: (line) => this.log(line),
+		});
+		this.overseers = new OverseerIndex({
+			// Next to the sessions folder (both live in the agent dir; tests point sessionsDir at a temp dir).
+			dir:
+				options.overseerDir ??
+				(options.sessionsDir ? join(dirname(options.sessionsDir), "overseer") : join(getAgentDir(), "overseer")),
 			log: (line) => this.log(line),
 		});
 		this.pairLimiter = new RateLimiter(options.pairRateLimit?.limit ?? 5, options.pairRateLimit?.windowMs ?? 60_000);
@@ -554,6 +574,13 @@ export class Hub {
 			.catch((error: unknown) =>
 				this.log(`history index failed: ${error instanceof Error ? error.message : String(error)}`),
 			);
+		// Overseer registry files: a change re-publishes that overseer's summary (threadCounts).
+		this.overseers.watch(
+			(ids) => {
+				for (const id of ids) this.syncOverseer(id);
+			},
+			{ pollMs: this.opts.overseerPollMs },
+		);
 		if (!this.explicitBinds) {
 			this.rescanTimer = setInterval(() => void this.rescan(), this.opts.rescanIntervalMs ?? 30_000);
 			this.rescanTimer.unref?.();
@@ -592,6 +619,7 @@ export class Hub {
 		}
 		this.resumes.clear();
 		const historyClosed = this.history.close();
+		const overseersClosed = this.overseers.close();
 		for (const client of this.clients) client.ws.close(CLOSE_GOING_AWAY, "hub shutting down");
 		for (const entry of this.sessions.values()) {
 			if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
@@ -603,6 +631,7 @@ export class Hub {
 		}
 		for (const socket of this.ctlSockets) socket.end();
 		await historyClosed;
+		await overseersClosed;
 		await this.headless?.stopAll();
 		await this.closeServers();
 		for (const client of this.clients) client.ws.terminate();
@@ -1080,7 +1109,7 @@ export class Hub {
 				hubId: this.hubId,
 				hubVersion: this.version,
 				protocol: REMOTE_PROTOCOL_VERSION,
-				features: [REMOTE_HOST_FEATURE_HISTORY],
+				features: [REMOTE_HOST_FEATURE_HISTORY, REMOTE_HOST_FEATURE_OVERSEER],
 			},
 			deviceId: device.id,
 		});
@@ -1123,7 +1152,7 @@ export class Hub {
 				this.send(client, {
 					t: "sessions",
 					re: id,
-					sessions: this.sortedSummaries().filter((summary) => this.visibleTo(client, summary)),
+					sessions: this.presentAll(this.sortedSummaries().filter((summary) => this.visibleTo(client, summary))),
 				});
 				return;
 			case "session.subscribe":
@@ -1272,6 +1301,16 @@ export class Hub {
 				return;
 			case "session.close":
 				this.closeSession(client, id, f);
+				return;
+			case "overseer.board":
+				this.overseerBoard(f.sessionId).then(
+					(board) =>
+						"error" in board
+							? this.sendError(client, id, board.error.code, board.error.message)
+							: this.send(client, { t: "overseer.board", re: id, ...board }),
+					(error: unknown) =>
+						this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
 				return;
 			case "sessions.past":
 			case "session.transcript":
@@ -1507,6 +1546,15 @@ export class Hub {
 			const parsed = ctlSpawnExtras(f);
 			if ("error" in parsed) return waiter(parsed.error);
 			extra = parsed.args;
+		} else if (f.name !== undefined && f.name !== null) {
+			// Apps may name the session (an overseer started from the phone); nothing else of the ctl extras.
+			if (!isLineText(f.name, SPAWN_NAME_MAX)) {
+				return waiter({
+					code: "bad_request",
+					message: `name must be one non-blank line of at most ${SPAWN_NAME_MAX} characters`,
+				});
+			}
+			extra = { name: f.name.trim() };
 		}
 		const model = await this.checkModelArgs(f);
 		if ("error" in model) return waiter(model.error);
@@ -1620,8 +1668,19 @@ export class Hub {
 		}
 	}
 
-	private pastSession(session: IndexedSession): PastSession {
+	private pastSession(session: IndexedSession, threadsByOverseer: Map<string, SessionSummary[]>): PastSession {
 		const live = this.liveSession(session.sessionId);
+		let overseer = live?.summary.overseer ? { ...live.summary.overseer } : undefined;
+		if (!overseer) {
+			const link = this.overseers.linkOf(session.sessionId);
+			if (link) overseer = registryLink(link, undefined);
+		}
+		if (overseer && !overseer.name) {
+			const name = this.overseerName(overseer.sessionId, threadsByOverseer.get(overseer.sessionId) ?? []);
+			if (name) overseer.name = name;
+		}
+		const isOverseer =
+			this.overseers.hasThreads(session.sessionId) || (threadsByOverseer.get(session.sessionId)?.length ?? 0) > 0;
 		return {
 			sessionId: session.sessionId,
 			title: session.title,
@@ -1637,6 +1696,8 @@ export class Hub {
 				? { liveKind: live.summary.kind === "headless" ? ("headless" as const) : ("interactive" as const) }
 				: {}),
 			resumable: this.sessionReadable(session.path),
+			...(overseer ? { overseer } : {}),
+			...(isOverseer ? { isOverseer: true as const } : {}),
 		};
 	}
 
@@ -1669,10 +1730,11 @@ export class Hub {
 			cwd: typeof f.cwd === "string" ? f.cwd : undefined,
 		});
 		const { page, nextCursor } = pageAfter(matching, limit, cursor);
+		const threadsByOverseer = this.liveThreadsByOverseer();
 		this.send(client, {
 			t: "sessions.past",
 			re,
-			sessions: page.map((session) => this.pastSession(session)),
+			sessions: page.map((session) => this.pastSession(session, threadsByOverseer)),
 			...(nextCursor ? { nextCursor } : {}),
 			...(this.history.indexing ? { indexing: true } : {}),
 		});
@@ -1878,6 +1940,98 @@ export class Hub {
 		}
 	}
 
+	// ----------------------------------------------------------------------------------------
+	// Overseers: isOverseer / threadCounts, overseer.board (docs/remote-protocol.md, "Overseers")
+	// ----------------------------------------------------------------------------------------
+
+	private readonly liveSummary = (sessionId: string): SessionSummary | undefined =>
+		this.liveSession(sessionId)?.summary;
+
+	/** Live (non-subagent) sessions by the overseer their `summary.overseer` names. */
+	private liveThreadsByOverseer(): Map<string, SessionSummary[]> {
+		const map = new Map<string, SessionSummary[]>();
+		for (const entry of this.sessions.values()) {
+			const summary = entry.summary;
+			const overseer = summary.overseer?.sessionId;
+			if (!overseer || summary.kind === "subagent" || overseer === summary.sessionId) continue;
+			const list = map.get(overseer);
+			if (list) list.push(summary);
+			else map.set(overseer, [summary]);
+		}
+		return map;
+	}
+
+	private liveThreadsOf(overseerSessionId: string): SessionSummary[] {
+		const out: SessionSummary[] = [];
+		for (const entry of this.sessions.values()) {
+			const summary = entry.summary;
+			if (
+				summary.overseer?.sessionId === overseerSessionId &&
+				summary.kind !== "subagent" &&
+				summary.sessionId !== overseerSessionId
+			)
+				out.push(summary);
+		}
+		return out;
+	}
+
+	/** The summary apps see: an overseer's gets `isOverseer` and `threadCounts`. */
+	private present(summary: SessionSummary, threadsByOverseer?: Map<string, SessionSummary[]>): SessionSummary {
+		if (summary.kind === "subagent") return summary;
+		const id = summary.sessionId;
+		const registry = this.overseers.get(id)?.threads ?? [];
+		const liveThreads = threadsByOverseer ? (threadsByOverseer.get(id) ?? []) : this.liveThreadsOf(id);
+		if (registry.length === 0 && liveThreads.length === 0) return summary;
+		return { ...summary, isOverseer: true, threadCounts: countThreads(registry, liveThreads, this.liveSummary) };
+	}
+
+	private presentAll(summaries: SessionSummary[]): SessionSummary[] {
+		const threadsByOverseer = this.liveThreadsByOverseer();
+		return summaries.map((summary) => this.present(summary, threadsByOverseer));
+	}
+
+	/** Broadcast the entry's `session.upsert` (as `present` shows it). */
+	private publish(entry: SessionEntry): void {
+		const summary = this.present(entry.summary);
+		entry.overseerKey = summary.threadCounts ? JSON.stringify(summary.threadCounts) : "";
+		this.broadcastSession(summary, { t: "session.upsert", session: summary });
+	}
+
+	/** An overseer's threads may have changed: upsert it (throttled) when its counts did. */
+	private syncOverseer(overseerSessionId: string): void {
+		const entry = this.liveSession(overseerSessionId);
+		if (!entry) return;
+		const summary = this.present(entry.summary);
+		const key = summary.threadCounts ? JSON.stringify(summary.threadCounts) : "";
+		if (key !== (entry.overseerKey ?? "")) this.queueUpsert(entry);
+	}
+
+	/** The overseer's name: its live summary, else its stored session's title, else a thread's link. */
+	private overseerName(overseerSessionId: string, liveThreads: readonly SessionSummary[]): string | undefined {
+		const live = this.liveSession(overseerSessionId);
+		if (live) return live.summary.name;
+		const stored = this.history.peek(overseerSessionId);
+		if (stored) return stored.title;
+		return liveThreads.find((summary) => summary.overseer?.name)?.overseer?.name;
+	}
+
+	/** `overseer.board` (app frame and control op). */
+	private async overseerBoard(value: unknown): Promise<OverseerBoardData | { error: RemoteError }> {
+		const sid = str(value);
+		if (!sid || sid.length > 200) return { error: { code: "bad_request", message: "sessionId is required" } };
+		if (await this.overseers.refreshOne(sid)) this.syncOverseer(sid);
+		const file = this.overseers.get(sid);
+		const liveThreads = this.liveThreadsOf(sid);
+		if (file?.error) {
+			return { error: { code: "internal", message: `overseer registry of ${sid} is unreadable: ${file.error}` } };
+		}
+		if (!file && liveThreads.length === 0) {
+			return { error: { code: "not_found", message: `no overseer ${sid}` } };
+		}
+		const threads = boardThreads(file?.threads ?? [], liveThreads, this.liveSummary);
+		return boardData(sid, this.overseerName(sid, liveThreads), threads);
+	}
+
 	private closeSession(client: AppClient, re: string, f: Record<string, unknown>): void {
 		const t = "session.close";
 		const sid = this.requireSession(client, t, re, f);
@@ -2078,7 +2232,8 @@ export class Hub {
 		const entry: SessionEntry = { conn, summary, status: summary.status, lastUpsertAt: Date.now() };
 		this.sessions.set(id, entry);
 		if (!existing) this.log(`session ${id} registered (${summary.kind}, ${summary.cwd})`);
-		this.broadcast({ t: "session.upsert", session: summary });
+		this.publish(entry);
+		if (summary.overseer) this.syncOverseer(summary.overseer.sessionId);
 		// A resume waiting out the startup grace: the session is live after all.
 		const resume = this.resumes.get(id);
 		if (resume && !resume.spawnId) resume.wake?.();
@@ -2123,6 +2278,7 @@ export class Hub {
 			sessionId,
 			...(replacedBy && !isChild ? { replacedBy } : {}),
 		});
+		if (entry.summary.overseer) this.syncOverseer(entry.summary.overseer.sessionId);
 	}
 
 	/** `child.upsert`: a subagent session served by `conn`, under the session `conn` registered. */
@@ -2247,6 +2403,9 @@ export class Hub {
 		if (summary.subagents !== undefined && !isObject(summary.subagents)) delete summary.subagents;
 		if (summary.tmux !== undefined && (!isObject(summary.tmux) || typeof summary.tmux.session !== "string"))
 			delete summary.tmux;
+		// Overseer fields are the hub's to compute (registry + live threads), never a session's to claim.
+		delete summary.isOverseer;
+		delete summary.threadCounts;
 		// Overseer threads (sessions.list for the control wire): well-formed or absent.
 		const overseer = overseerLink(value.overseer);
 		if (overseer) summary.overseer = overseer;
@@ -2260,9 +2419,12 @@ export class Hub {
 	}
 
 	private updateSummary(entry: SessionEntry, summary: SessionSummary): void {
+		const before = entry.summary.overseer?.sessionId;
 		entry.summary = summary;
 		this.setStatus(entry, summary.status);
 		this.queueUpsert(entry);
+		if (before && before !== summary.overseer?.sessionId) this.syncOverseer(before);
+		if (summary.overseer) this.syncOverseer(summary.overseer.sessionId);
 	}
 
 	/** Fan out the entry's current summary, at most once per throttle window per session. */
@@ -2274,7 +2436,7 @@ export class Hub {
 			entry.upsertTimer = undefined;
 			if (this.sessions.get(entry.summary.sessionId) !== entry) return;
 			entry.lastUpsertAt = Date.now();
-			this.broadcastSession(entry.summary, { t: "session.upsert", session: entry.summary });
+			this.publish(entry);
 		};
 		if (wait <= 0) fire();
 		else entry.upsertTimer = setTimeout(fire, wait);
@@ -2291,6 +2453,7 @@ export class Hub {
 				entry.summary = { ...entry.summary, status, activity, lastActivityAt: Date.now() };
 				if (!activity) delete entry.summary.activity;
 				this.queueUpsert(entry);
+				if (entry.summary.overseer) this.syncOverseer(entry.summary.overseer.sessionId);
 			}
 			this.setStatus(entry, status);
 		} else if (event.type === "item.upsert" && isObject(event.item) && event.item.kind === "assistant") {
@@ -2399,6 +2562,7 @@ export class Hub {
 				case "session.history":
 				case "session.transcript":
 				case "session.resume":
+				case "overseer.board":
 					return await this.handleCtlSession(op.op, op as unknown as Record<string, unknown>, answer);
 				case "status":
 					return ok(this.status());
@@ -2432,9 +2596,13 @@ export class Hub {
 		if (op === "sessions.list") {
 			const all = f.subagents === true;
 			const data: CtlSessionsData = {
-				sessions: this.sortedSummaries().filter((summary) => all || summary.kind !== "subagent"),
+				sessions: this.presentAll(this.sortedSummaries().filter((summary) => all || summary.kind !== "subagent")),
 			};
 			return reply.ok(data);
+		}
+		if (op === "overseer.board") {
+			const board = await this.overseerBoard(f.sessionId);
+			return "error" in board ? reply.fail(board.error) : reply.ok(board);
 		}
 		if (op === "session.spawn") return this.startSpawn(f, this.ctlWaiter(reply), true);
 		if (op === "session.resume") return this.resume(f, this.ctlWaiter(reply), true);
@@ -2496,7 +2664,7 @@ export class Hub {
 									status: current.status,
 									...(current.summary.activity ? { activity: current.summary.activity } : {}),
 								},
-						summary: current.summary,
+						summary: this.present(current.summary),
 					};
 					reply.ok(snapshot);
 				});
@@ -2558,7 +2726,7 @@ export class Hub {
 				explicitBinds: this.explicitBinds !== undefined,
 			}),
 			startedAt: this.startedAt,
-			sessions: this.sortedSummaries(),
+			sessions: this.presentAll(this.sortedSummaries()),
 			devices: this.deviceInfos(),
 			apps: [...this.clients].filter((c) => c.deviceId).length,
 			appConnections: this.appConnections(),

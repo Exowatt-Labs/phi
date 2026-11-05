@@ -435,6 +435,11 @@ export class SessionHistoryIndex {
 		return this.current().byId.get(sessionId);
 	}
 
+	/** One indexed session by id, as the index knows it now (no refresh). */
+	peek(sessionId: string): IndexedSession | undefined {
+		return this.current().byId.get(sessionId);
+	}
+
 	/** Listed sessions matching `filter`, newest `modifiedAt` first (ties: session id, descending). */
 	list(filter: PastQuery = {}): IndexedSession[] {
 		const view = this.current();

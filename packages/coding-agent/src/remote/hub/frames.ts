@@ -11,6 +11,7 @@ import type {
 	LiveEvent,
 	LiveState,
 	ModelsPayload,
+	OverseerBoardData,
 	PastSession,
 	PromptImage,
 	PromptMode,
@@ -52,7 +53,17 @@ export type ClientFrame =
 	| { t: "session.setThinking"; id: string; sessionId: string; level: string }
 	| { t: "commands.list"; id: string; sessionId: string }
 	| { t: "cwds.recent"; id: string }
-	| { t: "session.spawn"; id: string; cwd: string; prompt?: string; provider?: string; modelId?: string }
+	| {
+			t: "session.spawn";
+			id: string;
+			cwd: string;
+			prompt?: string;
+			provider?: string;
+			modelId?: string;
+			thinkingLevel?: string;
+			/** Overseers (v1 addition): one line, ≤ 200 chars, passed as `--name`. */
+			name?: string;
+	  }
 	| { t: "session.close"; id: string; sessionId: string }
 	// Session history (v1 addition; hubs advertise it with welcome.host.features "history").
 	| { t: "sessions.past"; id: string; limit?: number; cursor?: string; query?: string; cwd?: string }
@@ -66,6 +77,8 @@ export type ClientFrame =
 			modelId?: string;
 			thinkingLevel?: string;
 	  }
+	// Overseers (v1 addition; hubs advertise it with welcome.host.features "overseer").
+	| { t: "overseer.board"; id: string; sessionId: string }
 	| { t: "push.register"; id: string; apnsToken: string; env: "sandbox" | "production"; bundleId: string }
 	| { t: "push.unregister"; id: string }
 	| { t: "focus"; sessionId: string | null };
@@ -106,7 +119,8 @@ export type HubFrame =
 	| { t: "commands"; re: string; sessionId: string; commands: CommandInfo[] }
 	| { t: "cwds"; re: string; cwds: string[] }
 	| { t: "sessions.past"; re: string; sessions: PastSession[]; nextCursor?: string; indexing?: boolean }
-	| { t: "session.transcript"; re: string; sessionId: string; items: TranscriptItem[]; hasMore: boolean };
+	| { t: "session.transcript"; re: string; sessionId: string; items: TranscriptItem[]; hasMore: boolean }
+	| ({ t: "overseer.board"; re: string } & OverseerBoardData);
 
 /** WebSocket close codes from the contract. */
 export const CLOSE_UNAUTHORIZED = 4401;

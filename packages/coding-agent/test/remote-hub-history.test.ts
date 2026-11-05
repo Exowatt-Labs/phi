@@ -208,7 +208,7 @@ async function startResumeHub(options: Partial<HubOptions> = {}): Promise<Hub> {
 }
 
 describe("capability", () => {
-	it("advertises history in welcome.host.features to every app, old ones included", async () => {
+	it("advertises history and overseer in welcome.host.features to every app, old ones included", async () => {
 		await startHub();
 		const { app, welcome } = await connectApp(); // an app that predates hello.features
 		expect(welcome.host).toEqual({
@@ -216,7 +216,7 @@ describe("capability", () => {
 			hubId: hub!.hubId,
 			hubVersion: "9.9.9",
 			protocol: 1,
-			features: ["history"],
+			features: ["history", "overseer"],
 		});
 		// Everything an old app does still works the same.
 		const session = await connectSession();
@@ -225,7 +225,7 @@ describe("capability", () => {
 		expect(list).toMatchObject({ t: "sessions", sessions: [{ sessionId: "live-1" }] });
 		expect(await request(app, { t: "nope.unknown" })).toMatchObject({ t: "error", code: "bad_request" });
 		const { welcome: other } = await connectApp(["subagents"]);
-		expect(other.host.features).toEqual(["history"]);
+		expect(other.host.features).toEqual(["history", "overseer"]);
 	});
 });
 

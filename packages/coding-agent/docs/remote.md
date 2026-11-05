@@ -99,12 +99,38 @@ app's recent-directories list shows only directories it could start a session in
 
 Only headless sessions can be closed from the phone. `phi remote stop` ends all of them.
 
-The app can also pick the new session's thinking level; the hub passes it as `--thinking`. There is
+The app can also pick the new session's thinking level; the hub passes it as `--thinking`, and
+name it (one line, at most 200 characters); the hub passes that as `--name`. There is
 no limit on how many headless sessions a hub runs; each one is a full phi process (about 100 MB of
 memory), so memory is what bounds it in practice. The hub holds about four file descriptors per
 headless session; phi's runtime raises its open-file soft limit at start, also under launchd (256
 soft by default) and systemd, so descriptors do not run out first. Sessions started together share the CPU, so the 30 s connect
 timeout grows by 1 s for every other session still starting.
+
+## Overseers on the phone
+
+An overseer is a phi session that starts and manages other phi sessions, its threads (see
+[Local control for agents](#local-control-for-agents-overseer)). Hubs since phi 1.4.0-exo.12 tell the
+app about them (`welcome.host.features` includes `overseer`):
+
+- An overseer's summary carries `isOverseer: true` and `threadCounts` (`total`, `working`, `idle`,
+  `error`, `exited`, `closed`), from its registry file (`~/.pi/agent/overseer/<id>.json`) merged
+  with the threads that are live right now. A live thread's status always wins over what the
+  registry last recorded. The hub re-sends the overseer's summary whenever a count changes: a thread
+  starts, ends, goes working or idle, errors, or the registry file changes (the hub watches the
+  folder and re-scans it every 5 s).
+- `overseer.board` returns every thread of one overseer, running, exited and closed, in the order
+  it started them: name, backend, folder, model, state, whether it is live, its status and current
+  tool, its last reply or error, cost and context. The app uses it for the overseer's board, and
+  for stepping into a thread: a live thread opens like any session, an exited one can be resumed.
+- Past sessions carry `overseer` (which overseer started this one, and the thread's name) and
+  `isOverseer`, so the phone can group them after the processes are gone.
+- The app starts an overseer as a headless session named `Overseer · <goal>` whose first prompt
+  invokes the overseer skill; no extra hub op is involved.
+
+The registry files are read-only to the hub. A file that does not parse is logged once in
+`hub.log`; its last good contents still count, and its board answers with an error until the
+overseer writes it again. Protocol: [remote-protocol.md](remote-protocol.md), "Overseers".
 
 ## Past sessions and resume
 
@@ -196,6 +222,7 @@ directory: the allowed roots (`--allow-root`) apply to the phone only.
 | `session.transcript` | `sessionId`, `before?`, `limit?` (default 120, at most 500) | `{ items, hasMore }` of any stored session, live or not. |
 | `session.resume` | `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `env?` | `{ sessionId, cwd, pid?, cwdFallback? }`, once the session is live. |
 | `session.close` | `sessionId`, `overseer?` | `{}` |
+| `overseer.board` | `sessionId` (the overseer) | `{ sessionId, name?, threads }`: its threads, registry and live merged, as the app's `overseer.board` ([remote-protocol.md](remote-protocol.md), "Overseers"). `not_found` for an unknown overseer, `internal` for an unreadable registry file. |
 
 The `status`, `pair.create`, `devices.list`, `devices.revoke`, `push.test` and `shutdown` ops of the
 `phi remote` commands use the same wire.
@@ -246,7 +273,8 @@ closed (`bad_request`).
 `PHI_OVERSEER_THREAD`), so an overseer can find its threads again after a restart. Every session
 reports `lastError` when its last assistant message ended in an error: one line of at most 200
 characters, gone once a later assistant message ends without one. An abort is not an error, nor is an
-error whose message is an abort's (`The operation was aborted.`).
+error whose message is an abort's (`The operation was aborted.`). The hub adds `isOverseer` and `threadCounts` to an
+overseer's summary (see [Overseers on the phone](#overseers-on-the-phone)).
 
 ### `phi remote ctl`
 
