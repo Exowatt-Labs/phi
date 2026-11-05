@@ -15,7 +15,15 @@
 
 import type { CtlSessionsData, CtlSnapshotData, SessionSummary } from "../../remote/protocol.ts";
 import type { HubConnection } from "./ctl.ts";
-import { clip, formatAge, formatBoard, IDLE_REPLY_LIMIT, lastAssistantText, oneLine } from "./format.ts";
+import {
+	clip,
+	formatAge,
+	formatBoard,
+	IDLE_REPLY_LIMIT,
+	lastAssistantModel,
+	lastAssistantText,
+	toolActivityText,
+} from "./format.ts";
 import { modelLabel } from "./model.ts";
 import { applySummary, type ThreadRegistry } from "./registry.ts";
 import type { OverseerEvent, ThreadRecord } from "./types.ts";
@@ -164,13 +172,20 @@ export class ThreadMonitor {
 		delete record.exitedAt;
 		applySummary(record, summary, now);
 		const base = { thread: record.name, sessionId: record.sessionId, at: now };
-		const model = summary.model
+		const current = summary.model
 			? modelLabel(`${summary.model.provider}/${summary.model.id}`, summary.thinkingLevel)
 			: undefined;
+		// Label a turn with the model it started on, not the one the thread has now (a `model`
+		// switch mid-turn applies from the next turn).
+		if (summary.status === "working" && record.turnModel === undefined && current) record.turnModel = current;
+		const turnModel = record.turnModel;
+		if (summary.status !== "working") delete record.turnModel;
+		const model = turnModel ?? current;
 
 		if (summary.lastError && summary.lastError !== record.notifiedError) {
 			record.notifiedError = summary.lastError;
-			this.expectIdle.delete(record.sessionId);
+			// The overseer aborted (or closed) this turn: however the turn ended, that is not news.
+			if (this.expectIdle.delete(record.sessionId) && summary.status !== "working") return undefined;
 			return {
 				...base,
 				kind: "error",
@@ -186,9 +201,7 @@ export class ThreadMonitor {
 				const quiet = now - summary.lastActivityAt;
 				if (quiet >= record.watch.stallMinutes * 60_000 && record.notifiedStallAt !== summary.lastActivityAt) {
 					record.notifiedStallAt = summary.lastActivityAt;
-					const tool = summary.activity
-						? ` (${oneLine(`${summary.activity.tool}${summary.activity.summary ? `  ${summary.activity.summary}` : ""}`, 100)})`
-						: "";
+					const tool = summary.activity ? ` (${toolActivityText(summary.activity, 100)})` : "";
 					return { ...base, kind: "stalled", summary: `working with no activity for ${formatAge(quiet)}${tool}` };
 				}
 			}
@@ -207,26 +220,34 @@ export class ThreadMonitor {
 		delete record.awaitingReplySince;
 		if (this.expectIdle.delete(record.sessionId)) return undefined;
 		if (!record.watch.onIdle) return undefined;
-		const reply = await this.lastReply(record, summary);
+		const { text: reply, model: replyModel } = await this.lastReply(record, summary);
+		// A turn never seen working: the model id stored on its reply wins over a different current
+		// model (switched since); its thinking level is unknown then, so none is shown.
+		const label = turnModel ?? (replyModel && replyModel !== summary.model?.id ? replyModel : current);
 		return {
 			...base,
 			kind: "idle",
-			summary: `turn finished${model ? ` · ${model}` : ""}${summary.usage?.costUsd !== undefined ? ` · $${summary.usage.costUsd.toFixed(2)}` : ""}`,
+			summary: `turn finished${label ? ` · ${label}` : ""}${summary.usage?.costUsd !== undefined ? ` · $${summary.usage.costUsd.toFixed(2)}` : ""}`,
 			text: reply
 				? clip(reply, IDLE_REPLY_LIMIT, `overseer read ${record.name} for the rest`)
 				: "(no reply text; read the thread for details)",
 		};
 	}
 
-	private async lastReply(record: ThreadRecord, summary: SessionSummary): Promise<string | undefined> {
+	/** The last reply and the model id stored on it (from the transcript tail). */
+	private async lastReply(
+		record: ThreadRecord,
+		summary: SessionSummary,
+	): Promise<{ text: string | undefined; model?: string }> {
 		try {
 			const snapshot = await this.host.hub.read<CtlSnapshotData>(
 				{ op: "session.snapshot", sessionId: record.sessionId, limit: 8 },
 				{ timeoutMs: 5000 },
 			);
-			return lastAssistantText(snapshot.items ?? []) ?? summary.lastText;
+			const items = snapshot.items ?? [];
+			return { text: lastAssistantText(items) ?? summary.lastText, model: lastAssistantModel(items) };
 		} catch {
-			return summary.lastText;
+			return { text: summary.lastText };
 		}
 	}
 

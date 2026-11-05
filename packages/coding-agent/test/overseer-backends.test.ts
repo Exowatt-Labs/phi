@@ -24,6 +24,7 @@ import {
 	parseForcaHandle,
 	parseForcaReady,
 	removeLaunchFiles,
+	renameForcaTerminal,
 	selectBackend,
 	shQuote,
 	tmuxSessionName,
@@ -387,6 +388,26 @@ describe("overseer terminals", () => {
 		]);
 	});
 
+	it("pins a FORCA tab title with terminal rename (argv, no shell) and reports a failure", async () => {
+		const run = fakeRunner([
+			{ match: (c) => c.command === "forca", result: { stdout: JSON.stringify({ ok: true, result: {} }) } },
+		]);
+		expect(await renameForcaTerminal(run, "term_42", "api $(x)")).toEqual({ ok: true });
+		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
+			["forca", "terminal", "rename", "--terminal", "term_42", "--title", "api $(x)", "--json"],
+		]);
+		const failing = fakeRunner([
+			{
+				match: () => true,
+				result: { code: 1, stdout: JSON.stringify({ ok: false, error: { message: "terminal_handle_stale" } }) },
+			},
+		]);
+		expect(await renameForcaTerminal(failing, "term_x", "api")).toEqual({
+			ok: false,
+			detail: "terminal_handle_stale",
+		});
+	});
+
 	it("closes FORCA tabs and tmux sessions", async () => {
 		const run = fakeRunner([
 			{ match: (c) => c.command === "forca", result: { stdout: JSON.stringify({ ok: true, result: {} }) } },
@@ -397,8 +418,17 @@ describe("overseer terminals", () => {
 			["forca", "terminal", "close", "--terminal", "term_42", "--tab", "--json"],
 			["tmux", "kill-session", "-t", "=phi-api"],
 		]);
-		const failing = fakeRunner([{ match: () => true, result: { code: 1, stderr: "can't find session" } }]);
-		expect(await closeTmuxSession(failing, "phi-x")).toEqual({ ok: false, detail: "can't find session" });
+		// Already gone (the launcher exec'd phi, which exited): closed, not a failure.
+		for (const stderr of [
+			"can't find session: phi-x",
+			"no server running on /tmp/tmux-1001/default",
+			"error connecting to /tmp/tmux-1001/default (No such file or directory)",
+		]) {
+			const gone = fakeRunner([{ match: () => true, result: { code: 1, stderr } }]);
+			expect(await closeTmuxSession(gone, "phi-x")).toEqual({ ok: true, gone: true });
+		}
+		const failing = fakeRunner([{ match: () => true, result: { code: 1, stderr: "permission denied" } }]);
+		expect(await closeTmuxSession(failing, "phi-x")).toEqual({ ok: false, detail: "permission denied" });
 	});
 
 	it("the default runner never throws and reports failures", async () => {

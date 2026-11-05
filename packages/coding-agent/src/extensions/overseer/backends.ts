@@ -5,7 +5,10 @@
  * clears the session metadata inherited from the overseer, exports the thread environment and
  * `exec`s the same phi invocation with a pre-generated `--session-id`. The prompt sits in a 0600
  * file next to it and is read with `"$(cat file)"`; no user text is ever interpolated into shell
- * code. Every external program runs through an argument-array `Runner` with a timeout.
+ * code. The prompt therefore ends up in phi's argv (visible in `ps`): phi has no prompt-file input
+ * that yields the same first user message (`@file` wraps the text in `<file name=…>` tags, and piped
+ * stdin switches phi to print mode). Every external program runs through an argument-array
+ * `Runner` with a timeout.
  */
 
 import { execFile } from "node:child_process";
@@ -360,6 +363,24 @@ export async function createTmuxSession(
 	throw new Error(`tmux new-session failed: ${last}`);
 }
 
+/**
+ * Pin a FORCA tab's title. `terminal create --title` only sets the tab's initial live title, which
+ * FORCA replaces with the agent's terminal title or its synthetic agent status ("phi ready") once
+ * phi runs; a rename sets the tab's custom title, which outranks both.
+ */
+export async function renameForcaTerminal(
+	run: Runner,
+	handle: string,
+	title: string,
+): Promise<{ ok: boolean; detail?: string }> {
+	const result = await run("forca", ["terminal", "rename", "--terminal", handle, "--title", title, "--json"], {
+		timeoutMs: 10_000,
+	});
+	const json = parseJson(result.stdout) as { ok?: unknown } | undefined;
+	if (result.code === 0 && json?.ok !== false) return { ok: true };
+	return { ok: false, detail: runFailure(result) };
+}
+
 /** Close a thread's FORCA tab. */
 export async function closeForcaTerminal(run: Runner, handle: string): Promise<{ ok: boolean; detail?: string }> {
 	const result = await run("forca", ["terminal", "close", "--terminal", handle, "--tab", "--json"], {
@@ -370,8 +391,20 @@ export async function closeForcaTerminal(run: Runner, handle: string): Promise<{
 	return { ok: false, detail: runFailure(result) };
 }
 
-/** Kill a thread's tmux session (exact name match). */
-export async function closeTmuxSession(run: Runner, session: string): Promise<{ ok: boolean; detail?: string }> {
+/**
+ * tmux's answers when the session is not there: the launcher `exec`s phi, so a thread that exited
+ * (or was closed over ctl) has already ended its tmux session, and the server with it when it was
+ * the last one.
+ */
+const TMUX_GONE = /can't find session|session not found|no server running|error connecting to .*no such file/i;
+
+/** Kill a thread's tmux session (exact name match); a session that is already gone counts as closed. */
+export async function closeTmuxSession(
+	run: Runner,
+	session: string,
+): Promise<{ ok: boolean; gone?: boolean; detail?: string }> {
 	const result = await run("tmux", ["kill-session", "-t", `=${session}`], { timeoutMs: 10_000 });
-	return result.code === 0 ? { ok: true } : { ok: false, detail: runFailure(result) };
+	if (result.code === 0) return { ok: true };
+	const detail = runFailure(result);
+	return TMUX_GONE.test(detail) ? { ok: true, gone: true } : { ok: false, detail };
 }

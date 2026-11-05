@@ -925,6 +925,7 @@ class ModelsImpl implements MutableModels {
 					);
 				},
 				observeModelRequest(model, guardedOptions, false),
+				options?.signal,
 			),
 		);
 	}
@@ -948,6 +949,7 @@ class ModelsImpl implements MutableModels {
 					return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
 				},
 				observeModelRequest(model, guardedOptions, false),
+				options?.signal,
 			),
 		);
 	}
@@ -976,6 +978,7 @@ class ModelsImpl implements MutableModels {
 				return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
 			},
 			observeModelRequest(model, options, true),
+			options?.signal,
 		);
 	}
 

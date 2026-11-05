@@ -23,6 +23,7 @@
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import type { TranscriptItem } from "../../remote/protocol.ts";
+import { OVERSEER_BOARD_ENTRY } from "../overseer/types.ts";
 
 export type UserItem = Extract<TranscriptItem, { kind: "user" }>;
 export type AssistantItem = Extract<TranscriptItem, { kind: "assistant" }>;
@@ -378,12 +379,22 @@ export function assistantLine(message: AssistantMessage): string | undefined {
 
 /**
  * `SessionSummary.lastError` of a finished assistant message: its error (`stopReason: "error"`),
- * one line, ≤200 chars; undefined for any other stop reason (an abort is not an error).
+ * one line, ≤200 chars; undefined for any other stop reason (an abort is not an error). An
+ * "error" whose message is an AbortError's ("The operation was aborted.") is an abort too: a
+ * provider that failed while the turn was being aborted reports it that way.
  */
 export function assistantError(message: AssistantMessage): string | undefined {
 	if (message.stopReason !== "error") return undefined;
 	const text = typeof message.errorMessage === "string" ? oneLine(message.errorMessage, SUMMARY_MAX_CHARS) : "";
+	if (isAbortErrorText(text)) return undefined;
 	return text || "Error";
+}
+
+/** The message of an AbortError (`DOMException`, Node/Bun, undici) or phi's own abort errors. */
+export function isAbortErrorText(text: string): boolean {
+	return /^(?:AbortError:\s*)?(?:the|this) operation was aborted\.?$|^request was aborted\.?$|^AbortError\b/i.test(
+		text.trim(),
+	);
 }
 
 /** First non-empty line of a user message, ≤60 chars. */
@@ -513,6 +524,13 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 			return entry.display
 				? [note(itemIds.entry(entry.id), entryTs(entry), entry.customType, customText(entry.content))]
 				: [];
+		case "custom": {
+			// Extension state, not shown, except `/threads`: the board it prints in the TUI must reach
+			// the phone and ctl snapshots too, or the command looks like it did nothing there.
+			if (entry.customType !== OVERSEER_BOARD_ENTRY) return [];
+			const text = isPlainObject(entry.data) ? nonEmpty(entry.data.text) : undefined;
+			return text ? [note(itemIds.entry(entry.id), entryTs(entry), "threads", text)] : [];
+		}
 		case "compaction":
 			// Prune markers summarize nothing away; the TUI does not show them either.
 			if (entry.mode === "prune" || !entry.summary) return [];

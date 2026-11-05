@@ -245,7 +245,8 @@ closed (`bad_request`).
 `overseer: { sessionId, name?, thread? }` (from `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`,
 `PHI_OVERSEER_THREAD`), so an overseer can find its threads again after a restart. Every session
 reports `lastError` when its last assistant message ended in an error: one line of at most 200
-characters, gone once a later assistant message ends without one. An abort is not an error.
+characters, gone once a later assistant message ends without one. An abort is not an error, nor is an
+error whose message is an abort's (`The operation was aborted.`).
 
 ### `phi remote ctl`
 

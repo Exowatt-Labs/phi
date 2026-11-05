@@ -2,7 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AgentMailMember, listMailRecords, type MailEnvelope } from "../src/extensions/agent-mail/transport.ts";
+import {
+	AgentMailMember,
+	listMailRecords,
+	type MailEnvelope,
+	mailContent,
+} from "../src/extensions/agent-mail/transport.ts";
 import {
 	deliverReport,
 	frameReport,
@@ -131,6 +136,11 @@ describe("report_to_overseer delivery", () => {
 		expect(inbox).toHaveLength(1);
 		expect(inbox[0].message).toBe("[thread api · question] Two schemas exist; use v2?");
 		expect(inbox[0].from).toMatchObject({ name: "api", cwd: "/tmp/work/api" });
+		// Marked as a thread report: the overseer's hint says overseer send, not agent_message.
+		expect(inbox[0].thread).toEqual({ name: "api", kind: "question" });
+		expect(mailContent(inbox[0])).toMatch(
+			/\nReply with overseer \{"action":"send","target":"api","message":"\.\.\."\} if a reply is needed/,
+		);
 		// The temporary member is gone again.
 		expect(listMailRecords(join(agentDir, "mail")).map((record) => record.sessionId)).toEqual([OVERSEER]);
 	});
@@ -151,6 +161,7 @@ describe("report_to_overseer delivery", () => {
 		expect(receipt.status).toBe("delivered");
 		expect(inbox[0].from.id).toBe(own.record.id);
 		expect(inbox[0].message).toBe("[thread api · done] Finished: tests pass.");
+		expect(inbox[0].thread).toEqual({ name: "api", kind: "done" });
 	});
 
 	it("says the overseer is not reachable when it is not an agent-mail member", async () => {

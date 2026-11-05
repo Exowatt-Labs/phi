@@ -22,6 +22,7 @@ import {
 	createForcaTerminal,
 	createTmuxSession,
 	removeLaunchFiles,
+	renameForcaTerminal,
 	selectBackend,
 	writeLaunchFiles,
 } from "./backends.ts";
@@ -34,6 +35,7 @@ import {
 	formatTranscript,
 	oneLine,
 	shortIds,
+	toolActivityText,
 } from "./format.ts";
 import { type ModelLookup, modelLabel, resolveModelRef, validateThinking } from "./model.ts";
 import { ThreadMonitor } from "./monitor.ts";
@@ -522,6 +524,12 @@ export class OverseerManager {
 			);
 		}
 		applySummary(record, summary, this.deps.now());
+		if (record.terminal) {
+			// Now that phi runs in the tab, pin its title to the thread name (best effort): FORCA
+			// otherwise shows phi's own title or its agent status ("phi ready").
+			const renamed = await renameForcaTerminal(this.deps.run, record.terminal, input.name);
+			if (!renamed.ok) input.progress(`could not set the FORCA tab title: ${renamed.detail}`);
+		}
 		// Its first turn (the prompt) is under way or about to start: report it when it ends.
 		record.awaitingReplySince = Math.max(this.deps.now(), summary.lastActivityAt);
 		return record;
@@ -637,9 +645,7 @@ export class OverseerManager {
 			items = snapshot.items ?? [];
 			hasMore = snapshot.hasMore === true;
 			const live = snapshot.summary ?? summary;
-			const activity = live.activity
-				? ` · ⚒ ${oneLine(`${live.activity.tool}${live.activity.summary ? `  ${live.activity.summary}` : ""}`, 80)}`
-				: "";
+			const activity = live.activity ? ` · ⚒ ${toolActivityText(live.activity, 80)}` : "";
 			const model = live.model
 				? ` · ${modelLabel(`${live.model.provider}/${live.model.id}`, live.thinkingLevel)}`
 				: "";
@@ -713,8 +719,20 @@ export class OverseerManager {
 		if (!model?.trim() && !thinking?.trim())
 			throw new Error('model needs "model" ("provider/id[:thinking]") and/or "thinking".');
 		let level = thinking?.trim() ? validateThinking(thinking) : undefined;
-		if (model?.trim()) {
-			const resolved = resolveModelRef(model, ctx.modelRegistry, thinking);
+		const resolved = model?.trim() ? resolveModelRef(model, ctx.modelRegistry, thinking) : undefined;
+		// A turn under way (or one this overseer is waiting on) keeps the label of the model it started
+		// on: the switch applies from the next turn, and the monitor may not have seen this one working.
+		if (record.turnModel === undefined) {
+			const live = await this.liveSummary(record.sessionId).catch(() => this.monitor.live.get(record.sessionId));
+			const before = live?.model
+				? modelLabel(`${live.model.provider}/${live.model.id}`, live.thinkingLevel)
+				: record.model
+					? modelLabel(record.model, record.thinking)
+					: undefined;
+			if (before && (live?.status === "working" || record.awaitingReplySince !== undefined))
+				record.turnModel = before;
+		}
+		if (resolved) {
 			await this.hub.call({
 				op: "session.setModel",
 				sessionId: record.sessionId,
@@ -790,31 +808,54 @@ export class OverseerManager {
 			steps.push("session was not live");
 		}
 		let terminalClosed = false;
+		// A tab or tmux session that could not be closed stays on the record (the user may close it).
+		const leftover: { terminal?: boolean; tmuxSession?: boolean } = {};
 		if (record.terminal) {
 			const result = await closeForcaTerminal(this.deps.run, record.terminal);
 			terminalClosed = result.ok;
+			leftover.terminal = !result.ok;
 			steps.push(result.ok ? `FORCA tab ${record.terminal} closed` : `FORCA tab close failed: ${result.detail}`);
 		}
 		if (record.tmuxSession) {
 			const result = await closeTmuxSession(this.deps.run, record.tmuxSession);
 			terminalClosed = terminalClosed || result.ok;
-			steps.push(result.ok ? `tmux ${record.tmuxSession} killed` : `tmux kill failed: ${result.detail}`);
+			leftover.tmuxSession = !result.ok;
+			steps.push(
+				result.gone
+					? `tmux ${record.tmuxSession} already ended`
+					: result.ok
+						? `tmux ${record.tmuxSession} killed`
+						: `tmux kill failed: ${result.detail}`,
+			);
 		}
 		if (summary && !ctlClosed && !terminalClosed) {
 			throw new Error(`Could not close "${record.name}": ${steps.join("; ")}.`);
 		}
-		this.markClosed(registry, record);
+		this.markClosed(registry, record, leftover);
 		return {
 			text: `Closed "${record.name}": ${steps.join("; ")}. Resume it later with overseer {action:"resume", target:"${record.sessionId}"}.`,
 			details: { action: "close", sessionId: record.sessionId, closed: true, steps },
 		};
 	}
 
-	private markClosed(registry: ThreadRegistry, record: ThreadRecord): void {
+	/**
+	 * Mark a thread closed. Its launch files are deleted and the launcher, FORCA tab and tmux session
+	 * are forgotten (they are gone, or were never this overseer's), except a tab or tmux session that
+	 * `leftover` says could not be closed.
+	 */
+	private markClosed(
+		registry: ThreadRegistry,
+		record: ThreadRecord,
+		leftover: { terminal?: boolean; tmuxSession?: boolean } = {},
+	): void {
 		record.state = "closed";
 		record.closedAt = this.deps.now();
 		record.lastStatus = undefined;
+		delete record.turnModel;
 		if (record.launcher) removeLaunchFiles(this.deps.agentDir(), record.sessionId);
+		delete record.launcher;
+		if (!leftover.terminal) delete record.terminal;
+		if (!leftover.tmuxSession) delete record.tmuxSession;
 		this.save(registry);
 	}
 

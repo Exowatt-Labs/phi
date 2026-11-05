@@ -82,6 +82,12 @@ export interface ThreadRecord {
 	/** Monitor bookkeeping, persisted so a restart does not repeat a notification. */
 	notifiedError?: string;
 	notifiedStallAt?: number;
+	/**
+	 * `provider/id[:thinking]` the current turn started on, recorded when the turn is first seen
+	 * working (or when `model` switches a working thread); labels that turn's idle/error event, so a
+	 * mid-turn switch does not relabel it. Cleared once the thread is seen not working.
+	 */
+	turnModel?: string;
 	/** Set when this overseer sent a message (or resumed with a prompt); cleared by the next turn seen. */
 	awaitingReplySince?: number;
 	exitedAt?: number;

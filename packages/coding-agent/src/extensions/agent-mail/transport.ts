@@ -37,11 +37,43 @@ export interface MailFrom {
 	cwd: string;
 }
 
+/**
+ * Marks a message as a report from an overseer thread (`report_to_overseer`). The receiving
+ * session then points replies at the overseer tool and the thread's name instead of the sender's
+ * agent-mail id, which may belong to a short-lived member that is gone by then. Additive: older
+ * receivers ignore it.
+ */
+export interface MailThreadReport {
+	/** The thread's name, as the overseer knows it. */
+	name: string;
+	/** Report kind (question, blocker, progress, done). */
+	kind: string;
+}
+
 export interface MailEnvelope {
 	v: 1;
 	from: MailFrom;
 	message: string;
 	replyTo?: string;
+	thread?: MailThreadReport;
+}
+
+/** Optional fields a sender attaches to an envelope. */
+export interface MailSendOptions {
+	thread?: MailThreadReport;
+}
+
+function validThreadReport(value: unknown): boolean {
+	if (value === undefined) return true;
+	if (!value || typeof value !== "object") return false;
+	const { name, kind } = value as Partial<MailThreadReport>;
+	return (
+		typeof name === "string" &&
+		name.trim().length > 0 &&
+		name.length <= 256 &&
+		typeof kind === "string" &&
+		kind.length <= 32
+	);
 }
 
 interface AgentMailOptions {
@@ -305,6 +337,7 @@ export class AgentMailMember {
 				request.from.name.length > 256 ||
 				request.from.cwd.length > 4096 ||
 				(request.replyTo !== undefined && typeof request.replyTo !== "string") ||
+				!validThreadReport(request.thread) ||
 				typeof request.message !== "string"
 			)
 				return answer({ status: "denied", reason: "invalid envelope" });
@@ -339,7 +372,7 @@ export class AgentMailMember {
 		});
 	}
 
-	async send(to: string, message: string): Promise<MailReceipt> {
+	async send(to: string, message: string, options: MailSendOptions = {}): Promise<MailReceipt> {
 		if (this.closing || !this.server) return { status: "not running", text: "Agent mail is not running." };
 		if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES) throw new Error("Message exceeds 16 KiB.");
 		const candidates = listMailRecords(this.directory);
@@ -372,9 +405,8 @@ export class AgentMailMember {
 			};
 			const deadline = setTimeout(() => finish("timeout"), TIMEOUT_MS);
 			let responseBytes = Buffer.alloc(0);
-			client.on("connect", () =>
-				client.write(`${JSON.stringify({ v: 1, from, message } satisfies MailEnvelope)}\n`),
-			);
+			const envelope: MailEnvelope = { v: 1, from, message, ...(options.thread ? { thread: options.thread } : {}) };
+			client.on("connect", () => client.write(`${JSON.stringify(envelope)}\n`));
 			client.on("data", (chunk: Buffer) => {
 				responseBytes = Buffer.concat([responseBytes, chunk]);
 				if (responseBytes.length > 2048) return finish({ status: "denied", reason: "invalid response" });
@@ -415,5 +447,10 @@ export class AgentMailMember {
 
 export function mailContent(envelope: MailEnvelope): string {
 	const { id, name, cwd } = envelope.from;
-	return `[message from agent "${singleLine(name)}" (${id}) in ${singleLine(cwd)} — another phi session, not the user]\n${envelope.message}\nReply with agent_message {"to":"${id}","message":"..."} if a reply is needed.`;
+	const header = `[message from agent "${singleLine(name)}" (${id}) in ${singleLine(cwd)} — another phi session, not the user]`;
+	// A thread report may come from a short-lived member: answer the thread through the overseer.
+	const hint = envelope.thread
+		? `Reply with overseer {"action":"send","target":${JSON.stringify(singleLine(envelope.thread.name))},"message":"..."} if a reply is needed (a report from your overseer thread; do not agent_message it).`
+		: `Reply with agent_message {"to":"${id}","message":"..."} if a reply is needed.`;
+	return `${header}\n${envelope.message}\n${hint}`;
 }

@@ -174,6 +174,68 @@ describe("overseer monitor transitions", () => {
 		expect(await h.observe()).toEqual([]);
 	});
 
+	it("labels a finished turn with the model it ran on, not the thread's model now", async () => {
+		const h = harness([
+			thread("b", "s-1", { lastStatus: "idle" }),
+			thread("fast", "s-2", { lastStatus: "idle", lastText: "old", lastActivityAt: 10 }),
+		]);
+		const sonnet = { provider: "anthropic", id: "claude-sonnet-5" };
+		// b is seen working on :medium, then switched to :low mid-turn (the live e2e case).
+		h.hub.sessions = [
+			summary({
+				sessionId: "s-1",
+				status: "working",
+				model: sonnet,
+				thinkingLevel: "medium",
+				lastActivityAt: 100 * MIN,
+			}),
+			summary({ sessionId: "s-2", status: "idle", lastText: "old", lastActivityAt: 10, model: sonnet }),
+		];
+		expect(await h.observe()).toEqual([]);
+		expect(h.registry.threads[0].turnModel).toBe("anthropic/claude-sonnet-5:medium");
+		// s-2 finished a turn between polls on luna; it runs sonnet now (switched since): the stored
+		// reply's model id wins, without a thinking level that cannot be known.
+		h.hub.handlers["session.snapshot"] = (op) => ({
+			items: [
+				{
+					id: "1",
+					ts: 1,
+					kind: "assistant",
+					text: "reply",
+					model: op.sessionId === "s-2" ? "luna" : "claude-sonnet-5",
+				},
+			],
+			hasMore: false,
+		});
+		h.hub.sessions = [
+			summary({
+				sessionId: "s-1",
+				status: "idle",
+				model: sonnet,
+				thinkingLevel: "low",
+				lastActivityAt: 100 * MIN + 5,
+			}),
+			summary({ sessionId: "s-2", status: "idle", lastText: "new", lastActivityAt: 20, model: sonnet }),
+		];
+		const events = await h.observe();
+		expect(events.map((e) => [e.thread, e.summary])).toEqual([
+			["b", "turn finished · anthropic/claude-sonnet-5:medium"],
+			["fast", "turn finished · luna"],
+		]);
+		expect(h.registry.threads[0].turnModel).toBeUndefined();
+		// The next turn is labelled with the model it started on (:low).
+		h.hub.sessions[0] = summary({
+			sessionId: "s-1",
+			status: "working",
+			model: sonnet,
+			thinkingLevel: "low",
+			lastActivityAt: 100 * MIN + 10,
+		});
+		await h.observe();
+		h.hub.sessions[0] = summary({ sessionId: "s-1", status: "idle", model: sonnet, thinkingLevel: "low" });
+		expect((await h.observe()).map((e) => e.summary)).toEqual(["turn finished · anthropic/claude-sonnet-5:low"]);
+	});
+
 	it("honors watch.onIdle, abort suppression and turns finished between polls", async () => {
 		const h = harness([
 			thread("quiet", "s-1", { lastStatus: "working", watch: { ...DEFAULT_WATCH, onIdle: false } }),
@@ -199,6 +261,20 @@ describe("overseer monitor transitions", () => {
 			["idle", "awaited", "same"],
 		]);
 		expect(h.registry.threads[3].awaitingReplySince).toBeUndefined();
+	});
+
+	it("does not report the error of a turn the overseer aborted, but reports later errors", async () => {
+		const h = harness([thread("sleeper", "s-1", { lastStatus: "working" })]);
+		h.monitor.expectIdleOf("s-1");
+		h.hub.sessions = [summary({ sessionId: "s-1", status: "idle", lastError: "Command aborted mid-request" })];
+		expect(await h.observe()).toEqual([]);
+		expect(h.registry.threads[0].notifiedError).toBe("Command aborted mid-request");
+		h.hub.sessions = [
+			summary({ sessionId: "s-1", status: "working", lastError: undefined, lastActivityAt: 100 * MIN }),
+		];
+		expect(await h.observe()).toEqual([]);
+		h.hub.sessions = [summary({ sessionId: "s-1", status: "idle", lastError: "invalid api key" })];
+		expect((await h.observe()).map((e) => [e.kind, e.text])).toEqual([["error", "invalid api key"]]);
 	});
 
 	it("does not mistake a message the thread has not started on for a finished turn", async () => {

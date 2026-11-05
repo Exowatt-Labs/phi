@@ -46,20 +46,16 @@ export function formatCost(cost: number | undefined): string {
 }
 
 /**
- * Shortest prefix (at least 8 chars) of each id that no other id shares. UUIDv7 ids created within
- * a minute share their first 8 characters, so a fixed 8-char id would be ambiguous.
+ * One prefix length for every id of a board: the shortest length (at least 8) at which all the
+ * prefixes differ. UUIDv7 ids created within a minute share their first 8 characters, so a fixed
+ * 8-char id would be ambiguous; per-id minimal prefixes of different lengths read like misprints.
  */
 export function shortIds(ids: readonly string[]): Map<string, string> {
 	const unique = [...new Set(ids)];
-	const out = new Map<string, string>();
-	for (const id of unique) {
-		let length = Math.min(8, id.length);
-		while (length < id.length && unique.some((other) => other !== id && other.startsWith(id.slice(0, length)))) {
-			length++;
-		}
-		out.set(id, id.slice(0, length));
-	}
-	return out;
+	const longest = Math.max(0, ...unique.map((id) => id.length));
+	let length = Math.min(8, longest);
+	while (length < longest && new Set(unique.map((id) => id.slice(0, length))).size < unique.length) length++;
+	return new Map(unique.map((id) => [id, id.slice(0, length)]));
 }
 
 /** Aligned plain-text table; the last column is not padded. */
@@ -90,9 +86,19 @@ export function threadHealth(record: ThreadRecord, live: SessionSummary | undefi
 	return "ok";
 }
 
+/**
+ * The running tool as one line. The session's activity summary already starts with the tool's name
+ * (`bash  npm test`), so the name is added only when it does not.
+ */
+export function toolActivityText(activity: { tool: string; summary?: string }, max: number): string {
+	const summary = activity.summary?.trim();
+	if (!summary) return oneLine(activity.tool, max);
+	return oneLine(summary.startsWith(activity.tool) ? summary : `${activity.tool}  ${summary}`, max);
+}
+
 function activityLine(summary: SessionSummary | undefined, record: ThreadRecord): string {
 	if (summary?.status === "working" && summary.activity) {
-		return `⚒ ${oneLine(`${summary.activity.tool}${summary.activity.summary ? `  ${summary.activity.summary}` : ""}`, 100)}`;
+		return `⚒ ${toolActivityText(summary.activity, 100)}`;
 	}
 	const error = summary?.lastError ?? (record.state !== "running" ? record.lastError : undefined);
 	if (error) return `error: ${oneLine(error, 140)}`;
@@ -223,6 +229,15 @@ export function lastAssistantText(items: readonly TranscriptItem[]): string | un
 	for (let index = items.length - 1; index >= 0; index--) {
 		const item = items[index];
 		if (item.kind === "assistant" && !item.streaming && item.text.trim()) return item.text.trim();
+	}
+	return undefined;
+}
+
+/** Model id stored on the last finished assistant message of a transcript tail. */
+export function lastAssistantModel(items: readonly TranscriptItem[]): string | undefined {
+	for (let index = items.length - 1; index >= 0; index--) {
+		const item = items[index];
+		if (item.kind === "assistant" && !item.streaming) return item.model || undefined;
 	}
 	return undefined;
 }

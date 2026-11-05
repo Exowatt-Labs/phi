@@ -148,7 +148,14 @@ export async function deliverReport(options: ReportOptions): Promise<ReportRecei
 			await temporary.start();
 			sender = temporary;
 		}
-		const receipt = await sender.send(target.id, framed);
+		// The marker makes the overseer's reply hint name this thread (overseer send), not this
+		// member's agent-mail id: a temporary member is gone by the time the overseer answers.
+		const threadName = options.threadName.trim().slice(0, 256);
+		const receipt = await sender.send(
+			target.id,
+			framed,
+			threadName ? { thread: { name: threadName, kind: options.kind } } : {},
+		);
 		if (receipt.status === "delivered") {
 			return {
 				status: "delivered",

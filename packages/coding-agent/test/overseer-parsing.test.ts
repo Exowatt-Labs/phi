@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { formatAge, formatEvents, formatTranscript, shortIds, table } from "../src/extensions/overseer/format.ts";
+import {
+	formatAge,
+	formatEvents,
+	formatTranscript,
+	shortIds,
+	table,
+	toolActivityText,
+} from "../src/extensions/overseer/format.ts";
 import {
 	frameSend,
 	normalizeSubagentModels,
@@ -184,11 +191,30 @@ describe("overseer framing and env", () => {
 });
 
 describe("overseer text formatting", () => {
-	it("short ids grow until unique (UUIDv7 ids share their first 8 chars)", () => {
+	it("names the running tool once, whether or not the session's summary starts with it", () => {
+		// What a live session sends: toolSummary() output, which starts with the tool's name.
+		expect(toolActivityText({ tool: "bash", summary: "bash  sleep 200 && echo slept" }, 100)).toBe(
+			"bash sleep 200 && echo slept",
+		);
+		expect(toolActivityText({ tool: "bash", summary: "npm test" }, 100)).toBe("bash npm test");
+		expect(toolActivityText({ tool: "read" }, 100)).toBe("read");
+	});
+
+	it("short ids use one length per board: the shortest (at least 8) that keeps every id unique", () => {
 		const ids = shortIds(["0190aaaa-1111", "0190aaaa-2222", "0191ffff-0000"]);
 		expect(ids.get("0190aaaa-1111")).toBe("0190aaaa-1");
 		expect(ids.get("0190aaaa-2222")).toBe("0190aaaa-2");
-		expect(ids.get("0191ffff-0000")).toBe("0191ffff");
+		expect(ids.get("0191ffff-0000")).toBe("0191ffff-0");
+		// The live e2e board showed 01a1a8ee-c0 / -cd / -d; c0 vs cd needs 11 characters, so all get 11.
+		const live = shortIds([
+			"01a1a8ee-c0f6-7033-af7a-e18a9c2c6966",
+			"01a1a8ee-cdcf-7358-af10-83abb51e0305",
+			"01a1a8ee-d587-757c-afb6-b73db427b978",
+		]);
+		expect([...live.values()]).toEqual(["01a1a8ee-c0", "01a1a8ee-cd", "01a1a8ee-d5"]);
+		expect([...shortIds(["0190aaaa-1111", "0191ffff-0000"]).values()]).toEqual(["0190aaaa", "0191ffff"]);
+		expect([...shortIds(["abc", "abd"]).values()]).toEqual(["abc", "abd"]);
+		expect(shortIds([]).size).toBe(0);
 	});
 
 	it("ages, tables and transcripts are compact", () => {

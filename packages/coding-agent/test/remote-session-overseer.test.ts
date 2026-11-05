@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "../src/core/extensions/types.ts";
 import { overseerFromEnv, SessionBridge } from "../src/extensions/remote/bridge.ts";
 import type { LinkLike } from "../src/extensions/remote/link.ts";
-import { assistantError } from "../src/extensions/remote/transcript.ts";
+import { assistantError, storedTranscript } from "../src/extensions/remote/transcript.ts";
 import type { SessionToHub } from "../src/remote/protocol.ts";
 
 type Frame = any;
@@ -178,6 +178,38 @@ describe("last error", () => {
 		for (const stopReason of ["stop", "length", "toolUse", "aborted"]) {
 			expect(assistantError(assistant({ stopReason, errorMessage: "x" }) as never)).toBeUndefined();
 		}
+	});
+
+	it("assistantError treats an AbortError's message as an abort, not an error", () => {
+		for (const errorMessage of [
+			"The operation was aborted.",
+			"The operation was aborted",
+			"This operation was aborted",
+			"AbortError: The operation was aborted.",
+			"Request was aborted",
+		]) {
+			expect(assistantError(assistant({ stopReason: "error", errorMessage }) as never)).toBeUndefined();
+		}
+		expect(
+			assistantError(
+				assistant({ stopReason: "error", errorMessage: "upstream: the operation was aborted by peer" }) as never,
+			),
+		).toBe("upstream: the operation was aborted by peer");
+	});
+});
+
+describe("/threads over the phone and ctl", () => {
+	it("shows the overseer board entry as a note and keeps other custom entries hidden", () => {
+		const base = { parentId: null, timestamp: "2026-11-04T23:46:00.000Z" };
+		const branch = [
+			{ ...base, type: "custom", id: "e1", customType: "workspace-state", data: { text: "hidden" } },
+			{ ...base, type: "custom", id: "e2", customType: "overseer-board", data: { text: "NAME  ID\nt-a   01a1" } },
+			{ ...base, type: "custom", id: "e3", customType: "overseer-board", data: { text: "  " } },
+		];
+		const { items } = storedTranscript(branch as never, { limit: 10 });
+		expect(items).toEqual([
+			expect.objectContaining({ kind: "note", label: "threads", text: "NAME  ID\nt-a   01a1" }),
+		]);
 	});
 });
 

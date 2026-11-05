@@ -233,6 +233,12 @@ describe("overseer spawn", () => {
 			`sh '${launcher}'`,
 			"--json",
 		]);
+		// Once phi registered, the tab title is pinned (FORCA would show "phi ready" otherwise).
+		const rename = run.calls.filter((c) => c.args[1] === "rename");
+		expect(rename.map((c) => [c.command, ...c.args])).toEqual([
+			["forca", "terminal", "rename", "--terminal", "term_api", "--title", "api", "--json"],
+		]);
+		expect(run.calls.indexOf(rename[0])).toBeGreaterThan(run.calls.indexOf(create));
 		expect(stored()[0]).toMatchObject({
 			terminal: "term_api",
 			launcher,
@@ -378,6 +384,26 @@ describe("overseer thread control", () => {
 		await expect(m.call({ action: "model", target: "api" })).rejects.toThrow(/needs "model"/);
 	});
 
+	it("keeps the label of the model a running turn started on when the model is switched", async () => {
+		const sonnet = { provider: "anthropic", id: "claude-sonnet-5" };
+		const OTHER_ID = "0190cccc-2222-7000-8000-000000000002";
+		const { hub, m } = await withThreads(
+			[record("b", THREAD_ID), record("idle", OTHER_ID)],
+			[
+				summary({ sessionId: THREAD_ID, status: "working", model: sonnet, thinkingLevel: "medium" }),
+				summary({ sessionId: OTHER_ID, status: "idle", model: sonnet, thinkingLevel: "medium" }),
+			],
+		);
+		await m.call({ action: "model", target: "b", thinking: "low" });
+		await m.call({ action: "model", target: "idle", thinking: "low" });
+		expect(hub.ops("session.setThinking").map((op) => op.level)).toEqual(["low", "low"]);
+		expect(stored().map((thread) => [thread.name, thread.thinking, thread.turnModel])).toEqual([
+			["b", "low", "anthropic/claude-sonnet-5:medium"],
+			// Idle: its next turn runs on the new model, so nothing is pinned.
+			["idle", "low", undefined],
+		]);
+	});
+
 	it("closes a FORCA thread: abort, ctl close with the overseer id, wait, close the tab", async () => {
 		const run = fakeRunner([
 			{ match: (c) => c.command === "forca", result: { stdout: JSON.stringify({ ok: true, result: {} }) } },
@@ -405,7 +431,30 @@ describe("overseer thread control", () => {
 			`Closed "api": aborted its turn; session closed; FORCA tab term_api closed. Resume it later with overseer {action:"resume", target:"${THREAD_ID}"}.`,
 		);
 		expect(stored()[0]).toMatchObject({ state: "closed" });
+		// The launch files and the tab are gone: the record forgets them.
+		expect(stored()[0]).not.toHaveProperty("launcher");
+		expect(stored()[0]).not.toHaveProperty("terminal");
 		expect(m.statuses.at(-1)).toBeUndefined();
+	});
+
+	it("keeps only a tab that could not be closed on the closed record", async () => {
+		const run = fakeRunner([{ match: (c) => c.command === "forca", result: { code: 1, stderr: "runtime offline" } }]);
+		const launcher = join(agentDir, "overseer", "launch", `${THREAD_ID}.sh`);
+		const { hub, m } = await withThreads(
+			[record("api", THREAD_ID, { backend: "forca", terminal: "term_api", launcher, turnModel: "x/y:low" })],
+			[summary({ sessionId: THREAD_ID, overseer: MINE })],
+			{ run },
+		);
+		hub.handlers["session.close"] = () => {
+			hub.sessions = [];
+			return {};
+		};
+		const result = await m.call({ action: "close", target: "api" });
+		expect(result.text).toContain("session closed; FORCA tab close failed: runtime offline");
+		const closed = stored()[0];
+		expect(closed).toMatchObject({ state: "closed", terminal: "term_api" });
+		expect(closed).not.toHaveProperty("launcher");
+		expect(closed).not.toHaveProperty("turnModel");
 	});
 
 	it("still closes the terminal when an older hub refuses the ctl close", async () => {
@@ -424,6 +473,25 @@ describe("overseer thread control", () => {
 			"ctl close refused: hub session.close: forbidden: not your thread; tmux phi-api killed",
 		);
 		expect(stored()[0].state).toBe("closed");
+	});
+
+	it("reports a tmux session that ended with its phi as already ended, not as a failed kill", async () => {
+		const run = fakeRunner([
+			{
+				match: (c) => c.command === "tmux",
+				result: { code: 1, stderr: "no server running on /tmp/tmux-1001/default" },
+			},
+		]);
+		const { m } = await withThreads(
+			[record("api", THREAD_ID, { backend: "tmux", tmuxSession: "phi-api" })],
+			[summary({ sessionId: THREAD_ID, overseer: MINE })],
+			{ run },
+		);
+		const result = await m.call({ action: "close", target: "api" });
+		expect(result.text).toContain("session closed; tmux phi-api already ended");
+		expect(result.text).not.toContain("kill failed");
+		expect(stored()[0].state).toBe("closed");
+		expect(stored()[0]).not.toHaveProperty("tmuxSession");
 	});
 
 	it("closes a headless thread through the hub only, and fails loudly when nothing closed it", async () => {

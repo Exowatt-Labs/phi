@@ -39,7 +39,11 @@ export default function agentMailExtension(pi: ExtensionAPI): void {
 							customType: "agent_mail",
 							content: mailContent(envelope),
 							display: true,
-							details: { from: envelope.from, replyTo: envelope.replyTo },
+							details: {
+								from: envelope.from,
+								replyTo: envelope.replyTo,
+								...(envelope.thread ? { thread: envelope.thread } : {}),
+							},
 						},
 						{ deliverAs: "steer", triggerTurn: true },
 					);

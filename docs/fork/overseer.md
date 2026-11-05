@@ -94,7 +94,8 @@ threads in this overseer's registry (spawned or adopted; `resume` also closed on
  "prompt":"Add filter params to GET /items. Done when `npm test -- items` passes."}
 ```
 
-`list` prints one row per unclosed thread: name, short ID, backend (`*` = adopted), status
+`list` prints one row per unclosed thread: name, short ID (one length per board: the shortest
+prefix of at least 8 characters that keeps every ID on the board unique), backend (`*` = adopted), status
 (working/idle), health (`ok`, `starting`, `stalled`, `error`, `exited`, `missing`), model
 and thinking, cost, context %, age and time since last activity, then a line with the
 current tool, the last error or the last reply. Closed threads are counted, not shown.
@@ -118,11 +119,14 @@ reply arrives as an `idle` event.
 overseer's ID does `close` end the session, headless or interactive: it aborts a working
 turn, sends ctl `session.close` with that ID, waits up to 5 s for the session to leave the
 hub, then closes its known FORCA tab (`forca terminal close --terminal <handle> --tab
---json`) or tmux session (`tmux kill-session -t =<session>`). For every other live session
+--json`) or tmux session (`tmux kill-session -t =<session>`; a tmux session that already ended with
+its phi counts as closed). For every other live session
 (adopted, phone-started or another overseer's), it only aborts a working turn and stops
 watching; it never ends that session or closes its terminal. Its record stays in the
-registry as `closed` and its launch files are deleted; `resume` can bring it back once it
-is no longer live.
+registry as `closed`, its launch files are deleted and the record drops its `launcher`,
+`terminal` and `tmuxSession` fields (a FORCA tab or tmux session that could not be closed is
+kept, so `resume` can still close the tab); `resume` can bring it back once it is no longer
+live.
 
 ## Backends
 
@@ -146,7 +150,9 @@ these `CARRIED_ENV_KEYS` when set: `PI_REMOTE_DIR`, `PHI_CODING_AGENT_DIR`,
 overseer's process cwd, so the thread reaches the same hub, agent mail and session
 directory. It `exec`s the same phi invocation as the overseer
 with `--session-id <id> --model … --thinking … --name <name>` and `-- "$(cat <prompt
-file>)"`. Then:
+file>)"`. The prompt text is therefore in phi's argv (visible in `ps`): phi has no prompt-file
+input that gives the same first user message (`@file` wraps the text in `<file name=…>` tags,
+and piped stdin switches phi to print mode). Then:
 
 ```sh
 forca terminal create --worktree path:<cwd> --title <name> --command "sh <launcher>" --json
@@ -154,6 +160,12 @@ forca terminal create --worktree path:<cwd> --title <name> --command "sh <launch
 tmux new-session -d -s phi-<name> -c <cwd> "sh <launcher>"
 # the name keeps [A-Za-z0-9_-] (40 chars); a duplicate is retried as phi-<name>-<last 6 of id>
 ```
+
+`--title` only sets a FORCA tab's initial title, which FORCA replaces with phi's own terminal
+title or its agent status (`phi ready`). So once a FORCA thread has registered, the overseer
+pins the tab title with `forca terminal rename --terminal <handle> --title <name> --json`
+(best effort; a failure is a progress note, not a spawn error). The tab shows the thread name;
+`forca terminal list` still reports the latest terminal title.
 
 The overseer records the thread, then waits up to 60 s for the session ID to register with
 the hub (a tmux session that disappears first fails the spawn as "exited before
@@ -172,7 +184,7 @@ thread transitions:
 | Event | When |
 |---|---|
 | `idle` | working → idle, or a turn that started and ended between polls; with the last reply (≤ 1,500 chars); only when `watch.onIdle`; not for an idle the overseer caused (`abort`, `close`) |
-| `error` | the thread's `lastError` appears (the last turn ended in an error); once per distinct error |
+| `error` | the thread's `lastError` appears (the last turn ended in an error); once per distinct error; not for a turn the overseer aborted or closed |
 | `stalled` | still working and `lastActivityAt` has not moved for `stallMinutes`; once per stall |
 | `exited` | a thread that registered before left the hub and its process (pid) is gone |
 | `heartbeat` | a board digest every `heartbeatMinutes` (smallest across threads; opt-in) while any thread is working |
@@ -191,10 +203,17 @@ it. Its content:
 Reply with overseer {action:"send", target:"<thread>", message}; inspect with overseer {action:"read", target:"<thread>"}. These are thread reports, not user messages.
 ```
 
+The model in an `idle` or `error` line is the one the turn started on (recorded when the
+monitor first sees the turn working, or when `model` switches a working thread), so a switch
+mid-turn does not relabel it. For a turn that started and ended between two polls on a model
+that has changed since, the line shows the model ID stored on its reply, without a thinking
+level.
+
 Updates sort `error`, `stalled`, `exited`, `idle`; a heartbeat adds `── heartbeat · N
 threads (M working)` and the board (alone, the first line is `[overseer] heartbeat · …`).
 With a UI, the footer shows a status such as `threads 2 working · 1 idle` (or `threads N ·
-hub offline`); `/threads` prints the board.
+hub offline`); `/threads` prints the board, in the terminal and, as a `threads` note, on the phone
+and in ctl snapshots.
 
 ## Registry
 
@@ -246,7 +265,9 @@ characters. The report travels by [agent mail](agent-messaging.md#cross-thread-a
 to the (oldest) live member whose session ID is the overseer's, framed `[thread <name> ·
 <kind>] …`. It is sent from the thread's own agent-mail member, or, when the thread has
 none, from a temporary member (same session ID, name and cwd) started for the send and
-closed after it. The receipt says `delivered` (overseer busy: seen after its current step;
+closed after it. The envelope carries a marker `thread: {name, kind}`, so the overseer's
+agent-mail note ends with `Reply with overseer {"action":"send","target":"<thread>","message":"..."}`
+instead of an `agent_message` hint to that (possibly temporary) member. The receipt says `delivered` (overseer busy: seen after its current step;
 idle: starts its turn) or `Overseer not reachable (<reason>); your final reply will reach
 it when you go idle.` The overseer needs agent mail on. The thread does not wait for an
 answer unless blocked; the overseer answers with `send`.
@@ -317,9 +338,8 @@ Errors use the remote error codes (`not_found`, `bad_request`, `session_offline`
 - A thread re-added from the hub keeps its launcher if the file is still on disk, but a
   FORCA tab handle cannot be recovered: its backend shows as `external`, and `close` cannot
   close that tab.
-- The agent-mail note suggests replying with `agent_message`; for threads, reply with
-  `overseer send` instead.
 - `/quit` over ctl is refused (`needs the phi terminal`); use `close` to end a FORCA thread.
 - When a FORCA thread's phi dies, its tab stays open until `close` or `resume` cleans it up.
-- The tmux backend has unit tests only; it has not been live-tested.
+- The tmux backend was live-tested on a Linux host (tmux 3.4): spawn, report, idle events, ctl
+  control from another host over ssh, and close.
 - The subagent policy is fixed per thread process; changing it means close and spawn.
