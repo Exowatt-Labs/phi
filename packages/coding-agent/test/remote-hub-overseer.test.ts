@@ -17,7 +17,7 @@ import type { ModelCatalog } from "../src/remote/hub/models.ts";
 import { OverseerIndex, parseRegistry } from "../src/remote/hub/overseers.ts";
 import { hubSocketPath } from "../src/remote/paths.ts";
 import type { OverseerBoardData, SessionSummary } from "../src/remote/protocol.ts";
-import { AppClient, FakeSession, postJson, sleep, summary } from "./remote-hub-helpers.ts";
+import { AppClient, FakeSession, postJson, sleep, summary, untilHistoryIndexed } from "./remote-hub-helpers.ts";
 
 let tmp: string;
 let home: string;
@@ -99,6 +99,7 @@ async function startHub(options: Partial<HubOptions> = {}): Promise<Hub> {
 		resumeLiveGraceMs: 0,
 		invocation: { command: process.execPath, args: [script] },
 		log: () => {},
+		magicDnsLookup: async () => undefined, // no `tailscale status` child per pairing (as in CI)
 		...options,
 	});
 	await hub.start();
@@ -327,6 +328,7 @@ describe("sessions.past", () => {
 		await startHub();
 		const { app } = await connectApp();
 		await sleep(200); // first registry scan
+		await untilHistoryIndexed(app);
 		const past = await request(app, { t: "sessions.past" });
 		const byId = new Map<string, any>(past.sessions.map((s: any) => [s.sessionId, s]));
 		expect(byId.get(threadId).overseer).toEqual({
@@ -347,6 +349,7 @@ describe("sessions.past", () => {
 		await startHub();
 		const { app } = await connectApp();
 		await connectSession(summary(threadId, { cwd, ...threadOf("live") }));
+		await untilHistoryIndexed(app);
 		const past = await request(app, { t: "sessions.past" });
 		const entry = past.sessions.find((s: any) => s.sessionId === threadId);
 		expect(entry.overseer).toEqual({ sessionId: O, name: "Overseer · ship", thread: "live" });
