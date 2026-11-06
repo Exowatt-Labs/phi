@@ -451,6 +451,11 @@
       "description": "Show the condensed changelog after update; use /changelog for the full changelog.",
       "default": false
     },
+    "autoUpdate": {
+      "type": "boolean",
+      "description": "Install newer phi releases from the Forca feed automatically, without running /upgrade. The new release takes effect when phi restarts.",
+      "default": false
+    },
     "enableInstallTelemetry": {
       "type": "boolean",
       "description": "Send an anonymous version and update ping to pi.dev after changelog-detected updates. Off in phi; PI_TELEMETRY=1 also opts in.",

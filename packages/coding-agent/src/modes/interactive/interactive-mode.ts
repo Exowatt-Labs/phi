@@ -3344,7 +3344,7 @@ export class InteractiveMode {
 			if (!text) return;
 
 			// Handle commands
-			if (text === "/settings") {
+			if (text === "/settings" || text === "/config") {
 				this.showSettingsSelector();
 				this.editor.setText("");
 				return;
@@ -5636,6 +5636,7 @@ export class InteractiveMode {
 					hideThinkingBlock: this.hideThinkingBlock,
 					mermaidRenderingMode: this.settingsManager.getMermaidRenderingMode(),
 					collapseChangelog: this.settingsManager.getCollapseChangelog(),
+					autoUpdate: this.settingsManager.getAutoUpdate(),
 					enableInstallTelemetry: this.settingsManager.getEnableInstallTelemetry(),
 					doubleEscapeAction: this.settingsManager.getDoubleEscapeAction(),
 					treeFilterMode: this.settingsManager.getTreeFilterMode(),
@@ -5760,6 +5761,14 @@ export class InteractiveMode {
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						this.settingsManager.setCollapseChangelog(collapsed);
+					},
+					onAutoUpdateChange: (enabled) => {
+						this.settingsManager.setAutoUpdate(enabled);
+						this.showStatus(
+							enabled
+								? "Auto-update on: new phi releases install themselves (restart to use them)"
+								: "Auto-update off",
+						);
 					},
 					onEnableInstallTelemetryChange: (enabled) => {
 						this.settingsManager.setEnableInstallTelemetry(enabled);

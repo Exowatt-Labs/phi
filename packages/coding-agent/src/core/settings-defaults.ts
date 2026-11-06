@@ -30,6 +30,8 @@ export const SETTINGS_DEFAULTS = {
 	quietStartup: false,
 	defaultProjectTrust: "ask",
 	collapseChangelog: false,
+	// Exowatt fork: opt-in. When on, a newer phi release on the Forca feed installs itself.
+	autoUpdate: false,
 	// Exowatt fork: off (upstream: true). The ping goes to pi.dev; PI_TELEMETRY=1 still opts in.
 	enableInstallTelemetry: false,
 	enableAnalytics: false,

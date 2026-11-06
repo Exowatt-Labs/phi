@@ -1203,6 +1203,16 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getAutoUpdate(): boolean {
+		return this.settings.autoUpdate ?? SETTINGS_DEFAULTS.autoUpdate;
+	}
+
+	setAutoUpdate(enabled: boolean): void {
+		this.globalSettings.autoUpdate = enabled;
+		this.markModified("autoUpdate");
+		this.save();
+	}
+
 	getEnableInstallTelemetry(): boolean {
 		// Exowatt fork: SETTINGS_DEFAULTS.enableInstallTelemetry is false (upstream: true). The ping
 		// goes to pi.dev; PI_TELEMETRY=1 still opts in. See core/exowatt-hardening.ts.

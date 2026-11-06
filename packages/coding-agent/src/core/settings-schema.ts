@@ -575,6 +575,13 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.collapseChangelog,
 			}),
 		),
+		autoUpdate: Type.Optional(
+			Type.Boolean({
+				description:
+					"Install newer phi releases from the Forca feed automatically, without running /upgrade. The new release takes effect when phi restarts.",
+				default: SETTINGS_DEFAULTS.autoUpdate,
+			}),
+		),
 		enableInstallTelemetry: Type.Optional(
 			Type.Boolean({
 				description:
