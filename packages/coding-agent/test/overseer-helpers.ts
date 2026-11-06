@@ -107,6 +107,8 @@ export interface Mounted {
 	entries: Array<{ type: string; data: unknown }>;
 	statuses: Array<string | undefined>;
 	notifications: string[];
+	/** Every `ui.setWidget` call, in order. */
+	widgets: Array<{ key: string; content: unknown; options?: Record<string, unknown> }>;
 	call(params: Record<string, unknown>): Promise<{ text: string; details: unknown }>;
 	fire(event: string, payload?: Record<string, unknown>): Promise<unknown[]>;
 }
@@ -126,6 +128,7 @@ export async function mountOverseer(options: {
 	const entries: Mounted["entries"] = [];
 	const statuses: Mounted["statuses"] = [];
 	const notifications: string[] = [];
+	const widgets: Mounted["widgets"] = [];
 	const runtime = createExtensionRuntime();
 	runtime.sendMessage = ((message: Record<string, unknown>, sendOptions?: Record<string, unknown>) => {
 		sent.push({ message, options: sendOptions });
@@ -151,6 +154,8 @@ export async function mountOverseer(options: {
 		ui: {
 			setStatus: (_key: string, text: string | undefined) => statuses.push(text),
 			notify: (text: string) => notifications.push(text),
+			setWidget: (key: string, content: unknown, widgetOptions?: Record<string, unknown>) =>
+				widgets.push({ key, content, options: widgetOptions }),
 		},
 	} as unknown as ExtensionContext;
 	const extension = await loadExtensionFromFactory(
@@ -174,7 +179,7 @@ export async function mountOverseer(options: {
 		const first = result.content[0];
 		return { text: first?.type === "text" ? first.text : "", details: result.details };
 	};
-	return { extension, ctx, sent, entries, statuses, notifications, call, fire };
+	return { extension, ctx, sent, entries, statuses, notifications, widgets, call, fire };
 }
 
 /** Deps that never touch the real machine. */

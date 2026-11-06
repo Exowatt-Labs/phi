@@ -85,6 +85,12 @@ export const UNSET_VARS = [
 	"PHI_REMOTE_SPAWN_ID",
 	"PHI_REMOTE_SERVICE",
 ] as const;
+/**
+ * Set in every launcher (after the unsets): FORCA and tmux threads always run phi's own terminal UI
+ * that a human reads, whether or not the overseer itself is a terminal session. Headless threads
+ * never get it (the hub's env allowlist drops it and they run in RPC mode).
+ */
+export const LAUNCHER_TUI_ENV = { PI_TUI_MODE: "1" } as const;
 /** Prefixes cleared the same way (the thread's own PHI_OVERSEER_* / PHI_SUBAGENT_MODEL_* are re-exported). */
 export const UNSET_PREFIXES = ["PI_SESSION_", "PI_SUBAGENT_", "PHI_OVERSEER_", "PHI_SUBAGENT_MODEL_"] as const;
 
@@ -152,7 +158,7 @@ export function buildLauncherScript(spec: LauncherSpec): string {
 		`for __phi_var in $(env | sed -n ${sedExpressions}); do unset "$__phi_var"; done`,
 		"unset __phi_var",
 	];
-	const exported = { ...(spec.hostEnv ? carriedEnv(spec.hostEnv) : {}), ...spec.env };
+	const exported = { ...(spec.hostEnv ? carriedEnv(spec.hostEnv) : {}), ...spec.env, ...LAUNCHER_TUI_ENV };
 	for (const [key, value] of Object.entries(exported)) {
 		if (!ENV_NAME.test(key)) throw new Error(`Invalid environment variable name: ${key}`);
 		lines.push(`export ${key}=${shQuote(value)}`);

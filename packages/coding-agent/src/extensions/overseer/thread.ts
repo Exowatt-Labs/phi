@@ -21,6 +21,7 @@ import {
 	type MailRecord,
 } from "../agent-mail/transport.ts";
 import { oneLine } from "./format.ts";
+import { ThreadBannerWidget } from "./tui.ts";
 import type { OverseerDeps } from "./types.ts";
 
 export const REPORT_KINDS = ["question", "blocker", "progress", "done"] as const;
@@ -172,8 +173,29 @@ export async function deliverReport(options: ReportOptions): Promise<ReportRecei
 	}
 }
 
-/** Thread side: system-prompt section and `report_to_overseer`. */
-export function registerThreadSide(pi: ExtensionAPI, info: ThreadInfo, deps: Pick<OverseerDeps, "agentDir">): void {
+/**
+ * Thread side: system-prompt section, `report_to_overseer`, and (in phi's own TUI with
+ * `PI_TUI_MODE=1`) a one-line "overseen by" banner below the editor.
+ */
+export function registerThreadSide(
+	pi: ExtensionAPI,
+	info: ThreadInfo,
+	deps: Pick<OverseerDeps, "agentDir"> & Partial<Pick<OverseerDeps, "env" | "now">>,
+): void {
+	const banner = new ThreadBannerWidget(info, deps.env ?? process.env, deps.now ?? (() => Date.now()), () =>
+		pi.getSessionName(),
+	);
+	pi.on("session_start", (_event, ctx) => {
+		try {
+			banner.attach(ctx);
+		} catch {
+			// The banner is cosmetic; it never breaks the session.
+		}
+	});
+	pi.on("message_start", (event) => {
+		banner.observe(event.message);
+	});
+
 	pi.on("before_agent_start", (event, ctx) => {
 		const fallback = pi.getSessionName() ?? basename(ctx.cwd);
 		const block = threadPromptBlock(info, fallback);

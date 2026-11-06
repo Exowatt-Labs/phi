@@ -107,6 +107,7 @@ describe("overseer launcher", () => {
 				PHI_REMOTE_SPAWN_ID: "spawn",
 				PHI_OVERSEER_SESSION_ID: "stale",
 				PHI_SUBAGENT_MODEL_ALLOW: "stale/*",
+				PI_TUI_MODE: "stale",
 			},
 		});
 		expect(result.status).toBe(0);
@@ -137,6 +138,8 @@ describe("overseer launcher", () => {
 			PHI_OVERSEER_NAME: "boss's $(id)",
 			PHI_OVERSEER_THREAD: NASTY_NAME,
 			PHI_SUBAGENT_MODEL_DEFAULT: "exowatt/luna:max",
+			// FORCA / tmux threads always run phi's own terminal UI.
+			PI_TUI_MODE: "1",
 		});
 		expect(existsSync(marker)).toBe(false);
 		expect(existsSync(join(work, "PWNED"))).toBe(false);
@@ -187,8 +190,9 @@ describe("overseer launcher", () => {
 			[ENV_AGENT_DIR]: agentDir,
 			PI_CODING_AGENT_SESSION_DIR: "~/sessions",
 			PHI_OVERSEER_SESSION_ID: "ovs",
+			PI_TUI_MODE: "1",
 		});
-		// Without overrides in the overseer's env, nothing extra is exported.
+		// Without overrides in the overseer's env, only the terminal-mode flag is exported.
 		const plain = buildLauncherScript({
 			sessionId: "s",
 			name: "n",
@@ -198,7 +202,7 @@ describe("overseer launcher", () => {
 			hostEnv: { HOME: "/h" },
 			promptFile: "/p",
 		});
-		expect(plain).not.toContain("export ");
+		expect(plain.split("\n").filter((line) => line.startsWith("export "))).toEqual(["export PI_TUI_MODE='1'"]);
 	});
 
 	it("keeps a prompt that starts with @ a message, and omits optional flags", () => {

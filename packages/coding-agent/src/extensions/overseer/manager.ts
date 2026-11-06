@@ -40,6 +40,7 @@ import {
 import { type ModelLookup, modelLabel, resolveModelRef, validateThinking } from "./model.ts";
 import { ThreadMonitor } from "./monitor.ts";
 import { applySummary, backendOf, resolveTarget, ThreadRegistry } from "./registry.ts";
+import { OverseerBoardWidget } from "./tui.ts";
 import {
 	type BackendChoice,
 	DEFAULT_WATCH,
@@ -169,6 +170,8 @@ function mergeWatch(base: WatchConfig, patch: Partial<WatchConfig> | undefined):
 export class OverseerManager {
 	readonly hub: HubConnection;
 	readonly monitor: ThreadMonitor;
+	/** The live threads board (phi's own TUI with PI_TUI_MODE=1 only; inert elsewhere). */
+	readonly boardWidget: OverseerBoardWidget;
 	private registryRef: ThreadRegistry | undefined;
 	private ctx: ExtensionContext | undefined;
 	private readonly reserved = new Set<string>();
@@ -179,13 +182,25 @@ export class OverseerManager {
 		this.pi = pi;
 		this.deps = deps;
 		this.hub = new HubConnection(deps);
+		this.boardWidget = new OverseerBoardWidget(
+			{
+				records: () => this.registryRef?.active() ?? [],
+				live: () => this.monitor.live,
+				hubDown: () => this.monitor.hubDown,
+				now: deps.now,
+			},
+			deps.env,
+		);
 		this.monitor = new ThreadMonitor({
 			registry: () => this.registryRef,
 			hub: this.hub,
 			now: deps.now,
 			pidAlive: deps.pidAlive,
 			wake: (events) => this.wake(events),
-			status: (text) => this.setStatus(text),
+			status: (text) => {
+				this.setStatus(text);
+				this.boardWidget.refresh();
+			},
 		});
 	}
 
@@ -197,6 +212,7 @@ export class OverseerManager {
 	start(ctx: ExtensionContext): void {
 		this.ctx = ctx;
 		const registry = this.registry(ctx);
+		this.boardWidget.attach(ctx);
 		if (registry.active().length > 0) {
 			this.monitor.sync();
 			void this.monitor.poll();
@@ -235,6 +251,7 @@ export class OverseerManager {
 
 	shutdown(): void {
 		this.monitor.dispose();
+		this.boardWidget.dispose();
 		this.hub.close();
 		try {
 			if (this.ctx?.hasUI) this.ctx.ui.setStatus(STATUS_KEY, undefined);
@@ -246,6 +263,7 @@ export class OverseerManager {
 
 	attach(ctx: ExtensionContext): void {
 		this.ctx = ctx;
+		this.boardWidget.attach(ctx);
 	}
 
 	registry(ctx: ExtensionContext): ThreadRegistry {

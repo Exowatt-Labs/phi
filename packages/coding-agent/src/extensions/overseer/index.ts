@@ -6,10 +6,12 @@
  * model / close / resume / adopt / watch), a monitor that polls the hub while threads exist and
  * wakes the overseer with batched `overseer_event` messages, a per-session registry under
  * `<agentDir>/overseer/`, a footer status, and `/threads`. Nothing connects to the hub until the
- * tool is used or a restored registry has threads.
+ * tool is used or a restored registry has threads. In phi's own TUI with `PI_TUI_MODE=1`, a live
+ * threads board above the editor (`tui.ts`).
  *
  * Thread side (sessions started with `PHI_OVERSEER_SESSION_ID`): a system-prompt section naming
- * the overseer and the `report_to_overseer` tool.
+ * the overseer and the `report_to_overseer` tool; with `PI_TUI_MODE=1` in the TUI, a one-line
+ * "overseen by" banner below the editor.
  *
  * Off in subagent children (`PI_SUBAGENT_ID`) and with `PHI_OVERSEER=0`.
  */

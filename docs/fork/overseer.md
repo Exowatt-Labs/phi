@@ -148,7 +148,9 @@ these `CARRIED_ENV_KEYS` when set: `PI_REMOTE_DIR`, `PHI_CODING_AGENT_DIR`,
 `PI_CODING_AGENT_DIR`, `PHI_CODING_AGENT_SESSION_DIR`,
 `PI_CODING_AGENT_SESSION_DIR`. Relative paths resolve to absolute paths against the
 overseer's process cwd, so the thread reaches the same hub, agent mail and session
-directory. It `exec`s the same phi invocation as the overseer
+directory. It always exports `PI_TUI_MODE=1` (after unsetting the overseer's value): FORCA and
+tmux threads run phi's own terminal UI, which a human reads, whether or not the overseer is a
+terminal session. Headless threads never get it (the hub's env allowlist drops it). It `exec`s the same phi invocation as the overseer
 with `--session-id <id> --model … --thinking … --name <name>` and `-- "$(cat <prompt
 file>)"`. The prompt text is therefore in phi's argv (visible in `ps`): phi has no prompt-file
 input that gives the same first user message (`@file` wraps the text in `<file name=…>` tags,
@@ -213,7 +215,66 @@ Updates sort `error`, `stalled`, `exited`, `idle`; a heartbeat adds `── hear
 threads (M working)` and the board (alone, the first line is `[overseer] heartbeat · …`).
 With a UI, the footer shows a status such as `threads 2 working · 1 idle` (or `threads N ·
 hub offline`); `/threads` prints the board, in the terminal and, as a `threads` note, on the phone
-and in ctl snapshots.
+and in ctl snapshots. In phi's own terminal UI the monitor also feeds the live board below.
+
+## Terminal UI: threads board and thread banner
+
+Both widgets appear only when phi runs its own interactive terminal UI **and** `PI_TUI_MODE=1`
+(`true`, `on`, `yes` also work; see `src/core/tui-mode.ts`): the extension context must have
+`mode === "tui"` and `hasUI`. RPC mode (FORCA's embedded chat, the phone, headless threads),
+print and JSON modes, and a terminal without `PI_TUI_MODE` get neither; they keep the footer
+status and `/threads` exactly as described above. Code: `tui-board.ts` (pure, width-aware lines)
+and `tui.ts` (gating and widgets).
+
+**Overseer board** (widget `overseer`, above the editor), shown while the overseer has unclosed
+threads and removed when it has none:
+
+```text
+◉ overseeing 3 threads · 1 working · 2 idle · 1 error · $1.74 · /threads
+  ⠸ api-filters  working  ok        anthropic/claude-opus-5-5:high · ctx 38% · $1.24 · quiet 4s
+    ⚒ bash npm test -- items                                              forca · 0190f3a2 · age 12m
+  ○ docs         idle     ok        exowatt/luna:max · ctx 21% · $0.42 · quiet 3m
+    last Docs updated: added the filters section and regenerated the API…  tmux · 0190f3b7 · age 47m
+  ✗ lint-sweep   idle     error     anthropic/claude-sonnet-5:medium · ctx 7% · $0.08 · quiet 9m
+    error: 429 rate limited by provider; retry after 30s             headless · 0190f41c · age 1h35m
+```
+
+- The header counts threads by status and problem (`error`, `stalled`, `exited`, `missing`),
+  the total cost, and `hub offline · last known` when the last poll failed. Its marker is red
+  with an error or exited thread, yellow with a stalled or missing one (or the hub offline),
+  accent while any thread works, green otherwise.
+- Up to three threads get two lines: glyph, name, status, health (`ok` green, `starting` dim,
+  `stalled`/`missing` yellow, `error`/`exited` red), model and thinking, context, cost, running
+  subagents (when there is room) and time since the last activity; then the current tool, the
+  last error or the last reply, with `backend · id · age` on the right (`*` = adopted). A working, healthy thread's glyph is the
+  subagent dashboard's spinner; idle is `○`, error `✗`, exited `⊘`, stalled `!`, missing `?`,
+  starting `◌`.
+- From four threads on, each gets one compact line (status and health merged, then the note in
+  the room left). Past six, the board shows the five that need attention most (error, stalled,
+  exited, missing, working, starting, idle), in registry order, then `… +K more (…) · /threads`.
+- Lines never exceed the terminal width: the least important fields go first (running
+  subagents, then cost), then the model loses its provider prefix, then context and quiet time
+  go, and what is left is cut with `…`. The note on line two takes the whole line when sharing
+  it with `backend · id · age` would cut it short. Below 72 columns status and health share one
+  column.
+- Data comes from the monitor's `sessions.list` poll (every 15 s) and from registry changes; the
+  board adds no hub traffic. It re-renders locally every 250 ms while a thread works (spinner,
+  quiet clock) and once a second otherwise.
+
+**Thread banner** (widget `overseer-thread`, below the editor), in a session started with
+`PHI_OVERSEER_SESSION_ID`:
+
+```text
+◇ overseen by exowatt (0190aaaa) · thread api-filters · subagents exowatt/luna:max · last message 14:32
+```
+
+It is built from the environment alone (`PHI_OVERSEER_NAME`, the first 8 characters of
+`PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_THREAD` or the session name,
+`PHI_SUBAGENT_MODEL_DEFAULT` and `PHI_SUBAGENT_MODEL_ALLOW`), so it works on another host with no
+overseer reachable. `last message` is the local time of the newest user message headed
+`[overseer …]` (scanned once from the session branch at start, then updated as messages arrive).
+On a narrow terminal the allowlist, then the time go, the subagent default loses its provider
+prefix and then goes, then the overseer ID, before the line is cut.
 
 ## Registry
 
@@ -236,6 +297,7 @@ it should watch.
 | `PHI_OVERSEER_THREAD` | This thread's name as given at spawn |
 | `PHI_SUBAGENT_MODEL_DEFAULT` | Model for `subagent` tasks that name none, e.g. `exowatt/luna:max` |
 | `PHI_SUBAGENT_MODEL_ALLOW` | Comma-separated subagent model patterns; empty or unset = `subagents.models.allow` from settings applies |
+| `PI_TUI_MODE` | `1` in FORCA and tmux threads (set by the launcher); shows the thread banner in their terminal |
 
 The hub's ctl `session.spawn` and `session.resume` pass only keys in `THREAD_ENV_KEYS`
 or starting with a `THREAD_ENV_PREFIXES` prefix (`PHI_OVERSEER_`, `PHI_SUBAGENT_MODEL_`),
