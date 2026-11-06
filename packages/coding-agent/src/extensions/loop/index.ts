@@ -99,7 +99,12 @@ export default function loopExtension(pi: ExtensionAPI): void {
 	const finishDecision = async (token: LoopToken, generation: number) => {
 		if (!engine || !live(generation, token)) return;
 		const result = await engine.decide(token);
-		if (!live(generation, token) || !result.applied || !result.snapshot) return;
+		// decide() advances the state (a continue moves to the next iteration and bumps the
+		// revision), so liveness must be checked against the snapshot it returned, not the
+		// pre-decision token. Checking the old token silently dropped every dispatch after
+		// iteration 1 and left the loop parked in "dispatching" until some unrelated message
+		// happened to start a turn.
+		if (!result.applied || !result.snapshot || !live(generation, tokenFor(result.snapshot))) return;
 		update(result.snapshot);
 		if (result.decision?.kind === "continue") {
 			if (result.snapshot.phase === "pacing") {
@@ -309,6 +314,13 @@ export default function loopExtension(pi: ExtensionAPI): void {
 			}
 			if (parsed.kind === "resume") {
 				const s = engine?.getState();
+				// A loop parked in "dispatching" with an idle agent lost its dispatch message;
+				// re-send it so /loop resume recovers the loop instead of reporting nothing.
+				if (s?.phase === "dispatching" && commandCtx.isIdle()) {
+					commandCtx.ui.notify(`Re-dispatching iteration ${s.iterationIndex}`, "info");
+					dispatch(s);
+					return;
+				}
 				if (!s || s.phase !== "paused") return commandCtx.ui.notify("No paused loop", "error");
 				if (
 					(!commandCtx.hasUI || s.config.cwd !== commandCtx.cwd) &&
