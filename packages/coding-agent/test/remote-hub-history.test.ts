@@ -98,6 +98,19 @@ async function request(app: AppClient, frame: Record<string, unknown>, timeoutMs
 	return app.messages.next((m) => m.re === id && m.t !== "pong", timeoutMs);
 }
 
+/**
+ * `hub.start()` builds the session history index in the background, and `sessions.past` answers with
+ * what it has so far (`indexing: true`) until that first build is done. Tests that assert the complete
+ * list wait for the build to finish first; on a loaded CI runner it can outlast the pairing handshake.
+ */
+async function untilIndexed(app: AppClient): Promise<void> {
+	for (let tries = 0; tries < 500; tries++) {
+		if (!(await request(app, { t: "sessions.past", limit: 1 })).indexing) return;
+		await sleep(10);
+	}
+	throw new Error("the history index never finished its first build");
+}
+
 let clock = Date.parse("2026-11-01T10:00:00.000Z");
 
 /** A stored session written by the real session manager: user, assistant (+ tool), reply. */
@@ -241,6 +254,7 @@ describe("sessions.past", () => {
 		const live = await connectSession();
 		await live.register(summary(b.id, { cwd: join(home, "project") }));
 		const { app } = await connectApp();
+		await untilIndexed(app);
 		const past = await request(app, { t: "sessions.past" });
 		expect(past.t).toBe("sessions.past");
 		expect(past.nextCursor).toBeUndefined();
@@ -271,6 +285,7 @@ describe("sessions.past", () => {
 		const fine = storeSession(join(home, "project"), "readable");
 		await startHub();
 		const { app } = await connectApp();
+		await untilIndexed(app);
 		const first = await request(app, { t: "sessions.past" });
 		expect(first.sessions.map((s: any) => [s.sessionId, s.resumable])).toEqual([
 			[fine.id, true],
@@ -291,6 +306,7 @@ describe("sessions.past", () => {
 		ids.unshift(other.id);
 		await startHub();
 		const { app } = await connectApp();
+		await untilIndexed(app);
 		const seen: string[] = [];
 		let cursor: string | undefined;
 		for (let guard = 0; guard < 10; guard++) {
@@ -329,6 +345,7 @@ describe("sessions.past", () => {
 	it("sees sessions created or extended after the hub started", async () => {
 		await startHub();
 		const { app } = await connectApp();
+		await untilIndexed(app);
 		expect((await request(app, { t: "sessions.past" })).sessions).toEqual([]);
 		const s = storeSession(join(home, "project"), "late arrivals");
 		const listed = await request(app, { t: "sessions.past" });
