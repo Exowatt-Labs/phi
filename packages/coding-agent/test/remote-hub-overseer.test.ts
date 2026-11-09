@@ -236,6 +236,8 @@ describe("isOverseer / threadCounts", () => {
 		const { app } = await connectApp();
 		await connectSession(summary("t-live", { kind: "headless", status: "working", ...threadOf("live one") }));
 		await connectSession(summary(O, { name: "Overseer · ship" }));
+		// The registry file is read asynchronously; wait for the upsert that counts all four.
+		await upsertFor(app, O, (s) => s.threadCounts?.total === 4, 10_000);
 		const list = await request(app, { t: "sessions.list" });
 		const overseer = list.sessions.find((s: SessionSummary) => s.sessionId === O);
 		expect(overseer.isOverseer).toBe(true);
