@@ -9,6 +9,21 @@ export const WAITING_HEARTBEAT_MESSAGE = "waiting-heartbeat";
 /** Heartbeats a wait may fire without the agent touching it before they pause (runaway guard). */
 export const MAX_UNANSWERED_HEARTBEATS = 6;
 export const MIN_HEARTBEAT_MINUTES = 1;
+/**
+ * Extension event bus channel (`pi.events`) the waiting extension publishes its store on, as a
+ * {@link WaitsChangedEvent}: once when it loads (empty), then on every store change (start, update,
+ * done, heartbeat fired, prune, restore at session_start). Never per clock tick. phi remote reads it.
+ */
+export const WAITING_CHANNEL = "phi:waits";
+
+export interface WaitsChangedEvent {
+	/** Copies of the store's waits, in store order (open ones plus settled ones still lingering). */
+	waits: Wait[];
+}
+
+export function isWaitsChangedEvent(value: unknown): value is WaitsChangedEvent {
+	return typeof value === "object" && value !== null && Array.isArray((value as { waits?: unknown }).waits);
+}
 
 export type WaitStatus = "waiting" | "done" | "failed" | "cancelled";
 

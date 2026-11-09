@@ -50,6 +50,17 @@ wait's status and its `check` instruction (a command, a URL, "read the DM with C
 The tool's prompt guidelines tell every agent to open a wait the moment it starts waiting on something external, keep
 it updated on every heartbeat, and close it as soon as the thing lands or stops mattering.
 
+## On the phone (phi remote)
+
+The board reaches the phi iPhone app too (since 1.4.0-exo.20). The extension publishes its store on the extension event
+bus (`pi.events`, channel `phi:waits`, `WAITING_CHANNEL` in `state.ts`) when it loads (empty) and on every change —
+start, update, done, a heartbeat fired, the linger prune, the restore at session start — never per clock tick. phi
+remote turns it into `waits: WaitView[]` on the session summary and the live `state`, and the hub forwards it and
+advertises `"waits"` in `welcome.host.features`. A session that supports it always sends `waits` (`[]` when nothing
+is open); the app ticks the clocks itself. Heartbeats show in the phone transcript as a note
+`Heartbeat · re-checking <labels>`, as in the TUI. Wire contract: `packages/coding-agent/docs/remote-protocol.md`,
+"Waits".
+
 ## `/waits`
 
 `/waits` lists open waits with their check instructions; `/waits cancel <id|label|all>` closes them.

@@ -7,6 +7,7 @@ import { buildWaitBoard, footerText } from "../src/extensions/waiting/render.ts"
 import {
 	MAX_UNANSWERED_HEARTBEATS,
 	parseEta,
+	WAITING_CHANNEL,
 	WAITING_ENTRY,
 	WAITING_HEARTBEAT_MESSAGE,
 	WaitStore,
@@ -131,20 +132,14 @@ function makeCtx(idle: { v: boolean }, branch: unknown[] = []) {
 	return { ctx, widgets, statuses };
 }
 
-async function load() {
+async function load(bus = createEventBus()) {
 	const runtime = createExtensionRuntime();
 	const sent: Array<{ message: Record<string, unknown>; options?: Record<string, unknown> }> = [];
 	const entries: Array<{ customType: string; data: unknown }> = [];
 	runtime.sendMessage = ((message: Record<string, unknown>, options?: Record<string, unknown>) =>
 		sent.push({ message, options })) as never;
 	runtime.appendEntry = ((customType: string, data: unknown) => entries.push({ customType, data })) as never;
-	const extension = await loadExtensionFromFactory(
-		waitingExtension,
-		process.cwd(),
-		createEventBus(),
-		runtime,
-		"<inline:waiting>",
-	);
+	const extension = await loadExtensionFromFactory(waitingExtension, process.cwd(), bus, runtime, "<inline:waiting>");
 	return { extension, sent, entries };
 }
 
@@ -242,5 +237,41 @@ describe("waiting extension", () => {
 		expect(statuses.get("waiting")).toContain("Collin's Slack reply");
 		await emit(extension, "session_shutdown", ctx);
 		expect(activeWaitCount()).toBe(0);
+	});
+
+	it("publishes the store on the event bus: empty at load, on every change, never per tick", async () => {
+		const bus = createEventBus();
+		const published: Array<Array<{ id: string; status: string; unanswered: number }>> = [];
+		bus.on(WAITING_CHANNEL, (data) => {
+			published.push((data as { waits: Array<{ id: string; status: string; unanswered: number }> }).waits);
+		});
+		const { extension } = await load(bus);
+		expect(published).toEqual([[]]);
+		const { ctx } = makeCtx({ v: true });
+		await emit(extension, "session_start", ctx);
+		expect(published).toHaveLength(2);
+		const tool = extension.tools.get("waiting_on")!.definition;
+		await tool.execute(
+			"c1",
+			{ action: "start", what: "CI on main", heartbeatMinutes: 2 },
+			undefined,
+			undefined,
+			toolContext(ctx),
+		);
+		expect(published.at(-1)).toMatchObject([{ id: "w1", status: "waiting", unanswered: 0 }]);
+		const afterStart = published.length;
+		await vi.advanceTimersByTimeAsync(60_000); // the board ticks every second; the bus stays quiet
+		expect(published).toHaveLength(afterStart);
+		await vi.advanceTimersByTimeAsync(61_000); // heartbeat fires
+		expect(published).toHaveLength(afterStart + 1);
+		expect(published.at(-1)).toMatchObject([{ id: "w1", unanswered: 1 }]);
+		await tool.execute("c2", { action: "done", id: "w1", result: "green" }, undefined, undefined, toolContext(ctx));
+		expect(published.at(-1)).toMatchObject([{ id: "w1", status: "done" }]);
+		await vi.advanceTimersByTimeAsync(9_000); // linger prune
+		expect(published.at(-1)).toEqual([]);
+		// published lists are copies, not the live store
+		published.at(-2)![0].status = "mutated";
+		expect(published.at(-2)![0].status).toBe("mutated");
+		await emit(extension, "session_shutdown", ctx);
 	});
 });

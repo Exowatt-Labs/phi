@@ -708,3 +708,61 @@ Informative; the contract above is what binds.
 - **Spawn `name`.** Validated as for the control wire (one non-blank line of at most 200
   characters, trimmed); anything else is `ack` `bad_request` and starts nothing. Apps still cannot
   pass `appendSystemPrompt` or `env`.
+
+## Waits (v1 addition)
+
+Additive to protocol v1. Sessions and hubs since phi 1.4.0-exo.20 implement it. A session's
+`waiting_on` board (the built-in `waiting` extension, `docs/fork/waiting-on.md` in the repo root:
+what the agent waits on outside itself — a render, CI, a PR merge, a reply) reaches the phone, so a
+session waiting on CI no longer looks idle or dead.
+
+### Capability
+
+`welcome.host.features` includes `"waits"` on hubs that forward the fields below.
+
+### Fields
+
+```ts
+/** One wait, as the phone sees it. Times are epoch ms (session host clock). */
+type WaitView = {
+  id: string;                 // "w1"
+  what: string;               // label, e.g. "4K renders on dodo-sim"
+  detail?: string;            // live status line, e.g. "frame 21/36"
+  status: "waiting" | "done" | "failed" | "cancelled";
+  startedAt: number;
+  etaAt?: number;
+  progress?: number;          // 0..100
+  heartbeatMinutes?: number;
+  nextBeatAt?: number;        // only while waiting with a heartbeat that is not paused
+  heartbeatPaused?: true;     // runaway guard tripped (too many unanswered heartbeats)
+  check?: string;             // how the agent checks (command / URL / channel)
+  endedAt?: number;
+  result?: string;            // one-line outcome on done / failed / cancelled
+};
+type SessionSummary = { /* existing fields, plus: */ waits?: WaitView[] };
+type LiveState = { /* existing fields, plus: */ waits?: WaitView[] };
+```
+
+### Semantics
+
+- `waits` is the wait store's current list in store order: every open wait plus settled ones still
+  lingering (the extension prunes settled waits ~8 s after the last one closes).
+- A session that supports waits always reports `waits` (`[]` when nothing), so the app can tell
+  "supports, nothing open" (`[]`) from "older session" (absent). Subagent sessions never carry it.
+- It changes only when the store does (start, update, done, a heartbeat fired, prune, restore when
+  the session starts), never per second: the app ticks elapsed / ETA / heartbeat clocks locally.
+- It rides on `sessions.list` and `session.upsert` summaries, on `state` live events and on the
+  `snapshot` reply's `state`. The hub forwards it as the session sent it (arrays only; entries
+  without a string `id` and `what` are dropped; at most 50) and keeps the summary in step with
+  `state` events.
+- Heartbeats (`customType: "waiting-heartbeat"`) are `note` items with `label: "waiting-heartbeat"`
+  and `text: "Heartbeat · re-checking <labels joined by ", ">"`, not the prompt sent to the model.
+- `waiting_on` tool calls stay ordinary `tool` items (name `waiting_on`, `args` = the call's
+  arguments, `output` = the result text, whose first line describes the wait).
+
+### App fallback for older sessions (no `waits`)
+
+Derive waits by replaying the session's `waiting_on` tool items in transcript order (`args.action`
+start / update / done; the id from the output text `w<N> "<what>"`; ETA from the output's
+`(in 1h02m)` relative to the item `ts`; progress `NN%`; heartbeat `heartbeat every Nm`). Best
+effort; never crash on odd text.

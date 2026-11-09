@@ -34,8 +34,10 @@ import type {
 	SessionToHub,
 	ToolActivity,
 	TranscriptItem,
+	WaitView,
 } from "../../remote/protocol.ts";
 import type { SubagentFeedEvent } from "../subagents/feed.ts";
+import type { Wait } from "../waiting/state.ts";
 import {
 	buildCommandList,
 	type CommandListOptions,
@@ -62,6 +64,7 @@ import {
 	toolItem,
 	toolSummary,
 	userItem,
+	waitView,
 	walkBranch,
 } from "./transcript.ts";
 
@@ -208,6 +211,8 @@ export class SessionBridge {
 	private assistantEnded = false;
 	/** The overseer that started this session, from the environment (fixed for the process). */
 	private readonly overseer: OverseerLink | undefined;
+	/** The `waiting_on` board (`summary.waits`); undefined until the waiting extension reports in. */
+	private waits: WaitView[] | undefined;
 	private costUsd = 0;
 	private primed = false;
 	private readonly records = new Map<string, LiveRecord>();
@@ -505,6 +510,17 @@ export class SessionBridge {
 		this.pushState();
 	}
 
+	/**
+	 * The waiting extension's store changed (or reported in): `waits` on the summary and live state.
+	 * Pushes nothing when the board is unchanged.
+	 */
+	onWaitsChanged(waits: readonly Wait[]): void {
+		const next = waits.map(waitView);
+		if (this.waits && JSON.stringify(next) === JSON.stringify(this.waits)) return;
+		this.waits = next;
+		this.pushState();
+	}
+
 	/** Model, thinking level or name changed: just refresh the summary. */
 	onSummaryChanged(): void {
 		this.pushSummary();
@@ -575,7 +591,7 @@ export class SessionBridge {
 
 	private liveState(): LiveState {
 		const activity = this.activity();
-		return { status: this.status, ...(activity ? { activity } : {}) };
+		return { status: this.status, ...(activity ? { activity } : {}), ...(this.waits ? { waits: this.waits } : {}) };
 	}
 
 	// -----------------------------------------------------------------------------------------
@@ -936,6 +952,7 @@ export class SessionBridge {
 			...(subagents ? { subagents } : {}),
 			...(tmux ? { tmux: { session: tmux.session, ...(tmux.window ? { window: tmux.window } : {}) } } : {}),
 			...(this.overseer ? { overseer: this.overseer } : {}),
+			...(this.waits ? { waits: this.waits } : {}),
 		};
 	}
 

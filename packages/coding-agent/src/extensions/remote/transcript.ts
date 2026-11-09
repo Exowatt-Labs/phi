@@ -22,8 +22,9 @@
 
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "../../core/session-manager.ts";
-import type { TranscriptItem } from "../../remote/protocol.ts";
+import type { TranscriptItem, WaitView } from "../../remote/protocol.ts";
 import { OVERSEER_BOARD_ENTRY } from "../overseer/types.ts";
+import { MAX_UNANSWERED_HEARTBEATS, WAITING_HEARTBEAT_MESSAGE, type Wait } from "../waiting/state.ts";
 
 export type UserItem = Extract<TranscriptItem, { kind: "user" }>;
 export type AssistantItem = Extract<TranscriptItem, { kind: "assistant" }>;
@@ -435,6 +436,53 @@ function bashText(message: {
 	return text;
 }
 
+/**
+ * Text of a displayed custom message's note. A `waiting_on` heartbeat shows as the TUI does
+ * (`Heartbeat · re-checking <labels>`), not as the prompt it sends the model.
+ */
+function customNoteText(customType: string, content: unknown, details: unknown): string {
+	if (customType === WAITING_HEARTBEAT_MESSAGE) {
+		const labels = isPlainObject(details) && Array.isArray(details.labels) ? details.labels : [];
+		const names = labels.filter((label): label is string => typeof label === "string" && label.trim() !== "");
+		return `Heartbeat · re-checking ${names.length ? names.join(", ") : "open waits"}`;
+	}
+	return customText(content);
+}
+
+/** One wait of the `waiting_on` store as the phone sees it (`SessionSummary.waits`). */
+export function waitView(w: Wait): WaitView {
+	const num = (value: unknown): number | undefined =>
+		typeof value === "number" && Number.isFinite(value) ? value : undefined;
+	const text = (value: unknown): string | undefined => (typeof value === "string" && value.trim() ? value : undefined);
+	const status: WaitView["status"] =
+		w.status === "done" || w.status === "failed" || w.status === "cancelled" ? w.status : "waiting";
+	const heartbeatMinutes = num(w.heartbeatMinutes);
+	const paused =
+		status === "waiting" && heartbeatMinutes !== undefined && (num(w.unanswered) ?? 0) >= MAX_UNANSWERED_HEARTBEATS;
+	const detail = text(w.detail);
+	const etaAt = num(w.etaAt);
+	const progress = num(w.progress);
+	const nextBeatAt = status === "waiting" && !paused ? num(w.nextBeatAt) : undefined;
+	const check = text(w.check);
+	const endedAt = num(w.endedAt);
+	const result = text(w.result);
+	return {
+		id: String(w.id),
+		what: String(w.what ?? ""),
+		...(detail !== undefined ? { detail } : {}),
+		status,
+		startedAt: num(w.startedAt) ?? 0,
+		...(etaAt !== undefined ? { etaAt } : {}),
+		...(progress !== undefined ? { progress } : {}),
+		...(heartbeatMinutes !== undefined ? { heartbeatMinutes } : {}),
+		...(nextBeatAt !== undefined ? { nextBeatAt } : {}),
+		...(paused ? { heartbeatPaused: true as const } : {}),
+		...(check !== undefined ? { check } : {}),
+		...(endedAt !== undefined ? { endedAt } : {}),
+		...(result !== undefined ? { result } : {}),
+	};
+}
+
 function customText(content: unknown): string {
 	const { text, images } = contentParts(content);
 	return images > 0 ? `${text}${text ? "\n" : ""}[${images} image${images === 1 ? "" : "s"}]` : text;
@@ -506,7 +554,14 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 				}
 				case "custom":
 					return message.display
-						? [note(itemIds.entry(entry.id), entryTs(entry), message.customType, customText(message.content))]
+						? [
+								note(
+									itemIds.entry(entry.id),
+									entryTs(entry),
+									message.customType,
+									customNoteText(message.customType, message.content, message.details),
+								),
+							]
 						: [];
 				case "branchSummary":
 					return message.summary
@@ -522,7 +577,14 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 		}
 		case "custom_message":
 			return entry.display
-				? [note(itemIds.entry(entry.id), entryTs(entry), entry.customType, customText(entry.content))]
+				? [
+						note(
+							itemIds.entry(entry.id),
+							entryTs(entry),
+							entry.customType,
+							customNoteText(entry.customType, entry.content, entry.details),
+						),
+					]
 				: [];
 		case "custom": {
 			// Extension state, not shown, except `/threads`: the board it prints in the TUI must reach

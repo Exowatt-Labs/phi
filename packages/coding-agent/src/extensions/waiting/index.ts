@@ -19,11 +19,13 @@ import {
 	describeWait,
 	heartbeatText,
 	MAX_UNANSWERED_HEARTBEATS,
+	WAITING_CHANNEL,
 	WAITING_ENTRY,
 	WAITING_HEARTBEAT_MESSAGE,
 	type Wait,
 	type WaitPatch,
 	WaitStore,
+	type WaitsChangedEvent,
 } from "./state.ts";
 
 const WIDGET_KEY = "waiting";
@@ -84,6 +86,16 @@ export default function waitingExtension(pi: ExtensionAPI): void {
 	let beatPending = false;
 
 	const persist = () => pi.appendEntry(WAITING_ENTRY, { waits: store.snapshot() });
+	/** Tell other extensions (phi remote) the store changed. */
+	const publish = () => {
+		try {
+			pi.events.emit(WAITING_CHANNEL, { waits: store.snapshot() } satisfies WaitsChangedEvent);
+		} catch {
+			// Advisory: a listener failing never affects the wait itself.
+		}
+	};
+	// Announce support right away (empty board), so a listener can tell "nothing open" from "no waits here".
+	publish();
 
 	const clearBoard = () => {
 		ctxRef?.ui.setWidget(WIDGET_KEY, undefined);
@@ -123,12 +135,13 @@ export default function waitingExtension(pi: ExtensionAPI): void {
 			if (store.all().length && !lingerTimer)
 				lingerTimer = setTimeout(() => {
 					lingerTimer = undefined;
-					store.prune(Date.now(), 0);
+					if (store.prune(Date.now(), 0)) publish();
 					render();
 				}, LINGER_MS);
 		}
 		render();
 		schedule();
+		publish();
 	};
 
 	const fire = () => {
@@ -147,6 +160,7 @@ export default function waitingExtension(pi: ExtensionAPI): void {
 			{ triggerTurn: true },
 		);
 		render();
+		publish();
 	};
 
 	const tryBeat = () => {

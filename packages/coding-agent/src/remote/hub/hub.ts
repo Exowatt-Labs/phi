@@ -45,6 +45,7 @@ import {
 	REMOTE_FEATURE_SUBAGENTS,
 	REMOTE_HOST_FEATURE_HISTORY,
 	REMOTE_HOST_FEATURE_OVERSEER,
+	REMOTE_HOST_FEATURE_WAITS,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
 	type RemoteErrorCode,
@@ -53,6 +54,7 @@ import {
 	type SessionStatus,
 	type SessionSummary,
 	type TranscriptItem,
+	type WaitView,
 } from "../protocol.ts";
 import { ApnsClient, type PushAlert, type PushSender } from "./apns.ts";
 import { ConnLog, formatAddr, formatDuration, logValue, plainIp } from "./conn-log.ts";
@@ -1109,7 +1111,7 @@ export class Hub {
 				hubId: this.hubId,
 				hubVersion: this.version,
 				protocol: REMOTE_PROTOCOL_VERSION,
-				features: [REMOTE_HOST_FEATURE_HISTORY, REMOTE_HOST_FEATURE_OVERSEER],
+				features: [REMOTE_HOST_FEATURE_HISTORY, REMOTE_HOST_FEATURE_OVERSEER, REMOTE_HOST_FEATURE_WAITS],
 			},
 			deviceId: device.id,
 		});
@@ -2415,6 +2417,10 @@ export class Hub {
 			if (lastError) summary.lastError = lastError;
 			else delete summary.lastError;
 		}
+		// The `waiting_on` board: forwarded as-is when well-formed (an array), else dropped.
+		const waits = sanitizeWaits(value.waits);
+		if (waits) summary.waits = waits;
+		else delete summary.waits;
 		return summary;
 	}
 
@@ -2454,6 +2460,12 @@ export class Hub {
 				if (!activity) delete entry.summary.activity;
 				this.queueUpsert(entry);
 				if (entry.summary.overseer) this.syncOverseer(entry.summary.overseer.sessionId);
+			}
+			// The board rides on state events too; keep the summary in step (no activity bump).
+			const waits = sanitizeWaits(event.state.waits);
+			if (waits && JSON.stringify(waits) !== JSON.stringify(entry.summary.waits ?? null)) {
+				entry.summary = { ...entry.summary, waits };
+				this.queueUpsert(entry);
 			}
 			this.setStatus(entry, status);
 		} else if (event.type === "item.upsert" && isObject(event.item) && event.item.kind === "assistant") {
@@ -2923,6 +2935,17 @@ function limitArg(value: unknown): number | null {
  * A session's `commands` reply as the contract states it: well-formed entries only, descriptions on
  * one line of ≤ 160 chars, at most 500 entries.
  */
+/** Max waits forwarded per session (a board is a handful; this only bounds a misbehaving session). */
+const MAX_WAITS = 50;
+
+/** `SessionSummary.waits` / `LiveState.waits`: entries with a string `id` and `what`, else undefined when not an array. */
+export function sanitizeWaits(value: unknown): WaitView[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return value
+		.filter((w): w is WaitView => isObject(w) && typeof w.id === "string" && typeof w.what === "string")
+		.slice(0, MAX_WAITS);
+}
+
 export function sanitizeCommands(value: unknown): CommandInfo[] {
 	if (!Array.isArray(value)) return [];
 	const commands: CommandInfo[] = [];

@@ -40,6 +40,36 @@ export const REMOTE_HOST_FEATURE_HISTORY = "history";
  * "Overseers").
  */
 export const REMOTE_HOST_FEATURE_OVERSEER = "overseer";
+/**
+ * `waits`: the hub forwards `SessionSummary.waits` and `LiveState.waits` (the session's `waiting_on`
+ * board) on `sessions.list`, `session.upsert` and `state` events (docs/remote-protocol.md, "Waits").
+ */
+export const REMOTE_HOST_FEATURE_WAITS = "waits";
+
+/** One entry of a session's `waiting_on` board, as the phone sees it. Times are epoch ms (session host clock). */
+export interface WaitView {
+	/** "w1". */
+	id: string;
+	/** Label, e.g. "4K renders on dodo-sim". */
+	what: string;
+	/** Live status line, e.g. "frame 21/36". */
+	detail?: string;
+	status: "waiting" | "done" | "failed" | "cancelled";
+	startedAt: number;
+	etaAt?: number;
+	/** 0..100. */
+	progress?: number;
+	heartbeatMinutes?: number;
+	/** Next heartbeat; only while waiting with a heartbeat that is not paused. */
+	nextBeatAt?: number;
+	/** The runaway guard paused the heartbeat (too many unanswered beats). */
+	heartbeatPaused?: true;
+	/** How the agent checks (command / URL / channel). */
+	check?: string;
+	endedAt?: number;
+	/** One-line outcome on done / failed / cancelled. */
+	result?: string;
+}
 
 /** One stored phi session in `sessions.past` (newest `modifiedAt` first). */
 export interface PastSession {
@@ -204,6 +234,12 @@ export interface SessionSummary {
 	isOverseer?: true;
 	/** Set by the hub on overseers only: their threads by state (registry + live summaries). Additive. */
 	threadCounts?: ThreadCounts;
+	/**
+	 * The session's `waiting_on` board in store order: open waits plus settled ones still lingering.
+	 * Always present (`[]` when nothing) on sessions that support it; absent on older ones. Changes
+	 * only when the board does (clients tick clocks locally). Additive.
+	 */
+	waits?: WaitView[];
 }
 
 /** `SessionSummary.overseer`: the overseer that owns this session (a "thread"). */
@@ -241,6 +277,8 @@ export interface CommandInfo {
 export interface LiveState {
 	status: SessionStatus;
 	activity?: ToolActivity;
+	/** Same as `SessionSummary.waits`. Additive. */
+	waits?: WaitView[];
 }
 
 export type TranscriptItem =

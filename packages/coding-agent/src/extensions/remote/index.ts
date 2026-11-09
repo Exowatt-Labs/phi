@@ -18,6 +18,7 @@ import { hubLogPath, hubSocketPath } from "../../remote/paths.ts";
 import type { DeviceInfo, PairInfo } from "../../remote/protocol.ts";
 import { isSubagentFeedEvent, SUBAGENT_FEED_CHANNEL } from "../subagents/feed.ts";
 import { isNestedSubagent } from "../subagents/index.ts";
+import { isWaitsChangedEvent, WAITING_CHANNEL, type Wait } from "../waiting/state.ts";
 import { SessionBridge } from "./bridge.ts";
 import { canConnect, ctlRequest, ensureHub } from "./control.ts";
 import { HubLink } from "./link.ts";
@@ -97,6 +98,8 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 	let sessionCtx: ExtensionContext | undefined;
 	let link: HubLink | undefined;
 	let bridge: SessionBridge | undefined;
+	/** The waiting extension's last published board; undefined until it reports in (or when it is not loaded). */
+	let waits: Wait[] | undefined;
 	const actions = new Map<string, (ctx: ExtensionCommandContext) => Promise<void>>();
 
 	/**
@@ -156,6 +159,7 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 		});
 		link = current;
 		bridge = created;
+		if (waits) created.onWaitsChanged(waits);
 		current.setHandlers({
 			onConnect: () => created.onConnected(false),
 			onFrame: (frame) => created.onFrame(frame),
@@ -217,6 +221,15 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 	pi.events.on(SUBAGENT_FEED_CHANNEL, (data) =>
 		guard(() => {
 			if (isSubagentFeedEvent(data)) bridge?.onSubagentFeed(data);
+		}),
+	);
+
+	// The `waiting_on` board (extensions/waiting), shown on the phone as `summary.waits`.
+	pi.events.on(WAITING_CHANNEL, (data) =>
+		guard(() => {
+			if (!isWaitsChangedEvent(data)) return;
+			waits = data.waits;
+			bridge?.onWaitsChanged(data.waits);
 		}),
 	);
 

@@ -18,8 +18,16 @@ import {
 } from "../src/extensions/remote/bridge.ts";
 import { phiInvocation } from "../src/extensions/remote/control.ts";
 import { HubLink, type LinkLike } from "../src/extensions/remote/link.ts";
-import { clampArgs, headTail, toolSummary, walkBranch } from "../src/extensions/remote/transcript.ts";
+import {
+	clampArgs,
+	entryItems,
+	headTail,
+	toolSummary,
+	waitView,
+	walkBranch,
+} from "../src/extensions/remote/transcript.ts";
 import { showPairing } from "../src/extensions/remote/ui.ts";
+import { MAX_UNANSWERED_HEARTBEATS, WAITING_HEARTBEAT_MESSAGE, type Wait } from "../src/extensions/waiting/state.ts";
 import type { SessionToHub } from "../src/remote/protocol.ts";
 
 type Frame = any;
@@ -255,6 +263,133 @@ describe("session bridge", () => {
 		bridge.onMessageEnd(assistant("x", { stopReason: "stop" }));
 		bridge.onAgentSettled();
 		expect(link.sent).toHaveLength(0);
+	});
+});
+
+describe("waits (waiting_on board)", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	const wait = (patch: Partial<Wait> = {}): Wait => ({
+		id: "w1",
+		what: "CI on main",
+		startedAt: 1000,
+		updatedAt: 1000,
+		unanswered: 0,
+		status: "waiting",
+		...patch,
+	});
+
+	it("maps a store wait to the phone's WaitView", () => {
+		expect(
+			waitView(
+				wait({
+					detail: "3/9 jobs",
+					etaAt: 5000,
+					progress: 33,
+					heartbeatMinutes: 5,
+					nextBeatAt: 4000,
+					check: "gh rr status",
+				}),
+			),
+		).toEqual({
+			id: "w1",
+			what: "CI on main",
+			detail: "3/9 jobs",
+			status: "waiting",
+			startedAt: 1000,
+			etaAt: 5000,
+			progress: 33,
+			heartbeatMinutes: 5,
+			nextBeatAt: 4000,
+			check: "gh rr status",
+		});
+		// Runaway guard tripped: paused, no next beat.
+		expect(waitView(wait({ heartbeatMinutes: 5, nextBeatAt: 4000, unanswered: MAX_UNANSWERED_HEARTBEATS }))).toEqual({
+			id: "w1",
+			what: "CI on main",
+			status: "waiting",
+			startedAt: 1000,
+			heartbeatMinutes: 5,
+			heartbeatPaused: true,
+		});
+		expect(waitView(wait({ status: "done", endedAt: 9000, result: "green", progress: 100 }))).toEqual({
+			id: "w1",
+			what: "CI on main",
+			status: "done",
+			startedAt: 1000,
+			progress: 100,
+			endedAt: 9000,
+			result: "green",
+		});
+	});
+
+	it("is absent until the waiting extension reports in, then always present (empty included) on summary and state", () => {
+		vi.useFakeTimers({ now: 4_000_000 });
+		const { bridge, link } = makeBridge();
+		bridge.onConnected();
+		expect(link.sent[0].frame.session).not.toHaveProperty("waits");
+		bridge.onWaitsChanged([]);
+		vi.advanceTimersByTime(SUMMARY_INTERVAL_MS + STATE_INTERVAL_MS);
+		expect(link.sent.filter((s) => s.frame.t === "upsert").at(-1)!.frame.session.waits).toEqual([]);
+		expect(stateEvents(link).at(-1)!.frame.event.state).toEqual({ status: "idle", waits: [] });
+
+		bridge.onWaitsChanged([wait({ heartbeatMinutes: 2, nextBeatAt: 4_120_000 })]);
+		vi.advanceTimersByTime(SUMMARY_INTERVAL_MS + STATE_INTERVAL_MS);
+		const view = {
+			id: "w1",
+			what: "CI on main",
+			status: "waiting",
+			startedAt: 1000,
+			heartbeatMinutes: 2,
+			nextBeatAt: 4_120_000,
+		};
+		expect(link.sent.filter((s) => s.frame.t === "upsert").at(-1)!.frame.session.waits).toEqual([view]);
+		expect(stateEvents(link).at(-1)!.frame.event.state.waits).toEqual([view]);
+
+		// An unchanged board pushes nothing.
+		const before = link.sent.length;
+		bridge.onWaitsChanged([wait({ heartbeatMinutes: 2, nextBeatAt: 4_120_000 })]);
+		vi.advanceTimersByTime(SUMMARY_INTERVAL_MS + STATE_INTERVAL_MS);
+		expect(link.sent.length).toBe(before);
+	});
+
+	it("rides on the snapshot reply's state", async () => {
+		const { bridge, link } = makeBridge();
+		bridge.onConnected();
+		bridge.onWaitsChanged([wait()]);
+		const reply = await request(bridge, link, "snapshot", { limit: 10 });
+		expect(reply.data.state).toEqual({
+			status: "idle",
+			waits: [{ id: "w1", what: "CI on main", status: "waiting", startedAt: 1000 }],
+		});
+	});
+
+	it("shows a heartbeat as a short note, not the prompt sent to the model", () => {
+		const entry = {
+			type: "custom_message",
+			id: "e1",
+			parentId: null,
+			timestamp: new Date(2000).toISOString(),
+			customType: WAITING_HEARTBEAT_MESSAGE,
+			content: "<waiting-heartbeat>Heartbeat for what you are waiting on: ...</waiting-heartbeat>",
+			display: true,
+			details: { ids: ["w1", "w2"], labels: ["CI on main", "Collin's reply"] },
+		} as unknown as SessionEntry;
+		expect(entryItems(entry, { resultFor: () => undefined, orphanStatus: "error" })).toEqual([
+			{
+				id: "e:e1",
+				ts: 2000,
+				kind: "note",
+				label: "waiting-heartbeat",
+				text: "Heartbeat · re-checking CI on main, Collin's reply",
+			},
+		]);
+		const bare = { ...entry, details: undefined } as unknown as SessionEntry;
+		expect(
+			(entryItems(bare, { resultFor: () => undefined, orphanStatus: "error" })[0] as { text: string }).text,
+		).toBe("Heartbeat · re-checking open waits");
 	});
 });
 
