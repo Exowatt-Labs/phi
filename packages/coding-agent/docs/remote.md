@@ -49,6 +49,7 @@ You can also start pairing from inside a session with `/remote`.
 | `phi remote status [--json]` | Show the hub, its URLs, the live sessions and the paired devices. |
 | `phi remote pair` | Show a pairing QR code and wait for the phone. |
 | `phi remote devices [--json]` | List paired devices. |
+| `phi remote doctor [--json]` | Check the hub, Tailscale and each paired phone's recent connections, with a next step per problem (see [Troubleshooting](#troubleshooting)). Read-only; exit code = number of failed checks. |
 | `phi remote revoke <device-id>` | Unpair a device and close its connections at once. |
 | `phi remote install [flags]` / `uninstall` | Run the hub at login (launchd on macOS, `systemd --user` on Linux). |
 | `phi remote push setup ...` / `push test` | Configure and test push notifications (see below). |
@@ -362,6 +363,28 @@ until your next login. `phi remote uninstall` removes the service. Run `install`
 move or reinstall phi.
 
 ## Troubleshooting
+
+Start with `phi remote doctor`. It only reads: it asks the running hub for `status` (any hub
+version), reads `hub.log` and `hub.log.1`, and runs the Tailscale CLI with timeouts (about 10 s in
+all). It starts, stops and changes nothing. Each check prints `ok`, `FAIL` or `..` (information),
+with the next step under it; `--json` prints the same as one object for agents. The exit code is
+the number of `FAIL`s.
+
+- **hub:** running (pid, version; a hub older than this `phi` is only noted), listening on a
+  Tailscale address, and `GET http://<tailscale ip>:<port>/v1/info` answers.
+- **tailscale:** the CLI, `BackendState` `Running`, this computer's 100.x address, and whether UDP
+  works from this network (`tailscale netcheck`; without UDP no direct connection is possible).
+- **each paired device:** last seen, its last Tailscale IP, and how its recent connections in this
+  hub run ended (`app #N` numbers restart with the hub, so lines are joined per run):
+  - `hello ok`, then `last pong never` and `closed by ping-timeout` or `lost`: the phone's packets
+    arrive but nothing gets back (a one-way path). On the phone, turn Tailscale off and on.
+  - closed by the app (`App in background`) or by the hub: healthy.
+  - no connection since the hub started: Tailscale on the phone is off or on another tailnet, or
+    this computer was asleep or stopped.
+  - `hello failed` with `unknown device token` from an app: its pairing is gone; pair again.
+- **`tailscale ping -c 1` to the phone's last IP:** direct (endpoint, ms), relayed via DERP (works;
+  on a cloud VM allow inbound UDP 41641 for a direct path), or no reply (open Tailscale on the
+  iPhone, make sure it is on, turn it off and on).
 
 - **The phone cannot connect.** Run `phi remote status` and check the `urls` line. If it shows no
   Tailscale address, Tailscale is not running on this machine. The hub binds the address within

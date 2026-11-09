@@ -50,7 +50,53 @@ export function displayHostname(name = hostname()): string {
 	return name.replace(/\.local\.?$/i, "") || "phi";
 }
 
-const TAILSCALE_CANDIDATES = ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+export const TAILSCALE_CANDIDATES = ["tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
+
+/** Outcome of one bounded external command. */
+export interface CommandResult {
+	/** Exit code; null when killed (timeout) or not started. */
+	code: number | null;
+	stdout: string;
+	stderr: string;
+	timedOut: boolean;
+	/** The executable does not exist (ENOENT). */
+	missing: boolean;
+}
+
+/** Run `bin args` with a hard timeout (SIGKILL); never throws. */
+export function runCommand(bin: string, args: readonly string[], timeoutMs: number): Promise<CommandResult> {
+	return new Promise((resolve) => {
+		try {
+			execFile(
+				bin,
+				args,
+				{ timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024 },
+				(error, stdout, stderr) => {
+					const failure = error as (NodeJS.ErrnoException & { killed?: boolean }) | null;
+					resolve({
+						code: failure ? (typeof failure.code === "number" ? failure.code : null) : 0,
+						stdout: String(stdout ?? ""),
+						stderr: String(stderr ?? ""),
+						timedOut: failure?.killed === true,
+						missing: failure?.code === "ENOENT",
+					});
+				},
+			);
+		} catch {
+			resolve({ code: null, stdout: "", stderr: "", timedOut: false, missing: true });
+		}
+	});
+}
+
+/** The first Tailscale CLI in TAILSCALE_CANDIDATES that exists (by running `tailscale version`). */
+export async function findTailscaleCli(timeoutMs = 2000): Promise<string | undefined> {
+	for (const bin of TAILSCALE_CANDIDATES) {
+		if (bin.startsWith("/") && !existsSync(bin)) continue;
+		const result = await runCommand(bin, ["version"], timeoutMs);
+		if (!result.missing) return bin;
+	}
+	return undefined;
+}
 
 function runTailscaleStatus(bin: string, timeoutMs: number): Promise<string | undefined> {
 	return new Promise((resolve) => {

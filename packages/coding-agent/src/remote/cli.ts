@@ -9,10 +9,11 @@ import { closeSync, openSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import chalk from "chalk";
+import { doctor } from "./doctor.ts";
 import { ApnsClient, loadApnsConfig, setupApns } from "./hub/apns.ts";
-import { formatDuration } from "./hub/conn-log.ts";
+import { formatDuration, relativeTime } from "./hub/conn-log.ts";
 import { ControlClient, HubControlError } from "./hub/control.ts";
-import { DeviceStore } from "./hub/devices.ts";
+import { DeviceStore, offlineDeviceInfos } from "./hub/devices.ts";
 import { restrictFileMode, secureRemoteDir } from "./hub/files.ts";
 import type { AppConnectionInfo, HubControlOp, HubStatus, PushTestResult } from "./hub/frames.ts";
 import { Hub, HubAlreadyRunningError, probeHub, runPushTest } from "./hub/hub.ts";
@@ -34,6 +35,8 @@ Commands:
   status [--json]                                    Hub, sessions and paired devices
   pair                                               Show a pairing QR code and wait for the phone
   devices [--json]                                   List paired devices
+  doctor [--json]                                    Check the hub, Tailscale and each phone's connection
+                                                     (read-only; exit code = number of failed checks)
   revoke <device-id>                                 Unpair a device (closes its connections)
   install [--port N] [--bind a,b] [--allow-root dir] Run the hub at login (launchd / systemd --user)
   uninstall                                          Remove the login service
@@ -177,6 +180,8 @@ export async function runRemoteCommand(args: readonly string[]): Promise<number>
 				return await pair(parsed);
 			case "devices":
 				return await devices(parsed);
+			case "doctor":
+				return await doctor(parsed.json);
 			case "revoke":
 				return await revoke(rest[0]);
 			case "install":
@@ -458,15 +463,6 @@ function printPairInfo(info: PairInfo): void {
 	for (const line of formatPairInfo(info, color)) out(line);
 }
 
-function relativeTime(ms: number | undefined): string {
-	if (!ms) return "never";
-	const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
-	if (s < 60) return "just now";
-	if (s < 3600) return `${Math.round(s / 60)}m ago`;
-	if (s < 86_400) return `${Math.round(s / 3600)}h ago`;
-	return `${Math.round(s / 86_400)}d ago`;
-}
-
 /** `Felipe's iPhone  100.64.0.5:53122  #12, connected 4m05s (16:30:02), last pong 3.1s ago` */
 export function formatAppConnection(app: AppConnectionInfo, now: number): string {
 	const since = new Date(app.connectedAt).toLocaleTimeString([], { hour12: false });
@@ -490,15 +486,7 @@ async function listDevices(): Promise<DeviceInfo[]> {
 			client.close();
 		}
 	}
-	return new DeviceStore().list().map((d) => ({
-		id: d.id,
-		name: d.name,
-		platform: d.platform,
-		createdAt: d.createdAt,
-		lastSeenAt: d.lastSeenAt,
-		push: Boolean(d.push),
-		connected: false,
-	}));
+	return offlineDeviceInfos();
 }
 
 async function devices(parsed: ParsedArgs): Promise<number> {
