@@ -89,4 +89,46 @@ describe("ephemeral custom messages", () => {
 		expect(convertToLlm([ephemeral])).toHaveLength(1);
 		expect(convertToLlm([ephemeral, assistant])).toEqual([assistant]);
 	});
+
+	// A turn woken by an ephemeral note (triggerTurn) has that note as its only user-side
+	// message. Dropping it later put two replies back to back; the provider joined them and
+	// Anthropic/Bedrock then rejected every request with "thinking ... blocks in the latest
+	// assistant message cannot be modified" (P3 thread d0e52110, 2026-11-08).
+	test("keeps a one-line placeholder when a stale note is the only separator between replies", () => {
+		const reply = (text: string) =>
+			({ role: "assistant" as const, content: [{ type: "text" as const, text }], timestamp: 1 }) as AgentMessage;
+		const note = (customType: string, display: boolean): AgentMessage => ({
+			role: "custom",
+			customType,
+			content: `${customType} body that should not be replayed`,
+			display,
+			ephemeral: true,
+			timestamp: 2,
+		});
+		const runtime: AgentMessage = { role: "system", content: "", timestamp: 2 } as AgentMessage;
+		const first = reply("check-in done");
+		const second = reply("checking deploy");
+
+		const converted = convertToLlm([
+			first,
+			runtime,
+			note("subagent-stall-note", true),
+			note("context-budget", false),
+			second,
+		]);
+		expect(converted.map((message) => message.role)).toEqual(["assistant", "system", "user", "assistant"]);
+		expect(converted[2]).toEqual({
+			role: "user",
+			content: [{ type: "text", text: "[subagent-stall-note note delivered here; omitted from history]" }],
+			timestamp: 2,
+		});
+		// No placeholder when a real message already separates the replies.
+		const user: AgentMessage = { role: "user", content: "hi", timestamp: 3 };
+		expect(convertToLlm([first, user, note("stall", true), second])).toEqual([first, user, second]);
+		expect(convertToLlm([first, note("stall", true), user, second])).toEqual([first, user, second]);
+		// Still the pending note in full while no reply has followed it.
+		expect(convertToLlm([first, note("stall", true)])[1]).toMatchObject({
+			content: [{ type: "text", text: "stall body that should not be replayed" }],
+		});
+	});
 });
