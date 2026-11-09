@@ -1,4 +1,4 @@
-# Roadrunner CI (Woodpecker + Dagger, https://cicd.apps.exowatt.com): mirrors .github/workflows/ci.yml (Node 22: npm ci, build, check, ./test.sh with the same system packages, fd 9 as on ubuntu-latest, tests as a non-root user like the GitHub runner).
+# Roadrunner CI (Woodpecker + Dagger, https://cicd.apps.exowatt.com), the only CI (the GitHub Actions ci.yml is gone): Node 22: npm ci, build, check, ./test.sh with the system packages the tests need, fd 9, tests as a non-root user.
 # Runs on the lab's Dagger engines through the shared Exowatt-Labs/ci-dagger module (pinned
 # v0.6.2); the pull-request result is the non-required `ci/woodpecker/pr/ci` check.
 # `$$` escapes `$` for Woodpecker. Docs: https://cicd.docs.exowatt.com/roadrunner/

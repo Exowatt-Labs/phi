@@ -1,0 +1,30 @@
+# Roadrunner LKG promotion (https://cicd.apps.exowatt.com): pushing the annotated tag
+# lkg/phi/v<VERSION> promotes the archived Roadrunner candidate of the tagged commit into the
+# flat /downloads aliases on the Forca feed (what the curl installer and /upgrade serve). It
+# never builds or uploads bytes. No GitHub Actions.
+# scripts/roadrunner-promote.sh refuses unless the tag is exactly lkg/phi/v<package version>, is
+# annotated (when the clone has the tag object) and peels to the commit, and the feed catalog
+# has an archived candidate for that version and commit (candidates are built only from main).
+# If the candidate is still building, wait for it and rerun this pipeline (gh rr rerun <n>).
+# A tag event ignores branch filters, so `ref` alone selects the LKG tags.
+# Secret: repo secret forca_feed_upload_token (events push, manual, tag).
+# Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: tag
+    ref: refs/tags/lkg/phi/v*
+steps:
+  - name: promote
+    image: bash
+    environment:
+      FORCA_FEED_UPLOAD_TOKEN:
+        from_secret: forca_feed_upload_token
+    commands:
+      - bash scripts/roadrunner-promote.sh
+  - name: clean
+    image: bash
+    when:
+      - status: [success, failure]
+    commands:
+      - bash scripts/roadrunner-release.sh clean

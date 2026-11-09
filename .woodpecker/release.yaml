@@ -1,0 +1,38 @@
+# Roadrunner release (Woodpecker + Dagger, https://cicd.apps.exowatt.com): every push to main
+# (docs/markdown-only pushes skipped) and every manual run on main builds phi for darwin-arm64,
+# darwin-x64, linux-x64 and linux-arm64 and archives them on the Forca feed as an immutable
+# CANDIDATE. It never changes the flat /downloads LKG; .woodpecker/promote.yaml does that when
+# the annotated tag lkg/phi/v<VERSION> is pushed. No GitHub Actions.
+# Steps run on the engine VM itself (local backend, `image: bash`) because the upload needs the
+# feed token, which must not enter a Dagger container. scripts/roadrunner-release.sh pins node,
+# npm and bun by version + sha256 and keeps tools and caches in the checkout; clean frees the
+# shared host either way. Release id: <version>+<sha12>.r<UTC YYYYMMDDHHMMSS>.<pipeline number>.
+# Secret: repo secret forca_feed_upload_token (events push, manual, tag).
+# Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: push
+    branch: main
+    path:
+      exclude: ["**/*.md", "*.md", "docs/**"]
+  - event: manual
+    branch: main
+steps:
+  - name: build
+    image: bash
+    commands:
+      - bash scripts/roadrunner-release.sh build
+  - name: upload
+    image: bash
+    environment:
+      FORCA_FEED_UPLOAD_TOKEN:
+        from_secret: forca_feed_upload_token
+    commands:
+      - bash scripts/roadrunner-release.sh upload
+  - name: clean
+    image: bash
+    when:
+      - status: [success, failure]
+    commands:
+      - bash scripts/roadrunner-release.sh clean --all

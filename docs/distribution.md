@@ -13,25 +13,29 @@ Nothing is ever published to public npm, GitHub Releases, or any external host.
 | | phi (CLI) | forca (desktop app) |
 |---|---|---|
 | Ships when | every push to `main` | every push to `main` (dev) · manual dispatch (signed) |
-| Built by | `.github/workflows/release-binaries.yml` in [phi](https://github.com/Exowatt-Labs/phi) | `.github/workflows/release.yml` in [forca](https://github.com/Exowatt-Labs/forca) |
+| Built by | Roadrunner `.woodpecker/release.yaml` in [phi](https://github.com/Exowatt-Labs/phi) | `.github/workflows/release.yml` in [forca](https://github.com/Exowatt-Labs/forca) |
 | Published to | immutable candidate archive; explicit promotion to `/downloads` LKG | `/downloads` (dev) · `/updates/{stable,rc}` + `/downloads` (signed) |
 | Teammate gets it by | re-running the install one-liner after LKG promotion | re-downloading the DMG (today) · in-app auto-update (once signing lands) |
-| Latency after merge | one CI run to archive; manual promotion after testing | one CI run (~macOS build + upload) |
+| Latency after merge | one Roadrunner run to archive; promotion by tag after testing | one CI run (~macOS build + upload) |
 
 ## phi — the CLI
 
-**Pipeline** (`release-binaries.yml`, triggers on push to `main`; docs- and markdown-only pushes
-are skipped):
+**Pipeline** (Roadrunner, [cicd.apps.exowatt.com](https://cicd.apps.exowatt.com); no GitHub
+Actions. `.woodpecker/release.yaml` runs on every push to `main` except docs- and markdown-only
+ones, and on manual runs on `main`):
 
-1. **Build** — a GitHub-hosted runner cross-compiles single-binary builds with bun for
-   `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64`.
-2. **Archive candidate** — the internal `[self-hosted, app-deploy]` runner pool uploads the
-   tarballs, `phi-install.sh`, and `versions.json` with release metadata. The feed archives them
-   under an immutable release URL and does **not** update flat `/downloads` current/LKG aliases.
-   Older in-flight builds are cancelled.
-3. **Promote explicitly** — after candidate testing, the manual `promote-lkg.yml` workflow checks
-   the exact `lkg/phi/v<VERSION>` tag and commit ancestry, then promotes the archived files to the
-   flat names without rebuilding. This is the only step that changes what teammates install.
+1. **Build** — on the Roadrunner engine VM, `scripts/roadrunner-release.sh build` cross-compiles
+   single-binary builds with bun (node, npm and bun pinned by sha256) for `darwin-arm64`,
+   `darwin-x64`, `linux-x64`, and `linux-arm64`, and smoke-runs the host's Linux build.
+2. **Archive candidate** — the `upload` step sends the tarballs, `phi-install.sh`, and
+   `versions.json` with release metadata. The feed archives them under an immutable release URL
+   and does **not** update flat `/downloads` current/LKG aliases. Release id:
+   `<version>+<sha12>.r<UTC YYYYMMDDHHMMSS>.<pipeline number>`.
+3. **Promote explicitly** — after candidate testing, pushing the annotated tag
+   `lkg/phi/v<VERSION>` on that commit runs `.woodpecker/promote.yaml`, which checks the tag
+   against the package version and commit, finds that commit's archived candidate, and promotes
+   it to the flat names without rebuilding. This is the only step that changes what teammates
+   install.
 
 **Getting it / updating it** — the same command both times:
 
@@ -87,15 +91,17 @@ teammate action.
 ## Rules of the road
 
 - **Merging to `main` archives a candidate.** For phi, a main push is not an LKG change: test the
-  immutable candidate archive first, then use the explicit promotion workflow when it is ready.
+  immutable candidate archive first, then push the `lkg/phi/v<VERSION>` tag when it is ready.
   The flat installer URL remains stable throughout candidate testing.
 - **Internal network required** for every download and update; off-network machines simply can't
   resolve the feed.
 - **Never publish these externally** (npm, GitHub Releases, public hosts). The internal feed is
   the only distribution point, by policy.
-- Feed uploads authenticate with the `FORCA_FEED_UPLOAD_TOKEN` repo secret via each repo's
-  `upload-to-forca-feed.mjs`; the publish jobs must run on `[self-hosted, app-deploy]` because
-  only that pool resolves the internal DNS.
+- Feed uploads authenticate with an upload token via each repo's `upload-to-forca-feed.mjs`.
+  phi's comes from the Woodpecker repo secret `forca_feed_upload_token` (events push, manual,
+  tag) and is only used in host steps on the Roadrunner engine VM, never inside Dagger. forca's
+  is the `FORCA_FEED_UPLOAD_TOKEN` GitHub secret, used on `[self-hosted, app-deploy]` because only
+  that pool resolves the internal DNS.
 
 ## Machine-readable summary
 
@@ -106,15 +112,17 @@ win — update this page.
 feed:
   host: forca.apps.exowatt.com          # internal-only DNS; Exowatt network required
   served_by: Exowatt-Labs/forca-updates
-  upload_script: upload-to-forca-feed.mjs   # per-repo copy; auth: FORCA_FEED_UPLOAD_TOKEN secret
-  publish_runner_labels: [self-hosted, app-deploy]
+  upload_script: upload-to-forca-feed.mjs   # per-repo copy; auth: env FORCA_FEED_UPLOAD_TOKEN
 
 phi:
   repo: Exowatt-Labs/phi
-  workflow: .github/workflows/release-binaries.yml
-  trigger: push to main (skips docs/** and **.md) | workflow_dispatch
+  ci: roadrunner                         # Woodpecker + Dagger; no GitHub Actions
+  workflow: .woodpecker/release.yaml     # scripts/roadrunner-release.sh build|upload
+  trigger: push to main (skips docs/** and **.md) | manual run on main
+  upload_secret: forca_feed_upload_token # Woodpecker repo secret; events push, manual, tag
   platforms: [darwin-arm64, darwin-x64, linux-x64, linux-arm64]
-  candidate_archive: "https://forca.apps.exowatt.com/archive/phi/<version>+<sha12>.r<run-id>.<attempt>/downloads/"
+  release_id: "<version>+<sha12>.r<UTC YYYYMMDDHHMMSS>.<pipeline number>"
+  candidate_archive: "https://forca.apps.exowatt.com/archive/phi/<release_id>/downloads/"
   lkg_artifacts:
     - https://forca.apps.exowatt.com/downloads/phi-darwin-arm64.tar.gz
     - https://forca.apps.exowatt.com/downloads/phi-darwin-x64.tar.gz
@@ -123,13 +131,14 @@ phi:
     - https://forca.apps.exowatt.com/downloads/phi-install.sh
     - https://forca.apps.exowatt.com/downloads/versions.json
   install_and_update: "curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh"
-  promotion_workflow: .github/workflows/promote-lkg.yml
+  promotion_workflow: .woodpecker/promote.yaml   # on push of annotated tag lkg/phi/v<VERSION>
   auto_update: false
   self_update_command: "phi update self"   # Forca feed only; never pi.dev/npm on compiled builds
   public_npm: never
 
 forca:
   repo: Exowatt-Labs/forca
+  publish_runner_labels: [self-hosted, app-deploy]
   workflow: .github/workflows/release.yml
   channels:
     dev:
