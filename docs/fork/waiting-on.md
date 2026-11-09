@@ -1,0 +1,55 @@
+# Waiting on — show what the agent is waiting for
+
+Agents often wait on things that are not agents: a GPU render, a long build, CI, a deploy, a PR review or merge,
+a box booting, a person's Slack reply. Without a signal, a waiting thread looks dead.
+
+The built-in `waiting` extension (`packages/coding-agent/src/extensions/waiting/`) gives every top-level session
+a `waiting_on` tool and a live **waiting on** board above the editor (next to the subagents board):
+
+```
+◷ waiting on 1 thing outside this agent · /waits
+  ⠹ 4K renders on dodo-sim  ━━━━━━━━━━━──────── 58%  · 32m10s elapsed · since 1:14 PM EST · ETA 2:10 PM EST (24m05s) · ♡ 3m12s · frame 21/36
+```
+
+Each row shows what is awaited, how long it has been, when the wait started, and — when the agent knows them — a
+progress bar and an ETA (turns into a warning once the ETA has passed). The footer chip carries the same summary.
+
+## The tool
+
+| action | what it does |
+|---|---|
+| `start` | Opens a wait. `what` (label) is required; `eta`, `progress`, `detail`, `heartbeatMinutes`, `check` are optional. Returns an id (`w1`, `w2`, …). |
+| `update` | Changes `progress` (0–100), `eta`, `detail`, `heartbeatMinutes` or `check` of a wait (`id` or label). |
+| `done` | Closes it: `status` `done` (default), `failed` or `cancelled`, optional one-line `result`. The row lingers a few seconds, then the board clears. |
+| `list` | Lists open waits. |
+
+`eta` accepts a duration (`45m`, `1h30m`, `in 20 min`, bare `15` = minutes), a clock time (`14:10`, `2:10 PM`, rolling to
+tomorrow once passed) or ISO-8601.
+
+## Heartbeats
+
+With `heartbeatMinutes: N`, phi wakes the agent every N minutes with a `<waiting-heartbeat>` message that repeats the
+wait's status and its `check` instruction (a command, a URL, "read the DM with Collin"). The agent re-checks and calls
+`update` or `done`, so the board stays current without anyone asking.
+
+- A heartbeat never interrupts a working turn: if the agent is busy it is delivered when the turn ends.
+- Due waits are batched into one message.
+- Runaway guard: after 6 heartbeats the agent never answered with an `update`/`done`, that wait's heartbeat pauses
+  (the board shows `♡ paused`). Any update re-arms it.
+
+## Persistence and other guards
+
+- State is appended to the session as `waiting-on` custom entries, so open waits (and their heartbeats) come back after
+  `/reload`, `/resume` or a restart.
+- [Stall guard](stall-guard.md) treats an open wait like a running background job: a short "still waiting" stop is
+  not nudged.
+- Nested subagents do not get the tool (their parent owns the wait).
+
+## Agents call it on their own
+
+The tool's prompt guidelines tell every agent to open a wait the moment it starts waiting on something external, keep
+it updated on every heartbeat, and close it as soon as the thing lands or stops mattering.
+
+## `/waits`
+
+`/waits` lists open waits with their check instructions; `/waits cancel <id|label|all>` closes them.

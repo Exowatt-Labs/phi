@@ -16,6 +16,7 @@ import subagentsExtension from "./subagents/index.ts";
 import superviewFeedExtension from "./superview-feed.ts";
 import toolSearchExtension from "./tool-search/index.ts";
 import updaterExtension from "./updater/index.ts";
+import waitingExtension from "./waiting/index.ts";
 import workspaceStateExtension from "./workspace-state/index.ts";
 
 export const builtInExtensions: InlineExtension[] = [
@@ -42,6 +43,7 @@ export const builtInExtensions: InlineExtension[] = [
 	// After the extensions above: a message_end replacement they make is what phi remote shows.
 	{ name: "remote", factory: remoteExtension, hidden: true },
 	{ name: "loop", factory: loopExtension, hidden: true },
+	{ name: "waiting", factory: waitingExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },
 	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true },

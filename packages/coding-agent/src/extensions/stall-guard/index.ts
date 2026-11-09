@@ -13,6 +13,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import { findOrphanedBackgroundRuns, isNestedSubagent } from "../subagents/index.ts";
+import { activeWaitCount } from "../waiting/index.ts";
 
 /** customType of the steered continuation nudge (participates in LLM context). */
 export const STALL_NUDGE_MESSAGE_TYPE = "stall-guard-nudge";
@@ -311,6 +312,7 @@ export default function stallGuardExtension(pi: ExtensionAPI): void {
 		const ranTools = branch.some((entry) => entry.type === "message" && entry.message.role === "toolResult");
 		if (!ranTools) return;
 		if (findOrphanedBackgroundRuns(branch).runIds.length > 0) return;
+		if (activeWaitCount() > 0) return;
 
 		ctx.ui.setStatus(
 			"stall-guard",
@@ -339,12 +341,15 @@ export default function stallGuardExtension(pi: ExtensionAPI): void {
 		const branch = ctx.sessionManager.getBranch();
 		const ranTools = branch.some((entry) => entry.type === "message" && entry.message.role === "toolResult");
 		const backgroundRuns = findOrphanedBackgroundRuns(branch);
-		if (!ranTools || backgroundRuns.runIds.length > 0) {
+		const waits = activeWaitCount();
+		if (!ranTools || backgroundRuns.runIds.length > 0 || waits > 0) {
 			consecutiveStalls = 0;
 			warningShown = false;
 			ctx.ui.setStatus(
 				"stall-guard",
-				`⏸ turn ended without tool calls · ${backgroundRuns.runIds.length} background agents running`,
+				backgroundRuns.runIds.length > 0 || waits === 0
+					? `⏸ turn ended without tool calls · ${backgroundRuns.runIds.length} background agents running`
+					: `⏸ turn ended without tool calls · waiting on ${waits} thing${waits === 1 ? "" : "s"}`,
 			);
 			return;
 		}
