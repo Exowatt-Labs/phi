@@ -893,6 +893,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				fastMode: fastModeRequested,
 			};
 			let disablePreferredStrictTools = false;
+			let stripLatestTurnThinking = false;
 			let response: Response;
 			for (;;) {
 				options?.signal?.throwIfAborted();
@@ -903,6 +904,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					options,
 					requestFeatures,
 					disablePreferredStrictTools,
+					stripLatestTurnThinking,
 				);
 				if (built.providerThinkingLevel) output.providerThinkingLevel = built.providerThinkingLevel;
 				let params = built.params;
@@ -957,6 +959,20 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					sendFast = requestFast;
 					break;
 				} catch (error) {
+					// A replay whose latest-turn thinking the API no longer accepts as its own
+					// (e.g. history saved by an older build) is rejected identically on every
+					// retry, so the session would never recover. Resend once without the latest
+					// turn's thinking blocks, which the API accepts.
+					if (!options?.signal?.aborted && !stripLatestTurnThinking && isModifiedThinkingRejection(error)) {
+						stripLatestTurnThinking = true;
+						appendAssistantMessageDiagnostic(output, {
+							type: "anthropic_modified_thinking_fallback",
+							timestamp: Date.now(),
+							error: { message: error instanceof Error ? error.message : String(error) },
+							details: { reason: "latest_turn_thinking_rejected" },
+						});
+						continue;
+					}
 					// Only downgrade a rejected request, never an already-started stream.
 					if (
 						options?.signal?.aborted ||
@@ -1558,6 +1574,7 @@ function buildParams(
 	options?: AnthropicOptions,
 	requestFeatures: AnthropicRequestFeatures = {},
 	disablePreferredStrictTools = false,
+	stripLatestTurnThinking = false,
 ): {
 	params: MessageCreateParamsStreaming;
 	hasPreferredStrictTools: boolean;
@@ -1608,6 +1625,7 @@ function buildParams(
 		compat.allowEmptySignature,
 		effortMessages ? model.provider : undefined,
 		nativeToolChanges ? convertToolDefinitions : undefined,
+		stripLatestTurnThinking,
 	);
 	const activeEffort = options?.effort ?? "high";
 	const betaFeatures = getBetaFeatures(model, context, isOAuthToken, nativeToolChanges, options, requestFeatures);
@@ -1754,6 +1772,8 @@ function convertMessages(
 	managedProvider?: string,
 	/** Converts tool definitions for native `tool_addition` blocks; undefined when tool changes are not native. */
 	convertToolDefinitions?: (tools: Tool[]) => BetaTool[],
+	/** Recovery for a rejected replay: send the latest turn without its thinking blocks. */
+	stripLatestTurnThinking = false,
 ): ConvertedAnthropicMessages {
 	const params: MessageParam[] = [];
 	const assistantLevels = new Map<number, AnthropicEffort>();
@@ -1880,6 +1900,12 @@ function convertMessages(
 				}
 			}
 			if (blocks.length === 0) continue;
+			// Two replies with no user message between them (e.g. a turn woken by an
+			// ephemeral note that history later drops) reach the API back to back, and it
+			// joins them into one assistant message whose thinking no longer matches either
+			// original reply, a 400 that repeats on every later request. Only the later
+			// reply's thinking can be the latest, so the earlier one gives up its own.
+			dropThinkingFromAdjacentAssistant(params, assistantLevels);
 			const messageIndex = params.length;
 			params.push({
 				role: "assistant",
@@ -1922,6 +1948,8 @@ function convertMessages(
 
 	flushPendingSystemMessages();
 
+	if (stripLatestTurnThinking) stripThinkingFromLatestTurn(params, assistantLevels);
+
 	// Add cache_control to the last user or system message to cache conversation history
 	if (cacheControl && params.length > 0) {
 		const lastMessage = params[params.length - 1];
@@ -1951,6 +1979,83 @@ function convertMessages(
 	}
 
 	return { messages: params, assistantLevels };
+}
+
+function isThinkingParam(block: ContentBlockParam): boolean {
+	return block.type === "thinking" || block.type === "redacted_thinking";
+}
+
+/**
+ * Called just before an assistant message is appended: when the previous non-system
+ * message is also an assistant message, drop that one's thinking blocks (and the message
+ * itself if nothing else is left). Only the trailing message of `params` can be removed,
+ * so `assistantLevels` keys of earlier messages stay valid.
+ */
+function dropThinkingFromAdjacentAssistant(
+	params: MessageParam[],
+	assistantLevels: Map<number, AnthropicEffort>,
+): void {
+	let index = params.length - 1;
+	while (index >= 0 && (params[index].role as string) === "system") index--;
+	const previous = params[index];
+	if (!previous || previous.role !== "assistant" || !Array.isArray(previous.content)) return;
+	if (!previous.content.some(isThinkingParam)) return;
+	const kept = previous.content.filter((block) => !isThinkingParam(block));
+	if (kept.length > 0) {
+		previous.content = kept;
+		return;
+	}
+	params.splice(index, 1);
+	assistantLevels.delete(index);
+}
+
+/**
+ * Removes thinking blocks from the latest turn: the last assistant message and the
+ * assistant messages before it that only tool results (or system messages) separate. The
+ * API treats that run as "the latest assistant message", whatever user messages follow
+ * it. A turn sent without its thinking is accepted; one whose thinking was altered is not.
+ */
+function stripThinkingFromLatestTurn(params: MessageParam[], assistantLevels: Map<number, AnthropicEffort>): void {
+	let end = params.length - 1;
+	while (end >= 0 && params[end].role !== "assistant") end--;
+	if (end < 0) return;
+	let start = end;
+	for (let index = end - 1; index >= 0; index--) {
+		const message = params[index];
+		const role = message.role as string;
+		if (role === "assistant") start = index;
+		else if (role === "system") continue;
+		else if (Array.isArray(message.content) && message.content.every((block) => block.type === "tool_result"))
+			continue;
+		else break;
+	}
+	const levels = new Map(assistantLevels);
+	assistantLevels.clear();
+	const result: MessageParam[] = [];
+	for (let index = 0; index < params.length; index++) {
+		let message = params[index];
+		if (index >= start && index <= end && message.role === "assistant" && Array.isArray(message.content)) {
+			const kept = message.content.filter((block) => !isThinkingParam(block));
+			if (kept.length === 0) continue;
+			message = { ...message, content: kept };
+		}
+		const level = levels.get(index);
+		if (level !== undefined) assistantLevels.set(result.length, level);
+		result.push(message);
+	}
+	params.splice(0, params.length, ...result);
+}
+
+/** The 400 the API returns when the latest assistant message's thinking differs from what it produced. */
+export function isModifiedThinkingRejection(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const status = (error as { status?: unknown }).status;
+	const message = (error as { message?: unknown }).message;
+	return (
+		status === 400 &&
+		typeof message === "string" &&
+		/thinking`? blocks in the latest assistant message cannot be modified/.test(message)
+	);
 }
 
 function isAnthropicEffort(value: unknown): value is AnthropicEffort {

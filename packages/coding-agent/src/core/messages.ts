@@ -6,7 +6,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ImageContent, Message, TextContent } from "@earendil-works/pi-ai";
+import type { ImageContent, Message, TextContent, UserMessage } from "@earendil-works/pi-ai";
 
 export const COMPACTION_SUMMARY_PREFIX = `The conversation history before this point was compacted into the following summary:
 
@@ -150,7 +150,7 @@ export function createCustomMessage(
  * - Custom extensions and tools
  */
 export function convertToLlm(messages: AgentMessage[]): Message[] {
-	return messages
+	const converted = messages
 		.map((m, index): Message | undefined => {
 			switch (m.role) {
 				case "bashExecution":
@@ -165,7 +165,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					};
 				case "custom": {
 					if (m.ephemeral === true && messages.slice(index + 1).some((later) => later.role === "assistant")) {
-						return undefined;
+						return droppedEphemeral(m);
 					}
 					const content = typeof m.content === "string" ? [{ type: "text" as const, text: m.content }] : m.content;
 					return {
@@ -200,4 +200,64 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 			}
 		})
 		.filter((m) => m !== undefined);
+	return keepTurnSeparators(converted);
+}
+
+/** Marks where an ephemeral message was dropped so `keepTurnSeparators` can tell if it was load-bearing. */
+const DROPPED_EPHEMERAL = Symbol("dropped-ephemeral");
+type DroppedEphemeral = UserMessage & { [DROPPED_EPHEMERAL]: { display: boolean } };
+
+function droppedEphemeral(m: CustomMessage): DroppedEphemeral {
+	return {
+		role: "user",
+		content: [{ type: "text", text: `[${m.customType} note delivered here; omitted from history]` }],
+		timestamp: m.timestamp,
+		[DROPPED_EPHEMERAL]: { display: m.display },
+	};
+}
+
+function isDroppedEphemeral(m: Message): m is DroppedEphemeral {
+	return (m as Partial<DroppedEphemeral>)[DROPPED_EPHEMERAL] !== undefined;
+}
+
+/**
+ * Drops ephemeral messages that a later reply has made stale, except where one was the only
+ * thing between two replies: a note that woke a turn (`triggerTurn`) is often the sole
+ * message before that reply. Dropping it would put two assistant messages back to back,
+ * which providers join into one, and Anthropic then rejects the joined thinking blocks as
+ * modified on every later request. That one note is kept as a one-line placeholder.
+ * System messages do not count as separators: they are hoisted or collapsed on the wire.
+ */
+function keepTurnSeparators(messages: Message[]): Message[] {
+	const result: Message[] = [];
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index];
+		if (!isDroppedEphemeral(message)) {
+			result.push(message);
+			continue;
+		}
+		// A run of dropped notes (system messages between them included) is decided once,
+		// at its first note, and keeps one placeholder only when it separates two replies.
+		let end = index;
+		const run: DroppedEphemeral[] = [];
+		for (; end < messages.length; end++) {
+			const candidate = messages[end];
+			if (isDroppedEphemeral(candidate)) run.push(candidate);
+			else if (candidate.role !== "system") break;
+		}
+		let previous = result.length - 1;
+		while (previous >= 0 && result[previous].role === "system") previous--;
+		if (result[previous]?.role === "assistant" && messages[end]?.role === "assistant") {
+			// Prefer the note the user saw (the one that woke the turn) over hidden ones.
+			const chosen = run.findLast((note) => note[DROPPED_EPHEMERAL].display) ?? run[run.length - 1];
+			const { [DROPPED_EPHEMERAL]: _marker, ...placeholder } = chosen;
+			result.push(placeholder);
+		}
+		// Keep the run's system messages in place.
+		for (let inner = index; inner < end; inner++) {
+			if (!isDroppedEphemeral(messages[inner])) result.push(messages[inner]);
+		}
+		index = end - 1;
+	}
+	return result;
 }
