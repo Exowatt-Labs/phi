@@ -10,6 +10,7 @@ Pi uses extended-key protocols so terminals can distinguish combinations such as
 |---|---|
 | `Shift+Enter` submits instead of inserting a line | Your terminal's section below; for tmux, see [Run Pi in tmux](tmux.md) |
 | `Alt+Enter` does not queue a follow-up | [WezTerm](#wezterm), [Alacritty](#alacritty), or [Windows Terminal](#windows-terminal) |
+| `Ctrl+Enter` queues a message instead of sending it now | The terminal must report modified `Enter` (kitty keyboard protocol or xterm `modifyOtherKeys`). Ghostty, kitty, WezTerm, iTerm2 with CSI u, and Forca's terminal do. [Apple Terminal](#apple-terminal) sends plain `Enter`, so the message only queues. In tmux, turn on `extended-keys`: [Run Pi in tmux](tmux.md) |
 | Fullscreen scrolling is unusually slow | [iTerm2](#iterm2) |
 | Links work but show no hover preview | [Ghostty](#ghostty) |
 | Inline images or colors are not detected | [Override detected capabilities](#override-detected-capabilities) |

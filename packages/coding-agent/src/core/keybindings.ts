@@ -68,6 +68,11 @@ const APP_KEYBINDINGS = {
 		defaultKeys: windowsKeybindings ? "ctrl+q" : "alt+enter",
 		description: "Queue follow-up message",
 	},
+	"app.message.sendNow": {
+		// Windows Terminal turns Ctrl+Enter into a newline, so Windows and WSL add Shift.
+		defaultKeys: windowsKeybindings ? "ctrl+shift+enter" : "ctrl+enter",
+		description: "Interrupt and send now",
+	},
 	"app.message.dequeue": {
 		defaultKeys: windowsKeybindings ? "alt+q" : "alt+up",
 		description: "Restore queued messages",
@@ -243,6 +248,7 @@ const KEYBINDING_NAME_MIGRATIONS = {
 	toggleSessionNamedFilter: "app.session.toggleNamedFilter",
 	externalEditor: "app.editor.external",
 	followUp: "app.message.followUp",
+	sendNow: "app.message.sendNow",
 	dequeue: "app.message.dequeue",
 	pasteImage: "app.clipboard.pasteImage",
 	newSession: "app.session.new",

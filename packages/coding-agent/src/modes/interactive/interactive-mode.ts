@@ -502,6 +502,8 @@ export class InteractiveMode {
 	private isInitialized = false;
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
+	/** True while send-now waits for the interrupted turn to stop; further presses are ignored. */
+	private sendNowAbortPending = false;
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
@@ -1150,6 +1152,7 @@ export class InteractiveMode {
 					rawKeyHint("!", "to run bash"),
 					rawKeyHint("!!", "to run bash (no context)"),
 					hint("app.message.followUp", "to queue follow-up"),
+					hint("app.message.sendNow", "to interrupt and send now"),
 					hint("app.message.dequeue", "to edit all queued messages"),
 					hint("app.clipboard.pasteImage", "to paste files on macOS, images, or text"),
 					rawKeyHint("drop files", "to attach"),
@@ -3256,6 +3259,7 @@ export class InteractiveMode {
 			() => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
 		);
 		this.defaultEditor.onAction("app.message.followUp", () => this.handleFollowUp());
+		this.defaultEditor.onAction("app.message.sendNow", () => void this.handleSendNow());
 		this.defaultEditor.onAction("app.message.dequeue", () => this.handleDequeue());
 		this.defaultEditor.onAction("app.session.new", () => this.handleClearCommand());
 		this.defaultEditor.onAction("app.session.tree", () => this.showTreeSelector());
@@ -5201,6 +5205,58 @@ export class InteractiveMode {
 		}
 	}
 
+	/**
+	 * Send now (Ctrl+Enter): stop the current turn and send the queued messages plus the editor
+	 * text as one new prompt. When idle or compacting, and for slash and bash commands, it acts
+	 * like Enter.
+	 */
+	private async handleSendNow(): Promise<void> {
+		if (this.sendNowAbortPending) return;
+		const editorText = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
+
+		if (
+			!this.session.isStreaming ||
+			this.session.isCompacting ||
+			editorText.startsWith("/") ||
+			editorText.startsWith("!")
+		) {
+			if (editorText && this.editor.onSubmit) {
+				this.editor.setText("");
+				this.editor.onSubmit(editorText);
+			}
+			return;
+		}
+
+		// Take the queue first so the abort has nothing to hand back to the editor.
+		const { steering, followUp } = this.clearAllQueues();
+		const combined = [...steering, ...followUp, editorText].filter((text) => text.trim()).join("\n\n");
+		if (!combined) {
+			this.showStatus("Nothing to send");
+			return;
+		}
+
+		this.sendNowAbortPending = true;
+		this.editor.setText("");
+		this.editor.addToHistory?.(editorText);
+		this.updatePendingMessagesDisplay();
+		this.ui.requestRender();
+		try {
+			// Resolves once the session is idle; the turn renders as aborted, like Escape.
+			await this.session.abort();
+		} finally {
+			this.sendNowAbortPending = false;
+		}
+		// Same hand-off as Enter's idle branch, minus its addToHistory (queued messages are already
+		// in history). The main loop is either waiting in getUserInput() or still returning from the
+		// aborted prompt, in which case it picks this up from pendingUserInputs next.
+		this.flushPendingBashComponents();
+		if (this.onInputCallback) {
+			this.onInputCallback(combined);
+		} else {
+			this.pendingUserInputs.push(combined);
+		}
+	}
+
 	private handleDequeue(): void {
 		const restored = this.restoreQueuedMessagesToEditor();
 		if (restored === 0) {
@@ -5430,9 +5486,16 @@ export class InteractiveMode {
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
-			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
-			const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
-			this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			const sendNowKey = this.getAppKeyDisplay("app.message.sendNow");
+			const dequeueKey = this.getAppKeyDisplay("app.message.dequeue");
+			const hints = [
+				sendNowKey ? `${sendNowKey} to send now` : "",
+				dequeueKey ? `${dequeueKey} to edit all queued messages` : "",
+			].filter(Boolean);
+			if (hints.length > 0) {
+				const hintText = theme.fg("dim", `↳ ${hints.join(" · ")}`);
+				this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			}
 		}
 	}
 
@@ -7597,6 +7660,7 @@ export class InteractiveMode {
 		const cycleModelBackward = this.getAppKeyDisplay("app.model.cycleBackward");
 		const copyMessage = this.getAppKeyDisplay("app.message.copy");
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
+		const sendNow = this.getAppKeyDisplay("app.message.sendNow");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
 
@@ -7641,6 +7705,7 @@ export class InteractiveMode {
 | \`${externalEditor}\` | Edit message in external editor |
 | \`${copyMessage}\` | Copy selection or last assistant message |
 | \`${followUp}\` | Queue follow-up message |
+| \`${sendNow}\` | Interrupt and send now (queued messages plus the editor) |
 | \`${dequeue}\` | Restore queued messages |
 | \`${pasteImage}\` | Paste files on macOS, images, or text from clipboard |
 | \`/\` | Slash commands |
