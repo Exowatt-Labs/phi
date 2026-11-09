@@ -2,6 +2,7 @@ node_modules
 dist/
 .artifacts/
 *.log
+!packages/coding-agent/test/fixtures/**/*.log
 .DS_Store
 *.tsbuildinfo
 # packages/*/node_modules/
