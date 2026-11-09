@@ -423,6 +423,10 @@ export interface ExtensionContext {
 	abort(): void;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
+	/** The queued messages (as queued: skills expanded). Absent in hosts without a message queue. */
+	getQueuedMessages?(): { steering: readonly string[]; followUp: readonly string[] };
+	/** Take every queued message out of the queue (they are not delivered) and return them. */
+	clearQueue?(): { steering: string[]; followUp: string[] };
 	/** Gracefully shutdown pi and exit. Available in all contexts. */
 	shutdown(): void;
 	/** Get current context usage for the active model. */
@@ -1145,6 +1149,17 @@ export interface AgentSettledEvent {
 	aborted: boolean;
 }
 
+/**
+ * Fired whenever the queued messages change: one is queued (steering or follow-up), one is
+ * delivered (fired just before that message's `message_start`), or the queue is cleared.
+ * Texts are as queued (skills and prompt templates already expanded).
+ */
+export interface QueueUpdateEvent {
+	type: "queue_update";
+	steering: readonly string[];
+	followUp: readonly string[];
+}
+
 export type UIPromptKind = "select" | "confirm" | "input" | "editor" | "custom";
 
 /** Fired when Pi starts waiting on a blocking user-facing extension UI prompt. */
@@ -1528,6 +1543,7 @@ export type ExtensionEvent =
 	| AgentEndEvent
 	| AgentBeforeSettleEvent
 	| AgentSettledEvent
+	| QueueUpdateEvent
 	| UIPromptStartEvent
 	| UIPromptEndEvent
 	| TurnStartEvent
@@ -1775,6 +1791,7 @@ export interface ExtensionAPI {
 		handler: ExtensionHandler<AgentBeforeSettleEvent, AgentBeforeSettleEventResult>,
 	): () => void;
 	on(event: "agent_settled", handler: ExtensionHandler<AgentSettledEvent>): () => void;
+	on(event: "queue_update", handler: ExtensionHandler<QueueUpdateEvent>): () => void;
 	on(event: "ui_prompt_start", handler: ExtensionHandler<UIPromptStartEvent>): () => void;
 	on(event: "ui_prompt_end", handler: ExtensionHandler<UIPromptEndEvent>): () => void;
 	on(event: "turn_start", handler: ExtensionHandler<TurnStartEvent>): () => void;
@@ -2374,6 +2391,8 @@ export interface ExtensionContextActions {
 	getSignal: () => AbortSignal | undefined;
 	abort: () => void;
 	hasPendingMessages: () => boolean;
+	getQueuedMessages?: () => { steering: readonly string[]; followUp: readonly string[] };
+	clearQueue?: () => { steering: string[]; followUp: string[] };
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	getCompactionSettings: () => CompactionSettings;

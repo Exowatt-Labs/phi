@@ -200,6 +200,7 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", (event) => guard(() => deactivate(event.reason !== "quit")));
 	pi.on("agent_start", () => guard(() => bridge?.onAgentStart()));
 	pi.on("agent_settled", () => guard(() => bridge?.onAgentSettled()));
+	pi.on("queue_update", (event) => guard(() => bridge?.onQueueUpdate(event.steering, event.followUp)));
 	pi.on("turn_end", () => guard(() => bridge?.reconcileSoon()));
 	pi.on("message_start", (event) => guard(() => bridge?.onMessageStart(event.message)));
 	pi.on("message_update", (event) => guard(() => bridge?.onMessageUpdate(event.message)));

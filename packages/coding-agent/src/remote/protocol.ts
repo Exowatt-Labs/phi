@@ -27,6 +27,104 @@ export interface ToolActivity {
 
 /** Client capability flags sent in `hello.features` (v1 additions). */
 export const REMOTE_FEATURE_SUBAGENTS = "subagents";
+/**
+ * `hello.features` (client) and `welcome.host.features` (hub). Hub: answers `transfer.devices`,
+ * `session.transfer`, `session.transfer.finish` and `session.transfer.cancel`. Client: also wants
+ * the `transfer.progress` events of transfers other apps started (the requesting app always gets
+ * its own). docs/remote-protocol.md, "Transfer".
+ */
+export const REMOTE_FEATURE_TRANSFER = "transfer";
+/** Hub capability: answers `commands.usage` (docs/remote-protocol.md, "Command usage"). */
+export const REMOTE_HOST_FEATURE_COMMANDS_USAGE = "commandsUsage";
+/**
+ * Hub capability: forwards `session.prompt.clientId`, the prompt ack's `queued` / `queueId`,
+ * `session.sendNow` and `session.unqueue` (docs/remote-protocol.md, "Queued messages"). A session
+ * supports them when its summary carries `queue`.
+ */
+export const REMOTE_HOST_FEATURE_QUEUE = "queue";
+
+/**
+ * A message waiting in a working session's queue (steering or follow-up), as the phone sees it.
+ * It leaves the queue when it is delivered, then shows as a normal `user` item whose `queueIds`
+ * names it.
+ */
+export interface QueuedMessage {
+	/** Process-local id, e.g. "q3". */
+	id: string;
+	/** As typed: an expanded skill reads `/skill:name args`. */
+	text: string;
+	mode: "steer" | "followUp";
+	/** Epoch ms it was queued (session host clock). */
+	ts: number;
+	/** Attached images (app prompts only). */
+	images?: number;
+	/** app: a `session.prompt`; tui: typed in this phi's terminal; other: anything else. */
+	source?: "app" | "tui" | "other";
+	/** `session.prompt.clientId` of the app prompt that queued it. */
+	clientId?: string;
+}
+
+/** `commands.usage` entry: slash-command / skill invocations on this machine over 60 days. */
+export interface CommandUsage {
+	/** As `CommandInfo.name`: `skill:use-subs`, `compact`, `mcp`. */
+	name: string;
+	uses: number;
+	/** Epoch ms. */
+	lastUsedAt: number;
+}
+
+/** `transfer.devices` entry: a `db device` alias this machine can transfer sessions to. */
+export interface TransferDevice {
+	/** `db device` alias, passed back as `session.transfer.device`. */
+	alias: string;
+	/** ssh host of the device (`devbox`, a Tailscale name, ...). */
+	host?: string;
+	/** Human label: "Devbox" for the AWS devbox, else the alias. */
+	label: string;
+	/** db's default device. */
+	default?: true;
+}
+
+export type TransferPhase = "prepare" | "sync" | "verify" | "close";
+
+/**
+ * Progress of a session transfer: hub -> app frame `{ t: "transfer.progress", ... }`, unsolicited, to
+ * the requesting app, apps subscribed to the session, and apps with hello feature `transfer`.
+ */
+export interface TransferProgress {
+	transferId: string;
+	sessionId: string;
+	phase: TransferPhase;
+	status: "active" | "done" | "failed";
+	/** Phase summary or, on `failed`, the reason in plain words. */
+	detail?: string;
+	/** One output line of the running step (`db sync`), for a dim mono line. */
+	line?: string;
+	/** 0..100 when derivable. */
+	pct?: number;
+	/** On `failed`: why, as a code (`busy`, `cancelled`, `unreachable`, `ahead`, `diverged`, `sync`, `internal`). */
+	code?: string;
+}
+
+/** `session.transfer` ack fields (`ok: true`). */
+export interface TransferResult {
+	transferId: string;
+	device: string;
+	/** ssh host of the device. */
+	remoteHost: string;
+	/** `hostname` of the target machine (its hub's `welcome.host.name` is derived from it). */
+	remoteHostname?: string;
+	/** The target hub's id (`~/.pi/agent/remote/hub.json`), when it has run a hub. */
+	remoteHubId?: string;
+	/**
+	 * Folder the session runs in on the target: the same absolute path, else the same `$HOME`-relative
+	 * path, else the target's `$HOME` (`cwdFallback: true`), as the target hub's `session.resume` picks.
+	 */
+	remoteCwd: string;
+	cwdFallback?: true;
+	/** The transcript's path on the target. */
+	sessionFile: string;
+}
 
 /**
  * Hub capability flags sent in `welcome.host.features` (v1 additions). `history`: the hub answers
@@ -94,6 +192,8 @@ export interface PastSession {
 	/** A session with this id is registered with the hub right now. */
 	live: boolean;
 	liveKind?: "interactive" | "headless";
+	/** Set when this session was moved to another computer from here (and not continued here since). */
+	transferredTo?: { device: string; host?: string; at: number };
 	/** False only when the session file can no longer be read (the folder is not consulted). */
 	resumable: boolean;
 	/** The overseer that started (or adopted) this session: the live summary's link, else the registry files'. */
@@ -218,6 +318,11 @@ export interface SessionSummary {
 	 */
 	commandsVersion?: string;
 	/**
+	 * Messages queued while the session works (steering, then follow-up). Always present (`[]` when
+	 * none) on sessions that support the queue; absent on older ones. Additive.
+	 */
+	queue?: QueuedMessage[];
+	/**
 	 * Set when an overseer session started this one (env `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`,
 	 * `PHI_OVERSEER_THREAD`). Lets an overseer find its threads again after a restart. Additive.
 	 */
@@ -279,10 +384,22 @@ export interface LiveState {
 	activity?: ToolActivity;
 	/** Same as `SessionSummary.waits`. Additive. */
 	waits?: WaitView[];
+	/** Same as `SessionSummary.queue`. Additive. */
+	queue?: QueuedMessage[];
 }
 
 export type TranscriptItem =
-	| { id: string; ts: number; kind: "user"; text: string; images?: number }
+	| {
+			id: string;
+			ts: number;
+			kind: "user";
+			text: string;
+			images?: number;
+			/** Live upserts only: the queued messages (`QueuedMessage.id`) this prompt delivered. */
+			queueIds?: string[];
+			/** Live upserts only: the `session.prompt.clientId`s this prompt carries. */
+			clientIds?: string[];
+	  }
 	| {
 			id: string;
 			ts: number;
@@ -341,7 +458,8 @@ export interface PromptImage {
 
 export type PromptMode = "auto" | "steer" | "followUp";
 
-export type RemoteErrorCode = "not_found" | "bad_request" | "session_offline" | "forbidden" | "internal";
+/** `busy`: the session is working, or being transferred (`session.transfer`, `session.prompt`). */
+export type RemoteErrorCode = "not_found" | "bad_request" | "session_offline" | "forbidden" | "internal" | "busy";
 
 export interface RemoteError {
 	code: RemoteErrorCode;
@@ -359,20 +477,26 @@ export interface RemoteError {
 export type SessionOp =
 	| { op: "snapshot"; args: { limit?: number } }
 	| { op: "history"; args: { before: string; limit?: number } }
-	| { op: "prompt"; args: { text: string; images?: PromptImage[]; mode?: PromptMode } }
+	| { op: "prompt"; args: { text: string; images?: PromptImage[]; mode?: PromptMode; clientId?: string } }
+	/** Ctrl+Enter: take the queue, abort the turn, send the queued messages as one prompt. */
+	| { op: "sendNow"; args: Record<string, never> }
+	| { op: "unqueue"; args: { queueId: string } }
 	| { op: "abort"; args: Record<string, never> }
 	| { op: "models"; args: Record<string, never> }
 	| { op: "setModel"; args: { provider: string; modelId: string } }
 	| { op: "setThinking"; args: { level: string } }
 	| { op: "commands"; args: Record<string, never> }
 	/** `overseer`: set by a control-wire close; an interactive session closes only for its own overseer. */
-	| { op: "close"; args: { overseer?: string } };
+	/** `transfer`: the hub ends a session it moved to another computer (any kind; exits as /quit does). */
+	| { op: "close"; args: { overseer?: string; transfer?: true } };
 
 export type SessionOpReplyData =
 	| { items: TranscriptItem[]; hasMore: boolean; state: LiveState } // snapshot
 	| { items: TranscriptItem[]; hasMore: boolean } // history
 	| ModelsPayload // models
 	| { commands: CommandInfo[] } // commands
+	| { queued: true; queueId: string } // prompt that was queued
+	| { sent: number } // sendNow
 	| Record<string, never>; // everything else
 
 /** Session -> hub. */

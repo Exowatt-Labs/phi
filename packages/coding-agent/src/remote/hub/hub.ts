@@ -25,7 +25,15 @@ import { connect as connectIpc, createServer as createIpcServer, type Socket } f
 import { homedir, type NetworkInterfaceInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { getAgentDir, getSessionsDir, VERSION } from "../../config.ts";
-import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubLogPath, hubSocketPath } from "../paths.ts";
+import {
+	headlessLogPath,
+	hubIdPath,
+	hubJsonPath,
+	hubLockPath,
+	hubLogPath,
+	hubSocketPath,
+	transfersJsonPath,
+} from "../paths.ts";
 import {
 	type CommandInfo,
 	type ControlToHub,
@@ -41,10 +49,14 @@ import {
 	type PastSession,
 	type PromptImage,
 	type PromptMode,
+	type QueuedMessage,
 	REMOTE_DEFAULT_PORT,
 	REMOTE_FEATURE_SUBAGENTS,
+	REMOTE_FEATURE_TRANSFER,
+	REMOTE_HOST_FEATURE_COMMANDS_USAGE,
 	REMOTE_HOST_FEATURE_HISTORY,
 	REMOTE_HOST_FEATURE_OVERSEER,
+	REMOTE_HOST_FEATURE_QUEUE,
 	REMOTE_HOST_FEATURE_WAITS,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
@@ -54,9 +66,13 @@ import {
 	type SessionStatus,
 	type SessionSummary,
 	type TranscriptItem,
+	type TransferPhase,
+	type TransferProgress,
+	type TransferResult,
 	type WaitView,
 } from "../protocol.ts";
 import { ApnsClient, type PushAlert, type PushSender } from "./apns.ts";
+import { CommandUsageCache } from "./command-usage.ts";
 import { ConnLog, formatAddr, formatDuration, logValue, plainIp } from "./conn-log.ts";
 import { DeviceStore } from "./devices.ts";
 import {
@@ -108,6 +124,7 @@ import {
 	type SpawnModelOptions,
 	validateSpawnCwd,
 } from "./spawn.ts";
+import { fileDigest, loadDevices, runTransfer, type TransferEnv, toTransferDevice } from "./transfer.ts";
 import { acceptWebSocket, CLOSE_GOING_AWAY, type WsConnection } from "./ws.ts";
 
 export interface HubOptions {
@@ -173,7 +190,38 @@ export interface HubOptions {
 	log?: (line: string) => void;
 	/** App-connection log lines of one kind from one IP within this window are folded (default 1 s). */
 	connLogWindowMs?: number;
+	/** `session.transfer` tool lookup / timeouts (tests point it at fake `db` / `ssh`). */
+	transferEnv?: TransferEnv;
+	/** A verified transfer not finished or cancelled within this long is released (default 15 min). */
+	transferExpiryMs?: number;
+	/** Where `transferredTo` records are kept (default `<remote dir>/transfers.json`). */
+	transfersPath?: string;
 }
+
+/** A `session.transfer` in progress (`running`) or verified and waiting for finish / cancel. */
+interface TransferState {
+	id: string;
+	sessionId: string;
+	device: string;
+	host: string;
+	stage: "running" | "verified" | "closing";
+	abort: AbortController;
+	/** The app that started it: always gets its progress. */
+	client: AppClient;
+	sessionFile: string;
+	/** Transcript digest the target verified. */
+	local?: { size: number; sha: string };
+	phase: TransferPhase;
+	expiry?: NodeJS.Timeout;
+	/** Last `line` progress frame sent (throttle). */
+	lastLineAt: number;
+	pendingLine?: { line: string; pct?: number; timer: NodeJS.Timeout };
+}
+
+/** `transferredTo` records by session id, at most this many (oldest dropped). */
+const MAX_TRANSFER_RECORDS = 500;
+/** Progress `line` frames per transfer: at most one per this many ms (the last one always goes). */
+const TRANSFER_LINE_INTERVAL_MS = 250;
 
 export class HubAlreadyRunningError extends Error {
 	readonly pid: number | undefined;
@@ -289,6 +337,11 @@ interface PendingResume {
 
 const ACK_FRAMES = new Set([
 	"session.prompt",
+	"session.sendNow",
+	"session.unqueue",
+	"session.transfer",
+	"session.transfer.finish",
+	"session.transfer.cancel",
 	"session.abort",
 	"session.setModel",
 	"session.setThinking",
@@ -306,6 +359,9 @@ const SPAWN_GRACE_PER_PENDING_MS = 1000;
 /** Requests a subagent session does not take. */
 const SUBAGENT_UNSUPPORTED = new Set([
 	"session.close",
+	"session.transfer",
+	"session.sendNow",
+	"session.unqueue",
 	"models.list",
 	"session.setModel",
 	"session.setThinking",
@@ -465,6 +521,11 @@ export class Hub {
 	private readonly resumes = new Map<string, PendingResume>();
 	private readonly history: SessionHistoryIndex;
 	private readonly overseers: OverseerIndex;
+	private readonly commandUsage: CommandUsageCache;
+	/** `session.transfer`s by session id. */
+	private readonly transfers = new Map<string, TransferState>();
+	private transferSeq = 0;
+	private transferredTo: Record<string, { device: string; host?: string; at: number }> | undefined;
 	private transcriptReads = 0;
 	private readonly transcriptQueue: (() => void)[] = [];
 	private readonly spawnGraceMs: number;
@@ -497,6 +558,7 @@ export class Hub {
 			sessionsDir: options.sessionsDir ?? getSessionsDir(),
 			log: (line) => this.log(line),
 		});
+		this.commandUsage = new CommandUsageCache(this.history);
 		this.overseers = new OverseerIndex({
 			// Next to the sessions folder (both live in the agent dir; tests point sessionsDir at a temp dir).
 			dir:
@@ -620,6 +682,12 @@ export class Hub {
 			resume.wake?.();
 		}
 		this.resumes.clear();
+		for (const transfer of this.transfers.values()) {
+			transfer.abort.abort();
+			if (transfer.expiry) clearTimeout(transfer.expiry);
+			if (transfer.pendingLine) clearTimeout(transfer.pendingLine.timer);
+		}
+		this.transfers.clear();
 		const historyClosed = this.history.close();
 		const overseersClosed = this.overseers.close();
 		for (const client of this.clients) client.ws.close(CLOSE_GOING_AWAY, "hub shutting down");
@@ -1111,7 +1179,14 @@ export class Hub {
 				hubId: this.hubId,
 				hubVersion: this.version,
 				protocol: REMOTE_PROTOCOL_VERSION,
-				features: [REMOTE_HOST_FEATURE_HISTORY, REMOTE_HOST_FEATURE_OVERSEER, REMOTE_HOST_FEATURE_WAITS],
+				features: [
+					REMOTE_HOST_FEATURE_HISTORY,
+					REMOTE_HOST_FEATURE_OVERSEER,
+					REMOTE_HOST_FEATURE_WAITS,
+					REMOTE_HOST_FEATURE_COMMANDS_USAGE,
+					REMOTE_FEATURE_TRANSFER,
+					REMOTE_HOST_FEATURE_QUEUE,
+				],
 			},
 			deviceId: device.id,
 		});
@@ -1214,10 +1289,87 @@ export class Hub {
 					this.fail(client, t, id, { code: "bad_request", message: "a subagent takes text only" });
 					return;
 				}
-				const args = { text, mode, ...(images && images.length > 0 ? { images } : {}) };
-				this.forward(client, t, id, sid, { op: "prompt", args }, () => this.sendAck(client, id));
+				const transferring = this.transferBlock(sid);
+				if (transferring) {
+					this.fail(client, t, id, transferring);
+					return;
+				}
+				const clientId =
+					typeof f.clientId === "string" && f.clientId.length > 0 && f.clientId.length <= 200
+						? f.clientId
+						: undefined;
+				const args = {
+					text,
+					mode,
+					...(images && images.length > 0 ? { images } : {}),
+					...(clientId ? { clientId } : {}),
+				};
+				this.forward(client, t, id, sid, { op: "prompt", args }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					if (d.queued === true && typeof d.queueId === "string") {
+						this.send(client, { t: "ack", re: id, ok: true, queued: true, queueId: d.queueId });
+					} else this.sendAck(client, id);
+				});
 				return;
 			}
+			case "session.sendNow": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const transferring = this.transferBlock(sid);
+				if (transferring) {
+					this.fail(client, t, id, transferring);
+					return;
+				}
+				const entry = this.sessions.get(sid);
+				if (entry && entry.status === "working") entry.abortRequested = true;
+				this.forward(client, t, id, sid, { op: "sendNow", args: {} }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					this.send(client, { t: "ack", re: id, ok: true, sent: typeof d.sent === "number" ? d.sent : 0 });
+				});
+				return;
+			}
+			case "session.unqueue": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const queueId = str(f.queueId);
+				if (!queueId) {
+					this.fail(client, t, id, { code: "bad_request", message: "queueId is required" });
+					return;
+				}
+				this.forward(client, t, id, sid, { op: "unqueue", args: { queueId } }, () => this.sendAck(client, id));
+				return;
+			}
+			case "commands.usage":
+				this.commandUsage.get().then(
+					(result) => this.send(client, { t: "commands.usage", re: id, ...result }),
+					(error: unknown) =>
+						this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
+				return;
+			case "transfer.devices":
+				this.transferDevices(client, id).catch((error: unknown) =>
+					this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
+				return;
+			case "session.transfer":
+				this.startTransfer(client, id, f).catch((error: unknown) =>
+					this.fail(client, t, id, {
+						code: "internal",
+						message: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				return;
+			case "session.transfer.finish":
+				this.finishTransfer(client, id, f).catch((error: unknown) =>
+					this.fail(client, t, id, {
+						code: "internal",
+						message: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				return;
+			case "session.transfer.cancel":
+				this.cancelTransfer(client, id, f);
+				return;
 			case "session.abort": {
 				const sid = this.requireSession(client, t, id, f);
 				if (!sid) return;
@@ -1698,6 +1850,9 @@ export class Hub {
 				? { liveKind: live.summary.kind === "headless" ? ("headless" as const) : ("interactive" as const) }
 				: {}),
 			resumable: this.sessionReadable(session.path),
+			...(!live && this.transferRecords()[session.sessionId]
+				? { transferredTo: { ...this.transferRecords()[session.sessionId] } }
+				: {}),
 			...(overseer ? { overseer } : {}),
 			...(isOverseer ? { isOverseer: true as const } : {}),
 		};
@@ -1846,6 +2001,8 @@ export class Hub {
 		if ("error" in model) return waiter(model.error);
 		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
 		if (this.stopping) return waiter({ code: "internal", message: "hub is shutting down" });
+		const transferring = this.transferBlock(sid);
+		if (transferring && (prompt || !this.liveSession(sid))) return waiter(transferring);
 		// Synchronous from here until the resume is registered, so concurrent resumes cannot both start.
 		const live = this.liveSession(sid);
 		if (live) {
@@ -2034,6 +2191,367 @@ export class Hub {
 		return boardData(sid, this.overseerName(sid, liveThreads), threads);
 	}
 
+	// ----------------------------------------------------------------------------------------
+	// Transfer (docs/remote-protocol.md, "Transfer")
+	// ----------------------------------------------------------------------------------------
+
+	/** Why `sid` cannot take a prompt or a local resume now: it is being moved. */
+	private transferBlock(sid: string): RemoteError | undefined {
+		const transfer = this.transfers.get(sid);
+		if (!transfer) return undefined;
+		return {
+			code: "busy",
+			message: `This session is being moved to ${transfer.device}; it takes no prompts until that finishes or is cancelled.`,
+		};
+	}
+
+	private async transferDevices(client: AppClient, re: string): Promise<void> {
+		const loaded = await loadDevices(this.opts.transferEnv);
+		if (!loaded.ok) {
+			this.send(client, { t: "transfer.devices", re, devices: [], error: loaded.message });
+			return;
+		}
+		this.send(client, { t: "transfer.devices", re, devices: loaded.devices.map(toTransferDevice) });
+	}
+
+	/** A `transfer.progress` frame to the app that started it, apps on the session, and apps with feature `transfer`. */
+	private sendProgress(transfer: TransferState, progress: Omit<TransferProgress, "transferId" | "sessionId">): void {
+		transfer.phase = progress.phase;
+		const frame = JSON.stringify({
+			t: "transfer.progress",
+			transferId: transfer.id,
+			sessionId: transfer.sessionId,
+			...progress,
+		} satisfies HubFrame);
+		for (const client of this.clients) {
+			if (!client.deviceId) continue;
+			if (
+				client === transfer.client ||
+				client.features.has(REMOTE_FEATURE_TRANSFER) ||
+				client.subs.has(transfer.sessionId)
+			) {
+				client.ws.send(frame);
+			}
+		}
+	}
+
+	/** Throttled `line` progress; a phase change flushes the pending line first. */
+	private progressLine(transfer: TransferState, phase: TransferPhase, line: string, pct?: number): void {
+		const text = oneLine(line, 300);
+		if (!text) return;
+		const send = (l: string, p?: number) =>
+			this.sendProgress(transfer, { phase, status: "active", line: l, ...(p !== undefined ? { pct: p } : {}) });
+		const wait = transfer.lastLineAt + TRANSFER_LINE_INTERVAL_MS - Date.now();
+		if (wait <= 0 && !transfer.pendingLine) {
+			transfer.lastLineAt = Date.now();
+			send(text, pct);
+			return;
+		}
+		if (transfer.pendingLine) {
+			transfer.pendingLine.line = text;
+			if (pct !== undefined) transfer.pendingLine.pct = pct;
+			return;
+		}
+		const pending = {
+			line: text,
+			pct,
+			timer: setTimeout(
+				() => {
+					if (transfer.pendingLine !== pending) return;
+					transfer.pendingLine = undefined;
+					transfer.lastLineAt = Date.now();
+					if (this.transfers.get(transfer.sessionId) === transfer && transfer.stage === "running") {
+						send(pending.line, pending.pct);
+					}
+				},
+				Math.max(wait, 0),
+			),
+		};
+		transfer.pendingLine = pending;
+	}
+
+	private flushProgressLine(transfer: TransferState): void {
+		const pending = transfer.pendingLine;
+		if (!pending) return;
+		clearTimeout(pending.timer);
+		transfer.pendingLine = undefined;
+		transfer.lastLineAt = Date.now();
+		this.sendProgress(transfer, {
+			phase: transfer.phase,
+			status: "active",
+			line: pending.line,
+			...(pending.pct !== undefined ? { pct: pending.pct } : {}),
+		});
+	}
+
+	private endTransfer(transfer: TransferState): void {
+		if (transfer.expiry) clearTimeout(transfer.expiry);
+		if (transfer.pendingLine) clearTimeout(transfer.pendingLine.timer);
+		transfer.pendingLine = undefined;
+		if (this.transfers.get(transfer.sessionId) === transfer) this.transfers.delete(transfer.sessionId);
+	}
+
+	/**
+	 * `session.transfer { sessionId, device }`: sync the transcript to `device` and verify it there.
+	 * The session stays here, marked transferring (prompts refused) until finish or cancel.
+	 */
+	private async startTransfer(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.transfer";
+		const sid = str(f.sessionId);
+		const device = str(f.device)?.trim();
+		if (!sid || !device)
+			return this.fail(client, t, re, { code: "bad_request", message: "sessionId and device are required" });
+		const live = this.sessions.get(sid);
+		if (live && live.summary.kind === "subagent") {
+			return this.fail(client, t, re, {
+				code: "bad_request",
+				message: `${t} is not available on a subagent session`,
+			});
+		}
+		if (this.transfers.has(sid)) {
+			return this.fail(client, t, re, { code: "busy", message: "This session is already being moved." });
+		}
+		if ((live && live.status === "working") || this.resumes.has(sid)) {
+			return this.fail(client, t, re, {
+				code: "busy",
+				message: "This session is working. Stop it first, then transfer.",
+			});
+		}
+		const transfer: TransferState = {
+			id: `tr_${Date.now().toString(36)}${(++this.transferSeq).toString(36)}`,
+			sessionId: sid,
+			device,
+			host: device,
+			stage: "running",
+			abort: new AbortController(),
+			client,
+			sessionFile: "",
+			phase: "prepare",
+			lastLineAt: 0,
+		};
+		// Marked before the first await so a prompt arriving now is refused.
+		this.transfers.set(sid, transfer);
+		const failWith = (code: string, message: string) => {
+			this.flushProgressLine(transfer);
+			this.sendProgress(transfer, { phase: transfer.phase, status: "failed", detail: message, code });
+			this.endTransfer(transfer);
+			const wire: RemoteError["code"] = code === "busy" ? "busy" : code === "not_found" ? "not_found" : "internal";
+			this.fail(client, t, re, { code: wire, message });
+		};
+		const session = await this.history.lookup(sid, 0);
+		if (this.transfers.get(sid) !== transfer) return; // cancelled meanwhile (already answered)
+		if (!session) return failWith("not_found", "This session has no transcript on disk yet.");
+		transfer.sessionFile = session.path;
+		this.log(`transfer ${transfer.id}: ${sid} -> ${device}`);
+		let outcome: Awaited<ReturnType<typeof runTransfer>>;
+		try {
+			outcome = await runTransfer(
+				{ sessionFile: session.path, cwd: session.cwd, device },
+				{
+					phase: (phase, status, detail, pct) => {
+						if (this.transfers.get(sid) !== transfer) return;
+						this.flushProgressLine(transfer);
+						this.sendProgress(transfer, {
+							phase,
+							status,
+							...(detail ? { detail } : {}),
+							...(pct !== undefined ? { pct } : {}),
+						});
+					},
+					line: (phase, line, pct) => {
+						if (this.transfers.get(sid) === transfer) this.progressLine(transfer, phase, line, pct);
+					},
+				},
+				transfer.abort.signal,
+				this.opts.transferEnv,
+			);
+		} catch (error) {
+			if (transfer.abort.signal.aborted) {
+				outcome = { ok: false, code: "cancelled", message: "Transfer cancelled." };
+			} else {
+				outcome = { ok: false, code: "internal", message: error instanceof Error ? error.message : String(error) };
+			}
+		}
+		if (this.transfers.get(sid) !== transfer) {
+			// Cancelled: the cancel already sent the failed progress; answer the request.
+			this.fail(client, t, re, { code: "internal", message: "Transfer cancelled." });
+			return;
+		}
+		if (!outcome.ok) {
+			this.log(`transfer ${transfer.id} failed (${outcome.code}): ${outcome.message}`);
+			return failWith(outcome.code, outcome.message);
+		}
+		transfer.stage = "verified";
+		transfer.local = outcome.local;
+		transfer.host = outcome.device.host;
+		const expiryMs = this.opts.transferExpiryMs ?? 15 * 60_000;
+		transfer.expiry = setTimeout(() => {
+			if (this.transfers.get(sid) !== transfer || transfer.stage !== "verified") return;
+			this.log(`transfer ${transfer.id} expired (no finish or cancel)`);
+			this.sendProgress(transfer, {
+				phase: "close",
+				status: "failed",
+				code: "expired",
+				detail: "The transfer was not finished in time; the session stays here.",
+			});
+			this.endTransfer(transfer);
+		}, expiryMs);
+		transfer.expiry.unref?.();
+		const result: TransferResult = {
+			transferId: transfer.id,
+			device: outcome.device.device,
+			remoteHost: outcome.device.host,
+			...(outcome.probe.hostname ? { remoteHostname: outcome.probe.hostname } : {}),
+			...(outcome.probe.hubId ? { remoteHubId: outcome.probe.hubId } : {}),
+			remoteCwd: outcome.remoteCwd,
+			...(outcome.cwdFallback ? { cwdFallback: true as const } : {}),
+			sessionFile: outcome.remotePath,
+		};
+		this.log(`transfer ${transfer.id} verified on ${outcome.device.device} (${outcome.remotePath})`);
+		this.send(client, { t: "ack", re, ok: true, ...result });
+	}
+
+	/**
+	 * `session.transfer.finish { sessionId, transferId }`: the session runs on the target now; end it
+	 * here and remember where it went.
+	 */
+	private async finishTransfer(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.transfer.finish";
+		const sid = str(f.sessionId);
+		const transferId = str(f.transferId);
+		if (!sid || !transferId)
+			return this.fail(client, t, re, { code: "bad_request", message: "sessionId and transferId are required" });
+		const transfer = this.transfers.get(sid);
+		if (!transfer || transfer.id !== transferId) {
+			return this.fail(client, t, re, { code: "not_found", message: `no transfer ${transferId} for this session` });
+		}
+		if (transfer.stage !== "verified") {
+			return this.fail(client, t, re, {
+				code: "busy",
+				message: transfer.stage === "running" ? "The transfer has not been verified yet." : "Already finishing.",
+			});
+		}
+		transfer.stage = "closing";
+		if (transfer.expiry) clearTimeout(transfer.expiry);
+		this.sendProgress(transfer, { phase: "close", status: "active", detail: "Closing the session here" });
+		// The copy on the target must still be the whole session: nothing may have been added here since.
+		let changed = false;
+		try {
+			const now = await fileDigest(transfer.sessionFile);
+			changed = !transfer.local || now.sha !== transfer.local.sha;
+		} catch {
+			changed = false;
+		}
+		if (changed) {
+			const message = "The session changed here after it was copied. Cancel and transfer again.";
+			transfer.stage = "verified";
+			this.sendProgress(transfer, { phase: "close", status: "failed", code: "changed", detail: message });
+			return this.fail(client, t, re, { code: "busy", message });
+		}
+		const error = await this.closeTransferred(sid);
+		this.recordTransferred(sid, { device: transfer.device, host: transfer.host, at: Date.now() });
+		this.endTransfer(transfer);
+		if (error) {
+			this.log(`transfer ${transfer.id}: source not closed: ${error.message}`);
+			this.sendProgress(transfer, { phase: "close", status: "failed", code: "close", detail: error.message });
+			return this.fail(client, t, re, error);
+		}
+		this.log(`transfer ${transfer.id} finished`);
+		this.sendProgress(transfer, { phase: "close", status: "done", detail: `Moved to ${transfer.device}`, pct: 100 });
+		this.sendAck(client, re);
+	}
+
+	/** End a live session after its transfer: headless ends its process, interactive exits as /quit does. */
+	private closeTransferred(sid: string): Promise<RemoteError | undefined> {
+		const entry = this.liveSession(sid);
+		if (!entry) return Promise.resolve(undefined);
+		return new Promise((resolve) => {
+			if (entry.summary.kind === "headless" || entry.conn.headless) {
+				this.closeHeadless(sid, entry, { transfer: true }, (error) => resolve(error));
+				return;
+			}
+			this.requestSession(sid, { op: "close", args: { transfer: true } }, (error) => {
+				if (!error || error.code === "session_offline") resolve(undefined);
+				else if (error.code === "forbidden")
+					resolve({
+						code: "forbidden",
+						message:
+							"Moved, but the session here runs an older phi that cannot be closed remotely: quit it on this computer.",
+					});
+				else resolve(error);
+			});
+		});
+	}
+
+	/** `session.transfer.cancel { sessionId, transferId? }`: stop it, the session stays here. Always acks ok. */
+	private cancelTransfer(client: AppClient, re: string, f: Record<string, unknown>): void {
+		const sid = str(f.sessionId);
+		if (!sid) {
+			this.fail(client, "session.transfer.cancel", re, { code: "bad_request", message: "sessionId is required" });
+			return;
+		}
+		const transfer = this.transfers.get(sid);
+		const transferId = str(f.transferId);
+		if (transfer && (!transferId || transfer.id === transferId) && transfer.stage !== "closing") {
+			this.log(`transfer ${transfer.id} cancelled`);
+			transfer.abort.abort();
+			this.flushProgressLine(transfer);
+			this.sendProgress(transfer, {
+				phase: transfer.phase,
+				status: "failed",
+				code: "cancelled",
+				detail: "Transfer cancelled; the session stays here.",
+			});
+			this.endTransfer(transfer);
+		}
+		this.sendAck(client, re);
+	}
+
+	private transferRecords(): Record<string, { device: string; host?: string; at: number }> {
+		if (!this.transferredTo) {
+			const stored = readJsonFile<Record<string, unknown>>(this.opts.transfersPath ?? transfersJsonPath());
+			const records: Record<string, { device: string; host?: string; at: number }> = {};
+			if (isObject(stored)) {
+				for (const [sid, value] of Object.entries(stored)) {
+					if (isObject(value) && typeof value.device === "string" && typeof value.at === "number") {
+						records[sid] = {
+							device: value.device,
+							...(typeof value.host === "string" ? { host: value.host } : {}),
+							at: value.at,
+						};
+					}
+				}
+			}
+			this.transferredTo = records;
+		}
+		return this.transferredTo;
+	}
+
+	private recordTransferred(sid: string, record: { device: string; host?: string; at: number }): void {
+		const records = this.transferRecords();
+		delete records[sid];
+		records[sid] = record;
+		const ids = Object.keys(records);
+		for (const old of ids.slice(0, Math.max(0, ids.length - MAX_TRANSFER_RECORDS))) delete records[old];
+		this.saveTransferRecords();
+	}
+
+	/** The session continues here again (it registered or was resumed): no longer "moved". */
+	private clearTransferred(sid: string): void {
+		const records = this.transferRecords();
+		if (!(sid in records)) return;
+		delete records[sid];
+		this.saveTransferRecords();
+	}
+
+	private saveTransferRecords(): void {
+		try {
+			writeJsonFile(this.opts.transfersPath ?? transfersJsonPath(), this.transferRecords());
+		} catch (error) {
+			this.log(`could not save transfers.json: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	private closeSession(client: AppClient, re: string, f: Record<string, unknown>): void {
 		const t = "session.close";
 		const sid = this.requireSession(client, t, re, f);
@@ -2053,7 +2571,7 @@ export class Hub {
 	private closeHeadless(
 		sid: string,
 		entry: SessionEntry,
-		args: { overseer?: string },
+		args: { overseer?: string; transfer?: true },
 		done: (error?: RemoteError) => void,
 	): void {
 		const child = entry.conn.headless ?? this.headless.bySessionId(sid);
@@ -2188,6 +2706,7 @@ export class Hub {
 		}
 		this.adoptSession(conn, summary);
 		this.writeSession(conn, { t: "registered", hubId: this.hubId });
+		if (summary.kind !== "subagent") this.clearTransferred(summary.sessionId);
 
 		if (spawnId) {
 			const pending = this.pendingSpawns.get(spawnId);
@@ -2403,6 +2922,11 @@ export class Hub {
 		if (summary.commandsVersion !== undefined && typeof summary.commandsVersion !== "string")
 			delete summary.commandsVersion;
 		if (summary.subagents !== undefined && !isObject(summary.subagents)) delete summary.subagents;
+		if (summary.queue !== undefined) {
+			const queue = sanitizeQueue(summary.queue);
+			if (queue) summary.queue = queue;
+			else delete summary.queue;
+		}
 		if (summary.tmux !== undefined && (!isObject(summary.tmux) || typeof summary.tmux.session !== "string"))
 			delete summary.tmux;
 		// Overseer fields are the hub's to compute (registry + live threads), never a session's to claim.
@@ -2465,6 +2989,11 @@ export class Hub {
 			const waits = sanitizeWaits(event.state.waits);
 			if (waits && JSON.stringify(waits) !== JSON.stringify(entry.summary.waits ?? null)) {
 				entry.summary = { ...entry.summary, waits };
+				this.queueUpsert(entry);
+			}
+			const queue = sanitizeQueue(event.state.queue);
+			if (queue && JSON.stringify(queue) !== JSON.stringify(entry.summary.queue ?? null)) {
+				entry.summary = { ...entry.summary, queue };
 				this.queueUpsert(entry);
 			}
 			this.setStatus(entry, status);
@@ -2645,6 +3174,8 @@ export class Hub {
 				if (mode !== "auto" && mode !== "steer" && mode !== "followUp") {
 					return bad("mode must be auto, steer or followUp");
 				}
+				const transferring = this.transferBlock(sid);
+				if (transferring) return reply.fail(transferring);
 				return forward({ op: "prompt", args: { text, mode } }, () => reply.ok({}));
 			}
 			case "session.abort":
@@ -2944,6 +3475,33 @@ export function sanitizeWaits(value: unknown): WaitView[] | undefined {
 	return value
 		.filter((w): w is WaitView => isObject(w) && typeof w.id === "string" && typeof w.what === "string")
 		.slice(0, MAX_WAITS);
+}
+
+const QUEUE_MAX = 50;
+const QUEUE_TEXT_MAX = 4000;
+
+/** `SessionSummary.queue` from a session: well-formed entries only, text capped; undefined when not an array. */
+export function sanitizeQueue(value: unknown): QueuedMessage[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out: QueuedMessage[] = [];
+	for (const raw of value) {
+		if (out.length >= QUEUE_MAX) break;
+		if (!isObject(raw)) continue;
+		const id = str(raw.id);
+		const text = typeof raw.text === "string" ? raw.text : undefined;
+		const mode = raw.mode === "steer" || raw.mode === "followUp" ? raw.mode : undefined;
+		if (!id || text === undefined || !mode) continue;
+		out.push({
+			id,
+			text: text.length > QUEUE_TEXT_MAX ? `${text.slice(0, QUEUE_TEXT_MAX)}…` : text,
+			mode,
+			ts: typeof raw.ts === "number" ? raw.ts : 0,
+			...(typeof raw.images === "number" && raw.images > 0 ? { images: Math.floor(raw.images) } : {}),
+			...(raw.source === "app" || raw.source === "tui" || raw.source === "other" ? { source: raw.source } : {}),
+			...(typeof raw.clientId === "string" && raw.clientId.length <= 200 ? { clientId: raw.clientId } : {}),
+		});
+	}
+	return out;
 }
 
 export function sanitizeCommands(value: unknown): CommandInfo[] {

@@ -220,6 +220,23 @@ export interface IndexedSession {
 	version: number;
 }
 
+/** Command invocations kept per session file (a session rarely has more than a few dozen). */
+const MAX_INVOCATIONS_PER_FILE = 2000;
+const SLASH_RE = /^\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,99})(?=\s|$)/;
+const SKILL_BLOCK_RE = /^<skill name="([^"\\]{1,100})"/;
+
+/**
+ * The slash command or skill a user message invoked, as `CommandInfo.name` (`skill:use-subs`,
+ * `compact`): a message starting with `/name` (followed by whitespace or the end, so a pasted
+ * `/Users/...` path is not one), or an expanded skill block (`<skill name="x" ...>`).
+ */
+export function invokedCommand(text: string): string | undefined {
+	const skill = SKILL_BLOCK_RE.exec(text)?.[1];
+	if (skill) return `skill:${skill}`;
+	const slash = SLASH_RE.exec(text)?.[1];
+	return slash ? slash.replace(/:$/, "") || undefined : undefined;
+}
+
 function firstLine(text: string): string | undefined {
 	for (const raw of text.split("\n")) {
 		const line = raw.replace(/\s+/g, " ").trim();
@@ -241,6 +258,8 @@ class SessionScan implements LineSink {
 	lastEntryAt = 0;
 	/** Lower-cased user + assistant text, newline separated. */
 	text = "";
+	/** Slash commands / skills the user invoked: name and epoch ms. */
+	invocations: { name: string; at: number }[] = [];
 
 	want(prefix: Buffer): boolean {
 		if (!this.header) return !this.notSession;
@@ -287,7 +306,14 @@ class SessionScan implements LineSink {
 				if (!message || typeof message !== "object") return;
 				if (message.role === "user") {
 					this.messageCount++;
-					const text = typedUserText(contentParts(message.content).text);
+					const raw = contentParts(message.content).text;
+					const command = invokedCommand(raw);
+					if (command && this.invocations.length < MAX_INVOCATIONS_PER_FILE) {
+						const ts = (entry as { timestamp?: unknown }).timestamp;
+						const at = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
+						this.invocations.push({ name: command, at: Number.isFinite(at) ? at : this.lastEntryAt });
+					}
+					const text = typedUserText(raw);
 					if (this.firstUser === undefined) this.firstUser = firstLine(text);
 					this.addText(text);
 				} else if (message.role === "assistant") {
@@ -433,6 +459,29 @@ export class SessionHistoryIndex {
 		if (afterBuild) return afterBuild;
 		if (Date.now() - this.lastRefreshAt >= maxAgeMs) await this.refresh().catch(() => undefined);
 		return this.current().byId.get(sessionId);
+	}
+
+	/**
+	 * Slash-command / skill invocations since `since` (epoch ms) across every indexed session file
+	 * except subagent runs, by name: count and last use. No refresh; call `fresh` first.
+	 */
+	commandUsage(since: number): Map<string, { uses: number; lastUsedAt: number }> {
+		const usage = new Map<string, { uses: number; lastUsedAt: number }>();
+		for (const record of this.files.values()) {
+			const scan = record.scan;
+			if (!scan.header || scan.notSession) continue;
+			const marker = (scan.header as { subagent?: unknown }).subagent;
+			if (marker !== undefined && marker !== null && marker !== false) continue;
+			for (const { name, at } of scan.invocations) {
+				if (at < since) continue;
+				const current = usage.get(name);
+				if (current) {
+					current.uses++;
+					if (at > current.lastUsedAt) current.lastUsedAt = at;
+				} else usage.set(name, { uses: 1, lastUsedAt: at });
+			}
+		}
+		return usage;
 	}
 
 	/** One indexed session by id, as the index knows it now (no refresh). */

@@ -6,6 +6,7 @@
 
 import type {
 	CommandInfo,
+	CommandUsage,
 	ControlOp,
 	DeviceInfo,
 	LiveEvent,
@@ -19,6 +20,9 @@ import type {
 	RemoteErrorCode,
 	SessionSummary,
 	TranscriptItem,
+	TransferDevice,
+	TransferProgress,
+	TransferResult,
 } from "../protocol.ts";
 
 // ------------------------------------------------------------------------------------------
@@ -46,8 +50,17 @@ export type ClientFrame =
 			text: string;
 			images?: PromptImage[];
 			mode?: PromptMode;
+			/** Echoed on the queued entry and the delivered user item (feature `queue`). */
+			clientId?: string;
 	  }
 	| { t: "session.abort"; id: string; sessionId: string }
+	| { t: "session.sendNow"; id: string; sessionId: string }
+	| { t: "session.unqueue"; id: string; sessionId: string; queueId: string }
+	| { t: "commands.usage"; id: string; sessionId?: string }
+	| { t: "transfer.devices"; id: string }
+	| { t: "session.transfer"; id: string; sessionId: string; device: string }
+	| { t: "session.transfer.finish"; id: string; sessionId: string; transferId: string }
+	| { t: "session.transfer.cancel"; id: string; sessionId: string; transferId?: string }
 	| { t: "models.list"; id: string; sessionId: string }
 	| { t: "session.setModel"; id: string; sessionId: string; provider: string; modelId: string }
 	| { t: "session.setThinking"; id: string; sessionId: string; level: string }
@@ -100,6 +113,14 @@ export type HubFrame =
 	| { t: "welcome"; host: HostInfo; deviceId: string }
 	| { t: "pong"; re: string }
 	| { t: "ack"; re: string; ok: boolean; error?: RemoteError; sessionId?: string; cwd?: string; cwdFallback?: true }
+	/** `session.prompt` that was queued (feature `queue`). */
+	| { t: "ack"; re: string; ok: true; queued: true; queueId: string }
+	/** `session.sendNow`: how many queued messages were sent. */
+	| { t: "ack"; re: string; ok: true; sent: number }
+	| ({ t: "ack"; re: string; ok: true } & TransferResult)
+	| { t: "commands.usage"; re: string; items: CommandUsage[]; indexing?: true }
+	| { t: "transfer.devices"; re: string; devices: TransferDevice[]; error?: string }
+	| ({ t: "transfer.progress" } & TransferProgress)
 	| { t: "error"; re?: string; code: RemoteErrorCode; message: string }
 	| { t: "sessions"; re: string; sessions: SessionSummary[] }
 	| { t: "session.upsert"; session: SessionSummary }

@@ -54,6 +54,11 @@ export function hubIdPath(): string {
 	return join(remoteDir(), "hub-id");
 }
 
+/** Sessions moved to another computer from here (`transferredTo` of `sessions.past`). */
+export function transfersJsonPath(): string {
+	return join(remoteDir(), "transfers.json");
+}
+
 /** Paired devices (0600). Stores token hashes only. */
 export function devicesJsonPath(): string {
 	return join(remoteDir(), "devices.json");

@@ -395,6 +395,8 @@ export class ExtensionRunner {
 	private waitForIdleFn: () => Promise<void> = async () => {};
 	private abortFn: () => void = () => {};
 	private hasPendingMessagesFn: () => boolean = () => false;
+	private getQueuedMessagesFn: ExtensionContextActions["getQueuedMessages"];
+	private clearQueueFn: ExtensionContextActions["clearQueue"];
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private getCompactionSettingsFn!: () => CompactionSettings;
 	private newContextFn: NonNullable<ExtensionContextActions["newContext"]> = () => {};
@@ -476,6 +478,8 @@ export class ExtensionRunner {
 		this.getSignalFn = contextActions.getSignal;
 		this.abortFn = contextActions.abort;
 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
+		this.getQueuedMessagesFn = contextActions.getQueuedMessages;
+		this.clearQueueFn = contextActions.clearQueue;
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
 		this.getCompactionSettingsFn = contextActions.getCompactionSettings;
@@ -987,6 +991,14 @@ export class ExtensionRunner {
 			hasPendingMessages: () => {
 				runner.assertActive();
 				return runner.hasPendingMessagesFn();
+			},
+			getQueuedMessages: () => {
+				runner.assertActive();
+				return runner.getQueuedMessagesFn?.() ?? { steering: [], followUp: [] };
+			},
+			clearQueue: () => {
+				runner.assertActive();
+				return runner.clearQueueFn?.() ?? { steering: [], followUp: [] };
 			},
 			shutdown: () => {
 				runner.assertActive();

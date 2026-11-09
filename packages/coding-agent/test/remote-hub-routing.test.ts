@@ -186,7 +186,7 @@ describe("hello auth", () => {
 				hubId: hub!.hubId,
 				hubVersion: "9.9.9",
 				protocol: 1,
-				features: ["history", "overseer", "waits"],
+				features: ["history", "overseer", "waits", "commandsUsage", "transfer", "queue"],
 			},
 			deviceId,
 		});

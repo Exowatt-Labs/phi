@@ -219,7 +219,7 @@ describe("capability", () => {
 			hubId: hub!.hubId,
 			hubVersion: "9.9.9",
 			protocol: 1,
-			features: ["history", "overseer", "waits"],
+			features: ["history", "overseer", "waits", "commandsUsage", "transfer", "queue"],
 		});
 		// Everything an old app does still works the same.
 		const session = await connectSession();
@@ -228,7 +228,7 @@ describe("capability", () => {
 		expect(list).toMatchObject({ t: "sessions", sessions: [{ sessionId: "live-1" }] });
 		expect(await request(app, { t: "nope.unknown" })).toMatchObject({ t: "error", code: "bad_request" });
 		const { welcome: other } = await connectApp(["subagents"]);
-		expect(other.host.features).toEqual(["history", "overseer", "waits"]);
+		expect(other.host.features).toEqual(["history", "overseer", "waits", "commandsUsage", "transfer", "queue"]);
 	});
 });
 

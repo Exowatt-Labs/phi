@@ -41,6 +41,7 @@ nav:
       - Service tiers (Fast mode): fork/service-tiers.md
       - Stall guard: fork/stall-guard.md
       - Waiting on (non-agent waits board): fork/waiting-on.md
+      - "Remote: transfer, queue, command usage": fork/remote-transfer.md
       - Context budget: fork/context-budget.md
       - Subagents and watchdog: fork/subagents.md
       - Agent messaging: fork/agent-messaging.md

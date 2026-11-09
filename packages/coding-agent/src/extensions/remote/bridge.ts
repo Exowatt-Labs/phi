@@ -46,6 +46,7 @@ import {
 	resolveSlash,
 } from "./commands.ts";
 import type { LinkLike } from "./link.ts";
+import { DELIVERY_WAIT_MS, type Delivery, QueueMirror } from "./queue.ts";
 import { type ChildReply, ChildThreads, isChildSessionId } from "./subagents.ts";
 import { ITEM_INTERVAL_MS, STATE_INTERVAL_MS, SUMMARY_INTERVAL_MS } from "./throttle.ts";
 import { type ExecRunner, sessionDisplayName, TmuxNamer } from "./tmux.ts";
@@ -53,6 +54,7 @@ import {
 	assistantError,
 	assistantItem,
 	assistantLine,
+	contentParts,
 	entryItems,
 	entryTs,
 	itemIds,
@@ -76,6 +78,7 @@ const MAX_PAGE_LIMIT = 500;
 const MAX_LIVE_RECORDS = 400;
 const MAX_SENT_HASHES = 1024;
 const MAX_TOOL_STARTS = 4096;
+const MAX_DELIVERIES = 200;
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const DEFAULT_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"];
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
@@ -95,7 +98,14 @@ interface LiveTool {
 }
 
 type LiveRecord =
-	| { kind: "user"; id: string; ts: number; message: { content: unknown; timestamp: number } }
+	| {
+			kind: "user";
+			id: string;
+			ts: number;
+			message: { content: unknown; timestamp: number };
+			/** The queued messages / app prompts this prompt delivered (live upserts only). */
+			delivery?: Delivery;
+	  }
 	| {
 			kind: "assistant";
 			id: string;
@@ -138,8 +148,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function renderRecord(record: LiveRecord): TranscriptItem {
 	switch (record.kind) {
-		case "user":
-			return userItem(record.message, record.id);
+		case "user": {
+			const item = userItem(record.message, record.id);
+			const delivery = record.delivery;
+			if (!delivery) return item;
+			return {
+				...item,
+				...(delivery.queueIds.length > 0 ? { queueIds: delivery.queueIds } : {}),
+				...(delivery.clientIds.length > 0 ? { clientIds: delivery.clientIds } : {}),
+			};
+		}
 		case "assistant": {
 			const item = assistantItem(record.message, record.streaming, record.id);
 			return record.cutOff && !item.error ? { ...item, error: "aborted" } : item;
@@ -232,6 +250,12 @@ export class SessionBridge {
 	private hadConnection = false;
 	private readonly children: ChildThreads;
 	private readonly tmux: TmuxNamer;
+	/** The session's queued messages with stable ids (`summary.queue` / `state.queue`). */
+	private readonly queue: QueueMirror;
+	/** A queued message left the queue; its user message_start is due (see onQueueUpdate). */
+	private deliveryTimer: ReturnType<typeof setTimeout> | undefined;
+	/** User item id -> the queued entries it delivered, so re-renders from the tree keep them. */
+	private readonly deliveries = new Map<string, Delivery>();
 
 	constructor(options: BridgeOptions) {
 		this.pi = options.pi;
@@ -244,6 +268,7 @@ export class SessionBridge {
 		this.withCommandContext = options.withCommandContext;
 		this.overseer = overseerFromEnv(options.env ?? process.env);
 		this.now = options.now ?? Date.now;
+		this.queue = new QueueMirror({ now: this.now, interactive: !this.spawnId });
 		this.startedAt = this.now();
 		this.lastActivityAt = this.startedAt;
 		try {
@@ -352,6 +377,8 @@ export class SessionBridge {
 		this.guard(() => this.children.dispose());
 		this.flushSlots();
 		this.disposed = true;
+		if (this.deliveryTimer) clearTimeout(this.deliveryTimer);
+		this.deliveryTimer = undefined;
 		this.stopPoll();
 		this.cancelSlots();
 		this.records.clear();
@@ -401,17 +428,33 @@ export class SessionBridge {
 		if (message.role === "user") {
 			const user = message as { content: unknown; timestamp: number };
 			if (typeof user.timestamp !== "number") return;
+			const delivery = this.queueSupported() ? this.queue.deliver(contentParts(user.content).text) : undefined;
 			const record: LiveRecord = {
 				kind: "user",
 				id: itemIds.user(user.timestamp),
 				ts: user.timestamp,
 				message: user,
+				...(delivery ? { delivery } : {}),
 			};
 			this.remember(record);
+			if (delivery && (delivery.queueIds.length > 0 || delivery.clientIds.length > 0)) {
+				this.deliveries.set(record.id, delivery);
+				if (this.deliveries.size > MAX_DELIVERIES) {
+					const oldest = this.deliveries.keys().next().value;
+					if (oldest !== undefined) this.deliveries.delete(oldest);
+				}
+			}
 			// Before priming, the branch scan decides (a resumed session has older prompts).
 			if (this.primed) this.firstPrompt ??= promptLine(user.content);
 			this.touch();
 			this.pushItem(record.id, () => renderRecord(record), true);
+			// The user item (naming the queued entries it delivers) goes first, the shorter queue right
+			// after: the phone swaps the queued bubble for the user bubble with no gap and no duplicate.
+			if (delivery && delivery.queueIds.length > 0 && this.queue.pendingRemovals === 0) {
+				if (this.deliveryTimer) clearTimeout(this.deliveryTimer);
+				this.deliveryTimer = undefined;
+				this.pushQueue();
+			}
 			return;
 		}
 		if (message.role === "assistant") this.trackAssistant(message as unknown as AssistantMessage, true);
@@ -521,6 +564,29 @@ export class SessionBridge {
 		this.pushState();
 	}
 
+	/**
+	 * phi's queue changed (`queue_update`). A message that left it is normally being delivered: its
+	 * user `message_start` follows at once, and publishing the shorter queue waits for it (at most
+	 * DELIVERY_WAIT_MS, e.g. when the queue was cleared) so the phone never sees a gap.
+	 */
+	onQueueUpdate(steering: readonly string[], followUp: readonly string[]): void {
+		const { changed, removed } = this.queue.update(steering, followUp);
+		if (removed > 0) {
+			if (!this.deliveryTimer) {
+				this.deliveryTimer = setTimeout(() => {
+					this.deliveryTimer = undefined;
+					this.guard(() => {
+						this.queue.dropRemovals();
+						this.pushQueue();
+					});
+				}, DELIVERY_WAIT_MS);
+				this.deliveryTimer.unref?.();
+			}
+			return;
+		}
+		if (changed && !this.deliveryTimer) this.pushQueue();
+	}
+
 	/** Model, thinking level or name changed: just refresh the summary. */
 	onSummaryChanged(): void {
 		this.pushSummary();
@@ -591,7 +657,31 @@ export class SessionBridge {
 
 	private liveState(): LiveState {
 		const activity = this.activity();
-		return { status: this.status, ...(activity ? { activity } : {}), ...(this.waits ? { waits: this.waits } : {}) };
+		return {
+			status: this.status,
+			...(activity ? { activity } : {}),
+			...(this.waits ? { waits: this.waits } : {}),
+			...(this.queueSupported() ? { queue: this.queue.list() } : {}),
+		};
+	}
+
+	/** This session can show its queue (phi with the extension queue API). */
+	private queueSupported(): boolean {
+		return typeof this.ctx.getQueuedMessages === "function" && typeof this.ctx.clearQueue === "function";
+	}
+
+	/** The queue changed: state now (not throttled), summary as usual. */
+	private pushQueue(): void {
+		this.schedule(
+			"state",
+			STATE_INTERVAL_MS,
+			() => {
+				const sessionId = this.currentSessionId();
+				return sessionId ? { t: "event", sessionId, event: { type: "state", state: this.liveState() } } : undefined;
+			},
+			true,
+		);
+		this.pushSummary();
 	}
 
 	// -----------------------------------------------------------------------------------------
@@ -710,7 +800,20 @@ export class SessionBridge {
 	}
 
 	private emitNow(item: TranscriptItem): void {
-		this.pushItem(item.id, () => item, true);
+		const withIds = this.withDelivery(item);
+		this.pushItem(withIds.id, () => withIds, true);
+	}
+
+	/** A user item rebuilt from the session tree, with the queue ids its live upsert carried. */
+	private withDelivery(item: TranscriptItem): TranscriptItem {
+		if (item.kind !== "user") return item;
+		const delivery = this.deliveries.get(item.id);
+		if (!delivery) return item;
+		return {
+			...item,
+			...(delivery.queueIds.length > 0 ? { queueIds: delivery.queueIds } : {}),
+			...(delivery.clientIds.length > 0 ? { clientIds: delivery.clientIds } : {}),
+		};
 	}
 
 	private sendReset(): void {
@@ -842,7 +945,7 @@ export class SessionBridge {
 		});
 		// Records not found in the tree are still in flight (streaming, or queued for persistence).
 		const floating = records.filter((record) => !walk.seen.has(record.id)).map(renderRecord);
-		let items = walk.items.concat(floating);
+		let items = walk.items.map((item) => this.withDelivery(item)).concat(floating);
 		let hasMore = walk.hasMore;
 		if (items.length > limit) {
 			hasMore = true;
@@ -949,6 +1052,7 @@ export class SessionBridge {
 			...(activity ? { activity } : {}),
 			...(Object.keys(usage).length > 0 ? { usage } : {}),
 			...(commands ? { commandsVersion: commandsVersion(commands) } : {}),
+			...(this.queueSupported() ? { queue: this.queue.list() } : {}),
 			...(subagents ? { subagents } : {}),
 			...(tmux ? { tmux: { session: tmux.session, ...(tmux.window ? { window: tmux.window } : {}) } } : {}),
 			...(this.overseer ? { overseer: this.overseer } : {}),
@@ -1040,6 +1144,10 @@ export class SessionBridge {
 				return this.models();
 			case "commands":
 				return { commands: this.commandList() ?? [] };
+			case "sendNow":
+				return this.sendNow();
+			case "unqueue":
+				return this.unqueue(args);
 			case "setModel":
 				return this.setModel(args);
 			case "setThinking": {
@@ -1053,9 +1161,11 @@ export class SessionBridge {
 			}
 			case "close":
 				// A headless session closes for anyone on the hub; an interactive one only for the
-				// overseer that started it (its PHI_OVERSEER_SESSION_ID), and then exits as /quit does.
+				// overseer that started it (its PHI_OVERSEER_SESSION_ID) or when the hub moved it to
+				// another computer (session.transfer.finish), and then exits as /quit does.
 				if (
 					this.kind !== "headless" &&
+					args.transfer !== true &&
 					!(this.overseer && typeof args.overseer === "string" && args.overseer === this.overseer.sessionId)
 				) {
 					throw new OpError("forbidden", "only headless sessions can be closed remotely");
@@ -1096,7 +1206,7 @@ export class SessionBridge {
 			toolStartedAt: this.toolStartedAt,
 			orphanStatus: this.orphanStatus(),
 		});
-		if (walk.found) return { items: walk.items, hasMore: walk.hasMore };
+		if (walk.found) return { items: walk.items.map((item) => this.withDelivery(item)), hasMore: walk.hasMore };
 		// `before` may be an in-flight item that is not persisted yet.
 		const all = this.transcript(limit + this.records.size + 1);
 		const index = all.items.findIndex((item) => item.id === before);
@@ -1105,7 +1215,9 @@ export class SessionBridge {
 		return { items: all.items.slice(start, index), hasMore: start > 0 || all.hasMore };
 	}
 
-	private async prompt(args: Record<string, unknown>): Promise<Record<string, never>> {
+	private async prompt(
+		args: Record<string, unknown>,
+	): Promise<{ queued: true; queueId: string } | Record<string, never>> {
 		const text = args.text;
 		if (typeof text !== "string") throw new OpError("bad_request", "text must be a string");
 		let images: PromptImage[] = [];
@@ -1126,6 +1238,10 @@ export class SessionBridge {
 		if (mode !== "auto" && mode !== "steer" && mode !== "followUp") {
 			throw new OpError("bad_request", "mode must be auto, steer or followUp");
 		}
+		const clientId =
+			typeof args.clientId === "string" && args.clientId.length > 0 && args.clientId.length <= 200
+				? args.clientId
+				: undefined;
 		// `/name args`: what typing it in the terminal does (see commands.ts for the two differences).
 		const route = resolveSlash(text, this.slashCommands(), this.commandOptions());
 		if (route?.kind === "refused") {
@@ -1154,12 +1270,103 @@ export class SessionBridge {
 		// applies while the agent is busy, so passing it always is also safe against a prompt that
 		// was typed in the terminal at the same moment. A slash command dispatches an extension
 		// command, or expands a skill or prompt template, exactly as the terminal does.
-		this.pi.sendUserMessage(content, {
-			deliverAs: mode === "followUp" ? "followUp" : "steer",
-			...(route ? { expandPromptTemplates: true } : {}),
-		});
+		// Extension commands run at once (never queued); everything else is queued while the session
+		// works and starts a turn when it is idle.
+		const queued = !route?.extensionCommand && this.isBusy();
+		const deliverAs = mode === "followUp" ? "followUp" : "steer";
+		const queueId =
+			this.queueSupported() && !route?.extensionCommand
+				? this.queue.expect({ text: outgoing, mode: deliverAs, clientId, images, queued })
+				: undefined;
+		try {
+			this.pi.sendUserMessage(content, { deliverAs, ...(route ? { expandPromptTemplates: true } : {}) });
+		} catch (error) {
+			this.queue.unexpect(queueId, clientId);
+			throw error;
+		}
 		this.touch();
+		return queued && queueId ? { queued: true, queueId } : {};
+	}
+
+	/** The agent is running (a prompt sent now is queued). */
+	private isBusy(): boolean {
+		try {
+			return this.status === "working" || !this.ctx.isIdle();
+		} catch {
+			return this.status === "working";
+		}
+	}
+
+	/**
+	 * Send now (Ctrl+Enter in the terminal): take the queued messages, abort the turn (it shows as
+	 * aborted, like Escape) and send them as one prompt. Idle or nothing queued: a no-op.
+	 */
+	private async sendNow(): Promise<{ sent: number }> {
+		const clearQueue = this.ctx.clearQueue;
+		if (!this.queueSupported() || !clearQueue) throw new OpError("bad_request", "this session has no message queue");
+		if (!this.isBusy()) return { sent: 0 };
+		const taken = this.queue.takeAll();
+		const cleared = clearQueue();
+		const texts = [...cleared.steering, ...cleared.followUp].filter((text) => text.trim());
+		if (texts.length === 0 && taken.images.length === 0) {
+			this.queue.cancelSending();
+			this.pushQueue();
+			return { sent: 0 };
+		}
+		const combined = texts.join("\n\n");
+		this.queue.sendingAs(combined);
+		try {
+			this.ctx.abort();
+			await this.waitForIdle(15_000);
+			const content: string | (TextContent | ImageContent)[] =
+				taken.images.length > 0
+					? [
+							{ type: "text", text: combined },
+							...taken.images.map(
+								(image): ImageContent => ({ type: "image", data: image.data, mimeType: image.mimeType }),
+							),
+						]
+					: combined;
+			this.pi.sendUserMessage(content, { deliverAs: "steer" });
+		} catch (error) {
+			this.queue.cancelSending();
+			this.pushQueue();
+			throw error;
+		}
+		this.touch();
+		return { sent: texts.length };
+	}
+
+	/** Remove one queued message: clear phi's queue and queue the others again (same ids). */
+	private unqueue(args: Record<string, unknown>): Record<string, never> {
+		const clearQueue = this.ctx.clearQueue;
+		if (!this.queueSupported() || !clearQueue) throw new OpError("bad_request", "this session has no message queue");
+		const queueId = typeof args.queueId === "string" ? args.queueId : "";
+		if (!queueId || !this.queue.get(queueId)) throw new OpError("not_found", `no queued message ${queueId}`);
+		const rest = this.queue.without(queueId);
+		clearQueue();
+		for (const entry of rest) {
+			const content: string | (TextContent | ImageContent)[] =
+				entry.images && entry.images.length > 0
+					? [
+							{ type: "text", text: entry.text },
+							...entry.images.map(
+								(image): ImageContent => ({ type: "image", data: image.data, mimeType: image.mimeType }),
+							),
+						]
+					: entry.text;
+			this.pi.sendUserMessage(content, { deliverAs: entry.mode });
+		}
+		this.pushQueue();
 		return {};
+	}
+
+	private async waitForIdle(timeoutMs: number): Promise<void> {
+		const deadline = Date.now() + timeoutMs;
+		while (!this.ctx.isIdle()) {
+			if (Date.now() > deadline) throw new OpError("internal", "the turn did not stop in time");
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
 	}
 
 	/** The remote-safe TUI built-ins (commands.ts `REMOTE_BUILTINS`), run without a terminal. */
