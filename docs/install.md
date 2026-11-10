@@ -127,10 +127,14 @@ git push origin lkg/phi/v<VERSION>
 ```
 
 The tag push runs the Roadrunner promote pipeline. It requires the tag to be exactly
-`lkg/phi/v<package version at that commit>`, annotated, and on that commit, and it requires an
-archived candidate of that version and commit in the feed catalog; candidates are built only from
-`main`, so this is also the on-`main` check. If the candidate is still building, rerun the promote
-pipeline after it lands (`gh rr rerun <pipeline#>`). It then promotes the archived tarballs,
+`lkg/phi/v<package version at that commit>`, annotated, and on that commit; it requires green
+Roadrunner CI on that commit (the GitHub commit status `ci/woodpecker/push/ci`, or
+`ci/woodpecker/manual/ci`, is `success`: a red, pending, or missing CI result refuses); and it
+requires an archived candidate of that version and commit in the feed catalog; candidates are built
+only from `main`, so this is also the on-`main` check. If CI or the candidate is still running,
+rerun the promote pipeline after it lands (`gh rr rerun <pipeline#>`). In an emergency,
+`PROMOTE_IGNORE_CI=1` on a manual run skips only the CI requirement, and the step log and
+promotion summary record it; `scripts/roadrunner-promote.sh` documents how. It then promotes the archived tarballs,
 installer, and `versions.json` into the flat `/downloads` names without rebuilding. The ordinary
 team command remains unchanged:
 

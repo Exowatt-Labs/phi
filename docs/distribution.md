@@ -33,7 +33,8 @@ ones, and on manual runs on `main`):
    `<version>+<sha12>.r<UTC YYYYMMDDHHMMSS>.<pipeline number>`.
 3. **Promote explicitly** — after candidate testing, pushing the annotated tag
    `lkg/phi/v<VERSION>` on that commit runs `.woodpecker/promote.yaml`, which checks the tag
-   against the package version and commit, finds that commit's archived candidate, and promotes
+   against the package version and commit, requires green Roadrunner CI on that commit
+   (`ci/woodpecker/push/ci` success), finds that commit's archived candidate, and promotes
    it to the flat names without rebuilding. This is the only step that changes what teammates
    install.
 

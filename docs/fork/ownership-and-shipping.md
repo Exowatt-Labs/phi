@@ -55,7 +55,9 @@ So:
 - **LKG changes are explicit.** After testing the candidate, a maintainer
   pushes the annotated tag `lkg/phi/v<VERSION>` on that commit. The Roadrunner
   promote pipeline (`.woodpecker/promote.yaml`) requires the tag to match the
-  package version and the commit, requires an archived candidate of that
+  package version and the commit, requires green Roadrunner CI on that commit
+  (`ci/woodpecker/push/ci` success; `PROMOTE_IGNORE_CI=1` is the logged
+  emergency override), requires an archived candidate of that
   commit (candidates are only built from `main`), then promotes the archived
   files into the flat `/downloads` names without a rebuild. This is the only
   path that changes what the curl command installs. No GitHub Actions are

@@ -5,7 +5,11 @@ import path from "node:path";
 import test from "node:test";
 
 import { isComparablePhiRelease, isDifferentRelease } from "../packages/coding-agent/src/extensions/updater/version.ts";
+import { createVerify, generateKeyPairSync } from "node:crypto";
 import {
+	appJwt,
+	checkCi,
+	ciVerdict,
 	findPromotableRelease,
 	promoteRequest,
 	releaseManifests,
@@ -186,4 +190,109 @@ test("the dry-run request is the one upload-to-forca-feed.mjs sends", () => {
 			mappings: [{ source_target: "downloads", destination_target: "downloads" }],
 		},
 	});
+});
+
+const STATUS_COMMIT = "41393ae2f58163251b6e884e4cc04b70631095fa";
+
+function combined(...statuses) {
+	return {
+		state: "mixed",
+		statuses: statuses.map(([context, state, pipeline = 1]) => ({
+			context,
+			state,
+			target_url: `https://ci.dev.exowatt.com/repos/229/pipeline/${pipeline}/1`,
+		})),
+	};
+}
+
+test("ci gate: green only when the Roadrunner ci context succeeded", () => {
+	assert.deepEqual(ciVerdict(combined(["ci/woodpecker/push/docs", "success"], ["ci/woodpecker/push/ci", "success", 145])), {
+		ok: true,
+		context: "ci/woodpecker/push/ci",
+		state: "success",
+		url: "https://ci.dev.exowatt.com/repos/229/pipeline/145/1",
+	});
+	// A red push run that a manual CI run of the same commit turned green.
+	assert.equal(
+		ciVerdict(combined(["ci/woodpecker/push/ci", "failure"], ["ci/woodpecker/manual/ci", "success"])).ok,
+		true,
+	);
+	const red = ciVerdict(combined(["ci/woodpecker/push/release", "success"], ["ci/woodpecker/push/ci", "failure", 142]));
+	assert.equal(red.ok, false);
+	assert.equal(red.state, "failure");
+	assert.match(red.reason, /ci\/woodpecker\/push\/ci is failure \(https:\/\/ci\.dev\.exowatt\.com\/repos\/229\/pipeline\/142\/1\)/);
+	const running = ciVerdict(combined(["ci/woodpecker/push/ci", "pending"]));
+	assert.equal(running.state, "pending");
+	assert.match(running.reason, /rerun the promote pipeline/);
+	assert.equal(ciVerdict(combined(["ci/woodpecker/push/ci", "error"])).ok, false);
+	// Other green contexts are not CI; an empty answer is not green.
+	const missing = ciVerdict(combined(["ci/woodpecker/push/release", "success"], ["ci/woodpecker/tag/promote", "success"]));
+	assert.equal(missing.state, "missing");
+	assert.match(missing.reason, /has: ci\/woodpecker\/push\/release, ci\/woodpecker\/tag\/promote/);
+	assert.equal(ciVerdict({}).ok, false);
+	assert.equal(ciVerdict(undefined).ok, false);
+});
+
+test("ci gate: a signed GitHub App JWT", () => {
+	const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const jwt = appJwt("5212390", privateKey.export({ type: "pkcs8", format: "pem" }), 1_000_000);
+	const [head, body, signature] = jwt.split(".");
+	assert.deepEqual(JSON.parse(Buffer.from(head, "base64url")), { alg: "RS256", typ: "JWT" });
+	assert.deepEqual(JSON.parse(Buffer.from(body, "base64url")), { iat: 999_940, exp: 1_000_540, iss: "5212390" });
+	assert.ok(createVerify("RSA-SHA256").update(`${head}.${body}`).verify(publicKey, Buffer.from(signature, "base64url")));
+});
+
+/** A fake api.github.com: `routes` maps "METHOD path" to [status, body]; records each request. */
+function fakeGithub(routes) {
+	const requests = [];
+	const fetchImpl = async (url, init) => {
+		const key = `${init.method} ${url.replace("https://api.github.com", "")}`;
+		requests.push({ key, authorization: init.headers.authorization, body: init.body && JSON.parse(init.body) });
+		const [status, body] = routes[key] ?? [404, { message: "Not Found" }];
+		return { ok: status < 300, status, json: async () => body };
+	};
+	return { requests, fetchImpl };
+}
+
+test("ci gate: reads the status with an explicit token, an App token limited to statuses:read, or none", async () => {
+	const statusPath = `GET /repos/Exowatt-Labs/phi/commits/${STATUS_COMMIT}/status?per_page=100`;
+	const green = combined(["ci/woodpecker/push/ci", "success", 150]);
+
+	const explicit = fakeGithub({ [statusPath]: [200, green] });
+	const viaToken = await checkCi({ commit: STATUS_COMMIT, env: { GITHUB_TOKEN: " t0k " }, fetchImpl: explicit.fetchImpl });
+	assert.equal(viaToken.ok, true);
+	assert.equal(viaToken.source, "GITHUB_TOKEN");
+	assert.deepEqual(explicit.requests.map((r) => [r.key, r.authorization]), [[statusPath, "Bearer t0k"]]);
+
+	const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+	const app = fakeGithub({
+		"GET /repos/Exowatt-Labs/phi/installation": [200, { id: 77 }],
+		"POST /app/installations/77/access_tokens": [201, { token: "ghs_x" }],
+		[statusPath]: [200, combined(["ci/woodpecker/push/ci", "failure", 142])],
+	});
+	const viaApp = await checkCi({
+		commit: STATUS_COMMIT,
+		env: { GH_CI_STATUS_APP_KEY: privateKey.export({ type: "pkcs8", format: "pem" }) },
+		fetchImpl: app.fetchImpl,
+	});
+	assert.equal(viaApp.ok, false);
+	assert.equal(viaApp.state, "failure");
+	assert.match(viaApp.source, /GitHub App 5212390/);
+	assert.deepEqual(
+		app.requests.map((r) => r.key),
+		["GET /repos/Exowatt-Labs/phi/installation", "POST /app/installations/77/access_tokens", statusPath],
+	);
+	assert.match(app.requests[0].authorization, /^Bearer [\w-]+\.[\w-]+\.[\w-]+$/);
+	assert.deepEqual(app.requests[1].body, { repositories: ["phi"], permissions: { statuses: "read" } });
+	assert.equal(app.requests[2].authorization, "Bearer ghs_x");
+
+	// A private repo without credentials answers 404: unreadable, which the promotion treats as not green.
+	const anonymous = fakeGithub({});
+	await assert.rejects(
+		checkCi({ commit: STATUS_COMMIT, env: {}, fetchImpl: anonymous.fetchImpl }),
+		/cannot read the commit status of Exowatt-Labs\/phi@41393ae.* with anonymous .*-> 404/,
+	);
+	assert.equal(anonymous.requests.length, 1, "a 4xx is final, not retried");
+	assert.equal(anonymous.requests[0].authorization, undefined);
+	await assert.rejects(checkCi({ commit: "abc", env: {}, fetchImpl: anonymous.fetchImpl }), /full 40-character SHA/);
 });
