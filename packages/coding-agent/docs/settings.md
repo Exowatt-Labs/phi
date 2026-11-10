@@ -14,7 +14,7 @@ Add `"$schema": "https://pi.dev/schemas/settings.schema.json"` to `settings.json
 | `defaultModel` | string | Automatic | Startup model ID. |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"medium"` | Startup thinking level. |
 | `modelThinkingLevels` | object | None | Per-model startup thinking levels keyed by exact `provider/modelId`. |
-| `serviceTier` | `"fast" \| "default" \| "flex" \| "ultrafast"` | `"default"` | Processing tier: `"fast"`, `"default"`, OpenAI-only `"flex"`, or `"ultrafast"` (sent verbatim; Amazon Bedrock UltraFast, e.g. GPT-6 Astra). Fast also enables Anthropic fast mode on supported first-party Opus models. See [Service tier](#service-tier). |
+| `serviceTier` | `"fast" \| "default" \| "flex" \| "ultrafast"` | `"default"` | Processing tier: `"fast"`, `"default"`, OpenAI-only `"flex"`, or `"ultrafast"` (sent verbatim; Amazon Bedrock UltraFast, e.g. GPT-6 Astra). Fast also enables Anthropic fast mode on supported first-party Opus models and Fable 5.2. See [Service tier](#service-tier). |
 | `thinkingBudgets` | object | Built-in budgets | Token budgets for `minimal`, `low`, `medium`, and `high` thinking levels. |
 | `enabledModels` | `string[]` | All available models | Model patterns used for startup selection and model cycling. Uses the same format as `--models`. |
 | `hideThinkingBlock` | boolean | `false` | Hide thinking blocks in the transcript. |
@@ -31,7 +31,7 @@ Select **Service tier** in `/settings` to persist the default, or use `--service
 
 Use `/fast on`, `/fast off`, or `/fast status` in interactive mode for a session-only choice, restored by `/resume` without changing the default for other sessions. Codex sessions map Phi's `fast` choice to `service_tier: "priority"` on both HTTP and WebSocket requests, as required by the ChatGPT Codex endpoint. GPT-6 Astra, GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna support Fast where your account and workspace allow it; account refusals remain visible, and a response downgraded to `default` is recorded at standard speed and price. Local token-cost estimates use the 2× paid-credit rate; included subscription limits can be consumed at a different multiplier. See [OpenAI's Fast availability and billing](https://learn.chatgpt.com/docs/agent-configuration/speed).
 
-Anthropic Fast is available on Claude Opus 5.5, Opus 5, and Opus 4.8 through the Claude API, subject to organization access. Fable, Sonnet, Haiku, and the cloud-provider Claude endpoints do not offer this mode. Phi retries an eligible Fast request at standard speed when capacity or organization access prevents Fast, and reports the fallback. See [Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
+Anthropic Fast is available on Claude Opus 5.5, Opus 5, Opus 4.8, and Fable 5.2 through the Claude API, subject to organization access. Earlier Fable releases, Sonnet, Haiku, and the cloud-provider Claude endpoints do not offer this mode. Phi retries an eligible Fast request at standard speed when capacity or organization access prevents Fast, and reports the fallback. See [Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
 
 ## Interaction
 
