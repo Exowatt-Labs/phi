@@ -249,8 +249,41 @@ describe("Anthropic mid-conversation effort", () => {
 			expect(model.compat?.supportsMidConvoEffort).toBe(true);
 			expect(model.thinkingLevelMap?.off).not.toBeNull();
 		}
-		for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] as const) {
+		for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"] as const) {
 			expect(getModel("anthropic", id).thinkingLevelMap?.off).toBeNull();
+		}
+	});
+
+	it("gates Fable 5.2 like Fable 5.1 and retains only fallbacks that accept per-message effort", () => {
+		const model = getModel("anthropic", "claude-fable-5-2");
+		expect(model).toMatchObject({
+			name: "Claude Fable 5.2",
+			cost: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+			contextWindow: 1_000_000,
+			maxTokens: 128_000,
+			compat: {
+				forceAdaptiveThinking: true,
+				supportsMidConvoEffort: true,
+				supportsMidConvoSystemMessages: true,
+				supportsMidConvoToolChanges: true,
+			},
+			thinkingLevelMap: { off: null, xhigh: null, max: null },
+		});
+		// Opus 4.8 cannot take per-message effort and must be filtered out.
+		expect(model.compat?.allowedFallbackModels?.map((fallback) => fallback.model)).toEqual(["claude-opus-5"]);
+		for (const id of [
+			"anthropic.claude-fable-5-2",
+			"global.anthropic.claude-fable-5-2",
+			"us.anthropic.claude-fable-5-2",
+		] as const) {
+			const bedrock = getModel("amazon-bedrock", id);
+			expect(bedrock).toMatchObject({
+				// Bedrock's US inference profile adds a regional 10% markup.
+				cost: id.startsWith("us.")
+					? { input: 8.8, output: 44, cacheRead: 0.22, cacheWrite: 11 }
+					: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+				thinkingLevelMap: { off: null, xhigh: null, max: null },
+			});
 		}
 	});
 });

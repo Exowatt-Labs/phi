@@ -91,12 +91,15 @@ describe("Anthropic forceAdaptiveThinking compat override", () => {
 	// Was claude-fable-5 until that model was measured against the API: it accepts
 	// only effort "low", so its catalog entry no longer claims xhigh. See
 	// anthropic-adaptive-effort-mapping.test.ts.
-	// Fable 5.1 is a managed (mid-conversation) effort model since upstream v1.x: the
+	// Fable 5.1/5.2 are managed (mid-conversation) effort models since upstream v1.x: the
 	// request-level effort stays "high", the native effort rides on a trailing system
 	// marker message, and adaptive thinking drops mismatched blocks via block_binding.
 	// See anthropic-mid-conversation-effort.test.ts.
-	it("uses adaptive thinking with native xhigh effort for Claude Fable 5.1", async () => {
-		const payload = await capturePayload(getModel("anthropic", "claude-fable-5-1"), { reasoning: "xhigh" });
+	it.each([
+		["claude-fable-5-1", "xhigh"],
+		["claude-fable-5-2", "high"],
+	] as const)("uses adaptive thinking with verified effort for %s", async (id, level) => {
+		const payload = await capturePayload(getModel("anthropic", id), { reasoning: level });
 
 		expect(payload.thinking).toEqual({
 			type: "adaptive",
@@ -104,7 +107,7 @@ describe("Anthropic forceAdaptiveThinking compat override", () => {
 			block_binding: { prefix_mismatch_behavior: "drop_block" },
 		});
 		expect(payload.output_config).toEqual({ effort: "high" });
-		expect(payload.messages?.at(-1)).toEqual({ role: "system", content: [], output_config: { effort: "xhigh" } });
+		expect(payload.messages?.at(-1)).toEqual({ role: "system", content: [], output_config: { effort: level } });
 	});
 
 	it("allows built-in adaptive models to opt out with compat.forceAdaptiveThinking false", async () => {
