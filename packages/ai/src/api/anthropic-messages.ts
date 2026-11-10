@@ -17,7 +17,7 @@ import {
 	ANTHROPIC_SERVICE_ACCOUNT_ID_ENV,
 	ANTHROPIC_WORKSPACE_ID_ENV,
 } from "../env-api-keys.ts";
-import { calculateCost, supportsFastMode } from "../models.ts";
+import { calculateCost, clampThinkingLevel, supportsFastMode } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -1351,6 +1351,16 @@ function mapThinkingLevelToEffort(
 	}
 }
 
+/** Resolve saved and requested per-message efforts against the destination model. */
+function resolveManagedEffort(model: Model<"anthropic-messages">, effort: AnthropicEffort): AnthropicEffort {
+	const mapped = model.thinkingLevelMap?.[effort];
+	if (mapped === null) {
+		const clamped = clampThinkingLevel(model, effort);
+		return clamped === "off" ? "high" : (mapThinkingLevelToEffort(model, clamped) ?? "high");
+	}
+	return typeof mapped === "string" ? (mapped as AnthropicEffort) : effort;
+}
+
 export const streamSimple: StreamFunction<"anthropic-messages", SimpleStreamOptions> = (
 	model: Model<"anthropic-messages">,
 	context: TranscriptContext,
@@ -1623,11 +1633,11 @@ function buildParams(
 		isOAuthToken,
 		cacheControl,
 		compat.allowEmptySignature,
-		effortMessages ? model.provider : undefined,
+		effortMessages ? model : undefined,
 		nativeToolChanges ? convertToolDefinitions : undefined,
 		stripLatestTurnThinking,
 	);
-	const activeEffort = options?.effort ?? "high";
+	const activeEffort = resolveManagedEffort(model, options?.effort ?? "high");
 	const betaFeatures = getBetaFeatures(model, context, isOAuthToken, nativeToolChanges, options, requestFeatures);
 	const params: MessageCreateParamsStreaming = {
 		model: model.id,
@@ -1769,7 +1779,7 @@ function convertMessages(
 	isOAuthToken: boolean,
 	cacheControl?: CacheControlEphemeral,
 	allowEmptySignature = false,
-	managedProvider?: string,
+	managedModel?: Model<"anthropic-messages">,
 	/** Converts tool definitions for native `tool_addition` blocks; undefined when tool changes are not native. */
 	convertToolDefinitions?: (tools: Tool[]) => BetaTool[],
 	/** Recovery for a rejected replay: send the latest turn without its thinking blocks. */
@@ -1912,12 +1922,14 @@ function convertMessages(
 				content: blocks,
 			});
 			if (
-				managedProvider !== undefined &&
+				managedModel !== undefined &&
 				msg.api === "anthropic-messages" &&
-				msg.provider === managedProvider &&
+				msg.provider === managedModel.provider &&
 				isAnthropicEffort(msg.providerThinkingLevel)
 			) {
-				assistantLevels.set(messageIndex, msg.providerThinkingLevel);
+				// A model switch can replay an Opus/Fable 5.1 xhigh marker into Fable 5.2,
+				// which rejects it. Resolve the saved effort against the destination model.
+				assistantLevels.set(messageIndex, resolveManagedEffort(managedModel, msg.providerThinkingLevel));
 			}
 		} else if (msg.role === "toolResult") {
 			// Collect all consecutive toolResult messages, needed for z.ai Anthropic endpoint.

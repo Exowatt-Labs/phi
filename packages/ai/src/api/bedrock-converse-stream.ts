@@ -26,7 +26,7 @@ import { NodeHttpHandler } from "@smithy/node-http-handler";
 import type { BuildMiddleware, DeserializeMiddleware, DocumentType, HttpResponse, MetadataBearer } from "@smithy/types";
 import { HttpProxyAgent } from "http-proxy-agent";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { calculateCost } from "../models.ts";
+import { calculateCost, clampThinkingLevel } from "../models.ts";
 import type {
 	Api,
 	AssistantMessage,
@@ -824,12 +824,14 @@ function mapThinkingLevelToEffort(
 	model: Model<"bedrock-converse-stream">,
 	level: SimpleStreamOptions["reasoning"],
 ): "low" | "medium" | "high" | "xhigh" | "max" {
-	if (level === "xhigh" && supportsNativeXhighEffort(model)) return "xhigh";
-
-	const mapped = level ? model.thinkingLevelMap?.[level] : undefined;
+	// The model-name shortcut must not override explicit null catalog entries. A
+	// direct streamSimple caller does not go through the agent's thinking picker.
+	const effectiveLevel = level && model.thinkingLevelMap?.[level] === null ? clampThinkingLevel(model, level) : level;
+	const mapped = effectiveLevel ? model.thinkingLevelMap?.[effectiveLevel] : undefined;
 	if (typeof mapped === "string") return mapped as "low" | "medium" | "high" | "xhigh" | "max";
+	if (effectiveLevel === "xhigh" && supportsNativeXhighEffort(model)) return "xhigh";
 
-	switch (level) {
+	switch (effectiveLevel) {
 		case "minimal":
 		case "low":
 			return "low";

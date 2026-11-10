@@ -254,6 +254,37 @@ describe("Anthropic mid-conversation effort", () => {
 		}
 	});
 
+	it("clamps historical Opus and Fable 5.1 effort when switching into Fable 5.2", async () => {
+		const destination = getModel("anthropic", "claude-fable-5-2");
+		const opus = getModel("anthropic", "claude-opus-5");
+		const fable51 = getModel("anthropic", "claude-fable-5-1");
+		const { payload } = await capture(
+			destination,
+			{
+				messages: [
+					user("one", 1),
+					assistant(opus, "xhigh"),
+					user("two", 2),
+					assistant(fable51, "max"),
+					user("three", 3),
+				],
+			},
+			{ effort: "low" },
+		);
+		expect(effortMessages(payload)).toEqual([
+			{ role: "system", content: [], output_config: { effort: "high" } },
+			{ role: "system", content: [], output_config: { effort: "high" } },
+			{ role: "system", content: [], output_config: { effort: "low" } },
+		]);
+	});
+
+	it("clamps explicit current xhigh effort in low-level stream() too", async () => {
+		const model = getModel("anthropic", "claude-fable-5-2");
+		const { payload, message } = await capture(model, { messages: [user("one", 1)] }, { effort: "xhigh" });
+		expect(effortMessages(payload)).toEqual([{ role: "system", content: [], output_config: { effort: "high" } }]);
+		expect(message.providerThinkingLevel).toBe("high");
+	});
+
 	it("gates Fable 5.2 like Fable 5.1 and retains only fallbacks that accept per-message effort", () => {
 		const model = getModel("anthropic", "claude-fable-5-2");
 		expect(model).toMatchObject({
