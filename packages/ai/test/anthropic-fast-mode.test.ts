@@ -135,13 +135,20 @@ afterEach(() => {
 });
 
 describe("supportsFastMode", () => {
-	it("is on for first-party Opus 5.5, Opus 5, and Opus 4.8, with or without a date suffix", () => {
-		for (const id of ["claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-5-20260501"]) {
+	it("is on for first-party Opus 5.5/5/4.8 and Fable 5.2, with or without a date suffix", () => {
+		for (const id of [
+			"claude-opus-5-5",
+			"claude-opus-5",
+			"claude-opus-4-8",
+			"claude-opus-5-20260501",
+			"claude-fable-5-2",
+			"claude-fable-5-2-20261109",
+		]) {
 			expect(supportsFastMode(model(id)), id).toBe(true);
 		}
 	});
 
-	it("is off for Opus 4.7, Opus 4.6, Sonnet, Haiku, Fable, and non-anthropic hosts", () => {
+	it("is off for Opus 4.7, Opus 4.6, Sonnet, Haiku, earlier Fable, and non-anthropic hosts", () => {
 		for (const id of [
 			"claude-opus-4-7",
 			"claude-opus-4-6",

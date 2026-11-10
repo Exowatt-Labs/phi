@@ -345,7 +345,7 @@ ${chalk.bold("Options:")}
                                  Applies to all tools, MCP tools included
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
   --service-tier <tier>          Processing tier: fast, default, flex, or ultrafast. fast = OpenAI fast tier or
-                                 Anthropic fast mode (Claude Opus 5.5/5/4.8); flex is OpenAI-only;
+                                 Anthropic fast mode (Claude Opus 5.5/5/4.8, Fable 5.2); flex is OpenAI-only;
                                  ultrafast is sent as-is (Amazon Bedrock UltraFast, e.g. GPT-6 Astra)
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)

@@ -97,13 +97,13 @@ describe("Bedrock thinking payload", () => {
 		expect(payload.additionalModelRequestFields?.anthropic_beta).toEqual([THINKING_BINDING_CONTROLS_BETA]);
 	});
 
-	it("uses adaptive thinking for Claude Fable 5 when reasoning is enabled", async () => {
+	it("uses adaptive thinking at the supported low effort for Claude Fable 5", async () => {
 		const model = getModel("amazon-bedrock", "global.anthropic.claude-fable-5");
 
 		const payload = await capturePayload(model);
 
 		expect(payload.additionalModelRequestFields?.thinking).toEqual(ADAPTIVE_WITH_BINDING);
-		expect(payload.additionalModelRequestFields?.output_config).toEqual({ effort: "high" });
+		expect(payload.additionalModelRequestFields?.output_config).toEqual({ effort: "low" });
 		expect(payload.additionalModelRequestFields?.anthropic_beta).toEqual([THINKING_BINDING_CONTROLS_BETA]);
 	});
 
@@ -137,13 +137,16 @@ describe("Bedrock thinking payload", () => {
 		expect(payload.additionalModelRequestFields?.anthropic_beta).toEqual([THINKING_BINDING_CONTROLS_BETA]);
 	});
 
-	it("maps xhigh reasoning to effort=xhigh for Claude Fable 5", async () => {
-		const model = getModel("amazon-bedrock", "global.anthropic.claude-fable-5");
-
-		const payload = await capturePayload(model, { reasoning: "xhigh" });
+	it.each([
+		["global.anthropic.claude-fable-5", "xhigh", "low"],
+		["global.anthropic.claude-fable-5-2", "xhigh", "high"],
+		["global.anthropic.claude-fable-5-2", "max", "high"],
+		["global.anthropic.claude-fable-5-2", "medium", "medium"],
+	] as const)("honors explicit effort limits for %s requested at %s", async (modelId, reasoning, effort) => {
+		const payload = await capturePayload(getModel("amazon-bedrock", modelId), { reasoning });
 
 		expect(payload.additionalModelRequestFields?.thinking).toEqual(ADAPTIVE_WITH_BINDING);
-		expect(payload.additionalModelRequestFields?.output_config).toEqual({ effort: "xhigh" });
+		expect(payload.additionalModelRequestFields?.output_config).toEqual({ effort });
 	});
 
 	// https://github.com/earendil-works/pi/issues/10324

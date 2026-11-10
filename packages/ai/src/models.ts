@@ -1276,8 +1276,9 @@ const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low",
 /**
  * Whether Anthropic fast mode (`speed: "fast"`) is worth sending to this model.
  * Explicit `compat.supportsFastMode` wins; otherwise only first-party Claude
- * Opus 5.5, Opus 5, and Opus 4.8 on the Anthropic Messages API (with or without
- * a date suffix) qualify, which is the set the Claude API serves in fast mode.
+ * Opus 5.5, Opus 5, Opus 4.8, and Fable 5.2 on the Anthropic Messages API
+ * (with or without a date suffix) qualify; models.dev advertises a fast tier
+ * for Fable 5.2 at twice the standard price.
  * Opus 4.7 rejects the parameter and Opus 4.6 silently ignores it, so neither
  * is included; Bedrock, Vertex, and other hosts do not offer fast mode at all.
  */
@@ -1286,7 +1287,7 @@ export function supportsFastMode<TApi extends Api>(model: Model<TApi>): boolean 
 	const compat = model.compat as { supportsFastMode?: boolean } | undefined;
 	if (compat?.supportsFastMode !== undefined) return compat.supportsFastMode;
 	if (model.provider !== "anthropic") return false;
-	return /^claude-opus-(?:5-5|5|4-8)(?:-\d{8})?$/.test(model.id);
+	return /^claude-(?:opus-(?:5-5|5|4-8)|fable-5-2)(?:-\d{8})?$/.test(model.id);
 }
 
 const BEDROCK_OPENAI_BASE_URL =
