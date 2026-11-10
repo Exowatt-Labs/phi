@@ -343,12 +343,13 @@ export class OverseerIndex {
 	/**
 	 * Watch the directory (debounced) and poll every `pollMs` as a fallback (fs.watch misses events on
 	 * some file systems, and the directory may not exist yet). `onChange` gets the changed ids.
+	 * Resolves once the first scan is done and its changes were passed to `onChange`; never rejects.
 	 */
-	watch(onChange: (ids: Set<string>) => void, options: { debounceMs?: number; pollMs?: number } = {}): void {
+	watch(onChange: (ids: Set<string>) => void, options: { debounceMs?: number; pollMs?: number } = {}): Promise<void> {
 		const debounceMs = options.debounceMs ?? 150;
-		const run = () => {
-			if (this.closed) return;
-			this.refresh().then(
+		const run = (): Promise<void> => {
+			if (this.closed) return Promise.resolve();
+			return this.refresh().then(
 				(ids) => {
 					if (ids.size > 0 && !this.closed) onChange(ids);
 				},
@@ -362,7 +363,7 @@ export class OverseerIndex {
 					if (this.debounceTimer) return;
 					this.debounceTimer = setTimeout(() => {
 						this.debounceTimer = undefined;
-						run();
+						void run();
 					}, debounceMs);
 					this.debounceTimer.unref?.();
 				});
@@ -377,10 +378,10 @@ export class OverseerIndex {
 		ensureWatcher();
 		this.pollTimer = setInterval(() => {
 			ensureWatcher();
-			run();
+			void run();
 		}, options.pollMs ?? 5000);
 		this.pollTimer.unref?.();
-		run();
+		return run();
 	}
 
 	async close(): Promise<void> {

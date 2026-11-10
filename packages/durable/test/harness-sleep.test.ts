@@ -12,8 +12,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { afterEach, describe, expect, it } from "vitest";
 import { openNodeSqliteStorage } from "../src/storage/sqlite/node.ts";
+import { waitFor } from "./chat-support.ts";
 import { context, flush } from "./session-support.ts";
-import { aborted, abortedWith, completed, eventually, openTasks } from "./task-support.ts";
+import { aborted, abortedWith, completed, deferred, eventually, openTasks } from "./task-support.ts";
 
 const directories = new Set<string>();
 
@@ -279,15 +280,31 @@ describe("sleeping tasks", () => {
 	});
 
 	it("arms a foreground timer the host declines with setTimeout, reporting it once", async () => {
-		// Long enough that the wake is still ahead when the harness arms it under CI load (with 10 ms
-		// both naps could already be due, arm no timer and report nothing: Roadrunner pipeline 142).
-		const Nap = napTask(250);
-		const { harness, reports } = await openTasks(new MemoryStorage(), [Nap], { setTimer: () => undefined });
+		// The Harness clock stands still until the test moves it: on the wall clock a loaded runner could pass the
+		// wake before the harness armed it, so no timer was armed and nothing reported (Roadrunner pipeline 142).
+		let clock = 1_000;
+		const declines: number[] = [];
+		const rearmed = deferred();
+		const Nap = napTask(10);
+		const { harness, reports } = await openTasks(new MemoryStorage(), [Nap], {
+			now: () => clock,
+			setTimer: (_callback, delayMs, options) => {
+				if (!options.background) declines.push(delayMs);
+				// The first decline arms setTimeout; a second means that timer fired, found nothing due and armed again.
+				if (declines.length === 2) rearmed.resolve();
+				return undefined;
+			},
+		});
 		const first = await startNap(harness, Nap);
 		const second = await startNap(harness, Nap);
 		harness.resume();
-		expect((await harness.waitForTask(first, context)).state.outcome.status).toBe("completed");
-		expect((await harness.waitForTask(second, context)).state.outcome.status).toBe("completed");
+		await rearmed.promise;
+		expect(declines.slice(0, 2)).toEqual([10, 10]);
+		clock = 1_010;
+		// Polled: `waitForTask()` would call `resume()`, which wakes due sleeps itself; the setTimeout must do it.
+		await waitFor(async () => (await stateOf(harness, second))?.status === "terminal");
+		expect(await stateOf(harness, first)).toMatchObject({ outcome: { status: "completed", result: 1_010 } });
+		expect(await stateOf(harness, second)).toMatchObject({ outcome: { status: "completed", result: 1_010 } });
 		expect(reports.map((error) => (error as Error).message)).toEqual([
 			"HarnessOptions.setTimer declined a timer that paces work; using setTimeout",
 		]);

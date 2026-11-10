@@ -539,6 +539,8 @@ export class Hub {
 	private reqSeq = 0;
 	private lockHeld = false;
 	private stopping: Promise<void> | undefined;
+	/** The first history index build and overseer registry scan that `start()` began; see `indexed()`. */
+	private firstScans: Promise<void> | undefined;
 	private readonly log: (line: string) => void;
 	private readonly connLog: ConnLog;
 	private connSeq = 0;
@@ -633,23 +635,37 @@ export class Hub {
 		this.writeHubJson();
 		// Warm the session history index in the background; `sessions.past` answers with what it has
 		// (and `indexing: true`) until the first build is done.
-		this.history
+		const historyBuilt = this.history
 			.refresh()
 			.catch((error: unknown) =>
 				this.log(`history index failed: ${error instanceof Error ? error.message : String(error)}`),
 			);
 		// Overseer registry files: a change re-publishes that overseer's summary (threadCounts).
-		this.overseers.watch(
+		const overseersScanned = this.overseers.watch(
 			(ids) => {
 				for (const id of ids) this.syncOverseer(id);
 			},
 			{ pollMs: this.opts.overseerPollMs },
+		);
+		this.firstScans = Promise.all([historyBuilt, overseersScanned]).then(
+			() => undefined,
+			(error: unknown) => this.log(`overseer registry scan failed: ${String(error)}`),
 		);
 		if (!this.explicitBinds) {
 			this.rescanTimer = setInterval(() => void this.rescan(), this.opts.rescanIntervalMs ?? 30_000);
 			this.rescanTimer.unref?.();
 		}
 		this.log(`hub ${this.hubId} listening on ${this.binds.map((b) => `${b}:${this.port}`).join(", ")}`);
+	}
+
+	/**
+	 * Resolves once the background work `start()` began is done: the first session history index build
+	 * (`sessions.past` stops answering `indexing: true`) and the first overseer registry scan (summaries
+	 * carry the registry's `threadCounts`). Never rejects; failures are logged. For callers that need a
+	 * complete view at once, such as tests, rather than one that fills in.
+	 */
+	indexed(): Promise<void> {
+		return this.firstScans ?? Promise.resolve();
 	}
 
 	stop(): Promise<void> {

@@ -14,7 +14,7 @@ import { invokedCommand } from "../src/remote/hub/history.ts";
 import { Hub, type HubOptions } from "../src/remote/hub/hub.ts";
 import { syncVerdict } from "../src/remote/hub/transfer-lib.ts";
 import { hubSocketPath } from "../src/remote/paths.ts";
-import { AppClient, FakeSession, postJson, summary, untilHistoryIndexed } from "./remote-hub-helpers.ts";
+import { AppClient, FakeSession, postJson, summary } from "./remote-hub-helpers.ts";
 
 let tmp: string;
 let home: string;
@@ -261,7 +261,7 @@ describe("commands.usage", () => {
 		await startHub();
 		const { app, welcome } = await connectApp();
 		expect(welcome.host.features).toEqual(expect.arrayContaining(["commandsUsage", "transfer", "queue", "waits"]));
-		await untilHistoryIndexed(app);
+		await hub!.indexed();
 		const reply = await request(app, { t: "commands.usage" });
 		expect(reply.t).toBe("commands.usage");
 		expect(reply.indexing).toBeUndefined();
@@ -344,7 +344,7 @@ describe("session.transfer", () => {
 		const closing = app.messages.all.filter((m) => m.t === "transfer.progress" && m.phase === "close");
 		expect(closing.map((p) => p.status)).toEqual(["active", "done"]);
 		session.close();
-		await untilHistoryIndexed(app);
+		await hub!.indexed();
 		await vi.waitFor(async () => {
 			const past = await request(app, { t: "sessions.past" });
 			const row = past.sessions.find((s: any) => s.sessionId === stored.id);

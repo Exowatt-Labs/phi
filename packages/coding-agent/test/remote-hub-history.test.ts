@@ -22,7 +22,7 @@ import { storedTranscript } from "../src/extensions/remote/transcript.ts";
 import { Hub, type HubOptions } from "../src/remote/hub/hub.ts";
 import type { ModelCatalog } from "../src/remote/hub/models.ts";
 import { hubSocketPath } from "../src/remote/paths.ts";
-import { AppClient, FakeSession, postJson, sleep, summary, untilHistoryIndexed } from "./remote-hub-helpers.ts";
+import { AppClient, FakeSession, postJson, sleep, summary } from "./remote-hub-helpers.ts";
 
 let tmp: string;
 let home: string;
@@ -244,7 +244,7 @@ describe("sessions.past", () => {
 		const live = await connectSession();
 		await live.register(summary(b.id, { cwd: join(home, "project") }));
 		const { app } = await connectApp();
-		await untilHistoryIndexed(app);
+		await hub!.indexed();
 		const past = await request(app, { t: "sessions.past" });
 		expect(past.t).toBe("sessions.past");
 		expect(past.nextCursor).toBeUndefined();
@@ -275,7 +275,7 @@ describe("sessions.past", () => {
 		const fine = storeSession(join(home, "project"), "readable");
 		await startHub();
 		const { app } = await connectApp();
-		await untilHistoryIndexed(app);
+		await hub!.indexed();
 		const first = await request(app, { t: "sessions.past" });
 		expect(first.sessions.map((s: any) => [s.sessionId, s.resumable])).toEqual([
 			[fine.id, true],
@@ -296,7 +296,7 @@ describe("sessions.past", () => {
 		ids.unshift(other.id);
 		await startHub();
 		const { app } = await connectApp();
-		await untilHistoryIndexed(app);
+		await hub!.indexed();
 		const seen: string[] = [];
 		let cursor: string | undefined;
 		for (let guard = 0; guard < 10; guard++) {
@@ -335,7 +335,7 @@ describe("sessions.past", () => {
 	it("sees sessions created or extended after the hub started", async () => {
 		await startHub();
 		const { app } = await connectApp();
-		await untilHistoryIndexed(app);
+		await hub!.indexed();
 		expect((await request(app, { t: "sessions.past" })).sessions).toEqual([]);
 		const s = storeSession(join(home, "project"), "late arrivals");
 		const listed = await request(app, { t: "sessions.past" });
@@ -365,11 +365,8 @@ describe("sessions.past", () => {
 		const { app } = await connectApp();
 		const first = await request(app, { t: "sessions.past", limit: 200 });
 		if (first.indexing) expect(first.sessions.length).toBeLessThan(300);
-		let last = first;
-		for (let tries = 0; last.indexing && tries < 200; tries++) {
-			await sleep(25);
-			last = await request(app, { t: "sessions.past", limit: 200 });
-		}
+		await hub!.indexed();
+		const last = await request(app, { t: "sessions.past", limit: 200 });
 		expect(last.indexing).toBeUndefined();
 		expect(last.sessions).toHaveLength(200);
 		expect(last.nextCursor).toBeDefined();

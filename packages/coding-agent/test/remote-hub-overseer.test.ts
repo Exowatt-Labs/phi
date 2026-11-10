@@ -17,7 +17,7 @@ import type { ModelCatalog } from "../src/remote/hub/models.ts";
 import { OverseerIndex, parseRegistry } from "../src/remote/hub/overseers.ts";
 import { hubSocketPath } from "../src/remote/paths.ts";
 import type { OverseerBoardData, SessionSummary } from "../src/remote/protocol.ts";
-import { AppClient, FakeSession, postJson, sleep, summary, untilHistoryIndexed } from "./remote-hub-helpers.ts";
+import { AppClient, FakeSession, postJson, sleep, summary } from "./remote-hub-helpers.ts";
 
 let tmp: string;
 let home: string;
@@ -233,11 +233,12 @@ describe("isOverseer / threadCounts", () => {
 			record("t-lost", "not registered", { state: "running", createdAt: 4000 }),
 		]);
 		await startHub();
+		// The registry file is read in the background after start (on a loaded runner sessions.list could
+		// answer before it was, pipeline 229/134): wait for that first scan itself.
+		await hub!.indexed();
 		const { app } = await connectApp();
 		await connectSession(summary("t-live", { kind: "headless", status: "working", ...threadOf("live one") }));
 		await connectSession(summary(O, { name: "Overseer · ship" }));
-		// The registry file is read asynchronously; wait for the upsert that counts all four.
-		await upsertFor(app, O, (s) => s.threadCounts?.total === 4, 10_000);
 		const list = await request(app, { t: "sessions.list" });
 		const overseer = list.sessions.find((s: SessionSummary) => s.sessionId === O);
 		expect(overseer.isOverseer).toBe(true);
@@ -271,7 +272,7 @@ describe("isOverseer / threadCounts", () => {
 		const { app } = await connectApp();
 		await connectSession(summary(O, { name: "Overseer · ship" }));
 		await upsertFor(app, O);
-		await sleep(50);
+		await hub!.indexed(); // the startup scan is done: the write below arrives through fs.watch
 		writeRegistry(O, [record("t-a", "a", { state: "exited" })]);
 		const first = await upsertFor(app, O, (s) => s.isOverseer === true, 4000);
 		expect(first.threadCounts).toEqual({ total: 1, working: 0, idle: 0, error: 0, exited: 1, closed: 0 });
@@ -329,8 +330,7 @@ describe("sessions.past", () => {
 		writeRegistry(overseerId, [record(threadId, "tests", { state: "exited" })]);
 		await startHub();
 		const { app } = await connectApp();
-		await sleep(200); // first registry scan
-		await untilHistoryIndexed(app);
+		await hub!.indexed(); // the first registry scan and history index build
 		const past = await request(app, { t: "sessions.past" });
 		const byId = new Map<string, any>(past.sessions.map((s: any) => [s.sessionId, s]));
 		expect(byId.get(threadId).overseer).toEqual({
@@ -351,7 +351,7 @@ describe("sessions.past", () => {
 		await startHub();
 		const { app } = await connectApp();
 		await connectSession(summary(threadId, { cwd, ...threadOf("live") }));
-		await untilHistoryIndexed(app);
+		await hub!.indexed();
 		const past = await request(app, { t: "sessions.past" });
 		const entry = past.sessions.find((s: any) => s.sessionId === threadId);
 		expect(entry.overseer).toEqual({ sessionId: O, name: "Overseer · ship", thread: "live" });

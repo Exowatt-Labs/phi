@@ -810,11 +810,14 @@ describe("durable code mode", () => {
 		chat.holds.block = false;
 		chat.setup.faux.setResponses([script(`await first(); await second();`), DONE]);
 		const { harness, root } = await openChat(storage, chat.setup);
-		await root.submit({ type: "input", content: "go" }, context);
-		await waitFor(() => seen.includes("first"));
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(seen).toEqual(["first"]);
+		const submitted = await root.submit({ type: "input", content: "go" }, context);
+		// The lost journal commit fails the Session, which ends the turn: wait for that, not for a time or a number
+		// of turns (the sandbox is a worker; under CI load it could answer after either ran out, pipeline 229/137).
+		await expect(submitted.wait(context)).rejects.toMatchObject({ name: "SessionFailed" });
+		// Closing stops the script, so a result delivered too early would have reached second() by now.
 		await harness.close(context).catch(() => {});
+		expect(seen).toEqual(["first"]);
+		expect(chat.setup.reports).toEqual([expect.objectContaining({ message: "lost" })]);
 	});
 
 	it("refuses to resume when the sandbox's fingerprint or the code mode version changed", async () => {
@@ -838,15 +841,19 @@ describe("durable code mode", () => {
 		}
 	});
 
-	// The deadline must outlast the sandbox start + first call under CI load (Roadrunner pipeline
-	// 140: with 300 ms the script could time out before reaching hold, and the test hung on it).
-	it("times a script out across a restart, without admitting new calls", { timeout: 20_000 }, async () => {
+	it("times a script out across a restart, without admitting new calls", async () => {
 		const chat = codemodeChat();
+		// The deadline is on the Harness clock, which the restart moves past it; no wall-clock race with the sandbox's
+		// own timeout, which a loaded runner could hit before the script reached hold (Roadrunner pipeline 140).
+		let skew = 0;
+		chat.setup.now = () => Date.now() + skew;
 		const { harness, result } = await restart(
 			chat,
-			`// @options: {"timeout_ms": 2000}
+			`// @options: {"timeout_ms": 60000}
 			await tools.hold({}); await tools.echo({ text: "late" });`,
-			() => new Promise((resolve) => setTimeout(resolve, 2100)),
+			async () => {
+				skew = 60_000;
+			},
 		);
 		expect(result.isError).toBe(true);
 		expect(result.text).toContain("deadline passed");

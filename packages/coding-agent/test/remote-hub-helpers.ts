@@ -168,24 +168,6 @@ export function sleep(ms: number): Promise<void> {
 	return new Promise((r) => setTimeout(r, ms));
 }
 
-/**
- * Wait until the hub's first session history index build is done, the way an app does: re-request
- * `sessions.past` until it no longer says `indexing: true`. `hub.start()` starts that build in the
- * background without awaiting it, so a test that needs every stored session listed waits here.
- */
-export async function untilHistoryIndexed(app: AppClient, timeoutMs = 10_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	for (;;) {
-		const id = `indexed-${Math.random().toString(36).slice(2)}`;
-		app.send({ t: "sessions.past", id, limit: 1 });
-		const past = await app.messages.next((m) => m.re === id && m.t !== "pong");
-		if (past.t !== "sessions.past") throw new Error(`sessions.past failed: ${JSON.stringify(past)}`);
-		if (!past.indexing) return;
-		if (Date.now() > deadline) throw new Error(`history index still building after ${timeoutMs} ms`);
-		await sleep(10);
-	}
-}
-
 export async function postJson(url: string, body: unknown): Promise<{ status: number; body: any }> {
 	const res = await fetch(url, {
 		method: "POST",
