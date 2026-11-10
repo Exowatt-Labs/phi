@@ -8,6 +8,7 @@ import llamaExtension from "./llama/index.ts";
 import loopExtension from "./loop/index.ts";
 import mcpExtension from "./mcp/index.ts";
 import memoryExtension from "./memory/index.ts";
+import noOptmemExtension from "./no-optmem/index.ts";
 import overseerExtension from "./overseer/index.ts";
 import phiRouterAutoExtension from "./phi-router-auto.ts";
 import remoteExtension from "./remote/index.ts";
@@ -21,6 +22,8 @@ import workspaceStateExtension from "./workspace-state/index.ts";
 
 export const builtInExtensions: InlineExtension[] = [
 	{ name: "feads-agent", factory: feadsAgentExtension, hidden: true },
+	// /no-optmem: OptMem read-only for the session and everything it starts (PHI_NO_OPTMEM=1).
+	{ name: "no-optmem", factory: noOptmemExtension, hidden: true },
 	{ name: "llama.cpp", factory: llamaExtension, hidden: true, builtin: true },
 	// Replaceable: an extension that registers `codemode`, `tool_search`, or `/mcp` (such as a third-party
 	// MCP extension) takes over instead of running alongside the built-in one.

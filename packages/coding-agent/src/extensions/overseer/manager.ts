@@ -16,6 +16,7 @@ import type {
 	SessionSummary,
 	TranscriptItem,
 } from "../../remote/protocol.ts";
+import { isOptmemReadOnly, NO_OPTMEM_ENV } from "../no-optmem/index.ts";
 import {
 	closeForcaTerminal,
 	closeTmuxSession,
@@ -127,12 +128,16 @@ export function normalizeSubagentModels(
 	return out.default || out.allow ? out : undefined;
 }
 
-/** Environment a thread gets (contract §2). */
+/**
+ * Environment a thread gets (contract §2). `hostEnv` is the overseer's own environment: a
+ * read-only OptMem overseer (/no-optmem, `PHI_NO_OPTMEM=1`) starts read-only threads.
+ */
 export function threadEnv(
 	overseerSessionId: string,
 	overseerName: string,
 	thread: string,
 	subagentModels: SubagentModels | undefined,
+	hostEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
 	return {
 		PHI_OVERSEER_SESSION_ID: overseerSessionId,
@@ -140,6 +145,7 @@ export function threadEnv(
 		PHI_OVERSEER_THREAD: thread,
 		...(subagentModels?.default ? { PHI_SUBAGENT_MODEL_DEFAULT: subagentModels.default } : {}),
 		...(subagentModels?.allow?.length ? { PHI_SUBAGENT_MODEL_ALLOW: subagentModels.allow.join(",") } : {}),
+		...(isOptmemReadOnly(hostEnv) ? { [NO_OPTMEM_ENV]: "1" } : {}),
 	};
 }
 
@@ -364,7 +370,7 @@ export class OverseerManager {
 		const subagentModels = normalizeSubagentModels(params.subagentModels, ctx.modelRegistry);
 		const watch = mergeWatch(DEFAULT_WATCH, params.watch);
 		const overseerId = ctx.sessionManager.getSessionId();
-		const env = threadEnv(overseerId, this.overseerName(ctx), name, subagentModels);
+		const env = threadEnv(overseerId, this.overseerName(ctx), name, subagentModels, this.deps.env);
 
 		const choice = await selectBackend(params.backend, this.deps);
 		progress(`starting ${choice.backend} thread "${name}" on ${modelLabel(model, thinking)}…`);
@@ -910,6 +916,7 @@ export class OverseerManager {
 			this.overseerName(ctx),
 			record.name,
 			record.subagentModels,
+			this.deps.env,
 		);
 		const data = await this.hub.call<CtlSpawnData>(
 			{

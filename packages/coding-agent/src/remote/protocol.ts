@@ -362,7 +362,13 @@ export interface OverseerLink {
  * `session.spawn` / `session.resume` accept only keys in this list or starting with one of the
  * prefixes; anything else is dropped. Values are strings ≤ 4 KiB.
  */
-export const THREAD_ENV_KEYS = ["PHI_OVERSEER_SESSION_ID", "PHI_OVERSEER_NAME", "PHI_OVERSEER_THREAD"] as const;
+export const THREAD_ENV_KEYS = [
+	"PHI_OVERSEER_SESSION_ID",
+	"PHI_OVERSEER_NAME",
+	"PHI_OVERSEER_THREAD",
+	// /no-optmem: a thread of a read-only overseer is read-only too.
+	"PHI_NO_OPTMEM",
+] as const;
 export const THREAD_ENV_PREFIXES = ["PHI_OVERSEER_", "PHI_SUBAGENT_MODEL_"] as const;
 
 /** Where a slash command comes from. */

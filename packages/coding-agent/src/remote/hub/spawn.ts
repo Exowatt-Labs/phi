@@ -66,6 +66,9 @@ const INHERITED_SESSION_ENV = [
 	"PHI_REMOTE",
 	"PHI_REMOTE_SPAWN_ID",
 	"PHI_REMOTE_SERVICE",
+	// /no-optmem belongs to one session: a hub started from a read-only session must not make every
+	// session it starts read-only. The control wire sets it per thread (`filterThreadEnv`).
+	"PHI_NO_OPTMEM",
 ];
 /**
  * `PHI_OVERSEER_*` / `PHI_SUBAGENT_MODEL_*` belong to one overseer thread: a hub started from inside

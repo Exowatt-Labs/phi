@@ -126,6 +126,7 @@ phi reads the `PHI_*` spelling first and falls back to the `PI_*` one where both
 | `PI_SUBAGENT_WORKER_CAP` | Worker-count hint exported to isolated subagents (also fills `VITEST_MAX_*` and `PYTEST_XDIST_AUTO_NUM_WORKERS` when unset) |
 | `PI_STALL_GUARD` | `off` disables the stall guard |
 | `PI_NO_FEADS` | `1` disables the built-in feads agent integration for the session |
+| `PHI_NO_OPTMEM` | `1` makes OptMem read-only for the session and everything it starts (what `/no-optmem` sets); a process launched with it cannot lift it. See [OptMem read-only](../../../docs/no-optmem.md) |
 | `PHI_MEMORY` / `PI_MEMORY` | `0`/`false` disables the built-in memory extension (same as `--no-memory`); see [Memory](memory.md) |
 | `PHI_HUB_URL` | Override the phi-hub deployment used by the built-in `hub` extension |
 | `PHI_UPDATE_BASE_URL` | Override the downloads base URL used by the built-in updater |

@@ -242,11 +242,11 @@ Invalid arguments fail with `bad_request` (an unknown model with `not_found`) an
 
 **Thread environment.** `env` on `session.spawn` and `session.resume` passes overseer variables to
 the new process: `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`, `PHI_OVERSEER_THREAD`, any other
-`PHI_OVERSEER_*`, and `PHI_SUBAGENT_MODEL_*` (such as `PHI_SUBAGENT_MODEL_DEFAULT` and
-`PHI_SUBAGENT_MODEL_ALLOW`). Values must be strings of at most 4096 characters. Every other key or
+`PHI_OVERSEER_*`, `PHI_SUBAGENT_MODEL_*` (such as `PHI_SUBAGENT_MODEL_DEFAULT` and
+`PHI_SUBAGENT_MODEL_ALLOW`), and `PHI_NO_OPTMEM` (a thread of a [`/no-optmem`](../../../docs/no-optmem.md) overseer). Values must be strings of at most 4096 characters. Every other key or
 value is dropped without an error; an `env` that is not an object is a `bad_request`. The variables
 are added after the hub removes inherited session variables, so `env` cannot change `PATH`, the spawn
-id or anything else. The hub never passes its own `PHI_OVERSEER_*` or `PHI_SUBAGENT_MODEL_*` to a
+id or anything else. The hub never passes its own `PHI_OVERSEER_*`, `PHI_SUBAGENT_MODEL_*` or `PHI_NO_OPTMEM` to a
 child: a hub started from inside a thread would otherwise make every session it starts a thread too.
 
 **`session.prompt`** delivers text as the phone does. Text that starts with `/` runs as a slash

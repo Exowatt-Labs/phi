@@ -30,6 +30,7 @@ nav:
   - Memory — persistent project knowledge: memory.md
   - Native MCP: mcp.md
   - Feads coordination and /no-feads: feads.md
+  - OptMem read-only (/no-optmem): no-optmem.md
   - Workspace state — how a session says it is done: workspace-state.md
   - Tool display: tool-display.md
   - Fork guide:

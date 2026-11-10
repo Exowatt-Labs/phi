@@ -297,10 +297,11 @@ it should watch.
 | `PHI_OVERSEER_THREAD` | This thread's name as given at spawn |
 | `PHI_SUBAGENT_MODEL_DEFAULT` | Model for `subagent` tasks that name none, e.g. `exowatt/luna:max` |
 | `PHI_SUBAGENT_MODEL_ALLOW` | Comma-separated subagent model patterns; empty or unset = `subagents.models.allow` from settings applies |
+| `PHI_NO_OPTMEM` | `1` when the overseer is OptMem read-only ([`/no-optmem`](../no-optmem.md)): the thread is read-only too |
 | `PI_TUI_MODE` | `1` in FORCA and tmux threads (set by the launcher). The threads board and thread banner no longer need it: any interactive phi terminal shows them |
 
 The hub's ctl `session.spawn` and `session.resume` pass only keys in `THREAD_ENV_KEYS`
-or starting with a `THREAD_ENV_PREFIXES` prefix (`PHI_OVERSEER_`, `PHI_SUBAGENT_MODEL_`),
+(the three `PHI_OVERSEER_*` names and `PHI_NO_OPTMEM`) or starting with a `THREAD_ENV_PREFIXES` prefix (`PHI_OVERSEER_`, `PHI_SUBAGENT_MODEL_`),
 values ≤ 4,096 characters; everything else is dropped.
 
 ## Subagent model pinning

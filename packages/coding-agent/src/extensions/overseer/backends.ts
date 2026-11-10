@@ -84,6 +84,8 @@ export const UNSET_VARS = [
 	"PHI_REMOTE",
 	"PHI_REMOTE_SPAWN_ID",
 	"PHI_REMOTE_SERVICE",
+	// Re-exported from the thread env when the overseer is read-only (/no-optmem); never inherited.
+	"PHI_NO_OPTMEM",
 ] as const;
 /**
  * Set in every launcher (after the unsets): FORCA and tmux threads always run phi's own terminal UI
@@ -350,6 +352,12 @@ export async function createForcaTerminal(
 	throw new Error(`forca terminal create failed (${failures.join("; ")}).`);
 }
 
+function withoutKeys(env: NodeJS.ProcessEnv, keys: readonly string[]): NodeJS.ProcessEnv {
+	const out: NodeJS.ProcessEnv = { ...env };
+	for (const key of keys) delete out[key];
+	return out;
+}
+
 /** Start a detached tmux session running the launcher; retries once with a unique suffix. */
 export async function createTmuxSession(
 	run: Runner,
@@ -361,6 +369,9 @@ export async function createTmuxSession(
 	for (const session of [base, `${base}-${options.sessionId.slice(-6)}`]) {
 		const result = await run("tmux", ["new-session", "-d", "-s", session, "-c", options.cwd, command], {
 			timeoutMs: 10_000,
+			// A tmux server this starts keeps its environment for every later session: keep this
+			// session's /no-optmem out of it (the launcher exports it for the thread when it applies).
+			env: withoutKeys(process.env, ["PHI_NO_OPTMEM"]),
 		});
 		if (result.code === 0) return session;
 		last = runFailure(result);
