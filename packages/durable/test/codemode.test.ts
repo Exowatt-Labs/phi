@@ -838,13 +838,15 @@ describe("durable code mode", () => {
 		}
 	});
 
-	it("times a script out across a restart, without admitting new calls", async () => {
+	// The deadline must outlast the sandbox start + first call under CI load (Roadrunner pipeline
+	// 140: with 300 ms the script could time out before reaching hold, and the test hung on it).
+	it("times a script out across a restart, without admitting new calls", { timeout: 20_000 }, async () => {
 		const chat = codemodeChat();
 		const { harness, result } = await restart(
 			chat,
-			`// @options: {"timeout_ms": 300}
+			`// @options: {"timeout_ms": 2000}
 			await tools.hold({}); await tools.echo({ text: "late" });`,
-			() => new Promise((resolve) => setTimeout(resolve, 400)),
+			() => new Promise((resolve) => setTimeout(resolve, 2100)),
 		);
 		expect(result.isError).toBe(true);
 		expect(result.text).toContain("deadline passed");
