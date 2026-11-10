@@ -2,7 +2,7 @@
 
 Three phi remote features for the phi iPhone app, all in the hub and the session's `remote`
 extension (`packages/coding-agent/src/remote/hub/`, `src/extensions/remote/`). Wire details:
-[remote-protocol.md](../../packages/coding-agent/docs/remote-protocol.md) sections "Queued
+[remote-protocol.md](https://github.com/Exowatt-Labs/phi/blob/main/packages/coding-agent/docs/remote-protocol.md) sections "Queued
 messages", "Command usage" and "Transfer". Hubs advertise them as `welcome.host.features`
 `"queue"`, `"commandsUsage"` and `"transfer"` (phi 1.4.0-exo.21+).
 

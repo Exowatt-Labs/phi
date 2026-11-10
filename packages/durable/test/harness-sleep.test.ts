@@ -279,7 +279,9 @@ describe("sleeping tasks", () => {
 	});
 
 	it("arms a foreground timer the host declines with setTimeout, reporting it once", async () => {
-		const Nap = napTask(10);
+		// Long enough that the wake is still ahead when the harness arms it under CI load (with 10 ms
+		// both naps could already be due, arm no timer and report nothing: Roadrunner pipeline 142).
+		const Nap = napTask(250);
 		const { harness, reports } = await openTasks(new MemoryStorage(), [Nap], { setTimer: () => undefined });
 		const first = await startNap(harness, Nap);
 		const second = await startNap(harness, Nap);
