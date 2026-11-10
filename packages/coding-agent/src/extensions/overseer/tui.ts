@@ -7,16 +7,14 @@
  * - thread side: a one-line banner below the editor (`ThreadBannerWidget`) built from the thread's
  *   environment alone, plus the time of the last `[overseer …]` message seen in this session.
  *
- * Gate: `PI_TUI_MODE=1` (or another truthy spelling) AND an interactive terminal context
- * (`ctx.mode === "tui"`, `ctx.hasUI`). RPC (FORCA's embedded chat, the phone, headless threads),
- * print and JSON modes, and terminals without `PI_TUI_MODE`, never get either widget; they keep the
- * footer status and `/threads` exactly as before.
+ * Gate: an interactive terminal context (`ctx.mode === "tui"`, `ctx.hasUI`) — any phi terminal,
+ * with or without `PI_TUI_MODE`. RPC (FORCA's embedded chat, the phone, headless threads), print and
+ * JSON modes never get either widget; they keep the footer status and `/threads` exactly as before.
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Component, TUI } from "@earendil-works/pi-tui";
 import type { ExtensionContext, ExtensionUIContext } from "../../core/extensions/types.ts";
-import { isTuiMode } from "../../core/tui-mode.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { SessionSummary } from "../../remote/protocol.ts";
 import type { ThreadInfo } from "./thread.ts";
@@ -29,8 +27,8 @@ const TICK_WORKING_MS = 250;
 const TICK_IDLE_MS = 1000;
 
 /** Whether the overseer's TUI widgets may appear in this context. */
-export function overseerTuiEnabled(env: NodeJS.ProcessEnv, ctx: Pick<ExtensionContext, "mode" | "hasUI">): boolean {
-	return isTuiMode(env) && ctx.hasUI === true && ctx.mode === "tui";
+export function overseerTuiEnabled(ctx: Pick<ExtensionContext, "mode" | "hasUI">): boolean {
+	return ctx.hasUI === true && ctx.mode === "tui";
 }
 
 type WidgetComponent = Component & { dispose?(): void };
@@ -51,11 +49,10 @@ export class OverseerBoardWidget {
 	private ticker: ReturnType<typeof setInterval> | undefined;
 	private tickMs = 0;
 	private readonly source: BoardSource;
-	private readonly env: NodeJS.ProcessEnv;
 
-	constructor(source: BoardSource, env: NodeJS.ProcessEnv) {
+	/** `_env` is kept for callers; the board no longer reads it (any interactive terminal shows it). */
+	constructor(source: BoardSource, _env: NodeJS.ProcessEnv) {
 		this.source = source;
-		this.env = env;
 	}
 
 	get mounted(): boolean {
@@ -66,7 +63,7 @@ export class OverseerBoardWidget {
 	attach(ctx: ExtensionContext): void {
 		let enabled = false;
 		try {
-			enabled = overseerTuiEnabled(this.env, ctx);
+			enabled = overseerTuiEnabled(ctx);
 		} catch {
 			enabled = false;
 		}
@@ -195,13 +192,11 @@ export class ThreadBannerWidget {
 	private tui: TUI | undefined;
 	private mounted = false;
 	private readonly info: ThreadInfo;
-	private readonly env: NodeJS.ProcessEnv;
 	private readonly now: () => number;
 	private readonly fallbackThread: () => string | undefined;
 
-	constructor(info: ThreadInfo, env: NodeJS.ProcessEnv, now: () => number, fallbackThread: () => string | undefined) {
+	constructor(info: ThreadInfo, _env: NodeJS.ProcessEnv, now: () => number, fallbackThread: () => string | undefined) {
 		this.info = info;
-		this.env = env;
 		this.now = now;
 		this.fallbackThread = fallbackThread;
 	}
@@ -209,7 +204,7 @@ export class ThreadBannerWidget {
 	attach(ctx: ExtensionContext): void {
 		let enabled = false;
 		try {
-			enabled = overseerTuiEnabled(this.env, ctx);
+			enabled = overseerTuiEnabled(ctx);
 		} catch {
 			enabled = false;
 		}

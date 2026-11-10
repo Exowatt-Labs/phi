@@ -354,14 +354,11 @@ function fakeCtx(ui: ExtensionContext["ui"], mode = "tui", hasUI = true): Extens
 type Factory = (tui: unknown, theme: Theme) => { render(width: number): string[]; dispose?(): void };
 
 describe("overseer TUI: gating", () => {
-	it("needs PI_TUI_MODE and an interactive terminal context", () => {
-		expect(overseerTuiEnabled({}, { mode: "tui", hasUI: true })).toBe(false);
-		expect(overseerTuiEnabled({ PI_TUI_MODE: "0" }, { mode: "tui", hasUI: true })).toBe(false);
-		expect(overseerTuiEnabled({ PI_TUI_MODE: "1" }, { mode: "tui", hasUI: true })).toBe(true);
-		expect(overseerTuiEnabled({ PI_TUI_MODE: "true" }, { mode: "tui", hasUI: true })).toBe(true);
-		for (const mode of ["rpc", "json", "print"] as const)
-			expect(overseerTuiEnabled({ PI_TUI_MODE: "1" }, { mode, hasUI: true })).toBe(false);
-		expect(overseerTuiEnabled({ PI_TUI_MODE: "1" }, { mode: "tui", hasUI: false })).toBe(false);
+	it("needs only an interactive terminal context (PI_TUI_MODE is not required)", () => {
+		expect(overseerTuiEnabled({ mode: "tui", hasUI: true })).toBe(true);
+		for (const mode of ["rpc", "print", "json"] as const)
+			expect(overseerTuiEnabled({ mode, hasUI: true })).toBe(false);
+		expect(overseerTuiEnabled({ mode: "tui", hasUI: false })).toBe(false);
 	});
 
 	it("mounts, re-renders and hides the board widget with the threads", () => {
@@ -407,7 +404,6 @@ describe("overseer TUI: gating", () => {
 	it("never touches the UI outside phi's own TUI", () => {
 		const { records, live } = sampleBoard();
 		for (const [env, mode, hasUI] of [
-			[{}, "tui", true],
 			[{ PI_TUI_MODE: "1" }, "rpc", true],
 			[{ PI_TUI_MODE: "1" }, "print", false],
 			[{ PI_TUI_MODE: "1" }, "tui", false],
@@ -480,15 +476,16 @@ describe("overseer TUI: extension wiring", () => {
 		return m;
 	}
 
-	it("sets the board widget at session start only with PI_TUI_MODE=1 in an interactive TUI", async () => {
+	it("sets the board widget at session start in any interactive TUI, with or without PI_TUI_MODE", async () => {
 		seedRegistry();
-		const on = await mount({ PI_TUI_MODE: "1" });
-		expect(on.widgets.map((call) => call.key)).toContain(BOARD_WIDGET_KEY);
-		await on.fire("session_shutdown");
-		expect(on.widgets.at(-1)).toMatchObject({ key: BOARD_WIDGET_KEY, content: undefined });
+		for (const env of [{ PI_TUI_MODE: "1" }, {}] as Record<string, string>[]) {
+			const on = await mount(env);
+			expect(on.widgets.map((call) => call.key)).toContain(BOARD_WIDGET_KEY);
+			await on.fire("session_shutdown");
+			expect(on.widgets.at(-1)).toMatchObject({ key: BOARD_WIDGET_KEY, content: undefined });
+		}
 
 		for (const [env, mode, hasUI] of [
-			[{}, "tui", true],
 			[{ PI_TUI_MODE: "1" }, "rpc", true],
 			[{ PI_TUI_MODE: "1" }, "print", false],
 		] as const) {
@@ -515,9 +512,9 @@ describe("overseer TUI: extension wiring", () => {
 		expect(stripAnsi(component.render(80)[0])).toBe("◇ overseen by boss (0190aaaa) · thread api");
 		await on.fire("session_shutdown");
 
-		const off = await mount(thread);
-		expect(off.widgets).toEqual([]);
-		await off.fire("session_shutdown");
+		const plain = await mount(thread);
+		expect(plain.widgets.map((entry) => entry.key)).toContain(THREAD_WIDGET_KEY);
+		await plain.fire("session_shutdown");
 		const rpc = await mount({ ...thread, PI_TUI_MODE: "1" }, "rpc");
 		expect(rpc.widgets).toEqual([]);
 		await rpc.fire("session_shutdown");

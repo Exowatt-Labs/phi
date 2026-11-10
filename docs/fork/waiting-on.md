@@ -3,6 +3,18 @@
 Agents often wait on things that are not agents: a GPU render, a long build, CI, a deploy, a PR review or merge,
 a box booting, a person's Slack reply. Without a signal, a waiting thread looks dead.
 
+**When to use it and when not:**
+
+| Use `waiting_on` | Never use `waiting_on` |
+|---|---|
+| CI runs, builds, renders or jobs started in a shell or on another box | Subagents — the subagent board and result delivery cover them |
+| Deploys, PR reviews and merges | Overseer threads — the threads board above the editor and `[overseer]` wake-ups cover them |
+| A person's reply (Slack, email), a box booting | Other phi sessions or agent mail |
+
+After spawning threads or background subagents the agent just ends its turn. A wait opened for them would replace
+the threads board's live per-thread view with one generic row. The tool description and prompt guidelines (and the
+overseer and subagent guidelines) state this rule explicitly.
+
 The built-in `waiting` extension (`packages/coding-agent/src/extensions/waiting/`) gives every top-level session
 a `waiting_on` tool and a live **waiting on** board above the editor (next to the subagents board):
 

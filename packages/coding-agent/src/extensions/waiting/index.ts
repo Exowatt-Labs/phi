@@ -39,9 +39,11 @@ export function activeWaitCount(): number {
 }
 
 export const WAITING_ON_DESCRIPTION =
-	"Show the user what you are waiting on outside yourself — a render, build, CI run, deploy, PR review/merge, " +
-	"a person's reply — on a live board above the editor (what, since when, elapsed, optional ETA and progress bar), " +
-	"so a waiting thread never looks dead. action 'start' opens a wait (returns its id); 'update' changes " +
+	"Show the user what you are waiting on OUTSIDE the agent world — a render, build, CI run, deploy, PR review/merge, " +
+	"a person's reply, a box booting — on a live board above the editor (what, since when, elapsed, optional ETA and " +
+	"progress bar), so a waiting thread never looks dead. NEVER use it for agentic work: not for subagents, not for " +
+	"overseer threads, not for other phi sessions — those already have their own live board, footer and wake-ups. " +
+	"action 'start' opens a wait (returns its id); 'update' changes " +
 	"progress (0-100), eta ('45m', '1h30m', '14:10', '2:10 PM', ISO-8601), detail or heartbeat; 'done' closes it " +
 	"(status done/failed/cancelled, optional result); 'list' shows open waits. heartbeatMinutes N wakes you every " +
 	"N minutes with a reminder to re-check (using `check`, e.g. a command or where to look) and call update or done.";
@@ -221,9 +223,10 @@ export default function waitingExtension(pi: ExtensionAPI): void {
 		label: "Waiting on",
 		description: WAITING_ON_DESCRIPTION,
 		promptSnippet:
-			"Show the user what you are waiting on (renders, CI, PR merge, a reply) with ETA/progress + heartbeat",
+			"Show the user what you are waiting on outside agents (renders, CI, PR merge, a reply) with ETA/progress + heartbeat",
 		promptGuidelines: [
-			"Whenever you are waiting on something that is not you — a render or build or long job, CI, a deploy, a PR review or merge, a person's Slack reply, a box booting — call waiting_on action 'start' right away with a short `what`, an `eta` and `progress` when you can estimate them, a `heartbeatMinutes` (typically 2-15, longer for human replies) and a `check` saying how to look (command, URL, channel). Do it on your own; the user should never have to ask whether the thread is alive.",
+			"USE waiting_on only for waits outside the agent world: a render or build or long job you launched in a shell or on a box, CI, a deploy, a PR review or merge, a person's Slack reply, a box booting. Whenever you wait on one of those, call waiting_on action 'start' right away with a short `what`, an `eta` and `progress` when you can estimate them, a `heartbeatMinutes` (typically 2-15, longer for human replies) and a `check` saying how to look (command, URL, channel). Do it on your own; the user should never have to ask whether the thread is alive.",
+			"NEVER use waiting_on for agentic work — not for subagents (the subagent tool shows its own live board and delivers results), not for overseer threads (the overseer threads board shows them and [overseer] messages wake you), not for other phi sessions or agent mail. After spawning threads or background subagents, just end your turn; opening a wait for them hides the threads board behind a duplicate, less useful one.",
 			"On every [waiting-heartbeat] or whenever you learn more, re-check and call waiting_on 'update' (progress, eta, detail); call 'done' (status done/failed/cancelled) the moment the thing lands or stops mattering, then continue the work it unblocked. Never leave a finished wait open.",
 			"Do not burn a turn polling in a sleep loop for anything longer than a couple of minutes: open the wait with a heartbeat, then end your turn or keep doing other work — the heartbeat wakes you, and the board tells the user the thread is alive. Keep `what` short (under ~30 characters) and put live status in `detail`.",
 		],

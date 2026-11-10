@@ -219,10 +219,9 @@ and in ctl snapshots. In phi's own terminal UI the monitor also feeds the live b
 
 ## Terminal UI: threads board and thread banner
 
-Both widgets appear only when phi runs its own interactive terminal UI **and** `PI_TUI_MODE=1`
-(`true`, `on`, `yes` also work; see `src/core/tui-mode.ts`): the extension context must have
-`mode === "tui"` and `hasUI`. RPC mode (FORCA's embedded chat, the phone, headless threads),
-print and JSON modes, and a terminal without `PI_TUI_MODE` get neither; they keep the footer
+Both widgets appear whenever phi runs its own interactive terminal UI (the extension context has
+`mode === "tui"` and `hasUI`), with or without `PI_TUI_MODE`. RPC mode (FORCA's embedded chat, the
+phone, headless threads), print and JSON modes get neither; they keep the footer
 status and `/threads` exactly as described above. Code: `tui-board.ts` (pure, width-aware lines)
 and `tui.ts` (gating and widgets).
 
@@ -297,7 +296,7 @@ it should watch.
 | `PHI_OVERSEER_THREAD` | This thread's name as given at spawn |
 | `PHI_SUBAGENT_MODEL_DEFAULT` | Model for `subagent` tasks that name none, e.g. `exowatt/luna:max` |
 | `PHI_SUBAGENT_MODEL_ALLOW` | Comma-separated subagent model patterns; empty or unset = `subagents.models.allow` from settings applies |
-| `PI_TUI_MODE` | `1` in FORCA and tmux threads (set by the launcher); shows the thread banner in their terminal |
+| `PI_TUI_MODE` | `1` in FORCA and tmux threads (set by the launcher). The threads board and thread banner no longer need it: any interactive phi terminal shows them |
 
 The hub's ctl `session.spawn` and `session.resume` pass only keys in `THREAD_ENV_KEYS`
 or starting with a `THREAD_ENV_PREFIXES` prefix (`PHI_OVERSEER_`, `PHI_SUBAGENT_MODEL_`),

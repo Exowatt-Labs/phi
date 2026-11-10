@@ -887,6 +887,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			"Use subagent with a tasks array to parallelize independent chunks of work, or a single task to isolate large exploration from this context. Give each task a short name and a self-contained prompt; results come back as each agent's final answer.",
 			"Do not use subagent for small edits or questions you can handle directly — the child process has none of this conversation's context.",
 			"Running subagents can be messaged: subagent {action:'message', target, message} lands after the child's current tool call. Use it to redirect, add context, ask for status, or answer its questions.",
+			"Do not open a waiting_on wait for subagents: their live board and result delivery already cover them.",
 			"Never kill a subagent just because it is slow or quiet. First check {action:'status'} (last report, idle time), then message it. Kill only when the watchdog flags it wedged, it ignores messages for a long time, or its work is no longer needed.",
 			"When a subagent asks you a question ([subagent <name> asks]), answer promptly with action:'message' — it is waiting.",
 		],
