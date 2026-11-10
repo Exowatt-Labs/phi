@@ -217,6 +217,7 @@ import {
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
 import { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
+import { WidgetOrder } from "./widget-order.ts";
 
 export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
 
@@ -604,6 +605,8 @@ export class InteractiveMode {
 	// Extension widgets (components rendered above/below the editor)
 	private extensionWidgetsAbove = new Map<string, Component & { dispose?(): void }>();
 	private extensionWidgetsBelow = new Map<string, Component & { dispose?(): void }>();
+	// Pinned stacking order of those widgets: never by which one updated last.
+	private readonly widgetOrder = new WidgetOrder();
 	private widgetContainerAbove!: Container;
 	private widgetContainerBelow!: Container;
 
@@ -2701,8 +2704,9 @@ export class InteractiveMode {
 		if (leadingSpacer) {
 			container.addChild(new Spacer(1));
 		}
-		for (const component of widgets.values()) {
-			container.addChild(component);
+		for (const key of this.widgetOrder.sort(widgets.keys())) {
+			const component = widgets.get(key);
+			if (component) container.addChild(component);
 		}
 	}
 

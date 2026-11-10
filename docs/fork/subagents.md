@@ -47,7 +47,9 @@ back up from there:
 
 ## What you see
 
-While any subagent is running, a **live board** is pinned above the editor:
+While any subagent is running, a **live board** is pinned above the editor. The boards there
+always stack in one fixed order, top to bottom: `/loop`, overseer threads, **waiting on**,
+**subagents** (then any extension widget, then `/btw`), never by which one updated last:
 
 ```
 ◉ subagents 2 running · 1 done · ↑12k ↓48k · $0.42

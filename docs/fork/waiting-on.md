@@ -16,7 +16,8 @@ the threads board's live per-thread view with one generic row. The tool descript
 overseer and subagent guidelines) state this rule explicitly.
 
 The built-in `waiting` extension (`packages/coding-agent/src/extensions/waiting/`) gives every top-level session
-a `waiting_on` tool and a live **waiting on** board above the editor (next to the subagents board):
+a `waiting_on` tool and a live **waiting on** board above the editor (always between the overseer threads board
+above it and the subagents board below it; the order is pinned, never by recent activity):
 
 ```
 ◷ waiting on 1 thing outside this agent · /waits

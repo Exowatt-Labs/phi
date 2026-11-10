@@ -226,7 +226,8 @@ status and `/threads` exactly as described above. Code: `tui-board.ts` (pure, wi
 and `tui.ts` (gating and widgets).
 
 **Overseer board** (widget `overseer`, above the editor), shown while the overseer has unclosed
-threads and removed when it has none:
+threads and removed when it has none. It always sits above the **waiting on** and subagents boards
+(only `/loop` goes higher); the stack order is pinned, never by recent activity:
 
 ```text
 ◉ overseeing 3 threads · 1 working · 2 idle · 1 error · $1.74 · /threads
