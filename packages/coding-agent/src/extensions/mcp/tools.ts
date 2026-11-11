@@ -45,7 +45,9 @@ export class ToolNameRegistry {
 		const existing = this.assignments.get(key);
 		if (existing) return existing;
 
-		const base = clampName(`mcp_${sanitize(serverName)}_${sanitize(toolName)}`);
+		// `mcp__server__tool`, the Claude Code shape: Anthropic stalls requests that declare a tool named `mcp_<x>`
+		// (single underscore) for 2-10 minutes when they start within a minute of :00 or :30.
+		const base = clampName(`mcp__${sanitize(serverName)}__${sanitize(toolName)}`);
 		const ambiguous = this.ambiguousServers.has(sanitize(serverName));
 		const preferred = ambiguous ? clampName(base, `_${shortHash(key)}`) : base;
 		const owner = this.owners.get(preferred);

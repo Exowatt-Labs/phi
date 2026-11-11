@@ -29,8 +29,8 @@ import { toolContext } from "./tool-context.ts";
 
 const SERVER_NAME = "held-http";
 const TOOL_NAME = "query_metrics";
-const REGISTERED_TOOL_NAME = "mcp_held_http_query_metrics";
-const FINDER_TOOL_NAME = "mcp_find_tools";
+const REGISTERED_TOOL_NAME = "mcp__held_http__query_metrics";
+const FINDER_TOOL_NAME = "find_mcp_tools";
 const SECRET = "mcp-acceptance-secret-7f4e";
 const CACHE_FILE = "mcp-catalog-v1.json";
 

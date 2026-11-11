@@ -10,6 +10,9 @@ import {
 import { feadsSessionState, __testing as sessionStateTesting } from "./session-state.ts";
 import { registerWorkspaceStateSink, __testing as sinkTesting } from "./workspace-state-sink.ts";
 
+// `mcp__feads__*` since 2026-11-11; `mcp_feads_*` before (still in resumed sessions).
+const isFeadsTool = (name: string) => /^(mcp__feads__|mcp_feads_|feads_)/.test(name);
+
 const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
 const HEARTBEAT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2_500;
@@ -178,10 +181,7 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_call", (event) => {
-		if (
-			!feadsSessionState.current.disabled ||
-			(!event.toolName.startsWith("mcp_feads_") && !event.toolName.startsWith("feads_"))
-		) {
+		if (!feadsSessionState.current.disabled || !isFeadsTool(event.toolName)) {
 			return;
 		}
 		return { block: true, reason: "Feads is disabled for this session by /no-feads." };
@@ -244,7 +244,7 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.on("tool_execution_start", (event) => {
-		if (event.toolName.startsWith("mcp_feads_") || event.toolName.startsWith("feads_")) touch(event.args);
+		if (isFeadsTool(event.toolName)) touch(event.args);
 	});
 }
 

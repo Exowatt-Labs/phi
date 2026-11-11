@@ -495,7 +495,7 @@ export class McpManager implements McpFinderRuntime {
 		return [
 			"## MCP server instructions",
 			"",
-			"These servers are bridged into this session; their tools are named `mcp_<server>_<tool>`.",
+			"These servers are bridged into this session; their tools are named `mcp__<server>__<tool>`.",
 			"",
 			sections.join("\n\n"),
 		].join("\n");
