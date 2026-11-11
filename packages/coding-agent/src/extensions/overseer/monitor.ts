@@ -14,6 +14,7 @@
  */
 
 import type { CtlSessionsData, CtlSnapshotData, SessionSummary } from "../../remote/protocol.ts";
+import { tmuxCommand } from "./backends.ts";
 import type { HubConnection } from "./ctl.ts";
 import {
 	clip,
@@ -148,7 +149,8 @@ export class ThreadMonitor {
 		const hints: string[] = [];
 		if (record.terminal)
 			hints.push(`FORCA tab may still be open: forca terminal read --terminal ${record.terminal} --screen`);
-		if (record.tmuxSession) hints.push(`tmux session: tmux capture-pane -p -t ${record.tmuxSession}`);
+		if (record.tmuxSession)
+			hints.push(`tmux session: ${tmuxCommand(record.tmuxSocket)} capture-pane -p -t =${record.tmuxSession}:`);
 		hints.push(`resume it with overseer {action:"resume", target:"${record.name}"}, or close it`);
 		return {
 			kind: "exited",

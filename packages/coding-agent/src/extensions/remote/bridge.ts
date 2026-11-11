@@ -49,7 +49,7 @@ import type { LinkLike } from "./link.ts";
 import { DELIVERY_WAIT_MS, type Delivery, QueueMirror } from "./queue.ts";
 import { type ChildReply, ChildThreads, isChildSessionId } from "./subagents.ts";
 import { ITEM_INTERVAL_MS, STATE_INTERVAL_MS, SUMMARY_INTERVAL_MS } from "./throttle.ts";
-import { type ExecRunner, sessionDisplayName, TmuxNamer } from "./tmux.ts";
+import { type ExecRunner, sessionDisplayName, TmuxNamer, tmuxTarget } from "./tmux.ts";
 import {
 	assistantError,
 	assistantItem,
@@ -250,6 +250,8 @@ export class SessionBridge {
 	private hadConnection = false;
 	private readonly children: ChildThreads;
 	private readonly tmux: TmuxNamer;
+	/** The tmux server socket this process runs on (from `TMUX`), reported with the tmux names. */
+	private readonly tmuxSocket: string | undefined;
 	/** The session's queued messages with stable ids (`summary.queue` / `state.queue`). */
 	private readonly queue: QueueMirror;
 	/** A queued message left the queue; its user message_start is due (see onQueueUpdate). */
@@ -286,6 +288,7 @@ export class SessionBridge {
 			now: this.now,
 			guard: (fn) => this.guard(fn),
 		});
+		this.tmuxSocket = tmuxTarget(options.env ?? process.env)?.socket;
 		this.tmux = new TmuxNamer({
 			env: options.env,
 			run: options.execRunner,
@@ -1054,7 +1057,15 @@ export class SessionBridge {
 			...(commands ? { commandsVersion: commandsVersion(commands) } : {}),
 			...(this.queueSupported() ? { queue: this.queue.list() } : {}),
 			...(subagents ? { subagents } : {}),
-			...(tmux ? { tmux: { session: tmux.session, ...(tmux.window ? { window: tmux.window } : {}) } } : {}),
+			...(tmux
+				? {
+						tmux: {
+							session: tmux.session,
+							...(tmux.window ? { window: tmux.window } : {}),
+							...(this.tmuxSocket ? { socket: this.tmuxSocket } : {}),
+						},
+					}
+				: {}),
 			...(this.overseer ? { overseer: this.overseer } : {}),
 			...(this.waits ? { waits: this.waits } : {}),
 		};

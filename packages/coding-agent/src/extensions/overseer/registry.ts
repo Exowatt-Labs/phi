@@ -233,7 +233,12 @@ export class ThreadRegistry {
 				sessionId: summary.sessionId,
 				backend: backendOf(summary),
 				cwd: summary.cwd,
-				...(summary.tmux ? { tmuxSession: summary.tmux.session } : {}),
+				...(summary.tmux
+					? {
+							tmuxSession: summary.tmux.session,
+							...(summary.tmux.socket ? { tmuxSocket: summary.tmux.socket } : {}),
+						}
+					: {}),
 				...(this.launcherOf(summary.sessionId) ?? {}),
 				createdAt: summary.startedAt,
 				watch: { ...DEFAULT_WATCH },

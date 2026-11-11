@@ -424,9 +424,13 @@ Additive. A phi process running inside tmux reports its tmux session:
 ```ts
 type SessionSummary = {
   // ...as above, plus:
-  tmux?: { session: string; window?: string };  // raw tmux session and window names
+  tmux?: { session: string; window?: string; socket?: string };  // raw tmux session and window names
 };
 ```
+
+`socket` (additive) is the tmux server's socket path from `TMUX`, e.g.
+`/tmp/tmux-1000/phi-overseer` for overseer threads on their private server; an overseer that
+re-adopts a thread uses it to reach the thread's tmux session.
 
 `name` precedence: an explicit session name (`/name`) always wins; else the tmux session name;
 else the first prompt line; else the cwd basename. A tmux session named by a devbox tab

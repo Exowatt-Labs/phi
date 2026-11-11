@@ -63,6 +63,12 @@ export interface ThreadRecord {
 	/** FORCA terminal handle (`term_…`). */
 	terminal?: string;
 	tmuxSession?: string;
+	/**
+	 * The tmux server of `tmuxSession`: a `-L` name (`phi-overseer` for threads this overseer
+	 * started) or an `-S` socket path (re-adopted from the hub). Absent on records from before the
+	 * private server: those sessions live on the server `TMUX`/default resolves to.
+	 */
+	tmuxSocket?: string;
 	/** Launcher script (forca / tmux). */
 	launcher?: string;
 	pid?: number;

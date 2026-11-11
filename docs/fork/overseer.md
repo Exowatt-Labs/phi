@@ -119,8 +119,8 @@ reply arrives as an `idle` event.
 overseer's ID does `close` end the session, headless or interactive: it aborts a working
 turn, sends ctl `session.close` with that ID, waits up to 5 s for the session to leave the
 hub, then closes its known FORCA tab (`forca terminal close --terminal <handle> --tab
---json`) or tmux session (`tmux kill-session -t =<session>`; a tmux session that already ended with
-its phi counts as closed). For every other live session
+--json`) or tmux session (`tmux -L phi-overseer kill-session -t =<session>`; a tmux session that already
+ended with its phi counts as closed). For every other live session
 (adopted, phone-started or another overseer's), it only aborts a working turn and stops
 watching; it never ends that session or closes its terminal. Its record stays in the
 registry as `closed`, its launch files are deleted and the record drops its `launcher`,
@@ -134,7 +134,7 @@ live.
 |---|---|
 | `headless` | Hub ctl `session.spawn`: a `phi --mode rpc` child of the hub, env filtered by the allowlist. Visible on the phone and in `list` only. |
 | `forca` | A tab in FORCA, opened in the background (never `--focus`). |
-| `tmux` | A detached tmux session `phi-<name>` in `cwd`. |
+| `tmux` | A detached tmux session `phi-<name>` in `cwd`, on the overseer's **private** tmux server `tmux -L phi-overseer` (never the server of the terminal the overseer runs in). |
 | `auto` | `forca` when `PHI_CLIENT=forca`, `forca` is on `PATH` and `forca status --json` reports the runtime ready within ~3 s; else `tmux` if on `PATH`; else `headless`. |
 
 An explicit `forca` or `tmux` only requires the CLI on `PATH`. For `forca` and `tmux` the
@@ -159,9 +159,20 @@ and piped stdin switches phi to print mode). Then:
 ```sh
 forca terminal create --worktree path:<cwd> --title <name> --command "sh <launcher>" --json
 # on failure, retried with --worktree active
-tmux new-session -d -s phi-<name> -c <cwd> "sh <launcher>"
+tmux -L phi-overseer new-session -d -s phi-<name> -c <cwd> "sh <launcher>"   # TMUX/TMUX_PANE unset
 # the name keeps [A-Za-z0-9_-] (40 chars); a duplicate is retried as phi-<name>-<last 6 of id>
 ```
+
+tmux threads always run on the private server `phi-overseer`, never on the server `TMUX` points
+at. Inside a devbox shell, `TMUX` is the devbox's own tmux server (`devbox-<hash>`): threads put
+there showed up as that box's tmux sessions next to the user's shells. On the private server they
+are threads only: the phone app, `list` and `phi remote status` show them, `db shell ls` and the
+user's `tmux ls` do not. Attach with `tmux -L phi-overseer attach -t =phi-<name>` (the spawn
+result prints it); list them with `tmux -L phi-overseer ls`. The record keeps the server in
+`tmuxSocket` (`phi-overseer`, or the socket path a re-adopted thread reports in
+`summary.tmux.socket`); a record from before the private server has no `tmuxSocket` and is
+still closed on the server `TMUX`/the default resolves to. The remote-overseer `ro` CLI puts its
+devbox threads on the same private server (sessions `ro-<name>`).
 
 `--title` only sets a FORCA tab's initial title, which FORCA replaces with phi's own terminal
 title or its agent status (`phi ready`). So once a FORCA thread has registered, the overseer
@@ -404,5 +415,6 @@ Errors use the remote error codes (`not_found`, `bad_request`, `session_offline`
 - `/quit` over ctl is refused (`needs the phi terminal`); use `close` to end a FORCA thread.
 - When a FORCA thread's phi dies, its tab stays open until `close` or `resume` cleans it up.
 - The tmux backend was live-tested on a Linux host (tmux 3.4): spawn, report, idle events, ctl
-  control from another host over ssh, and close.
+  control from another host over ssh, and close; since 1.4.0-exo.26 on the private
+  `phi-overseer` server from inside a devbox shell (not listed by `db shell ls`).
 - The subagent policy is fixed per thread process; changing it means close and spawn.

@@ -82,7 +82,7 @@ describe("overseer registry persistence", () => {
 				summary({
 					sessionId: "s-2",
 					overseer: { sessionId: OVERSEER, thread: "api" },
-					tmux: { session: "phi-api" },
+					tmux: { session: "phi-api", socket: "/tmp/tmux-1000/phi-overseer" },
 				}),
 				summary({
 					sessionId: "s-3",
@@ -100,6 +100,8 @@ describe("overseer registry persistence", () => {
 			["api-2", "s-2", "tmux", "phi-api"],
 			["docs", "s-3", "headless", undefined],
 		]);
+		expect(added[0].tmuxSocket).toBe("/tmp/tmux-1000/phi-overseer");
+		expect(added[1]).not.toHaveProperty("tmuxSocket");
 		expect(added[1].notifiedError).toBe("boom");
 		expect(registry.threads).toHaveLength(3);
 	});

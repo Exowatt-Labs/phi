@@ -2945,6 +2945,12 @@ export class Hub {
 		}
 		if (summary.tmux !== undefined && (!isObject(summary.tmux) || typeof summary.tmux.session !== "string"))
 			delete summary.tmux;
+		else if (
+			summary.tmux !== undefined &&
+			summary.tmux.socket !== undefined &&
+			typeof summary.tmux.socket !== "string"
+		)
+			delete summary.tmux.socket;
 		// Overseer fields are the hub's to compute (registry + live threads), never a session's to claim.
 		delete summary.isOverseer;
 		delete summary.threadCounts;

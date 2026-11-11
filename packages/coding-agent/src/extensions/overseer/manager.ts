@@ -22,9 +22,13 @@ import {
 	closeTmuxSession,
 	createForcaTerminal,
 	createTmuxSession,
+	OVERSEER_TMUX_SOCKET,
 	removeLaunchFiles,
 	renameForcaTerminal,
 	selectBackend,
+	tmuxClientEnv,
+	tmuxCommand,
+	tmuxSocketArgs,
 	writeLaunchFiles,
 } from "./backends.ts";
 import { HubConnection } from "./ctl.ts";
@@ -411,7 +415,8 @@ export class OverseerManager {
 
 	private backendLabel(record: ThreadRecord): string {
 		if (record.terminal) return `forca tab ${record.terminal}`;
-		if (record.tmuxSession) return `tmux ${record.tmuxSession}`;
+		if (record.tmuxSession)
+			return `tmux ${record.tmuxSession}${record.tmuxSocket ? ` (attach: ${tmuxCommand(record.tmuxSocket)} attach -t =${record.tmuxSession})` : ""}`;
 		return record.backend === "headless" ? `headless${record.pid ? ` pid ${record.pid}` : ""}` : record.backend;
 	}
 
@@ -512,11 +517,14 @@ export class OverseerManager {
 				});
 				record.terminal = created.handle;
 			} else {
+				// The overseer's own tmux server, never the terminal's (a devbox shell's server).
+				record.tmuxSocket = OVERSEER_TMUX_SOCKET;
 				record.tmuxSession = await createTmuxSession(this.deps.run, {
 					name: input.name,
 					sessionId,
 					cwd: input.cwd,
 					launcher: files.launcher,
+					socket: record.tmuxSocket,
 				});
 			}
 		} catch (error) {
@@ -542,7 +550,7 @@ export class OverseerManager {
 		if (!summary) {
 			const inspect = record.terminal
 				? `FORCA terminal ${record.terminal}: inspect with \`forca terminal read --terminal ${record.terminal} --screen\``
-				: `tmux session ${record.tmuxSession}: inspect with \`tmux capture-pane -p -t ${record.tmuxSession}\``;
+				: `tmux session ${record.tmuxSession}: inspect with \`${tmuxCommand(record.tmuxSocket)} capture-pane -p -t =${record.tmuxSession}:\``;
 			throw new Error(
 				`Thread "${input.name}" (${sessionId}) did not register with the phi remote hub within ${REGISTER_TIMEOUT_MS / 1000} s. ${inspect}. Launcher: ${files.launcher}. The record is kept: if it registers later the monitor picks it up; discard it with overseer {action:"close", target:"${input.name}"}.`,
 			);
@@ -574,9 +582,14 @@ export class OverseerManager {
 			}
 			// A tmux session that is gone means phi exited before registering.
 			if (record.tmuxSession && round % 4 === 3) {
-				const alive = await this.deps.run("tmux", ["has-session", "-t", `=${record.tmuxSession}`], {
-					timeoutMs: 5000,
-				});
+				const alive = await this.deps.run(
+					"tmux",
+					[...tmuxSocketArgs(record.tmuxSocket), "has-session", "-t", `=${record.tmuxSession}`],
+					{
+						timeoutMs: 5000,
+						...(record.tmuxSocket ? { env: tmuxClientEnv(process.env, record.tmuxSocket) } : {}),
+					},
+				);
 				if (alive.code !== 0) {
 					throw new Error(
 						`Thread "${record.name}" exited before registering: its tmux session ${record.tmuxSession} is gone. Run the launcher by hand to see why: sh ${record.launcher}`,
@@ -841,7 +854,7 @@ export class OverseerManager {
 			steps.push(result.ok ? `FORCA tab ${record.terminal} closed` : `FORCA tab close failed: ${result.detail}`);
 		}
 		if (record.tmuxSession) {
-			const result = await closeTmuxSession(this.deps.run, record.tmuxSession);
+			const result = await closeTmuxSession(this.deps.run, record.tmuxSession, record.tmuxSocket);
 			terminalClosed = terminalClosed || result.ok;
 			leftover.tmuxSession = !result.ok;
 			steps.push(
@@ -879,7 +892,10 @@ export class OverseerManager {
 		if (record.launcher) removeLaunchFiles(this.deps.agentDir(), record.sessionId);
 		delete record.launcher;
 		if (!leftover.terminal) delete record.terminal;
-		if (!leftover.tmuxSession) delete record.tmuxSession;
+		if (!leftover.tmuxSession) {
+			delete record.tmuxSession;
+			delete record.tmuxSocket;
+		}
 		this.save(registry);
 	}
 
@@ -945,6 +961,7 @@ export class OverseerManager {
 		if (previous.launcher) removeLaunchFiles(this.deps.agentDir(), previous.sessionId);
 		delete record.terminal;
 		delete record.tmuxSession;
+		delete record.tmuxSocket;
 		delete record.launcher;
 		record.state = "running";
 		record.registered = true;
@@ -996,7 +1013,12 @@ export class OverseerManager {
 			backend: backendOf(summary),
 			adopted: summary.overseer?.sessionId !== overseerId,
 			cwd: summary.cwd,
-			...(summary.tmux && summary.overseer?.sessionId === overseerId ? { tmuxSession: summary.tmux.session } : {}),
+			...(summary.tmux && summary.overseer?.sessionId === overseerId
+				? {
+						tmuxSession: summary.tmux.session,
+						...(summary.tmux.socket ? { tmuxSocket: summary.tmux.socket } : {}),
+					}
+				: {}),
 			createdAt: now,
 			watch: { ...DEFAULT_WATCH },
 			state: "running",

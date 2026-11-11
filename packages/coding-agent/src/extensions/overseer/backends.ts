@@ -1,5 +1,6 @@
 /**
- * Where threads run: a visible FORCA tab, a detached tmux session, or a headless hub child.
+ * Where threads run: a visible FORCA tab, a detached tmux session on the overseer's private tmux
+ * server (`tmux -L phi-overseer`), or a headless hub child.
  *
  * FORCA and tmux threads start from a launcher script (0700) that `cd`s to the thread's cwd,
  * clears the session metadata inherited from the overseer, exports the thread environment and
@@ -358,21 +359,56 @@ function withoutKeys(env: NodeJS.ProcessEnv, keys: readonly string[]): NodeJS.Pr
 	return out;
 }
 
-/** Start a detached tmux session running the launcher; retries once with a unique suffix. */
+/**
+ * The private tmux server (`tmux -L phi-overseer`) every new tmux thread runs on. Threads never
+ * land on the server of the terminal the overseer runs in (a devbox shell, a user's own tmux):
+ * they would show up as that terminal's sessions (`tmux ls`, the session switcher, `db shell`).
+ * Attach with `tmux -L phi-overseer attach -t =phi-<name>`.
+ */
+export const OVERSEER_TMUX_SOCKET = "phi-overseer";
+
+/**
+ * tmux's server-selection flags for a thread's socket: a `-L` name, an `-S` path (a socket a
+ * re-adopted thread reported), or none for a legacy record (the server `TMUX`/default resolves to).
+ */
+export function tmuxSocketArgs(socket: string | undefined): string[] {
+	if (!socket) return [];
+	return socket.includes("/") ? ["-S", socket] : ["-L", socket];
+}
+
+/** `tmux`, `tmux -L <name>` or `tmux -S <path>` for messages a human copies (quoted when needed). */
+export function tmuxCommand(socket: string | undefined): string {
+	const words = ["tmux", ...tmuxSocketArgs(socket)];
+	return words.map((word) => (/^[A-Za-z0-9_./=-]+$/.test(word) ? word : shQuote(word))).join(" ");
+}
+
+/**
+ * Environment for a tmux client that targets an explicit socket: without `TMUX`/`TMUX_PANE` (no
+ * nesting, no inherited server) and without this session's /no-optmem (a server this starts keeps
+ * its environment for every later session; the launcher exports it for the thread when it applies).
+ */
+export function tmuxClientEnv(env: NodeJS.ProcessEnv, socket: string | undefined): NodeJS.ProcessEnv {
+	return withoutKeys(env, socket ? ["PHI_NO_OPTMEM", "TMUX", "TMUX_PANE"] : ["PHI_NO_OPTMEM"]);
+}
+
+/**
+ * Start a detached tmux session running the launcher on the overseer's private tmux server;
+ * retries once with a unique suffix.
+ */
 export async function createTmuxSession(
 	run: Runner,
-	options: { name: string; sessionId: string; cwd: string; launcher: string },
+	options: { name: string; sessionId: string; cwd: string; launcher: string; socket?: string },
 ): Promise<string> {
+	const socket = options.socket ?? OVERSEER_TMUX_SOCKET;
 	const base = tmuxSessionName(options.name);
 	const command = `sh ${shQuote(options.launcher)}`;
 	let last = "";
 	for (const session of [base, `${base}-${options.sessionId.slice(-6)}`]) {
-		const result = await run("tmux", ["new-session", "-d", "-s", session, "-c", options.cwd, command], {
-			timeoutMs: 10_000,
-			// A tmux server this starts keeps its environment for every later session: keep this
-			// session's /no-optmem out of it (the launcher exports it for the thread when it applies).
-			env: withoutKeys(process.env, ["PHI_NO_OPTMEM"]),
-		});
+		const result = await run(
+			"tmux",
+			[...tmuxSocketArgs(socket), "new-session", "-d", "-s", session, "-c", options.cwd, command],
+			{ timeoutMs: 10_000, env: tmuxClientEnv(process.env, socket) },
+		);
 		if (result.code === 0) return session;
 		last = runFailure(result);
 		if (!/duplicate session/i.test(last)) break;
@@ -419,8 +455,12 @@ const TMUX_GONE = /can't find session|session not found|no server running|error 
 export async function closeTmuxSession(
 	run: Runner,
 	session: string,
+	socket?: string,
 ): Promise<{ ok: boolean; gone?: boolean; detail?: string }> {
-	const result = await run("tmux", ["kill-session", "-t", `=${session}`], { timeoutMs: 10_000 });
+	const result = await run("tmux", [...tmuxSocketArgs(socket), "kill-session", "-t", `=${session}`], {
+		timeoutMs: 10_000,
+		...(socket ? { env: tmuxClientEnv(process.env, socket) } : {}),
+	});
 	if (result.code === 0) return { ok: true };
 	const detail = runFailure(result);
 	return TMUX_GONE.test(detail) ? { ok: true, gone: true } : { ok: false, detail };

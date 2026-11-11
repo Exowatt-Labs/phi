@@ -21,13 +21,17 @@ import {
 	createForcaTerminal,
 	createTmuxSession,
 	defaultRunner,
+	OVERSEER_TMUX_SOCKET,
 	parseForcaHandle,
 	parseForcaReady,
 	removeLaunchFiles,
 	renameForcaTerminal,
 	selectBackend,
 	shQuote,
+	tmuxClientEnv,
+	tmuxCommand,
 	tmuxSessionName,
+	tmuxSocketArgs,
 	writeLaunchFiles,
 } from "../src/extensions/overseer/backends.ts";
 import { fakeRunner } from "./overseer-helpers.ts";
@@ -373,23 +377,52 @@ describe("overseer terminals", () => {
 		);
 	});
 
-	it("creates a detached tmux session, retrying a duplicate name once", async () => {
+	it("creates a detached tmux session on the private server, retrying a duplicate name once", async () => {
 		expect(tmuxSessionName("API: v2.fix")).toBe("phi-API-v2-fix");
 		expect(tmuxSessionName("§§§")).toBe("phi-thread");
 		const run = fakeRunner([
-			{ match: (c) => c.args[3] === "phi-api", result: { code: 1, stderr: "duplicate session: phi-api" } },
+			{ match: (c) => c.args[5] === "phi-api", result: { code: 1, stderr: "duplicate session: phi-api" } },
 		]);
-		const session = await createTmuxSession(run, {
-			name: "api",
-			sessionId: "0190-abcdef123456",
-			cwd: "/w",
-			launcher: "/l.sh",
-		});
-		expect(session).toBe("phi-api-123456");
+		const saved = { TMUX: process.env.TMUX, TMUX_PANE: process.env.TMUX_PANE };
+		// Inside a devbox shell: the thread must not land on that shell's tmux server.
+		process.env.TMUX = "/tmp/tmux-1000/devbox-01ff033d051e,4242,3";
+		process.env.TMUX_PANE = "%7";
+		try {
+			const session = await createTmuxSession(run, {
+				name: "api",
+				sessionId: "0190-abcdef123456",
+				cwd: "/w",
+				launcher: "/l.sh",
+			});
+			expect(session).toBe("phi-api-123456");
+		} finally {
+			for (const [key, value] of Object.entries(saved)) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+		expect(OVERSEER_TMUX_SOCKET).toBe("phi-overseer");
 		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
-			["tmux", "new-session", "-d", "-s", "phi-api", "-c", "/w", "sh '/l.sh'"],
-			["tmux", "new-session", "-d", "-s", "phi-api-123456", "-c", "/w", "sh '/l.sh'"],
+			["tmux", "-L", "phi-overseer", "new-session", "-d", "-s", "phi-api", "-c", "/w", "sh '/l.sh'"],
+			["tmux", "-L", "phi-overseer", "new-session", "-d", "-s", "phi-api-123456", "-c", "/w", "sh '/l.sh'"],
 		]);
+		for (const call of run.calls) {
+			expect(call.options?.env?.TMUX).toBeUndefined();
+			expect(call.options?.env?.TMUX_PANE).toBeUndefined();
+		}
+	});
+
+	it("addresses a thread's tmux server by -L name, -S path, or not at all (legacy records)", () => {
+		expect(tmuxSocketArgs("phi-overseer")).toEqual(["-L", "phi-overseer"]);
+		expect(tmuxSocketArgs("/tmp/tmux-1000/phi-overseer")).toEqual(["-S", "/tmp/tmux-1000/phi-overseer"]);
+		expect(tmuxSocketArgs(undefined)).toEqual([]);
+		expect(tmuxCommand("phi-overseer")).toBe("tmux -L phi-overseer");
+		expect(tmuxCommand("/tmp/my dir/s")).toBe("tmux -S '/tmp/my dir/s'");
+		expect(tmuxCommand(undefined)).toBe("tmux");
+		expect(tmuxClientEnv({ TMUX: "x", TMUX_PANE: "%1", PHI_NO_OPTMEM: "1", A: "b" }, "phi-overseer")).toEqual({
+			A: "b",
+		});
+		expect(tmuxClientEnv({ TMUX: "x", PHI_NO_OPTMEM: "1" }, undefined)).toEqual({ TMUX: "x" });
 	});
 
 	it("pins a FORCA tab title with terminal rename (argv, no shell) and reports a failure", async () => {
@@ -418,9 +451,11 @@ describe("overseer terminals", () => {
 		]);
 		expect(await closeForcaTerminal(run, "term_42")).toEqual({ ok: true });
 		expect(await closeTmuxSession(run, "phi-api")).toEqual({ ok: true });
+		expect(await closeTmuxSession(run, "phi-new", "phi-overseer")).toEqual({ ok: true });
 		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
 			["forca", "terminal", "close", "--terminal", "term_42", "--tab", "--json"],
 			["tmux", "kill-session", "-t", "=phi-api"],
+			["tmux", "-L", "phi-overseer", "kill-session", "-t", "=phi-new"],
 		]);
 		// Already gone (the launcher exec'd phi, which exited): closed, not a failure.
 		for (const stderr of [

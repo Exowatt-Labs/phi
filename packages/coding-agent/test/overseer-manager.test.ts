@@ -24,6 +24,7 @@ import { FakeHub, fakeRunner, type Mounted, mountOverseer, summary, testDeps } f
 
 const OVERSEER = "0190aaaa-0000-7000-8000-00000000beef";
 const THREAD_ID = "0190bbbb-1111-7000-8000-000000000001";
+const OTHER_THREAD_ID = "0190bbbb-2222-7000-8000-000000000002";
 /** `summary.overseer` of a session this overseer started. */
 const MINE = { sessionId: OVERSEER };
 
@@ -270,14 +271,28 @@ describe("overseer spawn", () => {
 	it("frees the name when a tmux thread dies before registering", async () => {
 		const hub = new FakeHub();
 		const run = fakeRunner([
-			{ match: (c) => c.args[0] === "has-session", result: { code: 1, stderr: "can't find session" } },
+			{ match: (c) => c.args[2] === "has-session", result: { code: 1, stderr: "can't find session" } },
 		]);
 		const m = await mount(hub, { which: (c) => (c === "tmux" ? "/bin/tmux" : undefined), run });
 		await expect(m.call({ action: "spawn", name: "dead", prompt: "go" })).rejects.toThrow(
 			/exited before registering: its tmux session phi-dead is gone/,
 		);
-		expect(run.calls[0].args.slice(0, 5)).toEqual(["new-session", "-d", "-s", "phi-dead", "-c"]);
-		expect(stored()[0]).toMatchObject({ name: "dead", state: "closed", tmuxSession: "phi-dead" });
+		expect(run.calls[0].args.slice(0, 7)).toEqual([
+			"-L",
+			"phi-overseer",
+			"new-session",
+			"-d",
+			"-s",
+			"phi-dead",
+			"-c",
+		]);
+		expect(run.calls.at(-1)?.args.slice(0, 3)).toEqual(["-L", "phi-overseer", "has-session"]);
+		expect(stored()[0]).toMatchObject({
+			name: "dead",
+			state: "closed",
+			tmuxSession: "phi-dead",
+			tmuxSocket: "phi-overseer",
+		});
 	});
 
 	it("validates before launching anything", async () => {
@@ -473,6 +488,29 @@ describe("overseer thread control", () => {
 			"ctl close refused: hub session.close: forbidden: not your thread; tmux phi-api killed",
 		);
 		expect(stored()[0].state).toBe("closed");
+	});
+
+	it("kills a private-server thread on its own tmux server; a legacy record keeps the old target", async () => {
+		const run = fakeRunner();
+		const { hub, m } = await withThreads(
+			[
+				record("api", THREAD_ID, { backend: "tmux", tmuxSession: "phi-api", tmuxSocket: "phi-overseer" }),
+				record("old", OTHER_THREAD_ID, { backend: "tmux", tmuxSession: "phi-old" }),
+			],
+			[summary({ sessionId: THREAD_ID, overseer: MINE }), summary({ sessionId: OTHER_THREAD_ID, overseer: MINE })],
+			{ run },
+		);
+		hub.handlers["session.close"] = () => {
+			throw new HubControlError("forbidden", "not your thread");
+		};
+		await m.call({ action: "close", target: "api" });
+		await m.call({ action: "close", target: "old" });
+		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
+			["tmux", "-L", "phi-overseer", "kill-session", "-t", "=phi-api"],
+			["tmux", "kill-session", "-t", "=phi-old"],
+		]);
+		expect(run.calls[0].options?.env?.TMUX).toBeUndefined();
+		expect(stored().every((r) => !("tmuxSocket" in r))).toBe(true);
 	});
 
 	it("reports a tmux session that ended with its phi as already ended, not as a failed kill", async () => {

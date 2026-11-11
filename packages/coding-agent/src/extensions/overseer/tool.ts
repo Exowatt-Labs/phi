@@ -51,7 +51,7 @@ export const OverseerParams = Type.Object({
 	backend: Type.Optional(
 		StringEnum(BACKEND_CHOICES, {
 			description:
-				"spawn: auto (FORCA tab inside FORCA, else tmux, else headless; default), forca, tmux or headless",
+				"spawn: auto (FORCA tab inside FORCA, else tmux on the private `tmux -L phi-overseer` server, else headless; default), forca, tmux or headless",
 		}),
 	),
 	subagentModels: Type.Optional(

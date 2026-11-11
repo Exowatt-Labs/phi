@@ -300,8 +300,11 @@ export interface SessionSummary {
 	subagent?: SubagentInfo;
 	/** Subagent sessions this session launched and still lists (only when total > 0). */
 	subagents?: { running: number; total: number };
-	/** The tmux session (and window) this phi process runs in, raw values. */
-	tmux?: { session: string; window?: string };
+	/**
+	 * The tmux session (and window) this phi process runs in, raw values, and the tmux server's
+	 * socket path (from `TMUX`; overseer threads run on a private `tmux -L phi-overseer` server).
+	 */
+	tmux?: { session: string; window?: string; socket?: string };
 	status: SessionStatus;
 	model?: { provider: string; id: string; name?: string };
 	thinkingLevel?: string;
