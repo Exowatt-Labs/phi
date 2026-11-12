@@ -28,6 +28,7 @@ nav:
   - Distribution & updates: distribution.md
   - '"/btw" — side questions': btw.md
   - Memory — persistent project knowledge: memory.md
+  - Spend attribution and telemetry: attribution.md
   - Native MCP: mcp.md
   - Feads coordination and /no-feads: feads.md
   - OptMem read-only (/no-optmem): no-optmem.md

@@ -30,6 +30,7 @@ import { StringEnum, type Usage, uuidv7 } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { getAgentDir } from "../../config.ts";
+import { attributionChildEnv } from "../../core/attribution.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { resolveModelReference } from "../../core/model-resolver.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
@@ -523,6 +524,8 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 				onChildMessage: options.onChildMessage,
 				onEvent: onChildEvent ? (event) => onChildEvent(step.run, event) : undefined,
 				env: {
+					// Spend attribution: the child rolls up to the same root session and client surface.
+					...attributionChildEnv(options.parentSessionId),
 					PI_SUBAGENT_ID: step.run.runId ?? step.run.id,
 					PI_SUBAGENT_NAME: step.run.name,
 					PI_SUBAGENT_HANDLE: step.run.handle ?? step.run.name,

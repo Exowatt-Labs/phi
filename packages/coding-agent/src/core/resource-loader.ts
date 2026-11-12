@@ -237,6 +237,32 @@ export function isLegacyMcpBridgeExtensionPath(extensionPath: string, agentDir: 
 }
 
 /**
+ * Return whether an extension path is the out-of-tree `phi-otel` telemetry extension, which the
+ * built-in `telemetry` extension supersedes. Loading both would export every metric twice, so the
+ * old copy is never loaded and the built-in is the one that emits.
+ *
+ * Path identity, like the MCP bridge check above: anything inside an `extensions/phi-otel`
+ * directory (the user extension directory, a project's `.pi/extensions`, a hub bundle's
+ * `extensions/phi-otel`), or inside a hub bundle whose slug is `phi-otel`
+ * (`hub/bundles/<owner>/phi-otel/v<N>/...`, for `exowatt/phi-otel` and `tchild/phi-otel`).
+ */
+export function isLegacyPhiOtelExtensionPath(extensionPath: string): boolean {
+	if (extensionPath.startsWith("<")) return false;
+	const parts = resolvePath(extensionPath).split(sep);
+	return parts.some(
+		(part, index) =>
+			part === "phi-otel" &&
+			(parts[index - 1] === "extensions" ||
+				(parts[index - 2] === "bundles" && parts[index - 3] === "hub" && /^v\d+$/u.test(parts[index + 1] ?? ""))),
+	);
+}
+
+/** Extension paths phi never loads because a built-in replaces them. */
+export function isSupersededExtensionPath(extensionPath: string, agentDir: string): boolean {
+	return isLegacyMcpBridgeExtensionPath(extensionPath, agentDir) || isLegacyPhiOtelExtensionPath(extensionPath);
+}
+
+/**
  * The main repo's context file that a nested linked worktree's own copy shadows: both
  * occupy the same logical repository scope, so loading both applies that context twice. Returns
  * undefined when nothing is shadowed, leaving normal ancestor inheritance alone.
@@ -585,7 +611,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const getEnabledPaths = (resources: ResolvedResource[]): string[] =>
 			getEnabledResources(resources).map((r) => r.path);
 		const getEnabledExtensionPaths = (resources: ResolvedResource[]): string[] =>
-			this.filterLegacyMcpBridgePaths(getEnabledPaths(resources));
+			this.filterSupersededExtensionPaths(getEnabledPaths(resources));
 		const enabledExtensions = getEnabledExtensionPaths(resolvedPaths.extensions);
 		const enabledSkillResources = getEnabledResources(resolvedPaths.skills);
 		const enabledPrompts = getEnabledPaths(resolvedPaths.prompts);
@@ -718,11 +744,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
 		});
-		// phi: legacy mcp-bridge copies are superseded by the native MCP runtime and never loaded.
-		const enabledExtensions = this.filterLegacyMcpBridgePaths(
+		// phi: legacy mcp-bridge and phi-otel copies are superseded by built-ins and never loaded.
+		const enabledExtensions = this.filterSupersededExtensionPaths(
 			resolvedPaths.extensions.filter((r) => r.enabled).map((r) => r.path),
 		);
-		const cliEnabledExtensions = this.filterLegacyMcpBridgePaths(
+		const cliEnabledExtensions = this.filterSupersededExtensionPaths(
 			cliExtensionPaths.extensions.filter((r) => r.enabled).map((r) => r.path),
 		);
 		// Built-in extensions wait for the final pass: project settings can disable them, and a loaded
@@ -789,16 +815,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return result;
 	}
 
-	private filterLegacyMcpBridgePaths(paths: string[]): string[] {
-		return paths.filter((path) => !isLegacyMcpBridgeExtensionPath(path, this.agentDir));
+	private filterSupersededExtensionPaths(paths: string[]): string[] {
+		return paths.filter((path) => !isSupersededExtensionPath(path, this.agentDir));
 	}
 
 	private async loadFinalExtensionSet(
 		extensionPaths: string[],
 		preTrustExtensions: LoadExtensionsResult | undefined,
 	): Promise<LoadExtensionsResult> {
-		// phi: legacy mcp-bridge copies are superseded by the native MCP runtime and never loaded.
-		extensionPaths = this.filterLegacyMcpBridgePaths(extensionPaths);
+		// phi: legacy mcp-bridge and phi-otel copies are superseded by built-ins and never loaded.
+		extensionPaths = this.filterSupersededExtensionPaths(extensionPaths);
 		// Without a pre-trust pass nothing is preloaded, and inline extensions load here.
 		const preloaded = preTrustExtensions?.extensions ?? [];
 		const preloadedByPath = new Map(
@@ -806,7 +832,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				.filter(
 					(extension) =>
 						!extension.path.startsWith("<inline:") &&
-						!isLegacyMcpBridgeExtensionPath(extension.resolvedPath, this.agentDir),
+						!isSupersededExtensionPath(extension.resolvedPath, this.agentDir),
 				)
 				.map((extension) => [extension.resolvedPath, extension]),
 		);

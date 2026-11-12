@@ -1,0 +1,310 @@
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { StaticAttribution } from "../src/core/attribution.ts";
+import { DefaultResourceLoader, isLegacyPhiOtelExtensionPath } from "../src/core/resource-loader.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
+import { createRedactor, parseOtelConfig, resourceAttributes } from "../src/extensions/telemetry/config.ts";
+import { registerEventMapping } from "../src/extensions/telemetry/mapping.ts";
+import { createOtlpSink } from "../src/extensions/telemetry/otlp.ts";
+
+interface Captured {
+	url: string;
+	headers: Record<string, string>;
+	body: Record<string, unknown>;
+}
+
+function captureFetch(): { calls: Captured[]; fetchImpl: typeof fetch } {
+	const calls: Captured[] = [];
+	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		calls.push({
+			url: String(input),
+			headers: init?.headers as Record<string, string>,
+			body: JSON.parse(String(init?.body)),
+		});
+		return new Response("{}", { status: 200 });
+	}) as typeof fetch;
+	return { calls, fetchImpl };
+}
+
+type Kv = { key: string; value: Record<string, unknown> };
+const kvs = (list: Kv[]) => Object.fromEntries(list.map((kv) => [kv.key, Object.values(kv.value)[0]]));
+
+const attribution: StaticAttribution = {
+	repo: "Exowatt-Labs/phi",
+	branch: "main",
+	project: "proj-1",
+	p3Thread: "thread-9",
+	agent: "subagent",
+	subagentName: "verifier",
+	client: "p3",
+	host: "devbox",
+	user: "tchild@exowatt.com",
+	phiVersion: "1.4.0-exo.28",
+};
+
+describe("parseOtelConfig", () => {
+	it("is on by default, inert without an endpoint, and captures no content by default", () => {
+		const config = parseOtelConfig({});
+		expect(config).toMatchObject({ enabled: true, endpoint: undefined, logPrompts: false, logToolContent: false });
+		expect(config.logToolDetails).toBe(false);
+	});
+	it("PHI_OTEL=0 opts out; content needs exactly 1", () => {
+		expect(parseOtelConfig({ PHI_OTEL: "0" }).enabled).toBe(false);
+		expect(parseOtelConfig({ PHI_OTEL_LOG_PROMPTS: "true" }).logPrompts).toBe(false);
+		expect(parseOtelConfig({ PHI_OTEL_LOG_PROMPTS: "1" }).logPrompts).toBe(true);
+		expect(parseOtelConfig({ OTEL_EXPORTER_OTLP_HEADERS: "a=b, c = d,bad" }).headers).toEqual({ a: "b", c: "d" });
+	});
+});
+
+describe("resourceAttributes", () => {
+	it("carries canonical identity, the real surface, and repo/project/thread/agent labels", () => {
+		const attrs = resourceAttributes(attribution, {
+			serviceName: "phi",
+			instanceId: "i-1",
+			env: { FEADS_BOARD: "phi" },
+		});
+		expect(attrs).toMatchObject({
+			"service.instance.id": "i-1",
+			"enduser.id": "tchild@exowatt.com",
+			"user.name": "tchild@exowatt.com",
+			"phi.surface": "p3",
+			"phi.client": "p3",
+			"phi.repo": "Exowatt-Labs/phi",
+			"phi.project.id": "proj-1",
+			"phi.p3.thread_id": "thread-9",
+			"phi.agent": "subagent",
+			"phi.subagent.name": "verifier",
+			"phi.telemetry.source": "builtin",
+			"feads.board": "phi",
+		});
+	});
+});
+
+describe("OTLP sink", () => {
+	it("posts OTLP JSON for traces, delta metrics, and logs to /v1/{signal} with the configured headers", async () => {
+		const { calls, fetchImpl } = captureFetch();
+		const sink = createOtlpSink({
+			endpoint: "http://collector:4318/",
+			headers: { "CF-Access-Client-Id": "id" },
+			resource: { "service.name": "phi", "phi.repo": "Exowatt-Labs/phi" },
+			scopeName: "phi-otel",
+			scopeVersion: "t",
+			metricIntervalMs: 60_000,
+			fetchImpl,
+		});
+		const span = sink.startSpan("phi.agent", { "phi.session.id": "s1" });
+		const child = sink.startSpan("phi.agent.turn", { "phi.turn.index": 0 }, { parent: span });
+		child.recordError({ name: "E", message: "m" });
+		child.end();
+		span.end();
+		sink.counter("phi.ai.cost_usd", 0.5, { model: "terra" });
+		sink.counter("phi.ai.cost_usd", 0.25, { model: "terra" });
+		sink.counter("phi.ai.cost_usd", 1, { model: "luna" });
+		sink.histogram("phi.agent.turn.duration_ms", 120, { model: "terra" });
+		sink.log("hello", { "phi.event": "x" }, "warn", span);
+		await sink.shutdown();
+
+		expect(calls.map((call) => call.url).sort()).toEqual([
+			"http://collector:4318/v1/logs",
+			"http://collector:4318/v1/metrics",
+			"http://collector:4318/v1/traces",
+		]);
+		for (const call of calls) {
+			expect(call.headers["content-type"]).toBe("application/json");
+			expect(call.headers["CF-Access-Client-Id"]).toBe("id");
+		}
+		const traces = calls.find((call) => call.url.endsWith("traces"))?.body as {
+			resourceSpans: Array<{
+				resource: { attributes: Kv[] };
+				scopeSpans: Array<{ spans: Array<Record<string, unknown>> }>;
+			}>;
+		};
+		expect(kvs(traces.resourceSpans[0].resource.attributes)["phi.repo"]).toBe("Exowatt-Labs/phi");
+		const [turn, agent] = traces.resourceSpans[0].scopeSpans[0].spans;
+		expect(turn.parentSpanId).toBe(agent.spanId);
+		expect(turn.traceId).toBe(agent.traceId);
+		expect(turn.status).toEqual({ code: 2, message: "m" });
+
+		const metrics = calls.find((call) => call.url.endsWith("metrics"))?.body as {
+			resourceMetrics: Array<{ scopeMetrics: Array<{ metrics: Array<Record<string, any>> }> }>;
+		};
+		const byName = Object.fromEntries(metrics.resourceMetrics[0].scopeMetrics[0].metrics.map((m) => [m.name, m]));
+		const cost = byName["phi.ai.cost_usd"].sum;
+		expect(cost.aggregationTemporality).toBe(1);
+		expect(cost.isMonotonic).toBe(true);
+		expect(
+			Object.fromEntries(
+				cost.dataPoints.map((p: { attributes: Kv[]; asDouble: number }) => [kvs(p.attributes).model, p.asDouble]),
+			),
+		).toEqual({ terra: 0.75, luna: 1 });
+		expect(byName["phi.agent.turn.duration_ms"].histogram.dataPoints[0]).toMatchObject({ count: "1", sum: 120 });
+
+		const logs = calls.find((call) => call.url.endsWith("logs"))?.body as {
+			resourceLogs: Array<{ scopeLogs: Array<{ logRecords: Array<Record<string, unknown>> }> }>;
+		};
+		const record = logs.resourceLogs[0].scopeLogs[0].logRecords[0];
+		expect(record).toMatchObject({ severityText: "WARN", body: { stringValue: "hello" }, spanId: agent.spanId });
+	});
+
+	it("never throws when the collector is unreachable, and emits nothing after shutdown", async () => {
+		let posts = 0;
+		const sink = createOtlpSink({
+			endpoint: "http://127.0.0.1:1",
+			headers: {},
+			resource: {},
+			scopeName: "s",
+			scopeVersion: "v",
+			metricIntervalMs: 60_000,
+			fetchImpl: (async () => {
+				posts++;
+				throw new Error("ECONNREFUSED");
+			}) as typeof fetch,
+		});
+		sink.counter("c", 1);
+		await expect(sink.shutdown()).resolves.toBeUndefined();
+		expect(posts).toBe(1);
+		sink.counter("c", 1);
+		sink.startSpan("x", {}).end();
+		await sink.flush();
+		expect(posts).toBe(1);
+	});
+});
+
+type Handler = (event: Record<string, unknown>, ctx: Record<string, unknown>) => void;
+
+function fakePi(): { handlers: Map<string, Handler[]>; emit: (name: string, event: Record<string, unknown>) => void } {
+	const handlers = new Map<string, Handler[]>();
+	const ctx = {
+		sessionManager: { getSessionId: () => "session-1" },
+		model: { provider: "exowatt", id: "terra", baseUrl: "https://api.example.com" },
+		modelRegistry: { getApiKeyForProvider: async () => undefined },
+		thinkingLevel: "low",
+	};
+	return {
+		handlers,
+		emit: (name, event) => {
+			for (const handler of handlers.get(name) ?? []) handler({ type: name, ...event }, ctx);
+		},
+	};
+}
+
+describe("event mapping content policy", () => {
+	const SENTINEL = "SENTINEL_PROMPT_7731";
+
+	async function run(env: Record<string, string>): Promise<string> {
+		const { calls, fetchImpl } = captureFetch();
+		const sink = createOtlpSink({
+			endpoint: "http://c",
+			headers: {},
+			resource: {},
+			scopeName: "s",
+			scopeVersion: "v",
+			metricIntervalMs: 60_000,
+			fetchImpl,
+		});
+		const pi = fakePi();
+		const api = {
+			on: (name: string, handler: Handler) => pi.handlers.set(name, [...(pi.handlers.get(name) ?? []), handler]),
+		};
+		registerEventMapping({ pi: api as never, sink, redactor: createRedactor(parseOtelConfig(env)) });
+		pi.emit("session_start", {});
+		pi.emit("before_agent_start", { messageType: "user", prompt: `say ${SENTINEL}` });
+		pi.emit("agent_start", {});
+		pi.emit("turn_start", { turnIndex: 0, timestamp: Date.now() });
+		pi.emit("tool_execution_start", { toolCallId: "t1", toolName: "bash", args: { command: `echo ${SENTINEL}` } });
+		pi.emit("tool_execution_end", {
+			toolCallId: "t1",
+			toolName: "bash",
+			isError: false,
+			result: { content: [{ type: "text", text: SENTINEL }] },
+		});
+		pi.emit("message_end", { message: { usage: { input: 10, output: 5, totalTokens: 15, cost: { total: 0.01 } } } });
+		pi.emit("turn_end", { turnIndex: 0, message: { usage: { input: 10, output: 5 } } });
+		pi.emit("agent_end", { messages: [{ stopReason: "stop" }] });
+		await sink.shutdown();
+		return JSON.stringify(calls.map((call) => call.body));
+	}
+
+	it("exports no prompt, tool args, or tool output by default, but keeps session attribution", async () => {
+		const payload = await run({});
+		expect(payload).not.toContain(SENTINEL);
+		expect(payload).toContain("phi.session.id");
+		expect(payload).toContain("phi.root_session.id");
+		expect(payload).toContain("phi.ai.cost_usd");
+	});
+
+	it("exports each content stream only when opted in", async () => {
+		const payload = await run({
+			PHI_OTEL_LOG_PROMPTS: "1",
+			PHI_OTEL_LOG_TOOL_CONTENT: "1",
+			PHI_OTEL_LOG_TOOL_DETAILS: "1",
+		});
+		expect(payload).toContain(`say ${SENTINEL}`);
+		expect(payload).toContain(`echo ${SENTINEL}`);
+		expect(payload).toContain(`"stringValue":"${SENTINEL}"`);
+	});
+});
+
+describe("double-load guard", () => {
+	let tempDir: string;
+	beforeEach(() => {
+		tempDir = join(tmpdir(), `otel-guard-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+	});
+	afterEach(() => {
+		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it("recognises the local and hub copies of phi-otel and nothing else", () => {
+		const agentDir = join(tempDir, "agent");
+		expect(isLegacyPhiOtelExtensionPath(join(agentDir, "extensions", "phi-otel"))).toBe(true);
+		expect(isLegacyPhiOtelExtensionPath(join(agentDir, "extensions", "phi-otel", "phi-otel.bundle.mjs"))).toBe(true);
+		expect(
+			isLegacyPhiOtelExtensionPath(
+				join(agentDir, "hub", "bundles", "exowatt", "phi-otel", "v1", "extensions", "x.mjs"),
+			),
+		).toBe(true);
+		expect(
+			isLegacyPhiOtelExtensionPath(
+				join(agentDir, "hub", "bundles", "tchild", "phi-otel", "v3", "extensions", "otel", "index.ts"),
+			),
+		).toBe(true);
+		expect(isLegacyPhiOtelExtensionPath(join(tempDir, "project", ".pi", "extensions", "phi-otel", "index.ts"))).toBe(
+			true,
+		);
+		expect(isLegacyPhiOtelExtensionPath(join(agentDir, "extensions", "phi-otel-dashboards", "index.ts"))).toBe(false);
+		expect(isLegacyPhiOtelExtensionPath(join(tempDir, "src", "phi-otel", "index.ts"))).toBe(false);
+		expect(isLegacyPhiOtelExtensionPath("<inline:telemetry>")).toBe(false);
+	});
+
+	it("does not load an installed phi-otel next to the built-in", async () => {
+		const agentDir = join(tempDir, "agent");
+		const cwd = join(tempDir, "project");
+		const legacyDir = join(agentDir, "extensions", "phi-otel");
+		const otherDir = join(agentDir, "extensions", "other");
+		mkdirSync(legacyDir, { recursive: true });
+		mkdirSync(otherDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		writeFileSync(
+			join(legacyDir, "package.json"),
+			JSON.stringify({ name: "phi-otel", pi: { extensions: ["phi-otel.bundle.mjs"] } }),
+		);
+		writeFileSync(join(legacyDir, "phi-otel.bundle.mjs"), "export default () => { throw new Error('loaded'); };\n");
+		writeFileSync(join(otherDir, "index.ts"), "export default () => {};\n");
+
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory({}),
+			extensionFactories: [{ name: "telemetry", factory: () => {}, hidden: true }],
+		});
+		await loader.reload();
+		const { extensions, errors } = loader.getExtensions();
+		expect(errors).toEqual([]);
+		const paths = extensions.map((extension) => extension.path);
+		expect(paths).toContain("<inline:telemetry>");
+		expect(paths.some((path) => path.includes("other"))).toBe(true);
+		expect(paths.some((path) => path.includes("phi-otel"))).toBe(false);
+	});
+});

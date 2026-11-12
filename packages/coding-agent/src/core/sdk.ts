@@ -13,6 +13,7 @@ import { enabledModelBundlePaths } from "../extensions/hub/model-bundles.ts";
 import { fitImagesToProviderLimits } from "../utils/image-limits.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, type ServiceTierRef } from "./agent-session.ts";
+import { setAttributionSessionSource, withGatewayAttribution } from "./attribution.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
 import { CacheWarmer } from "./cache-warmer.ts";
 import { getClientIdentity } from "./client-identity.ts";
@@ -211,6 +212,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir));
+	setAttributionSessionSource(() => sessionManager.getSessionId());
 
 	if (!resourceLoader) {
 		resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
@@ -380,10 +382,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			maxRetryDelayMs: options.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
 			// Replaces the agent loop's default identity; read per request so telemetry changes apply at once.
 			identity: getClientIdentity(settingsManager),
-			transformHeaders: async (headers) =>
-				headerRunner?.hasHandlers("before_provider_headers")
-					? headerRunner.emitBeforeProviderHeaders(headers)
-					: headers,
+			transformHeaders: async (headers, resolvedModel) => {
+				const transformed = headerRunner?.hasHandlers("before_provider_headers")
+					? await headerRunner.emitBeforeProviderHeaders(headers)
+					: headers;
+				// phi: gateway-only spend attribution, labelled with this session (see core/attribution.ts).
+				return (
+					withGatewayAttribution(
+						transformed,
+						(resolvedModel ?? requestModel).baseUrl,
+						sessionManager.getSessionId(),
+					) ?? transformed
+				);
+			},
 		};
 	};
 	// Warm only requests for the selected model. Requests a virtual selection routed, or that an
