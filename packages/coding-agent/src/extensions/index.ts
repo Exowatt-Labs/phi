@@ -15,6 +15,7 @@ import remoteExtension from "./remote/index.ts";
 import stallGuardExtension from "./stall-guard/index.ts";
 import subagentsExtension from "./subagents/index.ts";
 import superviewFeedExtension from "./superview-feed.ts";
+import telemetryExtension from "./telemetry/index.ts";
 import toolSearchExtension from "./tool-search/index.ts";
 import updaterExtension from "./updater/index.ts";
 import waitingExtension from "./waiting/index.ts";
@@ -50,4 +51,6 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },
 	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true },
+	// OTLP telemetry (ported phi-otel; supersedes ~/.pi/agent/extensions/phi-otel and the hub bundle).
+	{ name: "telemetry", factory: telemetryExtension, hidden: true },
 ];

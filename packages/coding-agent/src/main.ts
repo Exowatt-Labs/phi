@@ -55,6 +55,7 @@ import {
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
+import { setAttributionAppMode } from "./core/attribution.ts";
 import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage, ReadOnlyAuthStorage } from "./core/auth-storage.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
@@ -719,6 +720,8 @@ export async function main(args: string[], options?: MainOptions) {
 	}
 
 	let appMode = resolveAppMode(parsed, process.stdin.isTTY, process.stdout.isTTY);
+	// Before the runtime loads extensions: the telemetry extension and gateway labels read the surface.
+	setAttributionAppMode(appMode);
 	const shouldTakeOverStdout = appMode !== "interactive" && !isPlainRuntimeMetadataCommand(parsed);
 	if (shouldTakeOverStdout) {
 		takeOverStdout();
@@ -1016,6 +1019,7 @@ export async function main(args: string[], options?: MainOptions) {
 	// Last point at which `appMode` can still change: piped stdin turns an
 	// interactive launch into a print run, and that run has no human either.
 	setSessionInteractive(appMode === "interactive");
+	setAttributionAppMode(appMode);
 
 	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, stdinContent);
 	time("prepareInitialMessage");
