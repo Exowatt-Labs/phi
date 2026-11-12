@@ -1120,6 +1120,10 @@
           "description": "Whether the provider supports Anthropic strict tool schemas. Generated Anthropic models enable it explicitly.",
           "default": false
         },
+        "supportsThinkingBlockBinding": {
+          "type": "boolean",
+          "description": "Whether adaptive thinking requests carry thinking.block_binding (prefix_mismatch_behavior: drop_block) plus the thinking-binding-controls beta, so replayed thinking made under a different system prompt or tool list is dropped instead of rejected. Defaults to true for Claude Opus 4.7+/5-family, Sonnet 5, Haiku 5 and Fable 5 ids or names; set false for a transport that rejects the field."
+        },
         "supportsMidConvoToolChanges": {
           "type": "boolean",
           "description": "Whether the exact model accepts mid-conversation tool_addition and tool_removal blocks. Requires supportsMidConvoSystemMessages.",

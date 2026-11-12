@@ -86,7 +86,11 @@ describe("anthropic adaptive effort mapping", () => {
 	it.each(["minimal", "low"] as const)("sends the mapped effort for %s", async (reasoning) => {
 		const payload = await capturePayload(makeLowEffortOnlyModel(), { reasoning });
 
-		expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
+		expect(payload.thinking).toEqual({
+			type: "adaptive",
+			display: "summarized",
+			block_binding: { prefix_mismatch_behavior: "drop_block" },
+		});
 		expect(payload.output_config).toEqual({ effort: "low" });
 	});
 
@@ -98,7 +102,11 @@ describe("anthropic adaptive effort mapping", () => {
 			// Adaptive thinking stays on; the model picks its own effort. Before this,
 			// the mapper fell through to a hardcoded switch and put "medium"/"high" on
 			// the wire for a model that rejects both.
-			expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
+			expect(payload.thinking).toEqual({
+				type: "adaptive",
+				display: "summarized",
+				block_binding: { prefix_mismatch_behavior: "drop_block" },
+			});
 			expect(payload.output_config).toBeUndefined();
 		},
 	);
