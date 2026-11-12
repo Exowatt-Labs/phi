@@ -225,13 +225,14 @@ function runGit(cwd: string, args: string[]): string | undefined {
 	}
 }
 
-/** Two git calls, once per process; any failure leaves the field unset. */
+/** Three git calls, once per working directory; any failure leaves the field unset. */
 export function readGitFacts(cwd: string): GitFacts {
 	const config = parseGitConfigScopes(
 		runGit(cwd, ["config", "--show-scope", "--get-regexp", "^(remote\\.origin\\.url|user\\.email)$"]) ?? "",
 	);
-	const revParse = runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD", "--path-format=absolute", "--git-common-dir"]);
-	const [branch, commonGitDir] = (revParse ?? "").split("\n").map((line) => line.trim());
+	// symbolic-ref also names an unborn branch; a detached HEAD has none.
+	const branch = runGit(cwd, ["symbolic-ref", "--short", "-q", "HEAD"])?.trim();
+	const commonGitDir = runGit(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim();
 	return {
 		originUrl: config.originUrl,
 		emails: config.emails,
@@ -251,59 +252,80 @@ function readHubEmail(): string | undefined {
 }
 
 let appMode: AttributionAppMode | undefined;
-let cachedStatic: StaticAttribution | undefined;
-let currentSession: (() => string | undefined) | undefined;
+/** Static attribution per working directory: an SDK host or a cross-project resume can serve another checkout. */
+const cachedStatic = new Map<string, StaticAttribution>();
+const MAX_CACHED_CWDS = 32;
 
-/** Set once by `main.ts` from the resolved app mode. */
+export interface AttributionSessionInfo {
+	sessionId?: string;
+	cwd?: string;
+}
+let currentSession: (() => AttributionSessionInfo | undefined) | undefined;
+
+/** Set by `main.ts` from the resolved app mode. */
 export function setAttributionAppMode(mode: AttributionAppMode): void {
 	appMode = mode;
-	cachedStatic = undefined;
+	cachedStatic.clear();
 }
 
 /**
- * The session the process is serving, read lazily so `/new` and `/resume` are followed. The
- * per-request session (sdk.ts) wins where a caller has one; the last session created wins here.
+ * The session the process is serving (id and cwd), read lazily so `/new`, `/resume` and a
+ * cross-project resume are followed. A per-request session (sdk.ts) wins where a caller has one.
  */
-export function setAttributionSessionSource(source: () => string | undefined): void {
+export function setAttributionSessionSource(source: () => AttributionSessionInfo | undefined): void {
 	currentSession = source;
 }
 
-/** Static fields, resolved lazily once per process from the process cwd and env. */
-export function getStaticAttribution(): StaticAttribution {
-	if (cachedStatic) return cachedStatic;
+function readCurrentSession(): AttributionSessionInfo {
 	try {
-		const cwd = process.cwd();
-		cachedStatic = buildStaticAttribution({
+		return currentSession?.() ?? {};
+	} catch {
+		return {};
+	}
+}
+
+/**
+ * Static fields for a working directory (default: the current session's cwd, else the process
+ * cwd), resolved once per directory.
+ */
+export function getStaticAttribution(cwd?: string): StaticAttribution {
+	let dir = cwd ?? readCurrentSession().cwd;
+	try {
+		dir ??= process.cwd();
+	} catch {
+		dir = "";
+	}
+	const cached = cachedStatic.get(dir);
+	if (cached) return cached;
+	let resolved: StaticAttribution;
+	try {
+		resolved = buildStaticAttribution({
 			env: process.env,
-			cwd,
+			cwd: dir,
 			appMode,
-			git: readGitFacts(cwd),
+			git: dir ? readGitFacts(dir) : undefined,
 			hubEmail: readHubEmail(),
 			host: hostname(),
 		});
 	} catch {
-		cachedStatic = { agent: process.env.PI_SUBAGENT_ID ? "subagent" : "main", client: "print", phiVersion: VERSION };
+		resolved = { agent: process.env.PI_SUBAGENT_ID ? "subagent" : "main", client: "print", phiVersion: VERSION };
 	}
-	return cachedStatic;
+	if (cachedStatic.size >= MAX_CACHED_CWDS) cachedStatic.clear();
+	cachedStatic.set(dir, resolved);
+	return resolved;
 }
 
-export function getAttributionContext(sessionId?: string): AttributionContext {
-	const base = getStaticAttribution();
-	let session = cleanAttributionValue(sessionId);
-	if (!session) {
-		try {
-			session = cleanAttributionValue(currentSession?.());
-		} catch {
-			session = undefined;
-		}
-	}
+export function getAttributionContext(sessionId?: string, cwd?: string): AttributionContext {
+	const current = readCurrentSession();
+	const base = getStaticAttribution(cwd ?? current.cwd);
+	const session = cleanAttributionValue(sessionId) ?? cleanAttributionValue(current.sessionId);
 	return { ...base, session, rootSession: base.inheritedRootSession ?? session };
 }
 
 /** Test hook: forget cached state. */
 export function resetAttributionForTests(): void {
 	appMode = undefined;
-	cachedStatic = undefined;
+	cachedStatic.clear();
 	currentSession = undefined;
 }
 
@@ -390,10 +412,11 @@ export function withGatewayAttribution(
 	baseUrl: string | undefined,
 	sessionId: string | undefined,
 	env: Env = process.env,
+	cwd?: string,
 ): Record<string, string | null> | undefined {
 	try {
 		if (env[GATEWAY_ATTRIBUTION_ENV] === "0" || !isExowattGatewayUrl(baseUrl)) return headers;
-		const added = buildGatewayAttributionHeaders(getAttributionContext(sessionId));
+		const added = buildGatewayAttributionHeaders(getAttributionContext(sessionId, cwd));
 		const existing = new Set(Object.keys(headers ?? {}).map((key) => key.toLowerCase()));
 		const merged: Record<string, string | null> = { ...(headers ?? {}) };
 		for (const [key, value] of Object.entries(added)) if (!existing.has(key)) merged[key] = value;

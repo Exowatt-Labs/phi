@@ -212,7 +212,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
 	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, getDefaultSessionDir(cwd, agentDir));
-	setAttributionSessionSource(() => sessionManager.getSessionId());
+	setAttributionSessionSource(() => ({ sessionId: sessionManager.getSessionId(), cwd: sessionManager.getCwd() }));
 
 	if (!resourceLoader) {
 		resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
@@ -392,6 +392,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						transformed,
 						(resolvedModel ?? requestModel).baseUrl,
 						sessionManager.getSessionId(),
+						process.env,
+						sessionManager.getCwd(),
 					) ?? transformed
 				);
 			},

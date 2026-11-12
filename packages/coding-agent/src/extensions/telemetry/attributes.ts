@@ -52,6 +52,7 @@ export function buildUsageAttributes(usage: unknown): Attributes {
 		num(pick(usage, "totalTokens")) ??
 		num(pick(usage, "total_tokens")) ??
 		(input !== undefined && output !== undefined ? input + output : undefined);
+	const cacheWrite1h = num(pick(usage, "cacheWrite1h"));
 	const reasoning = num(pick(usage, "reasoning"));
 	const cost = num(pick(pick(usage, "cost"), "total")) ?? num(pick(usage, "cost")) ?? num(pick(usage, "cost_usd"));
 	return compact({
@@ -60,6 +61,8 @@ export function buildUsageAttributes(usage: unknown): Attributes {
 		"gen_ai.usage.output_tokens": output,
 		"gen_ai.usage.cache_read_tokens": cacheRead,
 		"gen_ai.usage.cache_write_tokens": cacheWrite,
+		// Subset of cache_write_tokens written with one-hour retention (Anthropic).
+		"gen_ai.usage.cache_write_1h_tokens": cacheWrite1h,
 		"gen_ai.usage.total_tokens": total,
 		// May be 0 for gateway-routed models (their catalogue pricing is zeroed);
 		// mapping.ts prefers the gateway's own x-litellm-response-cost header.

@@ -32,8 +32,8 @@ gateway headers and the built-in `telemetry` extension both read it.
 
 No prompt or content data, absolute paths or secrets are part of the context. Values are reduced
 to printable ASCII and capped at 128 characters. Every step fails open: a missing git, an
-unreadable `hub.json` or a timeout leaves the field unset and never delays a request (two `git`
-calls per process, 1.5 s timeout each).
+unreadable `hub.json` or a timeout leaves the field unset and never delays a request (three `git`
+calls per working directory, 1.5 s timeout each).
 
 ## Gateway labels
 
@@ -97,6 +97,12 @@ unique per process, so they add no series): `enduser.id`, `user.name` (canonical
 `host.name`, `phi.telemetry.source="builtin"`, plus `forca.*` and `feads.*` from the env.
 Datapoints also carry `phi.session.id` and `phi.root_session.id`, since `/new` and `/resume`
 change the session inside one process.
+
+Token and cost metrics are labelled with the model that answered (for a virtual selection such as
+`exowatt/auto`, the physical model, plus `phi.selected_model`). `phi.ai.cost_usd` is phi's own
+catalogue cost (long-context tiers, one-hour cache writes, service tiers);
+the gateway's `/model/info` base rates are only the fallback for a model the catalogue prices at
+0 (`phi.cost.source` says which).
 
 Cost by repo and by P3 thread over the last 7 days:
 

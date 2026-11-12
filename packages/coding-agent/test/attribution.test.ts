@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	attributionChildEnv,
@@ -13,6 +17,7 @@ import {
 	resetAttributionForTests,
 	resolveAttributionClient,
 	resolveAttributionUser,
+	setAttributionSessionSource,
 	withGatewayAttribution,
 } from "../src/core/attribution.ts";
 
@@ -272,5 +277,25 @@ describe("process context", () => {
 
 	it("uses the per-request session over the process session source", () => {
 		expect(getAttributionContext("explicit").session).toBe("explicit");
+	});
+});
+
+describe("per-cwd attribution", () => {
+	it("labels a session serving another checkout with that checkout, not the process cwd", () => {
+		const other = join(tmpdir(), `attr-cwd-${Date.now()}`);
+		mkdirSync(other, { recursive: true });
+		try {
+			execFileSync("git", ["init", "-q", "-b", "side-branch"], { cwd: other });
+			execFileSync("git", ["remote", "add", "origin", "git@github.com:Exowatt-Labs/other-repo.git"], { cwd: other });
+			setAttributionSessionSource(() => ({ sessionId: "s-other", cwd: other }));
+			const context = getAttributionContext();
+			expect(context.repo).toBe("Exowatt-Labs/other-repo");
+			expect(context.branch).toBe("side-branch");
+			expect(context.session).toBe("s-other");
+			// An explicit cwd wins over the session source.
+			expect(getAttributionContext("s", process.cwd()).repo).not.toBe("Exowatt-Labs/other-repo");
+		} finally {
+			rmSync(other, { recursive: true, force: true });
+		}
 	});
 });

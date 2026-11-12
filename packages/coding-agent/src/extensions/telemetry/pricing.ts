@@ -1,7 +1,11 @@
 /**
  * Authoritative per-token pricing for gateway-routed models.
  *
- * WHY THIS EXISTS. Cost was the single most broken part of phi's telemetry:
+ * Since the built-in port this is the FALLBACK: phi prices from its own catalogue first (see
+ * recordUsage in mapping.ts), and the canonical catalogue now prices gateway models. These base
+ * rates carry no long-context tiers.
+ *
+ * WHY THIS EXISTS (2026-08). Cost was the single most broken part of phi's telemetry:
  * `phi_ai_cost_usd_total` read exactly 0 for every model. Two independent
  * reasons, both verified against the live gateway (2026-08-04):
  *
@@ -43,6 +47,8 @@ export interface TokenCounts {
 	output?: number;
 	cacheRead?: number;
 	cacheWrite?: number;
+	/** Subset of `cacheWrite` written with one-hour retention. */
+	cacheWrite1h?: number;
 }
 
 export interface PricingTable {
@@ -139,7 +145,9 @@ export function priceTokens(rates: TokenRates | undefined, counts: TokenCounts):
 		(counts.input ?? 0) * rates.input +
 		(counts.output ?? 0) * rates.output +
 		(counts.cacheRead ?? 0) * rates.cacheRead +
-		(counts.cacheWrite ?? 0) * rates.cacheWrite;
+		// One-hour writes cost 2x base input (the rule `calculateCost` in packages/ai uses).
+		Math.max(0, (counts.cacheWrite ?? 0) - (counts.cacheWrite1h ?? 0)) * rates.cacheWrite +
+		(counts.cacheWrite1h ?? 0) * rates.input * 2;
 	return Number.isFinite(cost) ? cost : undefined;
 }
 
@@ -154,5 +162,6 @@ export function countsFromUsageAttrs(attrs: Attributes): TokenCounts {
 		output: n("gen_ai.usage.output_tokens"),
 		cacheRead: n("gen_ai.usage.cache_read_tokens"),
 		cacheWrite: n("gen_ai.usage.cache_write_tokens"),
+		cacheWrite1h: n("gen_ai.usage.cache_write_1h_tokens"),
 	};
 }

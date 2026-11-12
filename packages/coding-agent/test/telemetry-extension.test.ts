@@ -8,6 +8,7 @@ import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createRedactor, parseOtelConfig, resourceAttributes } from "../src/extensions/telemetry/config.ts";
 import { registerEventMapping } from "../src/extensions/telemetry/mapping.ts";
 import { createOtlpSink } from "../src/extensions/telemetry/otlp.ts";
+import { priceTokens } from "../src/extensions/telemetry/pricing.ts";
 
 interface Captured {
 	url: string;
@@ -306,5 +307,93 @@ describe("double-load guard", () => {
 		expect(paths).toContain("<inline:telemetry>");
 		expect(paths.some((path) => path.includes("other"))).toBe(true);
 		expect(paths.some((path) => path.includes("phi-otel"))).toBe(false);
+	});
+});
+
+describe("event mapping cost and model attribution", () => {
+	type Ctx = Record<string, unknown>;
+	async function costPoints(
+		ctxOverrides: Ctx,
+		events: Array<[string, Record<string, unknown>]>,
+	): Promise<Array<{ value: number; attrs: Record<string, unknown> }>> {
+		const { calls, fetchImpl } = captureFetch();
+		const sink = createOtlpSink({
+			endpoint: "http://c",
+			headers: {},
+			resource: {},
+			scopeName: "s",
+			scopeVersion: "v",
+			metricIntervalMs: 60_000,
+			fetchImpl,
+		});
+		const handlers = new Map<string, Handler[]>();
+		const ctx: Ctx = {
+			sessionManager: { getSessionId: () => "session-1" },
+			modelRegistry: { getApiKeyForProvider: async () => undefined, find: () => undefined },
+			cwd: process.cwd(),
+			...ctxOverrides,
+		};
+		registerEventMapping({
+			pi: { on: (name: string, h: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), h]) } as never,
+			sink,
+			redactor: createRedactor(parseOtelConfig({})),
+		});
+		for (const [name, event] of events) for (const h of handlers.get(name) ?? []) h({ type: name, ...event }, ctx);
+		await sink.shutdown();
+		const metrics = calls
+			.filter((call) => call.url.endsWith("metrics"))
+			.flatMap(
+				(call) =>
+					(
+						call.body as {
+							resourceMetrics: Array<{ scopeMetrics: Array<{ metrics: Array<Record<string, any>> }> }>;
+						}
+					).resourceMetrics[0].scopeMetrics[0].metrics,
+			);
+		return metrics
+			.filter((metric) => metric.name === "phi.ai.cost_usd")
+			.flatMap((metric) =>
+				metric.sum.dataPoints.map((p: { asDouble: number; attributes: Kv[] }) => ({
+					value: p.asDouble,
+					attrs: kvs(p.attributes),
+				})),
+			);
+	}
+
+	it("prefers phi's catalogue cost (tiers, one-hour writes) over gateway base rates", async () => {
+		const points = await costPoints(
+			{ model: { provider: "exowatt", id: "terra", baseUrl: "https://api.example.com" } },
+			[
+				[
+					"message_end",
+					{
+						message: {
+							provider: "exowatt",
+							model: "terra",
+							usage: { input: 10, output: 5, cost: { total: 0.25 } },
+						},
+					},
+				],
+			],
+		);
+		expect(points).toEqual([{ value: 0.25, attrs: expect.objectContaining({ "phi.cost.source": "phi_catalogue" }) }]);
+	});
+
+	it("labels a virtual selection's usage with the physical model that answered", async () => {
+		const points = await costPoints({ model: { provider: "exowatt", id: "auto", baseUrl: "" } }, [
+			[
+				"message_end",
+				{ message: { provider: "exowatt", model: "luna", usage: { input: 1, output: 1, cost: { total: 0.01 } } } },
+			],
+		]);
+		expect(points[0].attrs).toMatchObject({
+			"gen_ai.request.model": "luna",
+			"phi.selected_model": "exowatt/auto",
+		});
+	});
+
+	it("prices one-hour cache writes at 2x base input in the gateway fallback", async () => {
+		const rates = { input: 1, output: 0, cacheRead: 0, cacheWrite: 1.25 };
+		expect(priceTokens(rates, { cacheWrite: 10, cacheWrite1h: 4 })).toBeCloseTo(6 * 1.25 + 4 * 2);
 	});
 });

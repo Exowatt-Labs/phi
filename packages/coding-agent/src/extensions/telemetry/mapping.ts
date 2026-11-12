@@ -1,3 +1,4 @@
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAttributionContext, isExowattGatewayUrl } from "../../core/attribution.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { buildGatewayAttributes, buildModelAttributes, buildUsageAttributes } from "./attributes.ts";
@@ -42,9 +43,10 @@ function pick(obj: unknown, key: string): unknown {
 /**
  * Per-message token and cost metrics.
  *
- * Cost precedence: the price from the gateway's own rate table (pricing.ts) over phi's
- * `Usage.cost`, because a streamed gateway response carries no cost and catalogue prices can lag
- * the gateway. phi's own cost remains the fallback for providers it prices (direct Anthropic).
+ * Cost precedence: phi's own `Usage.cost` first. It is computed from the model catalogue with
+ * long-context tiers, one-hour cache writes, service tiers and fast mode, and the canonical
+ * catalogue now prices every gateway model. The gateway's `/model/info` base rates are only the
+ * fallback for a model the catalogue prices at 0 (they carry no long-context tiers).
  * `phi.cost.source` records which path produced the number.
  */
 function recordUsage(
@@ -66,15 +68,14 @@ function recordUsage(
 	emit("phi.ai.tokens.cache_write", "gen_ai.usage.cache_write_tokens");
 	emit("phi.ai.tokens.reasoning", "gen_ai.usage.reasoning_tokens");
 
-	const gatewayCost = modelId && pricing ? priceTokens(pricing.get(modelId), countsFromUsageAttrs(u)) : undefined;
 	const localCost = typeof u["phi.ai.cost_usd"] === "number" ? u["phi.ai.cost_usd"] : undefined;
-	const useGateway = gatewayCost !== undefined && gatewayCost > 0;
-	const cost = useGateway ? gatewayCost : localCost;
-	if (typeof cost === "number" && cost > 0) {
-		sink.counter("phi.ai.cost_usd", cost, {
-			...attrs,
-			"phi.cost.source": useGateway ? "gateway_rates" : "phi_catalogue",
-		});
+	if (localCost !== undefined && localCost > 0) {
+		sink.counter("phi.ai.cost_usd", localCost, { ...attrs, "phi.cost.source": "phi_catalogue" });
+		return;
+	}
+	const gatewayCost = modelId && pricing ? priceTokens(pricing.get(modelId), countsFromUsageAttrs(u)) : undefined;
+	if (gatewayCost !== undefined && gatewayCost > 0) {
+		sink.counter("phi.ai.cost_usd", gatewayCost, { ...attrs, "phi.cost.source": "gateway_rates" });
 	}
 }
 
@@ -96,20 +97,36 @@ export interface EventMappingDeps {
 export function registerEventMapping(deps: EventMappingDeps): void {
 	const { pi, sink, redactor } = deps;
 	// Gateway rates are fetched once, and only from the Exowatt gateway: a direct-provider key is
-	// never sent to a `/model/info` endpoint.
+	// never sent to a `/model/info` endpoint. Not cached as "absent" for a direct model, so a later
+	// switch to a gateway model in the same session still gets the table.
 	let pricing: PricingTable | undefined;
-	let pricingChecked = false;
-	const ensurePricing = (ctx: ExtensionContext): PricingTable | undefined => {
-		if (pricingChecked) return pricing;
-		const model = ctx.model;
-		if (!model) return undefined;
-		pricingChecked = true;
-		if (!isExowattGatewayUrl(model.baseUrl)) return undefined;
+	const ensurePricing = (ctx: ExtensionContext, model: Model<Api> | undefined): PricingTable | undefined => {
+		if (pricing) return pricing;
+		if (!model || !isExowattGatewayUrl(model.baseUrl)) return undefined;
 		pricing = createPricingTable({
 			baseUrl: model.baseUrl,
 			getApiKey: async () => await ctx.modelRegistry.getApiKeyForProvider(model.provider),
 		});
 		return pricing;
+	};
+	/**
+	 * The model that actually answered. For a virtual selection `ctx.model` stays the virtual model,
+	 * while the assistant message names the physical provider and model (core/virtual-models.ts).
+	 */
+	const servedModel = (ctx: ExtensionContext, message: unknown): Model<Api> | undefined => {
+		const provider = pick(message, "provider");
+		const id = pick(message, "model");
+		if (typeof provider === "string" && typeof id === "string") {
+			try {
+				const found = ctx.modelRegistry.find(provider, id);
+				if (found) return found;
+			} catch {
+				// fall through to the selection
+			}
+			if (ctx.model?.provider === provider && ctx.model.id === id) return ctx.model;
+			return { provider, id } as Model<Api>;
+		}
+		return ctx.model;
 	};
 
 	const sessionAttrs = (ctx: ExtensionContext | undefined): Attributes => {
@@ -119,7 +136,7 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 		} catch {
 			sessionId = undefined;
 		}
-		const attribution = getAttributionContext(sessionId);
+		const attribution = getAttributionContext(sessionId, ctx?.cwd);
 		return {
 			"user.name": attribution.user,
 			"phi.surface": attribution.client,
@@ -144,8 +161,11 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 			/* telemetry must never surface into the agent */
 		}
 	};
-	const modelAttrs = (ctx: ExtensionContext): Attributes => ({
-		...buildModelAttributes(ctx.model),
+	const modelAttrs = (ctx: ExtensionContext, model: Model<Api> | undefined = ctx.model): Attributes => ({
+		...buildModelAttributes(model),
+		...(ctx.model && model && (model.provider !== ctx.model.provider || model.id !== ctx.model.id)
+			? { "phi.selected_model": `${ctx.model.provider}/${ctx.model.id}` }
+			: {}),
 		...(ctx.thinkingLevel ? { "phi.thinking_level": ctx.thinkingLevel } : {}),
 	});
 
@@ -210,7 +230,7 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 	pi.on("turn_end", (e, ctx) =>
 		guard(() => {
 			const rec = turnSpans.get(e.turnIndex);
-			const attrs = { ...sessionAttrs(ctx), ...(rec?.model ?? modelAttrs(ctx)) };
+			const attrs = { ...sessionAttrs(ctx), ...modelAttrs(ctx, servedModel(ctx, e.message)) };
 			sink.counter("phi.agent.turns", 1, attrs);
 			if (rec) {
 				rec.span.setAttributes(buildUsageAttributes((e.message as { usage?: unknown })?.usage));
@@ -224,20 +244,21 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 	);
 
 	pi.on("message_end", (e, ctx) =>
-		guard(() =>
+		guard(() => {
+			const model = servedModel(ctx, e.message);
 			recordUsage(
 				sink,
 				(e.message as { usage?: unknown })?.usage,
-				{ ...sessionAttrs(ctx), ...modelAttrs(ctx) },
-				ensurePricing(ctx),
-				ctx.model?.id,
-			),
-		),
+				{ ...sessionAttrs(ctx), ...modelAttrs(ctx, model) },
+				ensurePricing(ctx, model),
+				model?.id,
+			);
+		}),
 	);
 
 	pi.on("after_provider_response", (e, ctx) =>
 		guard(() => {
-			ensurePricing(ctx);
+			ensurePricing(ctx, ctx.model);
 			const attrs = { ...sessionAttrs(ctx), ...modelAttrs(ctx) };
 			const gateway = buildGatewayAttributes(e.headers ?? {});
 			// On a streamed response LiteLLM sends this header as 0.0 (headers flush before output is
