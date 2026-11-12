@@ -73,10 +73,18 @@ function recordUsage(
 		sink.counter("phi.ai.cost_usd", localCost, { ...attrs, "phi.cost.source": "phi_catalogue" });
 		return;
 	}
-	const gatewayCost = modelId && pricing ? priceTokens(pricing.get(modelId), countsFromUsageAttrs(u)) : undefined;
-	if (gatewayCost !== undefined && gatewayCost > 0) {
-		sink.counter("phi.ai.cost_usd", gatewayCost, { ...attrs, "phi.cost.source": "gateway_rates" });
-	}
+	if (!modelId || !pricing) return;
+	const table = pricing;
+	const priceWithGateway = (): void => {
+		const gatewayCost = priceTokens(table.get(modelId), countsFromUsageAttrs(u));
+		if (gatewayCost !== undefined && gatewayCost > 0) {
+			sink.counter("phi.ai.cost_usd", gatewayCost, { ...attrs, "phi.cost.source": "gateway_rates" });
+		}
+	};
+	// Rates load asynchronously; usage that arrives first is priced once the table is ready, so
+	// a short first response is not left unpriced. The sink keeps accepting until shutdown.
+	if (table.ready) priceWithGateway();
+	else void table.whenReady().then(priceWithGateway, () => undefined);
 }
 
 export interface EventMappingDeps {

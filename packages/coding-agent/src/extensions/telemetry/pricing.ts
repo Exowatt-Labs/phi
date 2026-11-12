@@ -56,6 +56,8 @@ export interface PricingTable {
 	get(model: string): TokenRates | undefined;
 	/** True once a fetch has completed (successfully or not). */
 	readonly ready: boolean;
+	/** Settles (never rejects) once the fetch has completed, successfully or not. */
+	whenReady(): Promise<void>;
 }
 
 function num(v: unknown): number {
@@ -116,7 +118,7 @@ export function createPricingTable(opts: {
 	};
 	// Fire and forget: the first turn of a session may be priced from phi's own
 	// number, every subsequent one from the gateway table.
-	void load();
+	const loaded = load();
 
 	return {
 		get(model) {
@@ -124,6 +126,9 @@ export function createPricingTable(opts: {
 		},
 		get ready() {
 			return ready;
+		},
+		whenReady() {
+			return loaded;
 		},
 	};
 }

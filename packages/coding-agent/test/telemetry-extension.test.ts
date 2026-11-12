@@ -397,3 +397,65 @@ describe("event mapping cost and model attribution", () => {
 		expect(priceTokens(rates, { cacheWrite: 10, cacheWrite1h: 4 })).toBeCloseTo(6 * 1.25 + 4 * 2);
 	});
 });
+
+describe("gateway fallback pricing", () => {
+	it("prices usage that arrives before the gateway rate table has loaded", async () => {
+		let release: (() => void) | undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async (input: string | URL | Request) => {
+			if (String(input).endsWith("/model/info")) {
+				await gate;
+				return new Response(
+					JSON.stringify({
+						data: [{ model_name: "terra", model_info: { input_cost_per_token: 1, output_cost_per_token: 2 } }],
+					}),
+				);
+			}
+			return new Response("{}");
+		}) as typeof fetch;
+		try {
+			const { calls, fetchImpl } = captureFetch();
+			const sink = createOtlpSink({
+				endpoint: "http://c",
+				headers: {},
+				resource: {},
+				scopeName: "s",
+				scopeVersion: "v",
+				metricIntervalMs: 60_000,
+				fetchImpl,
+			});
+			const handlers = new Map<string, Handler[]>();
+			const model = { provider: "exowatt", id: "terra", baseUrl: "https://llm.dev.exowatt.com" };
+			const ctx = {
+				sessionManager: { getSessionId: () => "s" },
+				modelRegistry: { getApiKeyForProvider: async () => "k", find: () => model },
+				model,
+				cwd: process.cwd(),
+			};
+			registerEventMapping({
+				pi: { on: (name: string, h: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), h]) } as never,
+				sink,
+				redactor: createRedactor(parseOtelConfig({})),
+			});
+			for (const h of handlers.get("message_end") ?? [])
+				h(
+					{
+						type: "message_end",
+						message: { provider: "exowatt", model: "terra", usage: { input: 3, output: 1, cost: { total: 0 } } },
+					},
+					ctx,
+				);
+			release?.();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			await sink.shutdown();
+			const payload = JSON.stringify(calls.map((call) => call.body));
+			expect(payload).toContain("gateway_rates");
+			expect(payload).toContain('"asDouble":5');
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+	});
+});

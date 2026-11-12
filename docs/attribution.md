@@ -31,9 +31,10 @@ gateway headers and the built-in `telemetry` extension both read it.
 | `user` | `PHI_USER_EMAIL`, else the legacy `PHI_OTEL_USER`, else the `/hub login` email when it is `@exowatt.com`, else an `@exowatt.com` git `user.email` from any config scope, else the effective git email, else `$USER`. Lower-cased. |
 
 No prompt or content data, absolute paths or secrets are part of the context. Values are reduced
-to printable ASCII and capped at 128 characters. Every step fails open: a missing git, an
-unreadable `hub.json` or a timeout leaves the field unset and never delays a request (three `git`
-calls per working directory, 1.5 s timeout each).
+to printable ASCII and capped at 128 characters. Resolution fails open: a missing git, an
+unreadable `hub.json` or a timeout leaves the field unset. The first lookup for a working
+directory runs three synchronous `git` calls (1.5 s timeout each, normally a few milliseconds),
+which can delay the request doing that lookup; later requests reuse the cached result.
 
 ## Gateway labels
 
