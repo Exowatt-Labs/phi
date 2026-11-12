@@ -189,7 +189,12 @@ describe("Anthropic mid-conversation effort", () => {
 		const { payload, message } = await capture(model, { messages: [user("one", 1)] }, { effort: "low" });
 		expect(payload.messages).toEqual([{ role: "user", content: "one" }]);
 		expect(payload.output_config).toEqual({ effort: "low" });
-		expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
+		// Fable 5.x still drops stale thinking via block_binding without managed effort.
+		expect(payload.thinking).toEqual({
+			type: "adaptive",
+			display: "summarized",
+			block_binding: { prefix_mismatch_behavior: "drop_block" },
+		});
 		expect(message.providerThinkingLevel).toBeUndefined();
 	});
 

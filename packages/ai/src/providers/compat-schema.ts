@@ -509,6 +509,12 @@ export const AnthropicMessagesCompatSchema = Type.Object(
 				default: false,
 			}),
 		),
+		supportsThinkingBlockBinding: Type.Optional(
+			Type.Boolean({
+				description:
+					"Whether adaptive thinking requests carry thinking.block_binding (prefix_mismatch_behavior: drop_block) plus the thinking-binding-controls beta, so replayed thinking made under a different system prompt or tool list is dropped instead of rejected. Defaults to true for Claude Opus 4.7+/5-family, Sonnet 5, Haiku 5 and Fable 5 ids or names; set false for a transport that rejects the field.",
+			}),
+		),
 		supportsMidConvoSystemMessages: optionalCompatBoolean({
 			description:
 				"Whether the exact model accepts system-role messages inside the conversation. When false, later system messages are folded into the top-level system prompt.",

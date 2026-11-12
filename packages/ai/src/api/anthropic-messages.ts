@@ -407,6 +407,30 @@ const MID_CONVERSATION_OUTPUT_CONFIG_BETA = "mid-conversation-output-config-2026
 const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
 const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
 
+type StripThinking = "none" | "latest-turn" | "all";
+
+/** Models (by provider, base URL and id) whose transport rejected `thinking.block_binding`. */
+const blockBindingRejectedModels = new Set<string>();
+
+/**
+ * Whether the model accepts `thinking.block_binding` with adaptive thinking. Claude 4.7+
+ * and the 5-family do; Opus 4.6 and Sonnet 4.6 reject it. Matches id and display name so
+ * gateway aliases (`fable` named "Claude Fable 5.2") are recognized; `compat` overrides.
+ */
+function supportsThinkingBlockBinding(model: Model<"anthropic-messages">): boolean {
+	if (blockBindingRejectedModels.has(fastModeModelKey(model))) return false;
+	const explicit = model.compat?.supportsThinkingBlockBinding;
+	if (explicit !== undefined) return explicit;
+	return [model.id, model.name].some((value) => {
+		const normalized = value.toLowerCase().replace(/[\s_.:]+/g, "-");
+		return /(opus-4-[78]|opus-5|sonnet-5|haiku-5|fable-5)/.test(normalized);
+	});
+}
+
+export function resetAnthropicBlockBindingRejections(): void {
+	blockBindingRejectedModels.clear();
+}
+
 /**
  * Stable deferred tool declared whenever native tool changes are in use. Anthropic adds
  * hidden prompt scaffolding for mid-conversation tool changes; declaring this placeholder
@@ -893,7 +917,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				fastMode: fastModeRequested,
 			};
 			let disablePreferredStrictTools = false;
-			let stripLatestTurnThinking = false;
+			let stripThinking: StripThinking = "none";
 			let response: Response;
 			for (;;) {
 				options?.signal?.throwIfAborted();
@@ -904,7 +928,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					options,
 					requestFeatures,
 					disablePreferredStrictTools,
-					stripLatestTurnThinking,
+					stripThinking,
 				);
 				if (built.providerThinkingLevel) output.providerThinkingLevel = built.providerThinkingLevel;
 				let params = built.params;
@@ -963,8 +987,39 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// (e.g. history saved by an older build) is rejected identically on every
 					// retry, so the session would never recover. Resend once without the latest
 					// turn's thinking blocks, which the API accepts.
-					if (!options?.signal?.aborted && !stripLatestTurnThinking && isModifiedThinkingRejection(error)) {
-						stripLatestTurnThinking = true;
+					// A transport that does not know `thinking.block_binding` (or its beta) rejects
+					// every request that carries it. Remember that for this model and resend without.
+					if (
+						!options?.signal?.aborted &&
+						built.sentBlockBinding &&
+						!isThinkingBindingRejection(error) &&
+						isBlockBindingUnsupportedRejection(error)
+					) {
+						blockBindingRejectedModels.add(fastModeModelKey(model));
+						appendAssistantMessageDiagnostic(output, {
+							type: "anthropic_block_binding_fallback",
+							timestamp: Date.now(),
+							error: { message: error instanceof Error ? error.message : String(error) },
+							details: { reason: "block_binding_unsupported" },
+						});
+						continue;
+					}
+					// Signed thinking is bound to the system prompt and tool list it was produced
+					// with. When either changed (e.g. tools loaded on demand) and the transport
+					// does not drop stale blocks itself, every later request is rejected. Resend
+					// once with no replayed thinking, which the API accepts.
+					if (!options?.signal?.aborted && stripThinking !== "all" && isThinkingBindingRejection(error)) {
+						stripThinking = "all";
+						appendAssistantMessageDiagnostic(output, {
+							type: "anthropic_thinking_binding_fallback",
+							timestamp: Date.now(),
+							error: { message: error instanceof Error ? error.message : String(error) },
+							details: { reason: "thinking_bound_to_different_conversation" },
+						});
+						continue;
+					}
+					if (!options?.signal?.aborted && stripThinking === "none" && isModifiedThinkingRejection(error)) {
+						stripThinking = "latest-turn";
 						appendAssistantMessageDiagnostic(output, {
 							type: "anthropic_modified_thinking_fallback",
 							timestamp: Date.now(),
@@ -1525,6 +1580,8 @@ interface AnthropicRequestFeatures {
 	fallbacks?: AnthropicFallbacks;
 	/** Fast mode was requested for a model that supports it (see `AnthropicOptions.speed`). */
 	fastMode?: boolean;
+	/** Adaptive thinking will carry `block_binding` (outside managed effort). */
+	thinkingBlockBinding?: boolean;
 }
 
 function getBetaFeatures(
@@ -1572,6 +1629,8 @@ function getBetaFeatures(
 	if (requestFeatures.fastMode === true) features.push(FAST_MODE_BETA);
 	if (model.compat?.supportsMidConvoEffort === true) {
 		features.push(MID_CONVERSATION_OUTPUT_CONFIG_BETA, THINKING_BINDING_CONTROLS_BETA);
+	} else if (requestFeatures.thinkingBlockBinding === true) {
+		features.push(THINKING_BINDING_CONTROLS_BETA);
 	}
 	if (nativeToolChanges) features.push(INLINE_TOOLS_BETA);
 	return [...new Set(features)];
@@ -1584,10 +1643,12 @@ function buildParams(
 	options?: AnthropicOptions,
 	requestFeatures: AnthropicRequestFeatures = {},
 	disablePreferredStrictTools = false,
-	stripLatestTurnThinking = false,
+	stripThinking: StripThinking = "none",
 ): {
 	params: MessageCreateParamsStreaming;
 	hasPreferredStrictTools: boolean;
+	/** The request carries `thinking.block_binding` outside managed effort. */
+	sentBlockBinding: boolean;
 	/** Effort of the final effort marker, recorded on the reply so later requests can replay it. */
 	providerThinkingLevel: AnthropicEffort | undefined;
 } {
@@ -1635,10 +1696,23 @@ function buildParams(
 		compat.allowEmptySignature,
 		effortMessages ? model : undefined,
 		nativeToolChanges ? convertToolDefinitions : undefined,
-		stripLatestTurnThinking,
+		stripThinking,
 	);
 	const activeEffort = resolveManagedEffort(model, options?.effort ?? "high");
-	const betaFeatures = getBetaFeatures(model, context, isOAuthToken, nativeToolChanges, options, requestFeatures);
+	const wantsBlockBinding =
+		!thinkingDisabled &&
+		!effortMessages &&
+		model.reasoning &&
+		options?.thinkingEnabled === true &&
+		model.compat?.forceAdaptiveThinking === true &&
+		supportsThinkingBlockBinding(model);
+	const betaFeatures = getBetaFeatures(model, context, isOAuthToken, nativeToolChanges, options, {
+		...requestFeatures,
+		thinkingBlockBinding: wantsBlockBinding,
+	});
+	// `block_binding` needs its beta; a configured `anthropic-beta` header that leaves it
+	// out keeps the field off the wire (the binding-rejection retry still recovers).
+	const sendBlockBinding = wantsBlockBinding && betaFeatures.includes(THINKING_BINDING_CONTROLS_BETA);
 	const params: MessageCreateParamsStreaming = {
 		model: model.id,
 		messages: effortMessages ? insertThinkingLevelMessages(converted, activeEffort) : converted.messages,
@@ -1717,7 +1791,11 @@ function buildParams(
 		const display: AnthropicThinkingDisplay = options.thinkingDisplay ?? "summarized";
 		if (model.compat?.forceAdaptiveThinking === true) {
 			// Adaptive thinking: Claude decides when and how much to think.
-			params.thinking = { type: "adaptive", display };
+			// Replayed signed thinking is bound to the system prompt and tool list it was made
+			// with; drop stale blocks instead of failing once tools change mid-conversation.
+			params.thinking = sendBlockBinding
+				? { type: "adaptive", display, block_binding: { prefix_mismatch_behavior: "drop_block" } }
+				: { type: "adaptive", display };
 			if (options.effort) {
 				params.output_config = { effort: options.effort };
 			}
@@ -1752,7 +1830,12 @@ function buildParams(
 		params.fallbacks = requestFeatures.fallbacks;
 	}
 
-	return { params, hasPreferredStrictTools, providerThinkingLevel: effortMessages ? activeEffort : undefined };
+	return {
+		params,
+		hasPreferredStrictTools,
+		sentBlockBinding: sendBlockBinding,
+		providerThinkingLevel: effortMessages ? activeEffort : undefined,
+	};
 }
 
 // Normalize tool call IDs to match Anthropic's required pattern and length
@@ -1782,8 +1865,8 @@ function convertMessages(
 	managedModel?: Model<"anthropic-messages">,
 	/** Converts tool definitions for native `tool_addition` blocks; undefined when tool changes are not native. */
 	convertToolDefinitions?: (tools: Tool[]) => BetaTool[],
-	/** Recovery for a rejected replay: send the latest turn without its thinking blocks. */
-	stripLatestTurnThinking = false,
+	/** Recovery for a rejected replay: send the latest turn, or every turn, without thinking blocks. */
+	stripThinking: StripThinking = "none",
 ): ConvertedAnthropicMessages {
 	const params: MessageParam[] = [];
 	const assistantLevels = new Map<number, AnthropicEffort>();
@@ -1960,7 +2043,8 @@ function convertMessages(
 
 	flushPendingSystemMessages();
 
-	if (stripLatestTurnThinking) stripThinkingFromLatestTurn(params, assistantLevels);
+	if (stripThinking === "latest-turn") stripThinkingFromLatestTurn(params, assistantLevels);
+	else if (stripThinking === "all") stripThinkingInRange(params, assistantLevels, 0, params.length - 1);
 
 	// Add cache_control to the last user or system message to cache conversation history
 	if (cacheControl && params.length > 0) {
@@ -2041,6 +2125,16 @@ function stripThinkingFromLatestTurn(params: MessageParam[], assistantLevels: Ma
 			continue;
 		else break;
 	}
+	stripThinkingInRange(params, assistantLevels, start, end);
+}
+
+/** Removes thinking blocks from assistant messages in `params[start..end]`, dropping emptied ones. */
+function stripThinkingInRange(
+	params: MessageParam[],
+	assistantLevels: Map<number, AnthropicEffort>,
+	start: number,
+	end: number,
+): void {
 	const levels = new Map(assistantLevels);
 	assistantLevels.clear();
 	const result: MessageParam[] = [];
@@ -2068,6 +2162,29 @@ export function isModifiedThinkingRejection(error: unknown): boolean {
 		typeof message === "string" &&
 		/thinking`? blocks in the latest assistant message cannot be modified/.test(message)
 	);
+}
+
+/**
+ * The 400 a model that binds thinking signatures (Fable 5.2) returns when a replayed thinking
+ * block was produced under a different system prompt or tool list.
+ */
+export function isThinkingBindingRejection(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const status = (error as { status?: unknown }).status;
+	const message = (error as { message?: unknown }).message;
+	return (
+		status === 400 &&
+		typeof message === "string" &&
+		/bound to a different conversation|Invalid `signature` in `thinking` block/.test(message)
+	);
+}
+
+/** A 400 that rejects `thinking.block_binding` or its beta as unknown. */
+function isBlockBindingUnsupportedRejection(error: unknown): boolean {
+	if (!error || typeof error !== "object") return false;
+	const status = (error as { status?: unknown }).status;
+	const message = (error as { message?: unknown }).message;
+	return status === 400 && typeof message === "string" && /block_binding|thinking-binding-controls/.test(message);
 }
 
 function isAnthropicEffort(value: unknown): value is AnthropicEffort {
