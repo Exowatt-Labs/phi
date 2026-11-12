@@ -1007,8 +1007,17 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 					// Signed thinking is bound to the system prompt and tool list it was produced
 					// with. When either changed (e.g. tools loaded on demand) and the transport
 					// does not drop stale blocks itself, every later request is rejected. Resend
-					// once with no replayed thinking, which the API accepts.
-					if (!options?.signal?.aborted && stripThinking !== "all" && isThinkingBindingRejection(error)) {
+					// once with no replayed thinking, which the API accepts. A caller that asked for
+					// `prefix_mismatch_behavior: "error"` wants the rejection, so it is surfaced.
+					const strictBinding =
+						(params.thinking as { block_binding?: { prefix_mismatch_behavior?: string } } | undefined)
+							?.block_binding?.prefix_mismatch_behavior === "error";
+					if (
+						!options?.signal?.aborted &&
+						!strictBinding &&
+						stripThinking !== "all" &&
+						isThinkingBindingRejection(error)
+					) {
 						stripThinking = "all";
 						appendAssistantMessageDiagnostic(output, {
 							type: "anthropic_thinking_binding_fallback",

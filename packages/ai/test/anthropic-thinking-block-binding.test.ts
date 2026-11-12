@@ -219,6 +219,19 @@ describe("Anthropic thinking block binding for gateway Claude aliases", () => {
 		expect(requests).toHaveLength(2);
 	});
 
+	it("surfaces the binding 400 when the caller asked for prefix_mismatch_behavior error", async () => {
+		const { requests, options } = harness(() => errorResponse(bindingError), {
+			onPayload: (payload) => {
+				const params = payload as { thinking?: { block_binding?: { prefix_mismatch_behavior: string } } };
+				if (params.thinking?.block_binding) params.thinking.block_binding.prefix_mismatch_behavior = "error";
+				return params;
+			},
+		});
+		const result = await streamAnthropic(gatewayModel(), context(), options).result();
+		expect(result.stopReason).toBe("error");
+		expect(requests).toHaveLength(1);
+	});
+
 	it("drops block_binding for the model when the transport rejects it, and remembers", async () => {
 		const first = harness((captured) =>
 			captured.payload.thinking?.block_binding ? errorResponse(unsupportedError) : successResponse(),
