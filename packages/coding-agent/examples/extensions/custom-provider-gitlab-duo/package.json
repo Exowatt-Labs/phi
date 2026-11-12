@@ -1,7 +1,7 @@
 {
   "name": "pi-extension-custom-provider-gitlab-duo",
   "private": true,
-  "version": "1.4.0-exo.27",
+  "version": "1.4.0-exo.28",
   "type": "module",
   "scripts": {
     "clean": "echo 'nothing to clean'",
