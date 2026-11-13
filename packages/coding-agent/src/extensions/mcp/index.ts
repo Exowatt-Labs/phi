@@ -1,5 +1,7 @@
 import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../../core/extensions/types.ts";
+import { isFeadsServerConfig } from "../feads-agent/no-feads.ts";
+import { feadsSessionState } from "../feads-agent/session-state.ts";
 import { type CachedCatalog, CatalogCache } from "./cache.ts";
 import { connectServer, type McpClient } from "./client.ts";
 import {
@@ -33,6 +35,7 @@ const MCP_STATUS_KEY = "mcp";
 const MCP_LOADED_TOOL_ENTRY = "mcp_tool_loaded";
 const DEFAULT_INSTRUCTIONS_WAIT_MS = 3_000;
 const MAX_TIMER_MS = 2_147_483_647;
+const FEADS_OFF_MESSAGE = "Feads is off for this session (/no-feads); the MCP bridge does not contact Feads servers.";
 
 type PersistedLoadedTool = {
 	serverName: string;
@@ -58,11 +61,14 @@ class ServerState implements McpServerRuntime {
 	connectPromise: Promise<McpClient> | undefined;
 	controller: AbortController | undefined;
 	operation = 0;
+	/** A Feads server: silenced for the rest of a session in which Feads is off. */
+	readonly isFeads: boolean;
 
 	constructor(entry: ServerEntry, owner: McpManager) {
 		this.entry = entry;
 		this.owner = owner;
 		this.serverName = entry.name;
+		this.isFeads = isFeadsServerConfig(entry.name, entry.config);
 	}
 
 	ensureConnection(signal?: AbortSignal): Promise<McpClient> {
@@ -80,6 +86,16 @@ class ServerState implements McpServerRuntime {
 	markToolLoaded(mcpName: string): void {
 		this.owner.markToolLoaded(this.serverName, mcpName, effectiveToolMode(this.entry, mcpName));
 	}
+}
+
+/**
+ * True for a Feads server while Feads is off for the session (/no-feads, plain-language
+ * "no feads", PI_NO_FEADS=1): the bridge then starts no handshake, OAuth refresh, catalogue
+ * refresh, tool call or session release against it. A handshake already in flight when
+ * Feads was turned off finishes; nothing new starts.
+ */
+function feadsOff(state: ServerState): boolean {
+	return state.isFeads && feadsSessionState.current.disabled;
 }
 
 export class McpManager implements McpFinderRuntime {
@@ -333,6 +349,8 @@ export class McpManager implements McpFinderRuntime {
 		this.reconcile();
 
 		for (const state of this.states.values()) {
+			// A session that starts with Feads off (PI_NO_FEADS=1) never contacts it.
+			if (feadsOff(state)) continue;
 			// Every connection starts in parallel. The explicit rejection handler is
 			// important: background failures must not become unhandled rejections.
 			void state.ensureConnection().catch((error: unknown) => {
@@ -352,6 +370,14 @@ export class McpManager implements McpFinderRuntime {
 			state.status = "closed";
 			state.operation++;
 			state.controller?.abort();
+			// Closing an HTTP client sends a courtesy DELETE for its server session; in a
+			// session with Feads off the Feads server is not contacted, even to say goodbye
+			// (the server session expires on its own). A stdio child is local and is closed.
+			if (feadsOff(state) && state.entry.config.type === "http") {
+				state.client = undefined;
+				state.connectPromise = undefined;
+				continue;
+			}
 			// Closing stdio children can take seconds, and OAuth recovery may not
 			// settle on abort. Neither may hold up a session switch. The connection
 			// continuation closes a client even if it arrives after this stop.
@@ -386,13 +412,14 @@ export class McpManager implements McpFinderRuntime {
 	ensureState(state: ServerState, signal?: AbortSignal): Promise<McpClient> {
 		if (!this.isCurrentState(state))
 			return Promise.reject(new McpError(`MCP server ${state.serverName} is not active.`));
+		if (feadsOff(state)) return Promise.reject(new McpError(FEADS_OFF_MESSAGE));
 		if (state.client) return awaitSignal(Promise.resolve(state.client), signal);
 		const promise = state.connectPromise ?? this.startConnection(state);
 		return awaitSignal(promise, signal);
 	}
 
 	refreshState(state: ServerState): Promise<void> {
-		if (!this.isCurrentState(state)) return Promise.resolve();
+		if (!this.isCurrentState(state) || feadsOff(state)) return Promise.resolve();
 		const existing = this.refreshes.get(state);
 		if (existing) return existing;
 		const refresh = this.doRefresh(state);
@@ -546,6 +573,7 @@ export class McpManager implements McpFinderRuntime {
 	private startConnection(state: ServerState): Promise<McpClient> {
 		if (!this.isCurrentState(state))
 			return Promise.reject(new McpError(`MCP server ${state.serverName} is not active.`));
+		if (feadsOff(state)) return Promise.reject(new McpError(FEADS_OFF_MESSAGE));
 		if (state.client) return Promise.resolve(state.client);
 		if (state.connectPromise) return state.connectPromise;
 
@@ -693,7 +721,11 @@ export class McpManager implements McpFinderRuntime {
 		const total = states.length;
 		const connected = states.filter((state) => state.status === "ready").length;
 		const failed = states.filter((state) => state.status === "failed").length;
-		const pending = total - connected - failed;
+		// A Feads server silenced by /no-feads is never coming; it is not "connecting".
+		const silenced = states.filter(
+			(state) => feadsOff(state) && state.status !== "ready" && state.status !== "failed",
+		).length;
+		const pending = total - connected - failed - silenced;
 
 		if (pending > 0) {
 			const unavailable = failed > 0 ? ` · ${failed} unavailable` : "";

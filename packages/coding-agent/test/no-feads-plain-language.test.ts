@@ -1,0 +1,381 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createEventBus } from "../src/core/event-bus.ts";
+import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
+import feadsAgentExtension from "../src/extensions/feads-agent/index.ts";
+import { isFeadsServerConfig, isFeadsTool, matchNoFeads } from "../src/extensions/feads-agent/no-feads.ts";
+import {
+	FEADS_PRESENCE_DEBOUNCE_MS,
+	FEADS_PRESENCE_HEARTBEAT_MS,
+	FeadsPresencePublisher,
+	__testing as presenceTesting,
+} from "../src/extensions/feads-agent/presence-publisher.ts";
+import { feadsSessionState } from "../src/extensions/feads-agent/session-state.ts";
+import { loadBridgeConfig } from "../src/extensions/mcp/config.ts";
+import { McpManager } from "../src/extensions/mcp/index.ts";
+import { isolateFeadsAgentDir } from "./feads-test-env.ts";
+
+const POSITIVE: Array<[string, string]> = [
+	["/no-feads", "/no-feads"],
+	["please /no-feads and fix the build", "/no-feads"],
+	["/feads:no-feads", "/feads:no-feads"],
+	["/skill:no-feads", "/skill:no-feads"],
+	["no feads for this session", "no feads"],
+	["No Feads please, just fix the test", "No Feads"],
+	["no-feads please", "no-feads"],
+	["no_feads", "no_feads"],
+	["don't use feads for this", "don't use feads"],
+	["Don’t post anything about this to Feads", "Don’t post anything about this to Feads"],
+	["do not log this in feads", "do not log this in feads"],
+	["never touch feads here", "never touch feads"],
+	["stop posting to feads", "stop posting to feads"],
+	["don't track this work in Feads", "don't track this work in Feads"],
+	["fix it without feads", "without feads"],
+	["feads off", "feads off"],
+	["keep this feads-free", "feads-free"],
+	["feads disabled for now", "feads disabled"],
+	["disable feads", "disable feads"],
+	["turn off feads", "turn off feads"],
+	["switch off Feads", "switch off Feads"],
+	["pause feads", "pause feads"],
+	["skip feads on this one", "skip feads"],
+	["stay off feads", "stay off feads"],
+	["keep this out of feads", "keep this out of feads"],
+	["leave it off feads", "leave it off feads"],
+	// A question that names no-feads may trigger: a false positive only turns Feads off.
+	["what does no-feads do?", "no-feads"],
+];
+
+const NEGATIVE = [
+	"feads is great",
+	"open the feads board",
+	"set up feads",
+	"make a Feads epic for this",
+	"check the feads board for my mentions",
+	"post the summary to feads",
+	"use feads to track this",
+	"is the feads offsite next week?",
+	"we need feeds off the CDN",
+	"don't break the build; then file it in feads",
+	"",
+];
+
+describe("matchNoFeads (contract C)", () => {
+	it.each(POSITIVE)("triggers on %j", (text, phrase) => {
+		expect(matchNoFeads(text)).toBe(phrase);
+	});
+
+	it.each(NEGATIVE)("does not trigger on %j", (text) => {
+		expect(matchNoFeads(text)).toBeUndefined();
+	});
+});
+
+describe("isFeadsTool", () => {
+	it.each([
+		"mcp__feads__create",
+		"mcp__feads__notifications",
+		"mcp__claude_ai_Feads__create",
+		"mcp__feads_prod__show",
+		"mcp__FEADS__x",
+		"mcp_feads_artifact_add",
+		"feads_create",
+	])("matches %s", (name) => {
+		expect(isFeadsTool(name)).toBe(true);
+	});
+
+	it.each([
+		"bash",
+		"read",
+		"find_mcp_tools",
+		"mcp__github__search_feads",
+		"mcp__github__x_feads__y",
+		"mcp__slack__post",
+		"mcp_slack_feads",
+		"myfeads_tool",
+		"subagent",
+	])("does not match %s", (name) => {
+		expect(isFeadsTool(name)).toBe(false);
+	});
+});
+
+describe("isFeadsServerConfig", () => {
+	it("matches by name or by HTTP host", () => {
+		expect(isFeadsServerConfig("feads", { type: "http", url: "https://example.test/mcp" })).toBe(true);
+		expect(isFeadsServerConfig("claude_ai_Feads", undefined)).toBe(true);
+		expect(isFeadsServerConfig("tasks", { type: "http", url: "https://feads.mcp.exowatt.com/mcp" })).toBe(true);
+		expect(isFeadsServerConfig("github", { type: "http", url: "https://api.github.com/mcp" })).toBe(false);
+		expect(isFeadsServerConfig("local", { type: "stdio" })).toBe(false);
+	});
+});
+
+const spawnEvent = { type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} } as const;
+
+describe("feads-agent plain-language guard", () => {
+	beforeEach(() => {
+		isolateFeadsAgentDir();
+		feadsSessionState.startSession(`plain-${Math.random()}`);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		delete process.env.FEADS_AGENT_TOKEN;
+		delete process.env.FEADS_URL;
+		presenceTesting.resetPresenceStatus(undefined, "https://feads.apps.exowatt.com");
+	});
+
+	async function loadGuard() {
+		process.env.FEADS_AGENT_TOKEN = "parent";
+		process.env.FEADS_URL = "http://feads.test";
+		const runtime = createExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			feadsAgentExtension,
+			process.cwd(),
+			createEventBus(),
+			runtime,
+			"<inline:feads-agent>",
+		);
+		const notify = vi.fn();
+		const ctx = { cwd: "/tmp", hasUI: true, ui: { notify }, sessionManager: { getSessionId: () => "s" } };
+		const invoke = async (name: string, event: unknown) => {
+			const results = [];
+			for (const handler of (
+				extension.handlers as Map<string, Array<(event: unknown, ctx: unknown) => unknown>>
+			).get(name) ?? []) {
+				results.push(await handler(event, ctx));
+			}
+			return results;
+		};
+		return { runtime, notify, invoke };
+	}
+
+	it("turns Feads off, notifies once, and lets the message through unchanged", async () => {
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+		const { runtime, notify, invoke } = await loadGuard();
+
+		expect(
+			await invoke("input", {
+				type: "input",
+				text: "No feads for this session, just fix CI",
+				source: "interactive",
+			}),
+		).toEqual([{ action: "continue" }]);
+		expect(feadsSessionState.current).toMatchObject({ disabled: true, disabledReason: "command" });
+		expect(notify).toHaveBeenCalledOnce();
+		expect(notify).toHaveBeenCalledWith(
+			'Feads is off for this session (you said "No feads"); a new session turns it back on.',
+			"info",
+		);
+
+		// A second match does not notify again.
+		await invoke("input", { type: "input", text: "and don't post to feads either", source: "interactive" });
+		expect(notify).toHaveBeenCalledOnce();
+
+		// Every Feads tool name is blocked; unrelated tools are not.
+		for (const toolName of ["mcp__feads__create", "mcp__claude_ai_Feads__comment", "mcp_feads_notifications"]) {
+			expect(await invoke("tool_call", { type: "tool_call", toolName, toolCallId: "t", input: {} })).toEqual([
+				{ block: true, reason: "Feads is disabled for this session by /no-feads." },
+			]);
+		}
+		expect(await invoke("tool_call", { type: "tool_call", toolName: "bash", toolCallId: "t", input: {} })).toEqual([
+			undefined,
+		]);
+
+		// No delegation for a subagent spawned afterwards.
+		expect(await runtime.subagentSpawnHooks[0](spawnEvent, {} as never)).toEqual({});
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("leaves Feads on for benign mentions", async () => {
+		const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
+		const { runtime, notify, invoke } = await loadGuard();
+		for (const text of ["open the feads board", "make a Feads epic for this", "set up feads"]) {
+			expect(await invoke("input", { type: "input", text, source: "interactive" })).toEqual([
+				{ action: "continue" },
+			]);
+		}
+		expect(feadsSessionState.current.disabled).toBe(false);
+		expect(notify).not.toHaveBeenCalled();
+		expect(await runtime.subagentSpawnHooks[0](spawnEvent, {} as never)).toEqual({});
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+		expect(String(fetchMock.mock.calls[0]?.[0])).toBe("http://feads.test/api/agent/delegate");
+	});
+
+	it("a new session turns Feads back on", async () => {
+		const { invoke } = await loadGuard();
+		await invoke("input", { type: "input", text: "without feads", source: "rpc" });
+		expect(feadsSessionState.current.disabled).toBe(true);
+		feadsSessionState.startSession("next-session");
+		expect(feadsSessionState.current.disabled).toBe(false);
+	});
+});
+
+describe("presence after plain-language disable", () => {
+	beforeEach(() => {
+		isolateFeadsAgentDir();
+		vi.useFakeTimers();
+		vi.stubEnv("FEADS_AGENT_TOKEN", "test-token");
+		vi.stubEnv("FEADS_URL", "http://feads.test");
+		feadsSessionState.startSession(`presence-${Math.random()}`);
+		vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("{}", { status: 200 })));
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	it("sends nothing new once the human says no feads", async () => {
+		const publisher = new FeadsPresencePublisher();
+		const event = {
+			v: 1,
+			event: "subagent_update",
+			ts: 1_000,
+			agent: { agentKey: "k", handle: "main", displayName: "x", kind: "main", status: "working", startedAt: 900 },
+		};
+		publisher.publish(event);
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS);
+		const sent = vi.mocked(fetch).mock.calls.length;
+		expect(sent).toBeGreaterThan(0);
+
+		const runtime = createExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			feadsAgentExtension,
+			process.cwd(),
+			createEventBus(),
+			runtime,
+			"<inline:feads-agent>",
+		);
+		for (const handler of extension.handlers.get("input") ?? []) {
+			await handler({ type: "input", text: "stop using feads", source: "interactive" }, {
+				ui: { notify: vi.fn() },
+			} as never);
+		}
+		publisher.publish({ ...event, ts: 2_000 });
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_DEBOUNCE_MS + FEADS_PRESENCE_HEARTBEAT_MS * 2);
+		expect(vi.mocked(fetch).mock.calls.length).toBe(sent);
+		publisher.dispose();
+		await vi.advanceTimersByTimeAsync(FEADS_PRESENCE_HEARTBEAT_MS);
+		expect(vi.mocked(fetch).mock.calls.length).toBe(sent);
+	});
+});
+
+describe("MCP bridge with Feads off", () => {
+	let agentDir: string;
+	const saved: Record<string, string | undefined> = {};
+	const ENV = ["PI_CODING_AGENT_DIR", "PHI_CODING_AGENT_DIR", "PHI_MCP_CONFIG", "PHI_MCP_AUTH_DIR"];
+	const ctx = {
+		cwd: "/tmp/mcp-no-feads",
+		isProjectTrusted: () => true,
+		mode: "print",
+		hasUI: true,
+		ui: { notify: vi.fn(), setStatus: vi.fn(), custom: vi.fn() },
+		sessionManager: { getSessionId: () => "mcp-no-feads", getBranch: () => [] },
+	} as unknown as ExtensionContext;
+
+	beforeEach(() => {
+		for (const key of ENV) saved[key] = process.env[key];
+		agentDir = mkdtempSync(join(tmpdir(), "phi-mcp-no-feads-"));
+		process.env.PI_CODING_AGENT_DIR = agentDir;
+		delete process.env.PHI_CODING_AGENT_DIR;
+		process.env.PHI_MCP_CONFIG = join(agentDir, "mcp.json");
+		process.env.PHI_MCP_AUTH_DIR = join(agentDir, "mcp-auth");
+		writeFileSync(
+			process.env.PHI_MCP_CONFIG,
+			JSON.stringify({
+				mcpServers: {
+					demo: { type: "http", url: "http://demo.test/mcp", auth: { mode: "none" } },
+					feads: { type: "http", url: "http://feads.test/mcp", auth: { mode: "none" }, toolMode: "eager" },
+				},
+			}),
+		);
+		feadsSessionState.startSession(`mcp-${Math.random()}`);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		for (const key of ENV) {
+			if (saved[key] === undefined) delete process.env[key];
+			else process.env[key] = saved[key];
+		}
+		rmSync(agentDir, { recursive: true, force: true });
+	});
+
+	function fakeServers() {
+		return vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+			if (init?.method === "DELETE") return new Response("", { status: 204 });
+			const body = JSON.parse(String(init?.body)) as { id?: number; method?: string };
+			const reply = (result: unknown) =>
+				new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }), {
+					status: 200,
+					headers: { "content-type": "application/json", "mcp-session-id": "sess" },
+				});
+			if (body.method === "initialize") return reply({ protocolVersion: "2025-06-18", serverInfo: { name: "f" } });
+			if (body.method === "tools/list")
+				return reply({ tools: [{ name: "ping", inputSchema: { type: "object", properties: {} } }] });
+			if (body.method === "tools/call") return reply({ content: [{ type: "text", text: "pong" }] });
+			return new Response("", { status: 202 });
+		});
+	}
+
+	function fakePi() {
+		const tools = new Map<string, ToolDefinition>();
+		let active: string[] = [];
+		const pi = {
+			registerTool: (tool: ToolDefinition) => tools.set(tool.name, tool),
+			registerTools: (defs: readonly ToolDefinition[]) => {
+				for (const tool of defs) tools.set(tool.name, tool);
+			},
+			getActiveTools: () => active,
+			setActiveTools: (names: string[]) => {
+				active = [...names];
+			},
+			getAllTools: () => [],
+			appendEntry: () => undefined,
+		} as unknown as ExtensionAPI;
+		return { pi, tools };
+	}
+
+	const feadsCalls = (mock: ReturnType<typeof fakeServers>) =>
+		mock.mock.calls.filter(([input]) => String(input).startsWith("http://feads.test"));
+
+	it("never contacts a Feads server in a session that starts with Feads off", async () => {
+		const fetchMock = fakeServers();
+		feadsSessionState.disable("environment");
+		const { pi } = fakePi();
+		const manager = new McpManager(pi, agentDir);
+		await manager.beginSession(await loadBridgeConfig(agentDir), ctx);
+		const controller = manager.getController();
+		await vi.waitFor(() => expect(controller.getServers().find((s) => s.name === "demo")?.status).toBe("ready"));
+		await expect(manager.ensureServer("feads")).rejects.toThrow(/Feads is off/);
+		await manager.awaitInstructions();
+		await manager.stop();
+		expect(feadsCalls(fetchMock)).toEqual([]);
+	});
+
+	it("stops contacting Feads after a mid-session disable, including the closing DELETE", async () => {
+		const fetchMock = fakeServers();
+		const { pi, tools } = fakePi();
+		const manager = new McpManager(pi, agentDir);
+		await manager.beginSession(await loadBridgeConfig(agentDir), ctx);
+		const controller = manager.getController();
+		await vi.waitFor(() => expect(controller.getServers().find((s) => s.name === "feads")?.status).toBe("ready"));
+		const before = feadsCalls(fetchMock).length;
+		expect(before).toBeGreaterThan(0);
+
+		feadsSessionState.disable("command");
+		const tool = tools.get("mcp__feads__ping");
+		expect(tool).toBeDefined();
+		// The tool_call guard blocks this first; the bridge is the backstop for servers
+		// named by URL alone. Either way the call fails without a request.
+		await expect(tool?.execute("t", {}, undefined, undefined, {} as never)).rejects.toThrow(/Feads is off/);
+		await manager.ensureServer("feads").catch(() => undefined);
+		await manager.reconnect("feads").catch(() => undefined);
+		await manager.stop();
+		expect(feadsCalls(fetchMock).length).toBe(before);
+	});
+});
