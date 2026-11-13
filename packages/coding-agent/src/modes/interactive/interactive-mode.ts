@@ -540,6 +540,9 @@ export class InteractiveMode {
 	// Tool output expansion state
 	private toolOutputExpanded = false;
 
+	/** Tail of the queue of extension programs that own the terminal (`ctx.ui.runInTerminal`), one at a time. */
+	private terminalHandoff: Promise<unknown> = Promise.resolve();
+
 	// Thinking block visibility state
 	private hideThinkingBlock = false;
 	private outputPad = 1;
@@ -2873,7 +2876,31 @@ export class InteractiveMode {
 			},
 			getToolsExpanded: () => this.toolOutputExpanded,
 			setToolsExpanded: (expanded) => this.setToolsExpanded(expanded),
+			runInTerminal: (run) => this.runExtensionInTerminal(run),
 		};
+	}
+
+	/** `ctx.ui.runInTerminal`: queue behind any program that already owns the terminal. */
+	private runExtensionInTerminal<T>(run: () => Promise<T>): Promise<T> {
+		const next = this.terminalHandoff.then(() => this.handOffTerminal(run));
+		this.terminalHandoff = next.catch(() => {});
+		return next;
+	}
+
+	/** Give the terminal to `run` (a full-screen program with inherited stdio), like the external editor. */
+	private async handOffTerminal<T>(run: () => Promise<T>): Promise<T> {
+		// With raw mode off, a Ctrl+C typed before the program sets up its own terminal modes would raise SIGINT in
+		// phi's process group too, and phi has no SIGINT handler in the TUI. Ignore it while the program runs.
+		const ignoreSigint = () => {};
+		process.on("SIGINT", ignoreSigint);
+		try {
+			this.ui.stop();
+			return await run();
+		} finally {
+			process.removeListener("SIGINT", ignoreSigint);
+			this.ui.start();
+			this.ui.requestRender(true);
+		}
 	}
 
 	/**

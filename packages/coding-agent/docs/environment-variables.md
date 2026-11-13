@@ -125,6 +125,9 @@ phi reads the `PHI_*` spelling first and falls back to the `PI_*` one where both
 | `PI_SUBAGENT_ISOLATION` | `off`/`0`/`false` spawns subagents without the systemd cgroup isolation for the whole process tree |
 | `PI_SUBAGENT_WORKER_CAP` | Worker-count hint exported to isolated subagents (also fills `VITEST_MAX_*` and `PYTEST_XDIST_AUTO_NUM_WORKERS` when unset) |
 | `PI_STALL_GUARD` | `off` disables the stall guard |
+| `PI_TUI_MODE` | `1`/`true`/`on`/`yes` when a person reads phi's own terminal UI (Forca panes, tmux, a plain shell): switches terminal-specific tool descriptions and output, and offers `inline_display` |
+| `PHI_INLINE_DISPLAY` | `0`/`false`/`off`/`no` stops offering the `inline_display` tool in terminal mode. See [Inline Display](inline-display.md) |
+| `PHI_EXACT_TERMINAL` | Path of the `exact-terminal` binary `inline_display` renders Contract apps with; default `~/.pi/agent/inline-display/bin/exact-terminal`, then `PATH` |
 | `PI_NO_FEADS` | `1` disables the built-in feads agent integration for the session |
 | `PHI_NO_OPTMEM` | `1` makes OptMem read-only for the session and everything it starts (what `/no-optmem` sets); a process launched with it cannot lift it. See [OptMem read-only](../../../docs/no-optmem.md) |
 | `PHI_MEMORY` / `PI_MEMORY` | `0`/`false` disables the built-in memory extension (same as `--no-memory`); see [Memory](memory.md) |

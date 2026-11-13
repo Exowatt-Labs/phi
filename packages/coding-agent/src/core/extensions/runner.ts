@@ -612,8 +612,16 @@ export class ExtensionRunner {
 	}
 
 	private wrapUIPromptContext(ui: ExtensionUIContext): ExtensionUIContext {
+		const runInTerminal = ui.runInTerminal?.bind(ui);
 		return {
 			...ui,
+			// A program that owns the terminal is waiting on the user like a dialog; absent stays absent.
+			...(runInTerminal
+				? {
+						runInTerminal: <T>(run: () => Promise<T>): Promise<T> =>
+							this.withUIPrompt("custom", "terminal", () => runInTerminal(run)),
+					}
+				: {}),
 			// Spreading would snapshot the host's `theme` getter; keep it live.
 			get theme() {
 				return ui.theme;

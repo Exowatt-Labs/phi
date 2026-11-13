@@ -34,6 +34,7 @@ nav:
   - OptMem read-only (/no-optmem): no-optmem.md
   - Workspace state — how a session says it is done: workspace-state.md
   - Tool display: tool-display.md
+  - Inline display — frames in the transcript: inline-display.md
   - Fork guide:
       - We own phi — change it, then ship it: fork/ownership-and-shipping.md
       - Exowatt delta: fork/exowatt-delta.md

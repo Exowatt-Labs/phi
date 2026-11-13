@@ -22,6 +22,7 @@ through the self-hosted LiteLLM gateway.
 | Running subagents / swarms from phi | [Subagents and watchdog](fork/subagents.md) |
 | Understanding turn-stall recovery | [Stall guard v4](fork/stall-guard.md) |
 | Seeing what an agent is waiting on (renders, CI, replies) | [Waiting on](fork/waiting-on.md) |
+| Letting the agent show charts, tables and dashboards inline in the terminal | [Inline display](inline-display.md) |
 | Moving a session to another computer from the phone, queued messages, Send now | [Remote: transfer, queue, command usage](fork/remote-transfer.md) |
 | Understanding context-budget checkpoints | [Context budget and checkpoints](fork/context-budget.md) |
 | Pulling in upstream changes | [Upstream sync](fork/upstream-sync.md) |

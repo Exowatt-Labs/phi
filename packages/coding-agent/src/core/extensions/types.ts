@@ -304,6 +304,14 @@ export interface ExtensionUIContext {
 
 	/** Set tool output expansion state. */
 	setToolsExpanded(expanded: boolean): void;
+
+	/**
+	 * Hand the terminal to `run` until its promise settles, for a full-screen program spawned with inherited stdio.
+	 * The TUI stops (raw mode off, input released, cursor shown) and is restored and fully redrawn afterwards, as for
+	 * the external editor. Calls are serialized. Only the interactive terminal UI provides it; RPC, JSON and print
+	 * modes leave it undefined, so check before calling.
+	 */
+	runInTerminal?<T>(run: () => Promise<T>): Promise<T>;
 }
 
 // ============================================================================

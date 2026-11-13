@@ -48,6 +48,10 @@
               "path": "tool-display.md"
             },
             {
+              "title": "Show Frames Inline",
+              "path": "inline-display.md"
+            },
+            {
               "title": "Run Pi Safely",
               "path": "security.md"
             },

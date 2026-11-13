@@ -4,6 +4,7 @@ import codemodeExtension from "./codemode/index.ts";
 import contextBudgetExtension from "./context-budget/index.ts";
 import feadsAgentExtension from "./feads-agent/index.ts";
 import hubExtension from "./hub/index.ts";
+import inlineDisplayExtension from "./inline-display/index.ts";
 import llamaExtension from "./llama/index.ts";
 import loopExtension from "./loop/index.ts";
 import mcpExtension from "./mcp/index.ts";
@@ -48,6 +49,8 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "remote", factory: remoteExtension, hidden: true },
 	{ name: "loop", factory: loopExtension, hidden: true },
 	{ name: "waiting", factory: waitingExtension, hidden: true },
+	// `inline_display`: paints frames (colored output, exact Contract apps) in the transcript; PI_TUI_MODE only.
+	{ name: "inline-display", factory: inlineDisplayExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },
 	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true },
