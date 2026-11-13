@@ -224,51 +224,102 @@ class OAuthAuthorizer implements McpAuthorizer {
 			// Inside the `try`: this runs with the refresh lock held, so anything that
 			// throws before the `finally` would strand it for the rest of the process.
 			try {
-				this.audit({ event: "refresh.start", mode, refreshToken: fingerprint(refreshToken) });
-				const renewed = await refreshTokens(discovery.metadata, client, refreshToken, discovery.resource, options);
-				await this.persistTokens(store, renewed);
-				this.audit({
-					event: "refresh.ok",
-					mode,
-					refreshToken: fingerprint(refreshToken),
-					newRefreshToken: fingerprint(renewed.refresh_token),
-					// A rotating server invalidates the token every other process still holds.
-					rotated: renewed.refresh_token !== undefined && renewed.refresh_token !== refreshToken,
-					...this.tokenFacts(renewed),
-				});
-				this.options.notice?.(`mcp: ${this.options.serverName} OAuth token renewed.`, "info");
-				return true;
-			} catch (error) {
-				this.failure = describeOAuthFailure(error);
-				this.audit({
-					event: "refresh.failed",
-					mode,
-					refreshToken: fingerprint(refreshToken),
-					...failureFacts(error),
-				});
-				if (!isCredentialRejection(error)) return false;
-
-				// "Rejected" does not always mean "dead". On a rotating server it also
-				// means another process got there first, in which case the store now
-				// holds a *working* credential that this session must not delete.
-				// It must also differ from the access token the server just refused:
-				// a peer that rotated only the refresh token leaves the dead bearer in
-				// place, and re-adopting it would retry straight back into the 401.
-				const replacement = await store.readTokens();
-				if (
-					replacement?.refresh_token !== refreshToken &&
-					this.adopt(replacement, {
-						requireDifferentFrom: mode === "unauthorized" ? this.sentAccessToken : undefined,
-						requireFresh: true,
-					})
-				) {
-					this.audit({ event: "token.adopted", mode, detail: "after-rejection", ...this.tokenFacts(replacement) });
-					return true;
+				// The store is the shared source of truth. A long-lived session's
+				// in-memory refresh token goes stale the moment a peer rotates it, and
+				// the peer's disk copy is skipped by the adopt checks above whenever its
+				// access token has also expired. Presenting the stale one is rejected
+				// outright, or — on a server with one-reuse grace — redeems the previous
+				// token and invalidates the peer's current one. So refresh with the
+				// stored refresh token whenever there is one.
+				const latest = await store.readTokens().catch(() => undefined);
+				let credential = this.tokens ?? (this.isUsable(stored) ? stored : undefined);
+				let presented = refreshToken;
+				let detail: string | undefined;
+				if (this.isUsable(latest) && latest.refresh_token) {
+					if (latest.refresh_token !== refreshToken) detail = "disk-refresh-token";
+					presented = latest.refresh_token;
+					credential = latest;
 				}
-				// Nothing newer on disk: the refresh token really is dead for every
-				// session, so drop it rather than making each new one pay for the
-				// same rejection.
-				await this.discardTokens(store);
+
+				// At most two attempts: the first, and one retry with a newer refresh
+				// token a peer wrote while the first was being refused.
+				for (let attempt = 0; attempt < 2; attempt++) {
+					try {
+						this.audit({ event: "refresh.start", mode, detail, refreshToken: fingerprint(presented) });
+						const renewed = await refreshTokens(
+							discovery.metadata,
+							client,
+							presented,
+							discovery.resource,
+							options,
+						);
+						await this.persistTokens(store, renewed);
+						this.audit({
+							event: "refresh.ok",
+							mode,
+							detail,
+							refreshToken: fingerprint(presented),
+							newRefreshToken: fingerprint(renewed.refresh_token),
+							// A rotating server invalidates the token every other process still holds.
+							rotated: renewed.refresh_token !== undefined && renewed.refresh_token !== presented,
+							...this.tokenFacts(renewed),
+						});
+						this.options.notice?.(`mcp: ${this.options.serverName} OAuth token renewed.`, "info");
+						return true;
+					} catch (error) {
+						this.failure = describeOAuthFailure(error);
+						this.audit({
+							event: "refresh.failed",
+							mode,
+							detail,
+							refreshToken: fingerprint(presented),
+							...failureFacts(error),
+						});
+						if (!isCredentialRejection(error)) return false;
+
+						// "Rejected" does not always mean "dead". On a rotating server it also
+						// means another process got there first, in which case the store now
+						// holds a *working* credential that this session must not delete.
+						// It must also differ from the access token the server just refused:
+						// a peer that rotated only the refresh token leaves the dead bearer in
+						// place, and re-adopting it would retry straight back into the 401.
+						const replacement = await store.readTokens();
+						if (
+							replacement?.refresh_token !== presented &&
+							this.adopt(replacement, {
+								requireDifferentFrom: mode === "unauthorized" ? this.sentAccessToken : undefined,
+								requireFresh: true,
+							})
+						) {
+							this.audit({
+								event: "token.adopted",
+								mode,
+								detail: "after-rejection",
+								...this.tokenFacts(replacement),
+							});
+							return true;
+						}
+						// A peer rotated while this refresh was being refused, but its access
+						// token has already expired too: its refresh token is still the live
+						// one, so spend exactly one more attempt on it before giving up.
+						if (
+							attempt === 0 &&
+							this.isUsable(replacement) &&
+							replacement.refresh_token &&
+							replacement.refresh_token !== presented
+						) {
+							presented = replacement.refresh_token;
+							credential = replacement;
+							detail = "retry-newer-disk-token";
+							continue;
+						}
+						// Nothing newer on disk: the refresh token really is dead for every
+						// session, so drop it rather than making each new one pay for the
+						// same rejection.
+						await this.discardTokens(store, credential);
+						break;
+					}
+				}
 			} finally {
 				await slot.release?.();
 			}
@@ -516,10 +567,15 @@ class OAuthAuthorizer implements McpAuthorizer {
 		});
 	}
 
-	private async discardTokens(store: CredentialStore): Promise<void> {
-		const dead = this.tokens?.access_token;
+	/**
+	 * `credential` names the token set whose refresh token was refused, which may
+	 * be the stored one rather than the one this session holds in memory.
+	 */
+	private async discardTokens(store: CredentialStore, credential?: OAuthTokens): Promise<void> {
+		const dead = credential?.access_token ?? this.tokens?.access_token;
 		this.audit({ event: "tokens.discarded", accessToken: fingerprint(dead) });
 		if (this.tokens) this.rejected.add(this.tokens.access_token);
+		if (credential) this.rejected.add(credential.access_token);
 		this.tokens = undefined;
 		this.tokensPromise = Promise.resolve(undefined);
 		// Compare-and-delete: a peer — or an older phi that does not take the refresh
