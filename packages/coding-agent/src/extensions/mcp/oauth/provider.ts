@@ -249,10 +249,11 @@ class OAuthAuthorizer implements McpAuthorizer {
 					this.options.clientId ? client : ((await store.readClientInfo().catch(() => undefined)) ?? client);
 				const memoryIsNewer = this.memoryAheadOfStore && this.tokens?.refresh_token !== undefined;
 				if (!memoryIsNewer && this.isUsable(latest) && latest.refresh_token) {
-					if (latest.refresh_token !== refreshToken) {
-						detail = "disk-refresh-token";
-						refreshClient = await storedClient();
-					}
+					if (latest.refresh_token !== refreshToken) detail = "disk-refresh-token";
+					// Any refresh token this session did not obtain itself (including one
+					// read from disk at the start of this recovery) pairs with the stored
+					// client, not one cached from an earlier login.
+					if (latest.refresh_token !== this.tokens?.refresh_token) refreshClient = await storedClient();
 					presented = latest.refresh_token;
 					credential = latest;
 				}
@@ -331,10 +332,19 @@ class OAuthAuthorizer implements McpAuthorizer {
 							detail = "retry-newer-disk-token";
 							continue;
 						}
-						// Nothing newer on disk: the refresh token really is dead for every
-						// session, so drop it rather than making each new one pay for the
-						// same rejection.
-						await this.discardTokens(store, credential);
+						// The retry was refused too. If a peer wrote yet another refresh
+						// token meanwhile, it was never presented: leave it on disk for the
+						// next recovery and forget only this session's copy. The store
+						// compares access tokens alone, so deleting here could take a
+						// refresh-only rotation that shares the refused bearer with it.
+						const newerOnDisk =
+							this.isUsable(replacement) &&
+							replacement.refresh_token !== undefined &&
+							replacement.refresh_token !== presented;
+						// Otherwise nothing newer is on disk: the refresh token really is dead
+						// for every session, so drop it rather than making each new one pay
+						// for the same rejection.
+						await this.discardTokens(store, credential, newerOnDisk ? replacement : undefined);
 						break;
 					}
 				}
@@ -591,16 +601,25 @@ class OAuthAuthorizer implements McpAuthorizer {
 
 	/**
 	 * `credential` names the token set whose refresh token was refused, which may
-	 * be the stored one rather than the one this session holds in memory.
+	 * be the stored one rather than the one this session holds in memory. With
+	 * `keep`, a newer stored credential that was never presented, only this
+	 * session's copy is forgotten and the store is left alone.
 	 */
-	private async discardTokens(store: CredentialStore, credential?: OAuthTokens): Promise<void> {
+	private async discardTokens(store: CredentialStore, credential?: OAuthTokens, keep?: OAuthTokens): Promise<void> {
 		const dead = credential?.access_token ?? this.tokens?.access_token;
-		this.audit({ event: "tokens.discarded", accessToken: fingerprint(dead) });
-		if (this.tokens) this.rejected.add(this.tokens.access_token);
-		if (credential) this.rejected.add(credential.access_token);
+		this.audit({
+			event: "tokens.discarded",
+			accessToken: fingerprint(dead),
+			...(keep ? { detail: "kept-newer-disk-token" } : {}),
+		});
+		for (const refused of [this.tokens, credential]) {
+			// A refresh-only rotation keeps the bearer, which must stay usable with it.
+			if (refused && refused.access_token !== keep?.access_token) this.rejected.add(refused.access_token);
+		}
 		this.tokens = undefined;
 		this.memoryAheadOfStore = false;
 		this.tokensPromise = Promise.resolve(undefined);
+		if (keep) return;
 		// Compare-and-delete: a peer — or an older phi that does not take the refresh
 		// lock — may have written working tokens since this session read them, and
 		// those are precisely the ones worth keeping.

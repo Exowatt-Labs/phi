@@ -1133,7 +1133,44 @@ describe("MCP native OAuth", () => {
 		expect(events.filter((event) => event.event === "tokens.discarded")).toHaveLength(1);
 		expect(events.filter((event) => event.event === "refresh.failed")).toHaveLength(2);
 		expect(authorizer.describeFailure()).toMatch(/cannot open a browser/);
+		// r3 landed after the retry and was never presented, so it stays for the
+		// next recovery instead of being deleted with the refused credential.
+		await expect(store.readTokens()).resolves.toMatchObject({ refresh_token: "r3" });
+		expect(events).toContainEqual(
+			expect.objectContaining({ event: "tokens.discarded", detail: "kept-newer-disk-token" }),
+		);
 		expect(() => statSync(store.paths.lock)).toThrow();
+		await transport.close();
+	});
+
+	it("keeps a refresh-only rotation that shares the refused bearer when the retry is refused", async () => {
+		let store: CredentialStore | undefined;
+		const fake = await startFake({
+			accessToken: "server-side-only",
+			refreshToken: "r9",
+			refreshRejected: true,
+			// The peer rotates only the refresh token, so a2 is on disk with both r2 and r3.
+			onRefreshRequest: async () => {
+				const n = fake.refreshTokens.length + 1;
+				await store?.writeTokens({ access_token: "a2", refresh_token: `r${n}`, expires_at: Date.now() - 1_000 });
+			},
+		});
+		store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "a1", refresh_token: "r1", expires_at: Date.now() + 600_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer } = authorizerFor(fake, { store, interactive: false });
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow();
+
+		expect(fake.refreshTokens).toEqual(["r1", "r2"]);
+		await expect(store.readTokens()).resolves.toMatchObject({ access_token: "a2", refresh_token: "r3" });
+		// And it is still usable: the next recovery presents it.
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow();
+		expect(fake.refreshTokens.slice(0, 3)).toEqual(["r1", "r2", "r3"]);
 		await transport.close();
 	});
 
