@@ -16,6 +16,7 @@ import hubExtension from "../src/extensions/hub/index.ts";
 import { InstructionsProvider, renderInstructionsBlock } from "../src/extensions/hub/instructions.ts";
 import { enabledModelBundlePaths } from "../src/extensions/hub/model-bundles.ts";
 import { findModelsConfigViolations } from "../src/extensions/hub/models-guard.ts";
+import { formatConfigFindingsSummary } from "../src/extensions/hub/operations.ts";
 import { bundleVersionDir, createHubPaths } from "../src/extensions/hub/paths.ts";
 import { bundleKey, formatBundleRef, isSafeRefSegment, parseBundleRef } from "../src/extensions/hub/refs.ts";
 import { assertNoSecrets, findSecretViolation, isForbiddenBundleFileName } from "../src/extensions/hub/secrets.ts";
@@ -60,6 +61,7 @@ import {
 	validateBundleFilePath,
 } from "../src/extensions/hub/store.ts";
 import {
+	formatStartupNotice,
 	formatStartupStatus,
 	type StartupCheckOutcome,
 	shouldAutoUpdate,
@@ -878,6 +880,59 @@ describe("startup check reporting", () => {
 		).toBe("hub: 1 update(s) available — /hub update");
 
 		expect(formatStartupStatus(outcome({}))).toBeUndefined();
+	});
+
+	it("adds a config-check line under an auto-updated bundle with findings", () => {
+		const dir = join(root, "hub", "bundles", "exowatt", "rules", "v2");
+		const notice = formatStartupNotice(
+			outcome({
+				applied: [
+					{
+						key: "exowatt/rules",
+						fromVersion: 1,
+						toVersion: 2,
+						ok: true,
+						path: dir,
+						configFindings: [
+							{
+								severity: "error",
+								kind: "skill",
+								path: join(dir, "skills", "rules", "SKILL.md"),
+								message: "description is required",
+							},
+						],
+					},
+				],
+			}),
+		);
+		expect(notice?.split("\n")).toContain(
+			"    exowatt/rules v2: phi config check found 1 error: skills/rules/SKILL.md: description is required (run phi config check for details)",
+		);
+	});
+});
+
+describe("config-check findings summary", () => {
+	it("is silent without findings and leads with the first error", () => {
+		expect(formatConfigFindingsSummary("farce/inline-display v7", [])).toBeUndefined();
+		expect(formatConfigFindingsSummary("farce/inline-display v7", undefined)).toBeUndefined();
+		expect(
+			formatConfigFindingsSummary("farce/inline-display v7", [
+				{ severity: "warning", kind: "theme", path: "/elsewhere/t.json", message: "unknown color" },
+				{ severity: "error", kind: "skill", path: "/elsewhere/SKILL.md", message: "description is required" },
+				{ severity: "error", kind: "skill", path: "/elsewhere/b/SKILL.md", message: "bad YAML" },
+			]),
+		).toBe(
+			"farce/inline-display v7: phi config check found 2 errors, 1 warning: description is required (run phi config check for details)",
+		);
+		expect(
+			formatConfigFindingsSummary(
+				"x/y v1",
+				[{ severity: "warning", kind: "prompt", path: "/b/prompts/p.md", message: "no description" }],
+				"/b",
+			),
+		).toBe(
+			"x/y v1: phi config check found 1 warning: prompts/p.md: no description (run phi config check for details)",
+		);
 	});
 });
 

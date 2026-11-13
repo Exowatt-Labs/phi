@@ -1,6 +1,7 @@
 import type { InlineExtension } from "../core/extensions/types.ts";
 import agentMailExtension from "./agent-mail/index.ts";
 import codemodeExtension from "./codemode/index.ts";
+import configGuardExtension from "./config-guard/index.ts";
 import contextBudgetExtension from "./context-budget/index.ts";
 import feadsAgentExtension from "./feads-agent/index.ts";
 import hubExtension from "./hub/index.ts";
@@ -54,6 +55,9 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },
 	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true },
+	// `nginx -t` for phi config: appends a config-check verdict to write/edit/bash results that touched it.
+	// Late, so the block lands after any other handler's rewrite of the same result. PHI_CONFIG_GUARD=0 opts out.
+	{ name: "config-guard", factory: configGuardExtension, hidden: true },
 	// OTLP telemetry (ported phi-otel; supersedes ~/.pi/agent/extensions/phi-otel and the hub bundle).
 	{ name: "telemetry", factory: telemetryExtension, hidden: true },
 ];

@@ -1,11 +1,18 @@
 import { rmdir, stat } from "fs/promises";
 import { hostname, userInfo } from "os";
-import { join } from "path";
+import { join, relative, sep } from "path";
 import { APP_NAME } from "../../config.ts";
+import {
+	type ConfigCheckResult,
+	type ConfigFinding,
+	type ConfigKind,
+	checkConfigPaths,
+	formatConfigCheck,
+} from "../../core/config-check.ts";
 import { FileSettingsStorage, type SettingsStorage } from "../../core/settings-manager.ts";
 import type { DeviceFlowStart, HubBundleSummary, HubProfile } from "./client.ts";
 import { HubClient, HubError } from "./client.ts";
-import { buildBundleFiles, type ExportCandidate, inferBundleKind } from "./export.ts";
+import { buildBundleFiles, type ExportCandidate, type ExportKind, inferBundleKind } from "./export.ts";
 import { type HubConfig, isHubToken, readHubConfig, resolveHubUrl, writeHubConfig } from "./hub-config.ts";
 import { InstructionsProvider } from "./instructions.ts";
 import { type HubLinkRepair, isBundleLinkable, repairHubPackageLinks, resolveBundleLinkIntent } from "./link-repair.ts";
@@ -42,6 +49,8 @@ import {
 
 /** Everything the hub operations need. Constructed once per session; no I/O in the constructor. */
 export interface HubEnvironment {
+	/** Session cwd; only used as the config checker's cwd (project config is never checked by the hub). */
+	cwd: string;
 	paths: HubPaths;
 	storage: SettingsStorage;
 	instructions: InstructionsProvider;
@@ -50,6 +59,7 @@ export interface HubEnvironment {
 export function createHubEnvironment(cwd: string, agentDir: string): HubEnvironment {
 	const paths = createHubPaths(agentDir);
 	return {
+		cwd,
 		paths,
 		storage: new FileSettingsStorage(cwd, agentDir),
 		instructions: new InstructionsProvider(paths),
@@ -280,6 +290,11 @@ export interface ImportResult {
 	previousVersion?: number;
 	hasSettingsFragment: boolean;
 	track: HubTrack;
+	/**
+	 * What `phi config check` says about the materialized version. Informational only: findings
+	 * never fail an import, and a checker crash leaves this empty.
+	 */
+	configFindings: ConfigFinding[];
 }
 
 export interface ImportOptions {
@@ -336,6 +351,7 @@ export async function importBundle(
 	await removeStoreDir(versionDir);
 	await materializeBundle(versionDir, files);
 	await writeProvenance(versionDir, { owner: ref.owner, slug: ref.slug, version });
+	const configFindings = await checkImportedBundle(env, versionDir);
 
 	const kinds = detectBundleKinds(files.map((file) => file.path));
 	const enabled = previous?.enabled ?? true;
@@ -389,7 +405,48 @@ export async function importBundle(
 		previousVersion: previous?.version,
 		hasSettingsFragment: kinds.includes("settings"),
 		track,
+		configFindings,
 	};
+}
+
+/** `phi config check` over a freshly materialized bundle version. Never throws. */
+async function checkImportedBundle(env: HubEnvironment, versionDir: string): Promise<ConfigFinding[]> {
+	try {
+		const result = await checkConfigPaths([versionDir], {
+			cwd: env.cwd,
+			agentDir: env.paths.agentDir,
+			includeProject: false,
+			kindHint: "bundle",
+		});
+		return result.findings;
+	} catch {
+		return [];
+	}
+}
+
+/**
+ * One line summarizing config-check findings for an imported/updated bundle, e.g.
+ * `farce/inline-display v7: phi config check found 1 error: skills/x/SKILL.md: description is
+ * required (run phi config check for details)`. Undefined when there are no findings.
+ */
+export function formatConfigFindingsSummary(
+	label: string,
+	findings: readonly ConfigFinding[] | undefined,
+	baseDir?: string,
+): string | undefined {
+	if (!findings || findings.length === 0) return undefined;
+	const errors = findings.filter((finding) => finding.severity === "error");
+	const warnings = findings.length - errors.length;
+	const counts = [
+		errors.length > 0 ? `${errors.length} error${errors.length === 1 ? "" : "s"}` : "",
+		warnings > 0 ? `${warnings} warning${warnings === 1 ? "" : "s"}` : "",
+	]
+		.filter(Boolean)
+		.join(", ");
+	const first = errors[0] ?? findings[0];
+	const inside = baseDir ? relative(baseDir, first.path) : "";
+	const where = inside && !inside.startsWith("..") ? `${inside.split(sep).join("/")}: ` : "";
+	return `${label}: phi config check found ${counts}: ${where}${first.message} (run phi config check for details)`;
 }
 
 /**
@@ -603,6 +660,78 @@ export interface PublishInput {
 	owner?: string;
 }
 
+/** Candidate kinds `phi config check` can verify statically. Extension code, instructions and synthesized settings fragments are not checked. */
+const CHECKED_EXPORT_KINDS: Partial<Record<ExportKind, ConfigKind>> = {
+	skills: "skill",
+	prompts: "prompt",
+	themes: "theme",
+	models: "models",
+};
+
+export const SKIP_CONFIG_CHECK_ENV = "PHI_SKIP_CONFIG_CHECK";
+
+function isConfigCheckSkipped(): boolean {
+	const value = process.env[SKIP_CONFIG_CHECK_ENV]?.trim().toLowerCase();
+	return value === "1" || value === "true" || value === "yes" || value === "on";
+}
+
+function plainFindings(findings: ConfigFinding[]): string {
+	return findings
+		.map((finding) => {
+			const line = finding.line === undefined ? "" : `:${finding.line}`;
+			return `${finding.severity}: ${finding.path}${line}: ${finding.message}`;
+		})
+		.join("\n");
+}
+
+/**
+ * The publish gate: a bundle that phi would complain about at startup never reaches the hub.
+ * Errors refuse the publish; warnings do not. A checker crash fails open (it says nothing about
+ * the bundle). `PHI_SKIP_CONFIG_CHECK=1` skips the gate.
+ */
+async function assertPublishableConfig(
+	env: HubEnvironment,
+	candidates: ExportCandidate[],
+	label: string,
+): Promise<void> {
+	if (isConfigCheckSkipped()) return;
+	const pathsByKind = new Map<ConfigKind, string[]>();
+	for (const candidate of candidates) {
+		const kindHint = CHECKED_EXPORT_KINDS[candidate.kind];
+		if (!kindHint || !candidate.sourcePath) continue;
+		pathsByKind.set(kindHint, [...(pathsByKind.get(kindHint) ?? []), candidate.sourcePath]);
+	}
+
+	const merged: ConfigCheckResult = { findings: [], checked: [], errorCount: 0, warningCount: 0 };
+	for (const [kindHint, paths] of pathsByKind) {
+		try {
+			const result = await checkConfigPaths(paths, {
+				cwd: env.cwd,
+				agentDir: env.paths.agentDir,
+				includeProject: false,
+				kindHint,
+			});
+			merged.findings.push(...result.findings);
+			merged.checked.push(...result.checked);
+		} catch {
+			// The checker failing says nothing about the bundle; publish proceeds.
+		}
+	}
+	merged.errorCount = merged.findings.filter((finding) => finding.severity === "error").length;
+	merged.warningCount = merged.findings.length - merged.errorCount;
+	if (merged.errorCount === 0) return;
+
+	let report: string;
+	try {
+		report = formatConfigCheck(merged, { color: false, tildify: true, verdict: false, summary: false }).trimEnd();
+	} catch {
+		report = plainFindings(merged.findings);
+	}
+	throw new HubError(
+		`Refusing to publish ${label}: phi config check found ${merged.errorCount} error(s).\n${report}\nFix them and publish again (override: ${SKIP_CONFIG_CHECK_ENV}=1).`,
+	);
+}
+
 export interface PublishResult {
 	key: string;
 	version: number;
@@ -627,12 +756,14 @@ export async function publishBundle(
 		config.handle = profile.handle;
 	}
 
-	const files = await buildBundleFiles(input.candidates);
-	const kind = input.kind ?? inferBundleKind(input.candidates);
 	const owner = input.owner?.trim() || config.handle;
 	if (!isSafeRefSegment(owner)) {
 		throw new HubError(`"${owner}" is not a valid owner handle.`);
 	}
+	await assertPublishableConfig(env, input.candidates, `${owner}/${input.slug}`);
+
+	const files = await buildBundleFiles(input.candidates);
+	const kind = input.kind ?? inferBundleKind(input.candidates);
 	await client.createBundle(
 		{
 			slug: input.slug,

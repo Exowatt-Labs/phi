@@ -97,6 +97,10 @@
               "path": "configuration.md"
             },
             {
+              "title": "Check Your Config",
+              "path": "config-check.md"
+            },
+            {
               "title": "Create Prompt Templates",
               "path": "prompt-templates.md"
             },

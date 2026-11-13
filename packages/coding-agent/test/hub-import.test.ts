@@ -9,10 +9,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadExtensions } from "../src/core/extensions/loader.ts";
+import type * as ConfigCheckModule from "../src/core/config-check.ts";
+import type { ConfigCheckResult, ConfigFinding, ConfigKind } from "../src/core/config-check.ts";
+import { createEventBus } from "../src/core/event-bus.ts";
+import { createExtensionRuntime, loadExtensionFromFactory, loadExtensions } from "../src/core/extensions/loader.ts";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { writeHubConfig } from "../src/extensions/hub/hub-config.ts";
+import hubExtension from "../src/extensions/hub/index.ts";
 import { repairHubPackageLinks } from "../src/extensions/hub/link-repair.ts";
 import { enabledModelBundlePaths } from "../src/extensions/hub/model-bundles.ts";
 import {
@@ -37,6 +41,25 @@ import {
 	type StartupCheckOutcome,
 	updateBundles,
 } from "../src/extensions/hub/updates.ts";
+
+// `phi config check` is mocked: these tests cover how the hub uses its verdict (the publish gate,
+// the import report), not the checks themselves. Every call is clean unless a test says otherwise.
+const configCheck = vi.hoisted(() => ({ checkConfigPaths: vi.fn(), formatConfigCheck: vi.fn() }));
+vi.mock("../src/core/config-check.ts", async (importOriginal) => ({
+	...(await importOriginal<typeof ConfigCheckModule>()),
+	checkConfigPaths: configCheck.checkConfigPaths,
+	formatConfigCheck: configCheck.formatConfigCheck,
+}));
+
+function checkResult(paths: string[], kind: ConfigKind, findings: ConfigFinding[] = []): ConfigCheckResult {
+	const errorCount = findings.filter((finding) => finding.severity === "error").length;
+	return {
+		findings,
+		checked: paths.map((path) => ({ kind, path })),
+		errorCount,
+		warningCount: findings.length - errorCount,
+	};
+}
 
 const TOKEN = `phk_${"a".repeat(40)}`;
 
@@ -180,6 +203,17 @@ async function startStubHub(): Promise<StubHub> {
 
 beforeEach(async () => {
 	vi.stubEnv("PHI_HUB_URL", "");
+	vi.stubEnv("PHI_SKIP_CONFIG_CHECK", "");
+	configCheck.checkConfigPaths
+		.mockReset()
+		.mockImplementation(async (paths: string[], options: { kindHint?: ConfigKind }) =>
+			checkResult(paths, options.kindHint ?? "skill"),
+		);
+	configCheck.formatConfigCheck
+		.mockReset()
+		.mockImplementation((result: ConfigCheckResult) =>
+			result.findings.map((finding) => `  ${finding.severity}: ${finding.path}: ${finding.message}`).join("\n"),
+		);
 	root = mkdtempSync(join(tmpdir(), "phi-hub-import-"));
 	agentDir = join(root, "agent");
 	projectDir = join(root, "project");
@@ -1010,5 +1044,319 @@ describe("publishing on behalf of an org", () => {
 		expect(hub.created.at(-1)).not.toHaveProperty("owner");
 		expect(hub.published.at(-1)?.path).toBe("felipe/mine");
 		expect(result).toMatchObject({ key: "felipe/mine", publishedToOrg: false });
+	});
+});
+
+describe("phi config check: publish gate", () => {
+	function skillCandidate(name = "review") {
+		const dir = join(agentDir, "skills", name);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Review checklist\n---\nBe strict.\n`);
+		return {
+			id: `skills/${name}`,
+			label: `skills/${name}`,
+			kind: "skills" as const,
+			target: `skills/${name}`,
+			sourcePath: dir,
+		};
+	}
+
+	function brokenSkill(path: string): ConfigCheckResult {
+		return checkResult([path], "skill", [
+			{
+				severity: "error",
+				kind: "skill",
+				path: join(path, "SKILL.md"),
+				line: 3,
+				message: "description exceeds 1024 characters (1036)",
+			},
+		]);
+	}
+
+	it("with the real checker, refuses the inline-display v5 YAML bug before upload", async () => {
+		const real = await vi.importActual<typeof ConfigCheckModule>("../src/core/config-check.ts");
+		configCheck.checkConfigPaths.mockImplementation(real.checkConfigPaths);
+		configCheck.formatConfigCheck.mockImplementation(real.formatConfigCheck);
+		const dir = join(agentDir, "skills", "inline-display");
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(
+			join(dir, "SKILL.md"),
+			'---\nname: inline-display\ndescription: Turn a TUI into a web page ("local web"): one script builds the HTML.\n---\n\nbody\n',
+		);
+
+		await expect(
+			publishBundle(env, {
+				slug: "inline-display",
+				title: "t",
+				description: "d",
+				candidates: [
+					{
+						id: "skills/inline-display",
+						label: "x",
+						kind: "skills",
+						target: "skills/inline-display",
+						sourcePath: dir,
+					},
+				],
+			}),
+		).rejects.toThrow(/Refusing to publish felipe\/inline-display[\s\S]*Nested mappings are not allowed/);
+		expect(hub.published).toHaveLength(0);
+	});
+
+	it("refuses a bundle with config errors and never reaches the hub", async () => {
+		const candidate = skillCandidate();
+		configCheck.checkConfigPaths.mockResolvedValueOnce(brokenSkill(candidate.sourcePath));
+
+		const failure: unknown = await publishBundle(env, {
+			slug: "mine",
+			title: "Broken",
+			description: "nope",
+			candidates: [candidate],
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+
+		expect(failure).toBeInstanceOf(Error);
+		expect((failure as Error).message.split("\n")).toEqual([
+			"Refusing to publish felipe/mine: phi config check found 1 error(s).",
+			`  error: ${join(candidate.sourcePath, "SKILL.md")}: description exceeds 1024 characters (1036)`,
+			"Fix them and publish again (override: PHI_SKIP_CONFIG_CHECK=1).",
+		]);
+		expect(configCheck.checkConfigPaths).toHaveBeenCalledWith(
+			[candidate.sourcePath],
+			expect.objectContaining({ agentDir, kindHint: "skill", includeProject: false }),
+		);
+		expect(configCheck.formatConfigCheck).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({ verdict: false, summary: false }),
+		);
+		expect(hub.created).toHaveLength(0);
+		expect(hub.published).toHaveLength(0);
+	});
+
+	it("publishes anyway with PHI_SKIP_CONFIG_CHECK=1", async () => {
+		vi.stubEnv("PHI_SKIP_CONFIG_CHECK", "1");
+		const candidate = skillCandidate();
+		configCheck.checkConfigPaths.mockResolvedValue(brokenSkill(candidate.sourcePath));
+
+		const result = await publishBundle(env, { slug: "mine", title: "t", description: "d", candidates: [candidate] });
+
+		expect(result.key).toBe("felipe/mine");
+		expect(configCheck.checkConfigPaths).not.toHaveBeenCalled();
+		expect(hub.published).toHaveLength(1);
+	});
+
+	it("does not block on warnings, or when the checker itself crashes", async () => {
+		const candidate = skillCandidate();
+		configCheck.checkConfigPaths.mockResolvedValueOnce(
+			checkResult([candidate.sourcePath], "skill", [
+				{ severity: "warning", kind: "skill", path: candidate.sourcePath, message: "name mismatch" },
+			]),
+		);
+		await publishBundle(env, { slug: "mine", title: "t", description: "d", candidates: [candidate] });
+		expect(hub.published).toHaveLength(1);
+
+		configCheck.checkConfigPaths.mockRejectedValueOnce(new Error("checker crashed"));
+		await publishBundle(env, { slug: "mine", title: "t", description: "d", candidates: [candidate] });
+		expect(hub.published).toHaveLength(2);
+	});
+
+	it("checks skills/prompts/themes/models by kind and skips extensions, instructions and settings", async () => {
+		const skill = skillCandidate();
+		mkdirSync(join(agentDir, "prompts"), { recursive: true });
+		writeFileSync(join(agentDir, "prompts", "fix.md"), "---\ndescription: fix\n---\nFix it.\n");
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(join(agentDir, "extensions", "tool.ts"), "export default () => {};\n");
+		writeFileSync(join(agentDir, "AGENTS.md"), "Be terse.\n");
+		writeFileSync(join(agentDir, "models.json"), JSON.stringify({ providers: {} }));
+
+		await publishBundle(env, {
+			slug: "mixed",
+			title: "Mixed",
+			description: "d",
+			candidates: [
+				skill,
+				{
+					id: "prompts/fix.md",
+					label: "prompts/fix.md",
+					kind: "prompts",
+					target: "prompts/fix.md",
+					sourcePath: join(agentDir, "prompts", "fix.md"),
+				},
+				{
+					id: "extensions/tool.ts",
+					label: "extensions/tool.ts",
+					kind: "extensions",
+					target: "extensions/tool.ts",
+					sourcePath: join(agentDir, "extensions", "tool.ts"),
+				},
+				{
+					id: "instructions/AGENTS.md",
+					label: "instructions/AGENTS.md",
+					kind: "instructions",
+					target: "instructions/AGENTS.md",
+					sourcePath: join(agentDir, "AGENTS.md"),
+				},
+				{
+					id: "models/models.json",
+					label: "models/models.json",
+					kind: "models",
+					target: "models/models.json",
+					sourcePath: join(agentDir, "models.json"),
+				},
+				{
+					id: "settings/settings.json",
+					label: "settings/settings.json",
+					kind: "settings",
+					target: "settings/settings.json",
+					files: [{ path: "settings/settings.json", content: Buffer.from("{}") }],
+				},
+			],
+		});
+
+		const calls = configCheck.checkConfigPaths.mock.calls.map(([paths, options]) => [
+			paths,
+			(options as { kindHint?: string }).kindHint,
+		]);
+		expect(calls).toEqual([
+			[[skill.sourcePath], "skill"],
+			[[join(agentDir, "prompts", "fix.md")], "prompt"],
+			[[join(agentDir, "models.json")], "models"],
+		]);
+		expect(hub.published).toHaveLength(1);
+	});
+
+	it("gates the hub_publish tool and /hub push, which both go through publishBundle", async () => {
+		vi.stubEnv("PHI_CODING_AGENT_DIR", agentDir);
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		const candidate = skillCandidate();
+		configCheck.checkConfigPaths.mockResolvedValue(brokenSkill(candidate.sourcePath));
+		const extension = await loadExtensionFromFactory(
+			hubExtension,
+			projectDir,
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:hub>",
+		);
+
+		const tool = extension.tools.get("hub_publish");
+		await expect(
+			tool?.definition.execute(
+				"call-1",
+				{ slug: "mine", title: "t", description: "d", items: [candidate.id] } as never,
+				undefined,
+				undefined,
+				{ cwd: projectDir } as never,
+			),
+		).rejects.toThrow(/Refusing to publish felipe\/mine: phi config check found 1 error/);
+
+		const notify = vi.fn();
+		const choices = [`[ ] ${candidate.label}`, "Done"];
+		const pushAnswers: Record<string, string> = { "Bundle slug (a-z0-9-)": "mine", Title: "Mine" };
+		const ui = {
+			notify,
+			setStatus: vi.fn(),
+			select: vi.fn(async () => choices.shift()),
+			input: vi.fn(async (title: string) => pushAnswers[title] ?? ""),
+			confirm: vi.fn(async () => true),
+		};
+		await extension.commands.get("hub")?.handler("push", { cwd: projectDir, hasUI: true, ui } as never);
+		expect(ui.confirm).toHaveBeenCalled();
+		expect(notify).toHaveBeenCalledWith(
+			expect.stringMatching(/^Refusing to publish felipe\/mine: phi config check/),
+			"error",
+		);
+
+		expect(hub.created).toHaveLength(0);
+		expect(hub.published).toHaveLength(0);
+	});
+});
+
+describe("phi config check: import report", () => {
+	function finding(path: string, severity: "error" | "warning" = "error"): ConfigFinding {
+		return { severity, kind: "skill", path, line: 2, message: "invalid YAML frontmatter: bad indentation" };
+	}
+
+	it("checks the materialized version and carries the findings without failing the import", async () => {
+		configCheck.checkConfigPaths.mockImplementation(async (paths: string[]) =>
+			checkResult(paths, "bundle", [finding(join(paths[0], "skills/routing/SKILL.md"))]),
+		);
+
+		const result = await importBundle(env, "felipe/routing");
+
+		expect(configCheck.checkConfigPaths).toHaveBeenCalledWith(
+			[result.path],
+			expect.objectContaining({ agentDir, kindHint: "bundle" }),
+		);
+		expect(result.configFindings).toEqual([finding(join(result.path, "skills/routing/SKILL.md"))]);
+		expect(readLinkedPackagePaths(env.storage)).toEqual([result.path]);
+	});
+
+	it("reports no findings for a clean bundle, and none when the checker crashes", async () => {
+		expect((await importBundle(env, "felipe/routing")).configFindings).toEqual([]);
+		configCheck.checkConfigPaths.mockRejectedValueOnce(new Error("checker crashed"));
+		expect((await importBundle(env, "felipe/routing")).configFindings).toEqual([]);
+	});
+
+	it("surfaces findings in the hub_import tool and /hub import", async () => {
+		vi.stubEnv("PHI_CODING_AGENT_DIR", agentDir);
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		configCheck.checkConfigPaths.mockImplementation(async (paths: string[]) =>
+			checkResult(paths, "bundle", [finding(join(paths[0], "skills/routing/SKILL.md"))]),
+		);
+		const extension = await loadExtensionFromFactory(
+			hubExtension,
+			projectDir,
+			createEventBus(),
+			createExtensionRuntime(),
+			"<inline:hub>",
+		);
+		const expected =
+			"felipe/routing v1: phi config check found 1 error: skills/routing/SKILL.md: invalid YAML frontmatter: bad indentation (run phi config check for details)";
+
+		const toolResult = await extension.tools
+			.get("hub_import")
+			?.definition.execute("call-1", { ref: "felipe/routing" } as never, undefined, undefined, {
+				cwd: projectDir,
+			} as never);
+		const text = (toolResult?.content[0] as { text: string }).text;
+		expect(text.split("\n")).toContain(expected);
+
+		const notify = vi.fn();
+		await extension.commands.get("hub")?.handler("import felipe/routing", {
+			cwd: projectDir,
+			hasUI: false,
+			ui: { notify, setStatus: vi.fn() },
+		} as never);
+		expect(notify).toHaveBeenCalledWith(expect.stringContaining(expected), "warning");
+	});
+
+	it("surfaces findings in /hub update and the startup auto-update notice", async () => {
+		await importBundle(env, "felipe/routing");
+		hub.latestVersion = 2;
+		hub.filesByVersion.set(2, [{ path: "skills/routing/SKILL.md", content: "v2" }]);
+		configCheck.checkConfigPaths.mockImplementation(async (paths: string[]) =>
+			checkResult(paths, "bundle", [
+				finding(join(paths[0], "skills/routing/SKILL.md"), "warning"),
+				finding(join(paths[0], "skills/routing/SKILL.md")),
+			]),
+		);
+		const line =
+			"felipe/routing v2: phi config check found 1 error, 1 warning: skills/routing/SKILL.md: invalid YAML frontmatter: bad indentation (run phi config check for details)";
+
+		const result = await updateBundles(env);
+		expect(result.applied[0]).toMatchObject({ ok: true, toVersion: 2, configFindings: expect.any(Array) });
+		expect(formatUpdateResult(result).split("\n")).toContain(`  ${line}`);
+
+		const outcome: StartupCheckOutcome = {
+			ran: true,
+			mode: "org",
+			available: [],
+			applied: result.applied,
+			deferred: [],
+			missing: [],
+		};
+		expect(formatStartupNotice(outcome)?.split("\n")).toContain(`    ${line}`);
 	});
 });

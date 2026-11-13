@@ -88,6 +88,8 @@ Malformed `SKILL.md` files and declared skills without descriptions are not load
 
 Run Pi from a location where the skill is discoverable, then inspect the startup diagnostics and `/skill:name` command. Run `/reload` after editing a skill during an active session.
 
+To check a skill without starting phi, run `phi config check path/to/SKILL.md`; it reports frontmatter, description and name problems with their line numbers (see [Check Your Config](config-check.md)).
+
 Use a [Pi package](packages.md) to distribute one or more skills through npm or git. Keep environment setup inside the skill and declare any required runtime dependencies in the package.
 
 For examples, see the [Anthropic skills collection](https://github.com/anthropics/skills) and [Pi skills collection](https://github.com/badlogic/pi-skills).

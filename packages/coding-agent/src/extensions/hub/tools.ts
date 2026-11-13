@@ -4,6 +4,7 @@ import type { AgentToolResult, ExtensionAPI } from "../../core/extensions/types.
 import { discoverExportCandidates } from "./export.ts";
 import type { HubEnvironment } from "./operations.ts";
 import {
+	formatConfigFindingsSummary,
 	formatSearchResults,
 	formatStatus,
 	hubStatus,
@@ -40,6 +41,7 @@ function describeImport(result: ImportResult): string {
 		result.kinds.includes("models")
 			? "It ships a models.json (models/models.json), layered beneath the user's own ~/.pi/agent/models.json after a reload. The recipient supplies their own credentials via auth.json/env/local config; the bundle carries none."
 			: "",
+		formatConfigFindingsSummary(`${result.key} v${result.version}`, result.configFindings, result.path) ?? "",
 	]
 		.filter(Boolean)
 		.join("\n");

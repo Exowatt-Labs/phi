@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { Markdown, type MarkdownTheme } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import lockfile from "proper-lockfile";
+import { CONFIG_CHECK_USAGE, runConfigCheckCommand } from "./cli/config-check-command.ts";
 import { selectConfig } from "./cli/config-selector.ts";
 import { createProjectTrustContext } from "./cli/project-trust.ts";
 import {
@@ -305,10 +306,14 @@ const CONFIG_COMMAND_USAGE = `${APP_NAME} config [-l] [--approve|--no-approve]`;
 function printConfigCommandHelp(): void {
 	console.log(`${chalk.bold("Usage:")}
   ${CONFIG_COMMAND_USAGE}
+  ${CONFIG_CHECK_USAGE}
 
 Open the resource configuration TUI to enable or disable package resources.
 Without -l, starts in global settings (~/${CONFIG_DIR_NAME}/agent/settings.json).
 Press Tab in the TUI to switch between global and project-local modes.
+
+\`${APP_NAME} config check\` checks the config the way phi loads it, without starting phi
+(like nginx -t). Run \`${APP_NAME} config check --help\` for details.
 
 Options:
   -l, --local       Edit project overrides (${CONFIG_DIR_NAME}/settings.json)
@@ -871,6 +876,12 @@ export async function handleConfigCommand(
 	const [command, ...rest] = args;
 	if (command !== "config") {
 		return false;
+	}
+
+	// `config check` only reads files: no settings manager, trust prompt, or extension loading.
+	if (rest[0] === "check") {
+		process.exitCode = await runConfigCheckCommand(rest.slice(1));
+		return true;
 	}
 
 	if (rest.includes("-h") || rest.includes("--help")) {

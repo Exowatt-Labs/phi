@@ -12,6 +12,7 @@ pi uninstall <source> [options]
 pi update [target] [options]
 pi list
 pi config [options]
+pi config check [paths...] [options]
 pi auth <check|print-api-key|print-bearer-token> [options]
 pi mcp <list|login|logout> [options]
 ```
@@ -265,6 +266,7 @@ See [Pi Packages](packages.md) for source formats, filtering, installation, and 
 | List configured packages | `pi list` |
 | Remove a package and its settings entry | `pi remove <source>` |
 | Configure which package resources load | `pi config` |
+| Check config the way phi loads it, without starting it | `pi config check` ([details](config-check.md)) |
 
 Add `--local` or `-l` to `install`, `remove`, `uninstall`, or `config` to use project settings instead of global settings.
 

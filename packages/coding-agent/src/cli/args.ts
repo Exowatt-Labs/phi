@@ -312,6 +312,7 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} update [source|self|phi]  Update ${APP_NAME}, extensions, or model catalogs
   ${APP_NAME} list                      List installed extensions from settings
   ${APP_NAME} config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
+  ${APP_NAME} config check [paths...]   Check config the way phi loads it, without starting it (like nginx -t)
   ${APP_NAME} auth token [options]      Print the Exowatt gateway key for external clients
   ${APP_NAME} auth <command>            Print credentials or check provider readiness
   ${APP_NAME} mcp <command>             Check MCP servers, sign in to or out of OAuth servers

@@ -141,6 +141,12 @@ interface PackageManagerOptions {
 	settingsManager: SettingsManager;
 	/** Names of built-in extensions, resolved as `builtin:<name>` extension resources. */
 	builtinExtensions?: string[];
+	/**
+	 * phi: resolve without side effects, for `phi config check`. Missing packages are skipped (never
+	 * installed or cloned), temporary git sources are not refreshed, and no npm/pnpm/bun process is
+	 * spawned, so a user package installed only in the legacy global npm root is not found.
+	 */
+	readOnly?: boolean;
 }
 
 type SourceScope = "user" | "project" | "temporary";
@@ -823,12 +829,14 @@ export class DefaultPackageManager implements PackageManager {
 	private globalNpmRoot: string | undefined;
 	private globalNpmRootCommandKey: string | undefined;
 	private progressCallback: ProgressCallback | undefined;
+	private readOnly: boolean;
 
 	constructor(options: PackageManagerOptions) {
 		this.cwd = resolvePath(options.cwd);
 		this.agentDir = resolvePath(options.agentDir);
 		this.settingsManager = options.settingsManager;
 		this.builtinExtensions = options.builtinExtensions ?? [];
+		this.readOnly = options.readOnly === true;
 	}
 
 	setProgressCallback(callback: ProgressCallback | undefined): void {
@@ -1306,7 +1314,7 @@ export class DefaultPackageManager implements PackageManager {
 			}
 
 			const installMissing = async (): Promise<boolean> => {
-				if (isOfflineModeEnabled()) return false;
+				if (isOfflineModeEnabled() || this.readOnly) return false;
 				if (!onMissing) {
 					await this.installParsedSource(parsed, resolvedScope);
 					return true;
@@ -1338,7 +1346,7 @@ export class DefaultPackageManager implements PackageManager {
 				if (!existsSync(installedPath)) {
 					const installed = await installMissing();
 					if (!installed) continue;
-				} else if (resolvedScope === "temporary" && !parsed.pinned && !isOfflineModeEnabled()) {
+				} else if (resolvedScope === "temporary" && !parsed.pinned && !isOfflineModeEnabled() && !this.readOnly) {
 					await this.refreshTemporaryGitSource(parsed, resolvedSource);
 				}
 				metadata.baseDir = installedPath;
@@ -2150,7 +2158,7 @@ export class DefaultPackageManager implements PackageManager {
 
 	private getNpmInstallPath(source: NpmSource, scope: SourceScope): string {
 		const managedPath = this.getManagedNpmInstallPath(source, scope);
-		if (scope !== "user" || existsSync(managedPath)) {
+		if (scope !== "user" || existsSync(managedPath) || this.readOnly) {
 			return managedPath;
 		}
 		const legacyPath = this.getLegacyGlobalNpmInstallPath(source);
