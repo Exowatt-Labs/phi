@@ -106,6 +106,11 @@ class OAuthAuthorizer implements McpAuthorizer {
 	/** Access tokens the server has already rejected, so a re-read cannot readopt them. */
 	private readonly rejected = new Set<string>();
 	private failure: string | undefined;
+	/**
+	 * Set when renewed tokens could not be written: the in-memory credential is
+	 * then newer than the store's, which must not supersede it.
+	 */
+	private memoryAheadOfStore = false;
 
 	constructor(options: OAuthAuthorizerOptions) {
 		this.options = options;
@@ -230,13 +235,24 @@ class OAuthAuthorizer implements McpAuthorizer {
 				// access token has also expired. Presenting the stale one is rejected
 				// outright, or — on a server with one-reuse grace — redeems the previous
 				// token and invalidates the peer's current one. So refresh with the
-				// stored refresh token whenever there is one.
+				// stored refresh token whenever there is one — unless this session's own
+				// rotation failed to reach the store, in which case memory is newer.
 				const latest = await store.readTokens().catch(() => undefined);
 				let credential = this.tokens ?? (this.isUsable(stored) ? stored : undefined);
 				let presented = refreshToken;
+				let refreshClient = client;
 				let detail: string | undefined;
-				if (this.isUsable(latest) && latest.refresh_token) {
-					if (latest.refresh_token !== refreshToken) detail = "disk-refresh-token";
+				// A stored refresh token belongs to the stored client, which a peer may
+				// have re-registered (a different callback port or redirect URI). An
+				// explicitly configured client is the same for everyone.
+				const storedClient = async (): Promise<OAuthClientInfo> =>
+					this.options.clientId ? client : ((await store.readClientInfo().catch(() => undefined)) ?? client);
+				const memoryIsNewer = this.memoryAheadOfStore && this.tokens?.refresh_token !== undefined;
+				if (!memoryIsNewer && this.isUsable(latest) && latest.refresh_token) {
+					if (latest.refresh_token !== refreshToken) {
+						detail = "disk-refresh-token";
+						refreshClient = await storedClient();
+					}
 					presented = latest.refresh_token;
 					credential = latest;
 				}
@@ -248,11 +264,12 @@ class OAuthAuthorizer implements McpAuthorizer {
 						this.audit({ event: "refresh.start", mode, detail, refreshToken: fingerprint(presented) });
 						const renewed = await refreshTokens(
 							discovery.metadata,
-							client,
+							refreshClient,
 							presented,
 							discovery.resource,
 							options,
 						);
+						this.client = refreshClient;
 						await this.persistTokens(store, renewed);
 						this.audit({
 							event: "refresh.ok",
@@ -310,6 +327,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 						) {
 							presented = replacement.refresh_token;
 							credential = replacement;
+							refreshClient = await storedClient();
 							detail = "retry-newer-disk-token";
 							continue;
 						}
@@ -562,9 +580,13 @@ class OAuthAuthorizer implements McpAuthorizer {
 		this.rejected.delete(tokens.access_token);
 		this.failure = undefined;
 		// A cache write failure costs a re-login later; it must not fail the session.
-		await store.writeTokens(tokens).catch(() => {
-			this.options.notice?.(`mcp: ${this.options.serverName} OAuth tokens could not be cached.`, "warning");
-		});
+		this.memoryAheadOfStore = !(await store.writeTokens(tokens).then(
+			() => true,
+			() => {
+				this.options.notice?.(`mcp: ${this.options.serverName} OAuth tokens could not be cached.`, "warning");
+				return false;
+			},
+		));
 	}
 
 	/**
@@ -577,6 +599,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 		if (this.tokens) this.rejected.add(this.tokens.access_token);
 		if (credential) this.rejected.add(credential.access_token);
 		this.tokens = undefined;
+		this.memoryAheadOfStore = false;
 		this.tokensPromise = Promise.resolve(undefined);
 		// Compare-and-delete: a peer — or an older phi that does not take the refresh
 		// lock — may have written working tokens since this session read them, and
@@ -593,6 +616,7 @@ class OAuthAuthorizer implements McpAuthorizer {
 		if (constraints.requireDifferentFrom && tokens.access_token === constraints.requireDifferentFrom) return false;
 		if (constraints.requireFresh && this.isExpired(tokens)) return false;
 		this.tokens = tokens;
+		this.memoryAheadOfStore = false;
 		this.tokensPromise = Promise.resolve(tokens);
 		this.failure = undefined;
 		return true;
