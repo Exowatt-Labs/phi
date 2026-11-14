@@ -914,7 +914,7 @@ export class SettingsManager {
 		const configuredModel = this.settings.compaction?.model;
 		if (configuredModel !== undefined) return configuredModel;
 		if (!contextAwareCompactionEnabled()) return undefined;
-		return sessionModelProvider === "anthropic" ? "anthropic/claude-sonnet-5:low" : "exowatt/sonnet:low";
+		return sessionModelProvider === "anthropic" ? "anthropic/claude-sonnet-5-5:low" : "exowatt/sonnet:low";
 	}
 
 	/** Resolve each token setting through model override, ordinary setting, then built-in default (adaptive keep-recent). */

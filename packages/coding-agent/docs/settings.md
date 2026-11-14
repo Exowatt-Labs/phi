@@ -103,7 +103,7 @@ CLI tool options override this setting for one invocation. `--tools` with only `
 | `compaction.reserveTokens` | number | `16384` | Free context tokens below which automatic compaction starts; phi's hard line is `effectiveWindow - reserveTokens`. |
 | `compaction.keepRecentTokens` | number | adaptive: max(`20000`, 10% of the effective window) | Recent tokens retained without summarization. |
 | `compaction.softCeilingTokens` | number | `PI_COMPACTION_SOFT_CEILING_TOKENS`, else `300000` | Caps the context window used for compaction thresholds; `0` uses the raw model window. |
-| `compaction.model` | string | session model | Summarization model as `provider/modelId[:thinkingLevel]`; when `PI_TUI_MODE=1` (unless `PI_CONTEXT_BUDGET=off`) and unset, Anthropic sessions default to `anthropic/claude-sonnet-5:low` and other providers to `exowatt/sonnet:low`. |
+| `compaction.model` | string | session model | Summarization model as `provider/modelId[:thinkingLevel]`; when `PI_TUI_MODE=1` (unless `PI_CONTEXT_BUDGET=off`) and unset, Anthropic sessions default to `anthropic/claude-sonnet-5-5:low` and other providers to `exowatt/sonnet:low`. |
 | `models.json` model `compaction.softCeilingTokens` | number | global `compaction.softCeilingTokens` | A model entry may set `compaction: { softCeilingTokens }`, which overrides the global `compaction.softCeilingTokens`. |
 | `compaction.modelOverrides` | object | None | Per-model token settings keyed by exact `provider/modelId`. |
 
