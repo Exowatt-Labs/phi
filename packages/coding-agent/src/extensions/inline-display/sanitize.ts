@@ -246,6 +246,35 @@ export function sanitizeAnsi(input: string, options: SanitizeOptions = {}): Sani
 	return { lines, truncated };
 }
 
+/** Textual spellings of ESC that a model or a script writes instead of the byte, when they open a CSI (`\x1b[`). */
+const TEXTUAL_ESC = /(?:\\x1[bB]|\\u001[bB]|\\u\{1[bB]\}|\\033|\\e|\^\[)(?=\[)/g;
+/** An SGR sequence whose ESC byte is missing: `[1m`, `[0m`, `[38;5;208m`. */
+const BARE_SGR = /\[((?:\d{1,3}(?:[;:]\d{1,3})*)?)m/g;
+
+/**
+ * Restore color codes whose ESC byte got lost: a model writing `ansi` by hand often emits `[1m…[0m` (the control
+ * character never makes it into the tool call) or a textual `\x1b[` / `\033[` / `\e[`. Painted as is, every code
+ * shows up as literal text and widens each row past the terminal. Only text with no real ESC at all is touched, and
+ * bare `[…m` codes only when there are at least two of them and one is a reset, so ordinary brackets survive.
+ */
+export function repairMissingEscapes(input: string): { text: string; repaired: number } {
+	if (input.includes(ESC)) return { text: input, repaired: 0 };
+	let repaired = 0;
+	let text = input.replace(TEXTUAL_ESC, () => {
+		repaired++;
+		return ESC;
+	});
+	const bare = [...text.matchAll(BARE_SGR)].filter((m) => m.index === 0 || text[m.index - 1] !== ESC);
+	if (bare.length >= 2 && bare.some((m) => isFullReset(m[1]))) {
+		text = text.replace(BARE_SGR, (match, _params: string, offset: number) => {
+			if (offset > 0 && text[offset - 1] === ESC) return match;
+			repaired++;
+			return `${ESC}${match}`;
+		});
+	}
+	return { text, repaired };
+}
+
 /** Visible text of a sanitized row (drops its SGR and OSC 8 sequences). */
 export function plainText(line: string): string {
 	// Sanitized rows only contain SGR (ESC [ … m) and OSC 8 (ESC ] … ESC \) sequences.

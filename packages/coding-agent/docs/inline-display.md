@@ -83,15 +83,19 @@ An app the user wants to click through:
 
 ## What the agent gets back
 
-The result the model reads starts with one line such as `Shown inline to the user (11 rows × 76 cols, laid out at 76 columns).`, followed by any notes (the frame was cut, it is wider than your terminal, the app timed out before it settled, the interactive session has ended) and then the frame as plain text. The agent uses it to check the layout and fix clipping or misaligned columns in another call. The plain frame is capped at 12 KB.
+The result the model reads starts with one line such as `Shown inline to the user (11 rows × 76 cols, laid out at 76 columns).`, followed by any notes (the frame was cut to 300 rows, color codes were repaired, the app timed out before it settled, the interactive session has ended) and then the frame as plain text. The agent uses it to check the layout and fix clipping or misaligned columns in another call. The plain frame is capped at 12 KB.
 
-Failures are error results: a Contract compile error comes back verbatim from `exact-terminal` (`source:6:12 [syntax-refused-idiom] ...`, with a message that says how to fix it), and so do a missing binary, a command that fails with no output, and output with nothing visible in it. A command that exits non-zero but prints to stdout is still shown, with a note.
+Failures are error results: a Contract compile error comes back verbatim from `exact-terminal` (`source:6:12 [syntax-refused-idiom] ...`, with a message that says how to fix it), and so do a missing binary, a command that fails with no output, and output with nothing visible in it.
+
+**Too wide is not shown.** A frame wider than the transcript (the terminal width minus the block's left pad) is refused instead of painted with its right edge cut off: the user sees one quiet line, `nothing was shown — the frame is 115 columns wide and the user's terminal fits 103.`, and the agent gets the widest row and how to fix it, then re-renders. A torn first frame followed by a good second one was the common failure before this.
+
+**Missing ESC bytes are repaired.** Models writing `ansi` by hand often lose the ESC control character, so `[1mTitle[0m` would paint the codes as literal text (and widen every row). For `ansi`, file and command frames that contain no real ESC at all, phi restores bare `[…m` codes (when there are at least two and one is a reset) and textual spellings followed by `[` (`\x1b`, `\u001b`, `\033`, `\e`, `^[`), and tells the agent in a note. Contract output is never touched. A command that exits non-zero but prints to stdout is still shown, with a note.
 
 The Contract host has no data module, so a Contract cannot read files or the network at run time: the agent bakes the data into `state` initializers. The host also assumes a dark terminal (`light-dark(a, b)` picks `b`, text without a color is pure white), so templates set `color="transparent"` on the root to use the terminal's own foreground.
 
 ## How frames are painted
 
-- Rows are painted as they are and never word-wrapped, because wrapping would tear box drawings apart. A row wider than the transcript is cut at the right edge, and a dim caption says so.
+- Rows are painted as they are and never word-wrapped, because wrapping would tear box drawings apart. A frame that is too wide is refused when the tool runs (see above); if the terminal is narrowed later, rows are cut at the right edge and a dim caption says so.
 - The frame is the result, so it shows in every [tool display](tool-display.md) mode, `minimal` included. While collapsed, frames longer than 60 rows show the first 60 and an expand hint; `ctrl+o` shows the rest.
 - The tool draws its own block (`renderShell: "self"`): the one-line header keeps the tool block background, the frame keeps its own colors.
 - Up to 300 rows and 64 KB of the sanitized frame are stored in the tool result's `details` (`ansi`, `rows`, `cols`, `title`, `mode`, `interactive`, `truncated`), so resumed sessions paint it again.

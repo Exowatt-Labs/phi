@@ -37,11 +37,20 @@ export const COLLAPSED_MAX_ROWS = 60;
 const ERROR_MAX_LINES = 12;
 const RESET = "\x1b[0m";
 
+/** Start of the error for a frame too wide to paint; the transcript shows it as one quiet line. */
+export const TOO_WIDE_PREFIX = "inline_display: nothing was shown";
+
 let lastTranscriptWidth: number | undefined;
+let lastOutputPad = 1;
 
 /** Width the transcript last gave an inline_display block, i.e. the terminal width as the TUI sees it. */
 export function transcriptWidth(): number | undefined {
 	return lastTranscriptWidth;
+}
+
+/** Columns a frame row can use without being cut: the transcript width minus the block's left pad. */
+export function frameAvailableWidth(): number | undefined {
+	return lastTranscriptWidth === undefined ? undefined : Math.max(1, lastTranscriptWidth - lastOutputPad);
 }
 
 /** Paints frame rows with a left pad, cut (never wrapped) at the available width, each row closed with a reset. */
@@ -126,6 +135,7 @@ export const inlineDisplayRenderers: ToolRenderers = {
 	renderShell: "self",
 	renderCall(args, theme: Theme, context) {
 		const bg = context.isPartial ? "toolPendingBg" : context.isError ? "toolErrorBg" : "toolSuccessBg";
+		lastOutputPad = Math.max(0, context.outputPad);
 		const box = new Box(context.outputPad, 0, (text: string) => theme.bg(bg, text));
 		const label = describeCall((args ?? {}) as Record<string, unknown>);
 		box.addChild(
@@ -142,6 +152,11 @@ export const inlineDisplayRenderers: ToolRenderers = {
 			.filter((c) => c.type === "text")
 			.map((c) => ("text" in c ? String(c.text) : ""))
 			.join("\n");
+		if (context.isError && text.startsWith(TOO_WIDE_PREFIX)) {
+			// The agent re-renders a narrower frame right away; the user only needs to know why this one is missing.
+			const line = plainText(sanitizeAnsi(text).lines[0] ?? "").replace("inline_display: ", "");
+			return new Text(theme.fg("muted", line), context.outputPad, 0);
+		}
 		if (context.isError) {
 			// Errors are prose (compile errors, stderr), so they wrap like other tool errors.
 			const lines = sanitizeAnsi(text).lines.map(plainText);

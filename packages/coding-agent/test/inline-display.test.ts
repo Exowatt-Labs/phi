@@ -37,7 +37,7 @@ import inlineDisplayExtension, {
 	resolveColumns,
 } from "../src/extensions/inline-display/index.ts";
 import { COLLAPSED_MAX_ROWS, inlineDisplayRenderers } from "../src/extensions/inline-display/render.ts";
-import { plainText, sanitizeAnsi } from "../src/extensions/inline-display/sanitize.ts";
+import { plainText, repairMissingEscapes, sanitizeAnsi } from "../src/extensions/inline-display/sanitize.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -356,6 +356,24 @@ describe("renderer", () => {
 		expect(stripAnsi(errorRows.join("\n"))).toContain("[syntax-refused-idiom]");
 		expect(errorRows.join("")).toContain(theme.fg("error", "x").split("x")[0]);
 
+		let tooWide = "";
+		try {
+			buildResult("x".repeat(120), { mode: "ansi" }, 100);
+		} catch (err) {
+			tooWide = (err as Error).message;
+		}
+		const quiet = inlineDisplayRenderers.renderResult?.(
+			{ content: [{ type: "text", text: tooWide }], details: {} },
+			{ expanded: false, display: "minimal", isPartial: false },
+			theme,
+			renderContext({ isError: true }),
+		);
+		const quietRows = quiet?.render(200) ?? [];
+		expect(quietRows.map((row) => stripAnsi(row).trimEnd())).toEqual([
+			" nothing was shown — the frame is 120 columns wide and the user's terminal fits 100.",
+		]);
+		expect(quietRows.join("")).not.toContain(theme.fg("error", "x").split("x")[0]);
+
 		const legacy = inlineDisplayRenderers.renderResult?.(
 			{
 				content: [{ type: "text", text: "Shown inline to the user (1 rows × 5 cols).\n\nhello" }],
@@ -369,6 +387,36 @@ describe("renderer", () => {
 	});
 });
 
+describe("repairMissingEscapes", () => {
+	it("restores SGR codes whose ESC byte was lost, and textual ESC spellings", () => {
+		expect(repairMissingEscapes("[1mBOLD[0m [90mgrey[0m")).toEqual({
+			text: `${ESC}[1mBOLD${ESC}[0m ${ESC}[90mgrey${ESC}[0m`,
+			repaired: 4,
+		});
+		expect(repairMissingEscapes("\\x1b[32mok\\033[0m \\e[1mb\\u001b[m").text).toBe(
+			`${ESC}[32mok${ESC}[0m ${ESC}[1mb${ESC}[m`,
+		);
+	});
+
+	it("leaves real escapes and ordinary brackets alone", () => {
+		const real = `${ESC}[1mx${ESC}[0m [1m`;
+		expect(repairMissingEscapes(real)).toEqual({ text: real, repaired: 0 });
+		for (const plain of ["a[0] and m[1]", "[0] m [x]m", "only one [1m here", "size [10m] [20m]"]) {
+			expect(repairMissingEscapes(plain)).toEqual({ text: plain, repaired: 0 });
+		}
+	});
+
+	it("repairs ansi, file and command frames and tells the model, but never Contract output", () => {
+		const raw = "[1mCRYSTALLIZE[0m [90m- the robot learns[0m";
+		const fixed = buildResult(raw, { mode: "ansi" }, 80);
+		expect(fixed.details.ansi).toBe(`${ESC}[1mCRYSTALLIZE${ESC}[0m ${ESC}[90m- the robot learns${ESC}[0m`);
+		expect(fixed.details.cols).toBe(30);
+		expect(fixed.content[0].text).toMatch(/4 color codes had no ESC character/);
+		expect(fixed.content[0].text).toContain("\nCRYSTALLIZE - the robot learns");
+		expect(buildResult(raw, { mode: "contract" }, 80).details.ansi).toBe(raw);
+	});
+});
+
 describe("buildResult", () => {
 	it("gives the model the plain frame with its size and notes", () => {
 		const result = buildResult(BOX, { mode: "contract", layoutColumns: 96, notes: ["Note."] }, 200);
@@ -378,10 +426,12 @@ describe("buildResult", () => {
 		expect(result.content[0].text).not.toContain(ESC);
 	});
 
-	it("warns when the frame is wider than the terminal, caps size, and rejects empty output", () => {
-		expect(buildResult("x".repeat(90), { mode: "ansi" }, 80).content[0].text).toMatch(
-			/wider than the user's terminal/,
+	it("refuses a frame wider than the terminal instead of painting it cut, caps size, and rejects empty output", () => {
+		expect(() => buildResult(`short\n${"x".repeat(90)}`, { mode: "ansi" }, 80)).toThrow(
+			/^inline_display: nothing was shown — the frame is 90 columns wide and the user's terminal fits 80\.\nShorten every row to at most 80 visible columns\. Widest row \(90 cols\): x{90}$/,
 		);
+		expect(() => buildResult("x".repeat(90), { mode: "command" }, 80)).toThrow(/it gets COLUMNS/);
+		expect(buildResult("x".repeat(80), { mode: "ansi" }, 80).details.cols).toBe(80);
 		const huge = Array.from({ length: 400 }, (_, i) => `${ESC}[38;2;1;2;3m${"█".repeat(200)} ${i}${ESC}[0m`).join(
 			"\n",
 		);

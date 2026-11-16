@@ -30,13 +30,15 @@ import {
 	runOnTerminal,
 } from "./exact.ts";
 import {
+	frameAvailableWidth,
 	INLINE_DISPLAY_TOOL,
 	type InlineDisplayDetails,
 	type InlineDisplayMode,
 	inlineDisplayRenderers,
+	TOO_WIDE_PREFIX,
 	transcriptWidth,
 } from "./render.ts";
-import { frameWidth, plainText, sanitizeAnsi } from "./sanitize.ts";
+import { frameWidth, plainText, repairMissingEscapes, sanitizeAnsi } from "./sanitize.ts";
 
 export { INLINE_DISPLAY_TOOL, type InlineDisplayDetails } from "./render.ts";
 
@@ -76,7 +78,8 @@ export const INLINE_DISPLAY_DESCRIPTION =
 const PROMPT_GUIDELINES = [
 	"Use inline_display when the user asks for something graphical, visual or presentable (a chart, table, dashboard, timeline, status board, comparison, diagram), or when a picture clearly beats prose. Never for plain answers, and never instead of your final message.",
 	"Prefer `source` with an exact Contract terminal entry built from data you already gathered: the stock exact-terminal has no data module (no file or network reads at run time), so bake the data into `state` initializers. Use `command` to show an existing colored CLI's output and `ansi` for text you colored yourself. Load the `inline-display` skill for the Contract cheat sheet and templates (examples/*.contract) before writing a Contract.",
-	"Keep frames under ~40 rows and within the default width. Read the plain frame the tool returns and fix clipping, wrapping or misaligned columns with another call; on a compile error fix the line it names (the message says how).",
+	"In `ansi` text every color code needs the real ESC character (`\\u001b` in the JSON string) before its `[…m`. In `command` output size rows to $COLUMNS.",
+	"Keep frames under ~40 rows and within the default width; a frame wider than the user's terminal is not shown at all. Read the plain frame the tool returns and fix clipping, wrapping or misaligned columns with another call; on a compile error fix the line it names (the message says how).",
 	'Contract gotchas: needs `routes nav` + `home "/"` and one root `component`; no `xs[i]` (use `xs.at(i)`, an option, or `s.slice(i, i + 1)`), no padStart, .repeat or reduce, and max/min take exactly 2 args; lengths only Nch, Nlh, %, auto or 0 (no px/em/calc; grid tracks in fr, not ch); no canvas, svg, video, iframe or picture; refused styles: opacity, font-size, font-family, line-height, letter-spacing, box/text-shadow, background-image and gradients, transform, transition, animation, double borders, outline other than none; do not name shapes Tab or Entry. The host assumes a dark terminal (light-dark(a, b) picks b, unset text is pure white): put color="transparent" on the root so text uses the terminal\'s own foreground.',
 	"Use `interactive: true` only when the user wants to click or type in the app; it blocks until they quit it (Ctrl+C).",
 ];
@@ -361,12 +364,27 @@ function capRows(rows: readonly string[], maxBytes: number): { kept: string[]; d
 	return { kept, dropped: rows.length - kept.length };
 }
 
-/** Turn raw output into the tool result: the sanitized frame for the user, its plain text for the model. */
+/**
+ * Turn raw output into the tool result: the sanitized frame for the user, its plain text for the model.
+ *
+ * `available` is the number of columns a frame row gets in the transcript. A wider frame is refused rather than
+ * painted with its right edge cut off: a torn frame is worse than none, and the agent re-renders it narrower.
+ */
 export function buildResult(
 	raw: string,
 	meta: { mode: InlineDisplayMode; title?: string; notes?: string[]; layoutColumns?: number; interactive?: boolean },
-	terminal: number | undefined = terminalColumns(),
+	available: number | undefined = frameAvailableWidth() ?? process.stdout.columns ?? undefined,
 ): { content: Array<{ type: "text"; text: string }>; details: InlineDisplayDetails } {
+	const notes = [...(meta.notes ?? [])];
+	if (meta.mode !== "contract") {
+		const fixed = repairMissingEscapes(raw);
+		if (fixed.repaired > 0) {
+			raw = fixed.text;
+			notes.push(
+				`${fixed.repaired} color codes had no ESC character and would have shown as literal text; phi restored them. Next time put the real ESC (\`\\u001b\`) before each \`[…m\`.`,
+			);
+		}
+	}
 	const frame = sanitizeAnsi(raw, { maxRows: MAX_ROWS });
 	if (frame.lines.length === 0) {
 		throw new Error(`inline_display: nothing to show; the ${meta.mode} produced no visible output.`);
@@ -375,14 +393,21 @@ export function buildResult(
 	const truncated = frame.truncated || dropped > 0;
 	const rows = kept.length;
 	const cols = frameWidth(kept);
-
-	const notes = [...(meta.notes ?? [])];
-	if (truncated) notes.push(`The frame was cut to its first ${rows} rows.`);
-	if (terminal && cols >= terminal) {
-		notes.push(
-			`It is wider than the user's terminal (~${terminal} columns), so the right edge is cut off; use a smaller \`columns\`.`,
+	if (available && cols > available) {
+		const widest = kept.reduce((best, row, i) => (frameWidth([row]) > frameWidth([kept[best]]) ? i : best), 0);
+		const fix =
+			meta.mode === "contract"
+				? `Drop \`columns\` (it defaults to the terminal width minus 4) or pass ${available} or less.`
+				: meta.mode === "command"
+					? `Make the command print at most ${available} columns (it gets COLUMNS; a hard-coded width ignores it), or pass a smaller \`columns\`.`
+					: `Shorten every row to at most ${available} visible columns.`;
+		throw new Error(
+			`${TOO_WIDE_PREFIX} — the frame is ${cols} columns wide and the user's terminal fits ${available}.\n` +
+				`${fix} Widest row (${frameWidth([kept[widest]])} cols): ${plainText(kept[widest]).trimEnd()}`,
 		);
 	}
+
+	if (truncated) notes.push(`The frame was cut to its first ${rows} rows.`);
 	const plainRows = kept.map((row) => plainText(row).trimEnd());
 	const { kept: modelRows, dropped: modelDropped } = capRows(plainRows, MAX_MODEL_TEXT_BYTES);
 	const layout = meta.layoutColumns ? `, laid out at ${meta.layoutColumns} columns` : "";
