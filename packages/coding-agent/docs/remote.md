@@ -365,8 +365,8 @@ move or reinstall phi.
 ## Troubleshooting
 
 Start with `phi remote doctor`. It only reads: it asks the running hub for `status` (any hub
-version), reads `hub.log` and `hub.log.1`, and runs the Tailscale CLI with timeouts (about 10 s in
-all). It starts, stops and changes nothing. Each check prints `ok`, `FAIL` or `..` (information),
+version), reads `hub.log` and `hub.log.1`, and runs the Tailscale CLI with timeouts (about 15 s in
+all; on Linux, where `tailscale debug netmap` needs root, it tries `sudo -n`, which never prompts). It starts, stops and changes nothing. Each check prints `ok`, `FAIL` or `..` (information),
 with the next step under it; `--json` prints the same as one object for agents. The exit code is
 the number of `FAIL`s.
 
@@ -377,7 +377,11 @@ the number of `FAIL`s.
 - **each paired device:** last seen, its last Tailscale IP, and how its recent connections in this
   hub run ended (`app #N` numbers restart with the hub, so lines are joined per run):
   - `hello ok`, then `last pong never` and `closed by ping-timeout` or `lost`: the phone's packets
-    arrive but nothing gets back (a one-way path). On the phone, turn Tailscale off and on.
+    arrive but nothing gets back (a one-way path). When no other device shares its endpoint
+    (below), the phone's Tailscale is not delivering traffic to it: check that
+    `tailscale ping <phone>` fails from another machine too, update the Tailscale iOS app, turn
+    off any other VPN and iCloud Private Relay / Limit IP Address Tracking for that Wi-Fi, and
+    restart the phone.
   - closed by the app (`App in background`) or by the hub: healthy.
   - no connection since the hub started: Tailscale on the phone is off or on another tailnet, or
     this computer was asleep or stopped.
@@ -385,6 +389,16 @@ the number of `FAIL`s.
 - **`tailscale ping -c 1` to the phone's last IP:** direct (endpoint, ms), relayed via DERP (works;
   on a cloud VM allow inbound UDP 41641 for a direct path), or no reply (open Tailscale on the
   iPhone, make sure it is on, turn it off and on).
+- **endpoint collision:** whether another device advertises one of the phone's public `ip:port`
+  endpoints too (from `tailscale status --json` `Addrs`, else `tailscale debug netmap`). Two
+  devices behind the same home NAT that both use Tailscale's default UDP port 41641 can map to the
+  same public endpoint (e.g. `174.48.78.101:41641`). The router gives that port to whichever device
+  used it last, so this computer's direct path to the phone can flip to the other device. That is
+  one possible cause of `last pong never` drops, not the only one; fix it either way. Move the
+  other device off 41641: on Linux set `PORT="0"` (or another port) in `/etc/default/tailscaled` and
+  `sudo systemctl restart tailscaled`; or add `"randomizeClientPort": true` to the tailnet policy
+  file. When the netmap is unreadable (no root, no `sudo -n`) the check is skipped (`..`), never
+  failed; `sudo tailscale set --operator=$USER` once lets the doctor read it.
 
 - **The phone cannot connect.** Run `phi remote status` and check the `urls` line. If it shows no
   Tailscale address, Tailscale is not running on this machine. The hub binds the address within

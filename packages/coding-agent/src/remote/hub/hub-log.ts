@@ -52,6 +52,8 @@ export interface HubRun {
 export type ConnectionOutcome = "open" | "closed" | "one-way" | "went-quiet" | "dropped" | "refused" | "spare";
 
 const TIMESTAMP = /^\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] (.*)$/;
+/** Where a record starts, also mid-line: a line cut short (disk full) has the next record glued on. */
+const RECORD_START = /\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\] /g;
 const RUN_START = /^hub (\S+) listening on /;
 const CONNECT = /^app #(\d+) connected from (\S+) on /;
 const HELLO_OK = /^app #(\d+) hello ok: (\S+) "([^"]*)"/;
@@ -65,6 +67,20 @@ export function hostOf(address: string): string {
 	if (address.startsWith("[")) return address.slice(1, address.indexOf("]"));
 	const colon = address.lastIndexOf(":");
 	return colon > 0 ? address.slice(0, colon) : address;
+}
+
+/**
+ * hub.log text → `[timestamp] message` records. Normally one per line, but a write cut short (e.g.
+ * `ENOSPC` while the disk was full) leaves no newline, so the next record starts mid-line:
+ * `[t1] could not save devices.json: ENOSP[t2] hub <id> listening on …` is two records.
+ */
+export function hubLogRecords(text: string): string[] {
+	const records: string[] = [];
+	for (const line of text.split("\n")) {
+		const starts = [...line.matchAll(RECORD_START)].map((m) => m.index);
+		for (let i = 0; i < starts.length; i++) records.push(line.slice(starts[i], starts[i + 1]).trimEnd());
+	}
+	return records;
 }
 
 /** Parse hub.log text (hub.log.1 followed by hub.log) into runs, oldest first. */
@@ -85,8 +101,8 @@ export function parseHubLog(text: string): HubRun[] {
 		c.remote ??= address;
 		c.ip ??= hostOf(address);
 	};
-	for (const raw of text.split("\n")) {
-		const stamped = TIMESTAMP.exec(raw.trimEnd());
+	for (const record of hubLogRecords(text)) {
+		const stamped = TIMESTAMP.exec(record);
 		if (!stamped) continue;
 		const at = Date.parse(stamped[1]);
 		const line = stamped[2].replace(SUPPRESSED, "");

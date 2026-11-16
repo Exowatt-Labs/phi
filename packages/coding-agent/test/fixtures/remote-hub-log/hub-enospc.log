@@ -1,0 +1,16 @@
+[2026-11-15T15:15:39.226Z] app #109 connected from 100.124.10.58:55606 on 100.111.138.122:7717
+[2026-11-15T15:15:39.337Z] app #110 connected from 100.124.10.58:55629 on 100.111.138.122:7717
+[2026-11-15T15:15:39.348Z] app #109 closed by client: before hello, from 100.124.10.58:55606, code 4000 "Timed out connecting", after 122ms
+[2026-11-15T15:15:39.413Z] app #110 hello failed from 100.124.10.58:55629: internal error: ENOSPC: no space left on device, write, close 1011, after 76ms
+[2026-11-15T15:15:39.457Z] could not save devices.json: ENOSP[2026-11-15T15:15:45.019Z] hub a8ec3ca6d2f76b20 listening on 127.0.0.1:7717, 100.111.138.122:7717
+phi remote hub a8ec3ca6d2f76b20 (devbox-farce) listening on 127.0.0.1:7717, 100.111.138.122:7717
+Pair a phone with `phi remote pair`. Ctrl-C stops the hub.
+[2026-11-15T15:15:45.356Z] app #1 connected from 100.124.10.58:55642 on 100.111.138.122:7717
+[2026-11-15T22:33:05.851Z] app #2 connected from 100.124.10.58:57083 on 100.111.138.122:7717
+[2026-11-15T22:33:05.852Z] app #3 connected from 100.124.10.58:57088 on 100.111.138.122:7717
+[2026-11-15T22:33:05.898Z] app #3 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263150147), protocol 1, welcome in 46ms
+[2026-11-15T22:33:05.898Z] app #2 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263150147), protocol 1, welcome in 47ms
+[2026-11-15T22:33:05.969Z] app #2 closed by client: dev_bf71d9066541 "iPhone", code 1000 "Not needed", after 118ms
+[2026-11-15T22:33:45.852Z] app #3 missed pong 1/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:57088, last pong never
+[2026-11-15T22:34:05.852Z] app #3 missed pong 2/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:57088, last pong never
+[2026-11-15T22:34:25.852Z] app #3 closed by ping-timeout: dev_bf71d9066541 "iPhone", code 1001 "ping timeout", after 1m20s

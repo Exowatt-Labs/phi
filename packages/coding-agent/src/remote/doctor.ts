@@ -2,7 +2,8 @@
  * `phi remote doctor [--json]`: read-only checks of the hub, Tailscale on this computer and each
  * paired phone's recent connections (from hub.log), each with a plain-English next step. Talks to
  * the hub only through `status` (so it works against an older running hub), reads files, and runs
- * the Tailscale CLI with hard timeouts. Starts, stops and changes nothing.
+ * the Tailscale CLI with hard timeouts (`debug netmap` via `sudo -n` on Linux when it needs root;
+ * never prompts). Starts, stops and changes nothing.
  *
  * Parsing and judging (`runDoctor`, `formatDoctorReport`) are separated from I/O (`DoctorDeps`)
  * so tests can stub the hub and Tailscale.
@@ -22,6 +23,7 @@ import {
 	deviceHistory,
 	deviceVerdict,
 	type HubRun,
+	hostOf,
 	parseHubLog,
 	refusedApps,
 	runStartedAt,
@@ -64,6 +66,25 @@ export interface DoctorDevice {
 	verdict?: ConnectionOutcome | "none";
 	recent: { conn: number; at: number; ip?: string; outcome: ConnectionOutcome; text: string }[];
 	ping?: PingResult;
+	/** Whether another device advertises one of the phone's public endpoints. */
+	endpoints?: EndpointCheck;
+}
+
+/**
+ * Two devices behind one NAT that both use Tailscale's default UDP port 41641 can advertise the
+ * same public `ip:port`; the router gives it to whichever mapped it last, so traffic to the phone
+ * can go to the other device.
+ */
+export interface EndpointCheck {
+	result: "ok" | "collision" | "skipped";
+	/** Where the endpoints came from: `tailscale status --json` (`Addrs`) or `tailscale debug netmap`. */
+	source?: "status" | "netmap" | "sudo netmap";
+	/** The phone's advertised public endpoints. */
+	endpoints?: string[];
+	/** Public endpoints of the phone that other online devices advertise too. */
+	collisions?: { endpoint: string; peers: string[] }[];
+	/** Why the check was skipped. */
+	message?: string;
 }
 
 export interface DoctorReport {
@@ -97,6 +118,8 @@ export interface DoctorDeps {
 	/** Path or name of the Tailscale CLI, or undefined when there is none. */
 	tailscaleCli(): Promise<string | undefined>;
 	run(bin: string, args: string[], timeoutMs: number): Promise<CommandResult>;
+	/** `process.platform`; on Linux `tailscale debug netmap` may need root (tried with `sudo -n`). */
+	platform?: NodeJS.Platform;
 	/** GET a URL and parse JSON; throws on any failure. */
 	getJson(url: string, timeoutMs: number): Promise<unknown>;
 }
@@ -110,6 +133,8 @@ export interface TailscalePeer {
 	os?: string;
 	online?: boolean;
 	ips: string[];
+	/** Advertised UDP endpoints (`ip:port`), when the source has them. */
+	endpoints?: string[];
 }
 
 export interface TailscaleState {
@@ -125,6 +150,7 @@ interface RawNode {
 	OS?: string;
 	Online?: boolean;
 	TailscaleIPs?: string[];
+	Addrs?: string[] | null;
 }
 
 /** `tailscale status --json` → state, this machine's 100.x address, peers. */
@@ -141,11 +167,84 @@ export function parseTailscaleStatus(json: string): TailscaleState | undefined {
 				os: peer.OS || undefined,
 				online: peer.Online,
 				ips: peer.TailscaleIPs ?? [],
+				...(peer.Addrs?.length ? { endpoints: peer.Addrs } : {}),
 			})),
 		};
 	} catch {
 		return undefined;
 	}
+}
+
+interface RawNetmapNode {
+	Name?: string;
+	ComputedName?: string;
+	Addresses?: string[];
+	Endpoints?: string[] | null;
+	Online?: boolean;
+	Hostinfo?: { OS?: string; Hostname?: string };
+}
+
+/** `tailscale debug netmap` → this computer (`self`) and its peers with their advertised endpoints. */
+export function parseNetmap(json: string): { self?: TailscalePeer; peers: TailscalePeer[] } | undefined {
+	try {
+		const netmap = JSON.parse(json) as { SelfNode?: RawNetmapNode; Peers?: RawNetmapNode[] | null };
+		if (!netmap || typeof netmap !== "object" || !("Peers" in netmap || "SelfNode" in netmap)) return undefined;
+		const node = (n: RawNetmapNode): TailscalePeer => ({
+			name: n.ComputedName || n.Name?.split(".")[0] || n.Hostinfo?.Hostname || "?",
+			os: n.Hostinfo?.OS || undefined,
+			online: n.Online,
+			ips: (n.Addresses ?? []).map((a) => a.replace(/\/\d+$/, "")),
+			endpoints: n.Endpoints ?? [],
+		});
+		return {
+			self: netmap.SelfNode ? node(netmap.SelfNode) : undefined,
+			peers: (netmap.Peers ?? []).map(node),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/** An endpoint on the public internet (not RFC 1918, CGNAT/Tailscale, loopback, link-local or ULA). */
+export function isPublicEndpoint(endpoint: string): boolean {
+	const host = hostOf(endpoint).toLowerCase();
+	if (host.includes(":")) return !/^(fc|fd|fe[89ab]|::1$|::$)/.test(host);
+	const octets = host.split(".").map(Number);
+	if (octets.length !== 4 || octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return false;
+	const [a, b] = octets;
+	return !(
+		a === 0 ||
+		a === 10 ||
+		a === 127 ||
+		a >= 224 ||
+		(a === 100 && b >= 64 && b < 128) ||
+		(a === 169 && b === 254) ||
+		(a === 172 && b >= 16 && b < 32) ||
+		(a === 192 && b === 168)
+	);
+}
+
+/**
+ * The phone's (node with `phoneIp`) public endpoints that another online node advertises too.
+ * Undefined when the phone is not among `nodes`.
+ */
+export function findEndpointCollisions(
+	phoneIp: string,
+	nodes: readonly TailscalePeer[],
+): { endpoints: string[]; collisions: { endpoint: string; peers: string[] }[] } | undefined {
+	const phone = nodes.find((n) => n.ips.includes(phoneIp));
+	if (!phone) return undefined;
+	const endpoints = (phone.endpoints ?? []).filter(isPublicEndpoint);
+	const others = nodes.filter((n) => n !== phone && n.online !== false);
+	const collisions = endpoints
+		.map((endpoint) => ({
+			endpoint,
+			peers: others
+				.filter((n) => n.endpoints?.includes(endpoint))
+				.map((n) => `${n.name}${n.os ? ` (${n.os})` : ""}`),
+		}))
+		.filter((c) => c.peers.length > 0);
+	return { endpoints, collisions };
 }
 
 /** `UDP` from `tailscale netcheck --format=json` (stdout may carry log lines before the JSON). */
@@ -180,15 +279,19 @@ export function parsePing(result: CommandResult): PingResult {
 // The checks
 // ---------------------------------------------------------------------------------------------
 
-const TIMEOUT = { status: 3000, netcheck: 8000, ping: 6000, info: 3000 };
+const TIMEOUT = { status: 3000, netcheck: 8000, ping: 6000, info: 3000, netmap: 6000 };
 const MAX_PINGS = 5;
 /** A connected app with no pong this long after connecting is not hearing the hub. */
 const NO_PONG_MS = 45_000;
 
 const HINT = {
-	oneWay: "On the phone, turn Tailscale off and on.",
+	phoneNotDelivering: (phone: string) =>
+		`The phone's Tailscale is not delivering traffic to it. Check whether it fails from other devices too (\`tailscale ping ${phone}\` from another machine). Update the Tailscale iOS app, turn off any other VPN and iCloud Private Relay / Limit IP Address Tracking for that Wi-Fi, and restart the phone.`,
+	collision: (other: string, endpoint: string) =>
+		`Both are behind the same NAT and use Tailscale's default UDP port 41641, so both advertise ${endpoint}; the router gives that port to whichever device used it last, so this computer's direct path to the phone can flip to ${other}. Fix it even if it is not the only cause of drops: move ${other} off port 41641: on Linux set PORT="0" (or another port) in /etc/default/tailscaled and run \`sudo systemctl restart tailscaled\`; or for the whole tailnet add \`"randomizeClientPort": true\` to the tailnet policy file.`,
 	noReply:
 		"The phone's Tailscale isn't passing traffic: open Tailscale on the iPhone, make sure it's on, turn it off and on.",
+	relayCollision: "Relayed: the phone's direct endpoint is shared with another device (endpoint check below).",
 	noDirect:
 		"No direct path: if this computer is a cloud VM, allow inbound UDP 41641 (Tailscale) in its firewall/security group.",
 	notSince:
@@ -215,6 +318,71 @@ function hubTailscaleAddress(hub: HubStatus, selfIp: string | undefined): string
 	return undefined;
 }
 
+const SOURCE_LABEL: Record<NonNullable<EndpointCheck["source"]>, string> = {
+	status: "`tailscale status`",
+	netmap: "`tailscale debug netmap`",
+	"sudo netmap": "`sudo -n tailscale debug netmap`",
+};
+
+type EndpointNodes = { source: NonNullable<EndpointCheck["source"]>; nodes: TailscalePeer[] } | { skipped: string };
+
+/**
+ * Advertised endpoints of every node: from `tailscale status --json` when it lists them (`Addrs`,
+ * usually null), else `tailscale debug netmap`, which on Linux needs root or the Tailscale operator:
+ * then `sudo -n` (never prompts), else skipped.
+ */
+async function endpointNodes(
+	deps: DoctorDeps,
+	cli: string,
+	ts: TailscaleState,
+	selfName: string,
+	phoneIps: readonly string[],
+): Promise<EndpointNodes> {
+	const phones = ts.peers.filter((p) => phoneIps.some((ip) => p.ips.includes(ip)));
+	if (phones.length > 0 && phones.every((p) => p.endpoints?.length)) return { source: "status", nodes: ts.peers };
+	const parse = (run: CommandResult) => (run.code === 0 ? parseNetmap(run.stdout) : undefined);
+	const nodesOf = (netmap: NonNullable<ReturnType<typeof parseNetmap>>) => [
+		...netmap.peers,
+		...(netmap.self ? [{ ...netmap.self, name: `${selfName} (this computer)`, os: undefined }] : []),
+	];
+	const run = await deps.run(cli, ["debug", "netmap"], TIMEOUT.netmap);
+	const netmap = parse(run);
+	if (netmap) return { source: "netmap", nodes: nodesOf(netmap) };
+	const firstLine = (r: CommandResult) =>
+		r.timedOut
+			? `no answer in ${TIMEOUT.netmap / 1000} s`
+			: (`${r.stderr}\n${r.stdout}`
+					.split("\n")
+					.map((l) => l.trim())
+					.find(Boolean) ?? `exit ${r.code}`);
+	const denied = /access denied|permission denied|sudo/i.test(run.stderr);
+	if (denied && (deps.platform ?? process.platform) === "linux") {
+		const sudo = await deps.run("sudo", ["-n", cli, "debug", "netmap"], TIMEOUT.netmap);
+		const rooted = parse(sudo);
+		if (rooted) return { source: "sudo netmap", nodes: nodesOf(rooted) };
+		return {
+			skipped:
+				"`tailscale debug netmap` needs root here and `sudo -n` was refused; `sudo tailscale set --operator=$USER` once lets the doctor read it",
+		};
+	}
+	return {
+		skipped: denied
+			? "`tailscale debug netmap` was refused; `sudo tailscale set --operator=$USER` once lets the doctor read it"
+			: `\`tailscale debug netmap\` failed: ${firstLine(run)}`,
+	};
+}
+
+/** The one-way hint, with what the endpoint check found. */
+function oneWayHint(check: EndpointCheck | undefined, phone: string): string {
+	if (check?.result === "collision") {
+		const [first] = check.collisions ?? [];
+		return `Possible cause: ${first.peers.join(", ")} advertises the phone's public endpoint ${first.endpoint} too (endpoint check below); fix that first. If it still drops: ${HINT.phoneNotDelivering(phone)}`;
+	}
+	if (check?.result === "ok")
+		return `No other device shares the phone's public endpoint. ${HINT.phoneNotDelivering(phone)}`;
+	return `${HINT.phoneNotDelivering(phone)} Another device behind the phone's NAT on UDP 41641 can also cause this${check?.message ? ` (endpoint check skipped: ${check.message})` : ""}.`;
+}
+
 export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 	const { now } = deps;
 	const [hub, cli] = await Promise.all([deps.probeHub(), deps.tailscaleCli()]);
@@ -234,7 +402,8 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 
 	const tsAddress = hub ? hubTailscaleAddress(hub, ts?.ip) : undefined;
 	const infoUrl = hub && tsAddress ? `http://${tsAddress}:${hub.port}/v1/info` : undefined;
-	const [info, netcheck, pings] = await Promise.all([
+	const selfName = ts?.dnsName?.split(".")[0] || hub?.name || "this computer";
+	const [info, netcheck, pings, nodes] = await Promise.all([
 		infoUrl
 			? deps.getJson(infoUrl, TIMEOUT.info).then(
 					(body) => ({ body, error: undefined }),
@@ -250,8 +419,23 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 				return [ip, parsePing(result)];
 			}),
 		),
+		cli && ts && tsRunning && pingIps.some((ip) => peerOf(ip))
+			? endpointNodes(deps, cli, ts, selfName, pingIps)
+			: undefined,
 	]);
 	const pingByIp = new Map(pings);
+	const endpointCheck = (ip: string | undefined): EndpointCheck | undefined => {
+		if (!ip || !nodes || !peerOf(ip)) return undefined;
+		if ("skipped" in nodes) return { result: "skipped", message: nodes.skipped };
+		const found = findEndpointCollisions(ip, nodes.nodes);
+		if (!found) return { result: "skipped", source: nodes.source, message: `${ip} is not in the ${nodes.source}` };
+		return {
+			result: found.collisions.length > 0 ? "collision" : "ok",
+			source: nodes.source,
+			endpoints: found.endpoints,
+			collisions: found.collisions,
+		};
+	};
 
 	const sections: DoctorSection[] = [];
 	const report: DoctorReport = {
@@ -413,6 +597,8 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 				text: describeConnection(connection, outcome),
 			})),
 		};
+		entry.endpoints = endpointCheck(lastIp);
+		const phoneName = peerOf(lastIp ?? "")?.name ?? device.name;
 		report.devices.push(entry);
 		const lastConnected = history.last ? ` on ${when(history.last.firstAt)}` : "";
 		checks.push({
@@ -426,7 +612,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 			checks.push({
 				level: "fail",
 				text: `connected ${formatDuration(now - live.connectedAt)} ago and has not answered one keepalive: the network path is one-way`,
-				hint: HINT.oneWay,
+				hint: oneWayHint(entry.endpoints, phoneName),
 			});
 		} else if (device.connected) {
 			entry.verdict = "open";
@@ -449,7 +635,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 				checks.push({
 					level: "fail",
 					text: "connects, then stops answering: the network path is one-way",
-					hint: HINT.oneWay,
+					hint: oneWayHint(entry.endpoints, phoneName),
 					details,
 				});
 			} else if (verdict === "closed" || verdict === "open") {
@@ -480,13 +666,37 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 			} else if (ping.result === "direct") {
 				checks.push({ level: "ok", text: `${label}: direct via ${ping.via} in ${ping.ms} ms` });
 			} else if (ping.result === "relay") {
-				checks.push({ level: "ok", text: `${label}: via ${ping.via} in ${ping.ms} ms`, hint: HINT.noDirect });
+				checks.push({
+					level: "ok",
+					text: `${label}: via ${ping.via} in ${ping.ms} ms`,
+					hint: entry.endpoints?.result === "collision" ? HINT.relayCollision : HINT.noDirect,
+				});
 			} else if (ping.result === "no-reply") {
 				const offline = peer?.online === false ? "; Tailscale shows the phone offline" : "";
 				checks.push({ level: "fail", text: `${label}: no reply${offline}`, hint: HINT.noReply });
 			} else {
 				checks.push({ level: "info", text: `${label}: ${ping.message}` });
 			}
+		}
+		const endpoints = entry.endpoints;
+		if (endpoints?.result === "skipped") {
+			checks.push({ level: "info", text: `endpoint check skipped: ${endpoints.message}` });
+		} else if (endpoints?.result === "collision") {
+			for (const { endpoint, peers } of endpoints.collisions ?? []) {
+				checks.push({
+					level: "fail",
+					text: `${phoneName} and ${peers.join(", ")} both advertise the public endpoint ${endpoint} (${SOURCE_LABEL[endpoints.source ?? "netmap"]})`,
+					hint: HINT.collision(peers.map((p) => p.replace(/ \(.*\)$/, "")).join(" and "), endpoint),
+				});
+			}
+		} else if (endpoints?.result === "ok") {
+			checks.push({
+				level: "ok",
+				text:
+					endpoints.endpoints?.length === 0
+						? "the phone advertises no public endpoint (nothing to collide)"
+						: `no other device advertises the phone's public endpoint${endpoints.endpoints && endpoints.endpoints.length > 1 ? "s" : ""} ${endpoints.endpoints?.join(", ")}`,
+			});
 		}
 	});
 

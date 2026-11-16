@@ -10,8 +10,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	type DoctorDeps,
 	doctor,
+	findEndpointCollisions,
 	formatDoctorReport,
+	isPublicEndpoint,
 	parseNetcheckUdp,
+	parseNetmap,
 	parsePing,
 	parseTailscaleStatus,
 	runDoctor,
@@ -22,6 +25,7 @@ import {
 	deviceHistory,
 	deviceVerdict,
 	type HubRun,
+	hubLogRecords,
 	parseHubLog,
 	refusedApps,
 	runStartedAt,
@@ -124,6 +128,36 @@ describe("parseHubLog", () => {
 	});
 });
 
+describe("hub.log written while the disk was full", () => {
+	// Real lines from the 2026-11-15 devbox hub.log: a record cut short by ENOSPC has no newline,
+	// so the restarted hub's `listening on` line is glued onto it.
+	const ENOSPC = readFileSync(join(FIXTURES, "hub-enospc.log"), "utf8");
+
+	it("splits a record glued mid-line onto a cut-short one", () => {
+		expect(
+			hubLogRecords(
+				"[2026-11-15T15:15:39.457Z] could not save devices.json: ENOSP[2026-11-15T15:15:45.019Z] hub a8ec3ca6d2f76b20 listening on 127.0.0.1:7717, 100.111.138.122:7717\nno stamp\n",
+			),
+		).toEqual([
+			"[2026-11-15T15:15:39.457Z] could not save devices.json: ENOSP",
+			"[2026-11-15T15:15:45.019Z] hub a8ec3ca6d2f76b20 listening on 127.0.0.1:7717, 100.111.138.122:7717",
+		]);
+	});
+
+	it("finds the running hub's start line and its connections", () => {
+		const runs = parseHubLog(ENOSPC);
+		expect(runs.map((r) => r.startedAt && new Date(r.startedAt).toISOString())).toEqual([
+			undefined,
+			"2026-11-15T15:15:45.019Z",
+		]);
+		const run = runStartedAt(runs, at("2026-11-15T15:15:44.900Z"));
+		expect(run).toBe(runs[1]);
+		expect(run?.hubId).toBe("a8ec3ca6d2f76b20");
+		expect(connectionOutcome(conn(runs[1], 3))).toBe("one-way");
+		expect(conn(runs[0], 110).helloFailed).toBe("internal error: ENOSPC: no space left on device, write");
+	});
+});
+
 const result = (stdout: string, stderr = "", code: number | null = 0, timedOut = false): CommandResult => ({
 	code,
 	stdout,
@@ -167,6 +201,49 @@ describe("Tailscale output", () => {
 		});
 		expect(status?.peers[0]).toEqual({ name: "iphone171", os: "iOS", online: true, ips: [PHONE_IP, "fd7a::1"] });
 		expect(parseTailscaleStatus("not json")).toBeUndefined();
+	});
+
+	it("parses advertised endpoints from status Addrs and debug netmap", () => {
+		const withAddrs = JSON.parse(tailscaleStatus());
+		withAddrs.Peer.k1.Addrs = ["174.48.78.101:41641"];
+		expect(parseTailscaleStatus(JSON.stringify(withAddrs))?.peers[0].endpoints).toEqual(["174.48.78.101:41641"]);
+		expect(parseTailscaleStatus(tailscaleStatus())?.peers[0].endpoints).toBeUndefined(); // Addrs null
+		const parsed = parseNetmap(netmap());
+		expect(parsed?.self).toMatchObject({ name: "devbox-farce", ips: ["100.111.138.122", "fd7a:115c:a1e0::1"] });
+		expect(parsed?.peers[1]).toMatchObject({
+			name: "iphone171",
+			os: "iOS",
+			online: true,
+			ips: [PHONE_IP, "fd7a:115c:a1e0::1"],
+		});
+		expect(parseNetmap("Access denied")).toBeUndefined();
+		expect(parseNetmap("{}")).toBeUndefined();
+	});
+
+	it("tells public endpoints from private, CGNAT and link-local ones", () => {
+		for (const ep of ["174.48.78.101:41641", "13.222.170.121:41641", "[2600:382:55c0:4b8d::1]:41641"])
+			expect(isPublicEndpoint(ep), ep).toBe(true);
+		for (const ep of [
+			"10.1.165.187:41641",
+			"172.17.0.1:41641",
+			"192.168.50.195:41641",
+			"100.124.10.58:41641",
+			"169.254.1.1:41641",
+			"127.0.0.1:41641",
+			"[fd7a:115c:a1e0::1]:41641",
+			"[fe80::1]:41641",
+		])
+			expect(isPublicEndpoint(ep), ep).toBe(false);
+	});
+
+	it("finds public endpoints the phone shares with another online node", () => {
+		const nodes = parseNetmap(netmap())?.peers ?? [];
+		expect(findEndpointCollisions(PHONE_IP, nodes)).toEqual({
+			endpoints: ["174.48.78.101:41641", "174.48.78.101:1072", "[2600:382:55c0:4b8d:12:1f21:6fcd:1380]:41641"],
+			// Same-LAN 192.168.x endpoints and the offline old-laptop's 174.48.78.101:1072 do not count.
+			collisions: [{ endpoint: "174.48.78.101:41641", peers: ["tvbox (linux)"] }],
+		});
+		expect(findEndpointCollisions("100.1.2.3", nodes)).toBeUndefined();
 	});
 });
 
@@ -215,7 +292,51 @@ function hubStatus(overrides: Partial<HubStatus> = {}): HubStatus {
 	};
 }
 
-function deps(options: { hub?: HubStatus; ping?: string; cli?: string; now?: string } = {}): DoctorDeps & {
+/** `tailscale debug netmap` trimmed from the 2026-11-15 devbox one: iphone171 and tvbox share a NAT. */
+function netmap(
+	tvboxEndpoints = ["174.48.78.101:41643", "174.48.78.101:41641", "172.17.0.1:41641", "192.168.50.195:41641"],
+) {
+	const node = (name: string, ip: string, os: string, endpoints: string[], online = true) => ({
+		Name: `${name}.tailb0ea37.ts.net.`,
+		ComputedName: name,
+		Addresses: [`${ip}/32`, "fd7a:115c:a1e0::1/128"],
+		Endpoints: endpoints,
+		Online: online,
+		Hostinfo: { OS: os },
+	});
+	return JSON.stringify({
+		SelfNode: node("devbox-farce", "100.111.138.122", "linux", ["13.222.170.121:41641", "172.21.20.54:41641"]),
+		Peers: [
+			node("tvbox", "100.121.30.28", "linux", tvboxEndpoints),
+			node("iphone171", PHONE_IP, "iOS", [
+				"174.48.78.101:41641",
+				"174.48.78.101:1072",
+				"10.1.165.187:41641",
+				"192.168.50.186:41641",
+				"[2600:382:55c0:4b8d:12:1f21:6fcd:1380]:41641",
+			]),
+			node("mac-mini", "100.112.175.26", "macOS", ["174.48.78.101:59955", "192.168.50.192:41641"]),
+			node("old-laptop", "100.72.121.87", "macOS", ["174.48.78.101:1072"], false),
+		],
+	});
+}
+
+const NETMAP_DENIED =
+	"Access denied: debug access denied: \n\nUse 'sudo tailscale debug netmap'.\nTo not require root, use 'sudo tailscale set --operator=$USER' once.\n";
+
+function deps(
+	options: {
+		hub?: HubStatus;
+		ping?: string;
+		cli?: string;
+		now?: string;
+		/** stdout of `tailscale debug netmap`; "denied" for the unprivileged Linux refusal. */
+		netmap?: string;
+		/** stdout of `sudo -n tailscale debug netmap`; undefined = sudo wants a password. */
+		sudoNetmap?: string;
+		log?: string;
+	} = {},
+): DoctorDeps & {
 	calls: string[][];
 } {
 	const calls: string[][] = [];
@@ -225,10 +346,17 @@ function deps(options: { hub?: HubStatus; ping?: string; cli?: string; now?: str
 		now: at(options.now ?? "2026-11-09T16:00:00Z"),
 		probeHub: async () => options.hub,
 		storedDevices: () => [phone],
-		readHubLog: () => LOG,
+		readHubLog: () => options.log ?? LOG,
 		tailscaleCli: async () => ("cli" in options ? options.cli : "tailscale"),
-		run: async (_bin, args) => {
+		platform: "linux",
+		run: async (bin, args) => {
+			if (bin === "sudo") {
+				calls.push([bin, ...args]);
+				return options.sudoNetmap ? result(options.sudoNetmap) : result("", "sudo: a password is required\n", 1);
+			}
 			calls.push(args);
+			if (args[0] === "debug" && options.netmap === "denied") return result("", NETMAP_DENIED, 1);
+			if (args[0] === "debug" && options.netmap) return result(options.netmap);
 			if (args[0] === "status") return result(tailscaleStatus());
 			if (args[0] === "netcheck") return result('{"UDP":true}');
 			if (args[0] === "ping")
@@ -252,7 +380,11 @@ describe("runDoctor", () => {
 		const text = plain(formatDoctorReport(report));
 		expect(report.fails).toBe(2);
 		expect(text).toContain("FAIL  connects, then stops answering: the network path is one-way");
-		expect(text).toContain("On the phone, turn Tailscale off and on.");
+		expect(text).toContain("The phone's Tailscale is not delivering traffic to it.");
+		expect(text).toContain("`tailscale ping iphone171` from another machine");
+		expect(text).toContain("Update the Tailscale iOS app");
+		expect(text).toContain("iCloud Private Relay / Limit IP Address Tracking");
+		expect(text).toContain("restart the phone");
 		expect(text).toContain(`FAIL  tailscale ping ${PHONE_IP} (iphone171, iOS): no reply`);
 		expect(text).toContain("open Tailscale on the iPhone");
 		expect(text).toContain("ok    answers on http://100.111.138.122:7717/v1/info");
@@ -295,6 +427,112 @@ describe("runDoctor", () => {
 		expect(text).toContain(`tailscale ping ${PHONE_IP}: skipped`);
 		expect(report.fails).toBe(3);
 		expect(d.calls).toEqual([]);
+	});
+
+	it("flags two devices behind one NAT advertising the phone's public endpoint (exit code 3)", async () => {
+		const d = deps({ hub: hubStatus(), netmap: netmap() });
+		const report = await runDoctor(d);
+		const text = plain(formatDoctorReport(report));
+		expect(report.fails).toBe(3);
+		expect(text).toContain(
+			"FAIL  iphone171 and tvbox (linux) both advertise the public endpoint 174.48.78.101:41641 (`tailscale debug netmap`)",
+		);
+		expect(text).toContain("use Tailscale's default UDP port 41641");
+		expect(text).toContain("can flip to tvbox");
+		expect(text).toContain("Fix it even if it is not the only cause of drops");
+		expect(text).toContain('move tvbox off port 41641: on Linux set PORT="0"');
+		expect(text).toContain("/etc/default/tailscaled");
+		expect(text).toContain('"randomizeClientPort": true');
+		// The one-way advice names the collision as a possible cause, not the cause.
+		expect(text).toContain(
+			"Possible cause: tvbox (linux) advertises the phone's public endpoint 174.48.78.101:41641 too (endpoint check below); fix that first. If it still drops: The phone's Tailscale is not delivering traffic to it.",
+		);
+		expect(text).not.toContain("Likely cause");
+		expect(d.calls).toContainEqual(["debug", "netmap"]);
+		expect(report.devices[0].endpoints).toEqual({
+			result: "collision",
+			source: "netmap",
+			endpoints: ["174.48.78.101:41641", "174.48.78.101:1072", "[2600:382:55c0:4b8d:12:1f21:6fcd:1380]:41641"],
+			collisions: [{ endpoint: "174.48.78.101:41641", peers: ["tvbox (linux)"] }],
+		});
+
+		const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		expect(await doctor(true, deps({ hub: hubStatus(), netmap: netmap() }))).toBe(3);
+		const json = JSON.parse(String(write.mock.calls[0][0]));
+		expect(json.devices[0].endpoints).toMatchObject({ result: "collision", source: "netmap" });
+	});
+
+	it("says no device shares the endpoint once the other one moved off 41641", async () => {
+		const report = await runDoctor(
+			deps({ hub: hubStatus(), netmap: netmap(["174.48.78.101:1069", "192.168.50.195:39441"]) }),
+		);
+		const text = plain(formatDoctorReport(report));
+		expect(report.fails).toBe(2);
+		expect(text).toContain(
+			"ok    no other device advertises the phone's public endpoints 174.48.78.101:41641, 174.48.78.101:1072",
+		);
+		expect(text).toContain(
+			"No other device shares the phone's public endpoint. The phone's Tailscale is not delivering traffic to it. Check whether it fails from other devices too (`tailscale ping iphone171` from another machine).",
+		);
+		expect(text).toContain("Update the Tailscale iOS app");
+		expect(text).not.toContain("Possible cause");
+		expect(report.devices[0].endpoints?.result).toBe("ok");
+	});
+
+	it("reads the netmap with sudo -n on Linux when unprivileged access is denied", async () => {
+		const d = deps({ hub: hubStatus(), netmap: "denied", sudoNetmap: netmap() });
+		const report = await runDoctor(d);
+		const text = plain(formatDoctorReport(report));
+		expect(d.calls).toContainEqual(["sudo", "-n", "tailscale", "debug", "netmap"]);
+		expect(text).toContain("174.48.78.101:41641 (`sudo -n tailscale debug netmap`)");
+		expect(report.devices[0].endpoints).toMatchObject({ result: "collision", source: "sudo netmap" });
+		expect(report.fails).toBe(3);
+	});
+
+	it("skips the endpoint check without failing when neither the netmap nor sudo -n is allowed", async () => {
+		const report = await runDoctor(deps({ hub: hubStatus(), netmap: "denied" }));
+		const text = plain(formatDoctorReport(report));
+		expect(report.fails).toBe(2);
+		expect(text).toMatch(/\.\.\s+endpoint check skipped: `tailscale debug netmap` needs root here/);
+		expect(text).toContain("sudo tailscale set --operator=$USER");
+		expect(text).toContain("The phone's Tailscale is not delivering traffic to it.");
+		expect(text).toContain("Another device behind the phone's NAT on UDP 41641 can also cause this");
+		expect(text).toContain("(endpoint check skipped:");
+		expect(report.devices[0].endpoints).toMatchObject({ result: "skipped" });
+	});
+
+	it("uses status Addrs when they list the phone, without running debug netmap", async () => {
+		const status = JSON.parse(tailscaleStatus());
+		status.Peer.k1.Addrs = ["174.48.78.101:41641"];
+		status.Peer.k2 = {
+			DNSName: "tvbox.tailb0ea37.ts.net.",
+			OS: "linux",
+			Online: true,
+			TailscaleIPs: ["100.121.30.28"],
+			Addrs: ["174.48.78.101:41641"],
+		};
+		const d = deps({ hub: hubStatus() });
+		const run = d.run;
+		d.run = (bin, args, ms) =>
+			args[0] === "status" ? Promise.resolve(result(JSON.stringify(status))) : run(bin, args, ms);
+		const report = await runDoctor(d);
+		expect(d.calls.some((c) => c[0] === "debug")).toBe(false);
+		expect(report.devices[0].endpoints).toMatchObject({
+			result: "collision",
+			source: "status",
+			collisions: [{ endpoint: "174.48.78.101:41641", peers: ["tvbox (linux)"] }],
+		});
+	});
+
+	it("finds the running hub's run in a hub.log whose start line was glued onto an ENOSPC-truncated line", async () => {
+		const log = readFileSync(join(FIXTURES, "hub-enospc.log"), "utf8");
+		const report = await runDoctor(
+			deps({ hub: hubStatus({ startedAt: at("2026-11-15T15:15:44.900Z") }), log, now: "2026-11-15T23:00:00Z" }),
+		);
+		const text = plain(formatDoctorReport(report));
+		expect(text).not.toContain("has no lines from the running hub");
+		expect(text).toContain("FAIL  connects, then stops answering: the network path is one-way");
+		expect(report.devices[0].recent[0]).toMatchObject({ conn: 3, outcome: "one-way" });
 	});
 
 	it("flags a phone that is connected now but has never answered a keepalive", async () => {
