@@ -36,7 +36,7 @@ export const CLOSE_TRY_AGAIN_LATER = 1013;
 export interface WsOptions {
 	/** Largest inbound message (after reassembly), bytes. Default 12 MiB. */
 	maxMessageBytes?: number;
-	/** Keepalive ping interval, ms (0 disables). Default 20 s. */
+	/** Keepalive ping interval, ms (0 disables). Default 10 s. */
 	pingIntervalMs?: number;
 	/** Consecutive unanswered pings before the connection is dropped. Default 3. */
 	maxMissedPongs?: number;
@@ -51,7 +51,7 @@ const MAX_FRAGMENTS = 1024;
 
 const DEFAULTS: Required<WsOptions> = {
 	maxMessageBytes: 12 * 1024 * 1024,
-	pingIntervalMs: 20_000,
+	pingIntervalMs: 10_000,
 	maxMissedPongs: 3,
 	maxBufferedBytes: 32 * 1024 * 1024,
 	closeTimeoutMs: 2_000,
@@ -121,10 +121,33 @@ export interface WsConnectionEvents {
 }
 
 /**
+ * What the hub needs from one app connection. A Tailscale/loopback WebSocket (`WsConnection`) and a
+ * Heliograph relay stream (`RelayStream`, relay/stream.ts) both implement it, so one handler serves
+ * both: same `hello` rules, limits, frames and close codes.
+ */
+export interface AppSocket extends EventEmitter<WsConnectionEvents> {
+	readonly remoteAddress: string;
+	readonly remotePort: number | undefined;
+	readonly localAddress: string;
+	readonly localPort: number | undefined;
+	/** Last sign of life from the peer (epoch ms): a keepalive pong, or any frame on a relay stream. */
+	readonly lastPongAt: number | undefined;
+	readonly closedBy: WsClosedBy | undefined;
+	readonly readyState: WsState;
+	readonly bufferedAmount: number;
+	/** Relay streams: the relay node it came through (`via relay <node>` in hub.log). */
+	readonly relayNode?: string;
+	send(text: string): boolean;
+	close(code?: number, reason?: string): void;
+	terminate(): void;
+	setMaxMessageBytes(bytes: number): void;
+}
+
+/**
  * One accepted WebSocket. Emits `message` (string for text, Buffer for binary), `pong`, and
  * `close` exactly once.
  */
-export class WsConnection extends EventEmitter<WsConnectionEvents> {
+export class WsConnection extends EventEmitter<WsConnectionEvents> implements AppSocket {
 	readonly remoteAddress: string;
 	readonly remotePort: number | undefined;
 	readonly localAddress: string;

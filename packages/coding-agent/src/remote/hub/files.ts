@@ -30,6 +30,8 @@ import {
 	hubJsonPath,
 	hubLockPath,
 	hubLogPath,
+	mailSeenPath,
+	relayJsonPath,
 } from "../paths.ts";
 
 export function readJsonFile<T>(path: string): T | undefined {
@@ -85,6 +87,8 @@ export function secureRemoteDir(): string {
 		hubLockPath(),
 		devicesJsonPath(),
 		apnsJsonPath(),
+		relayJsonPath(),
+		mailSeenPath(),
 		hubLogPath(),
 		headlessLogPath(),
 		`${headlessLogPath()}.1`,

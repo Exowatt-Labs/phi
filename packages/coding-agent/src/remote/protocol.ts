@@ -44,6 +44,25 @@ export const REMOTE_HOST_FEATURE_COMMANDS_USAGE = "commandsUsage";
 export const REMOTE_HOST_FEATURE_QUEUE = "queue";
 
 /**
+ * Heliograph (contract: ~/src/heliograph/docs/PROTOCOL.md §7): the hub keeps links to the relay, so
+ * the app can reach it without Tailscale (`relay`) and leave sealed prompts, spawns and resumes in
+ * the relay's mailbox while it is unreachable (`mail`). Hubs with Heliograph on send `welcome.relay`.
+ */
+export const REMOTE_HOST_FEATURE_RELAY = "relay";
+export const REMOTE_HOST_FEATURE_MAIL = "mail";
+
+/** `welcome.relay`: what the app needs to use the relay path to this hub (all b64u keys). */
+export interface RelayWelcomeInfo {
+	/** The hub's static X25519 public key (the Noise NK responder key; pairing link `pk`). */
+	hubKey: string;
+	/** Relay access key for this hub's phones (pairing link `rk`). */
+	phoneKey: string;
+	/** Relay base URLs, personal first. */
+	urls: string[];
+	person: string;
+}
+
+/**
  * A message waiting in a working session's queue (steering or follow-up), as the phone sees it.
  * It leaves the queue when it is delivered, then shows as a normal `user` item whose `queueIds`
  * names it.
@@ -625,8 +644,10 @@ export interface PairInfo {
 	hubId: string;
 	name: string;
 	urls: string[];
-	/** phiremote://pair?... deep link (QR payload). */
+	/** phiremote://pair?... deep link (QR payload): v=2 with the relay fields when Heliograph is on. */
 	link: string;
+	/** Heliograph relay the link carries (absent when the relay is off). */
+	relay?: { urls: string[]; person: string };
 }
 
 export interface DeviceInfo {

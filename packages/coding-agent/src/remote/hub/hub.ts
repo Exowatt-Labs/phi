@@ -8,6 +8,8 @@
  *   every Tailscale IPv4 (or `--bind`). Phones pair with one-time codes, then authenticate each
  *   socket with a device token in the first `hello` frame.
  * - Headless sessions (`session.spawn`) and APNs pushes on working → idle.
+ * - Heliograph (../relay/): outbound links to the relay, whose phone streams reach the same
+ *   connection handler as a Tailscale WebSocket, plus the relay's mailbox.
  */
 
 import { randomBytes } from "node:crypto";
@@ -55,8 +57,10 @@ import {
 	REMOTE_FEATURE_TRANSFER,
 	REMOTE_HOST_FEATURE_COMMANDS_USAGE,
 	REMOTE_HOST_FEATURE_HISTORY,
+	REMOTE_HOST_FEATURE_MAIL,
 	REMOTE_HOST_FEATURE_OVERSEER,
 	REMOTE_HOST_FEATURE_QUEUE,
+	REMOTE_HOST_FEATURE_RELAY,
 	REMOTE_HOST_FEATURE_WAITS,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
@@ -71,6 +75,9 @@ import {
 	type TransferResult,
 	type WaitView,
 } from "../protocol.ts";
+import { CaptureSocket, type MailState, type OpenedMail } from "../relay/mail.ts";
+import { HubRelay, type HubRelayOptions } from "../relay/service.ts";
+import type { RelayStream } from "../relay/stream.ts";
 import { ApnsClient, type PushAlert, type PushSender } from "./apns.ts";
 import { CommandUsageCache } from "./command-usage.ts";
 import { ConnLog, formatAddr, formatDuration, logValue, plainIp } from "./conn-log.ts";
@@ -105,7 +112,7 @@ import {
 import { createHttpLiteServer, type HttpHead, type HttpReply, type HttpRequest } from "./http.ts";
 import { type ModelCatalog, PhiModelCatalog } from "./models.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
-import { displayHostname, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
+import { displayHostname, isTailscaleIPv4, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
 import { boardData, boardThreads, countThreads, OverseerIndex, registryLink } from "./overseers.ts";
 import { PairCodes, RateLimiter } from "./pairing.ts";
 import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
@@ -125,7 +132,7 @@ import {
 	validateSpawnCwd,
 } from "./spawn.ts";
 import { fileDigest, loadDevices, runTransfer, type TransferEnv, toTransferDevice } from "./transfer.ts";
-import { acceptWebSocket, CLOSE_GOING_AWAY, type WsConnection } from "./ws.ts";
+import { type AppSocket, acceptWebSocket, CLOSE_GOING_AWAY } from "./ws.ts";
 
 export interface HubOptions {
 	/** HTTP port; 0 picks an ephemeral port (tests). Default 7717. */
@@ -154,6 +161,8 @@ export interface HubOptions {
 	 * and resuming one of them before it does would start a second process on its file.
 	 */
 	resumeLiveGraceMs?: number;
+	/** How long after the hub starts a mailed prompt waits for its session to re-register (tests: 0). */
+	mailSessionGraceMs?: number;
 	pingIntervalMs?: number;
 	helloTimeoutMs?: number;
 	requestTimeoutMs?: number;
@@ -196,6 +205,18 @@ export interface HubOptions {
 	transferExpiryMs?: number;
 	/** Where `transferredTo` records are kept (default `<remote dir>/transfers.json`). */
 	transfersPath?: string;
+	/**
+	 * Heliograph relay. Default: on per relay.json and the environment (`PHI_REMOTE_RELAY=0` or
+	 * `PI_OFFLINE` turn it off). `false` leaves it out entirely; an object overrides its I/O (tests).
+	 */
+	relay?:
+		| false
+		| Partial<
+				Pick<
+					HubRelayOptions,
+					"env" | "configPath" | "mailSeenPath" | "socketFactory" | "fetchJson" | "timing" | "person" | "now"
+				>
+		  >;
 }
 
 /** A `session.transfer` in progress (`running`) or verified and waiting for finish / cancel. */
@@ -260,8 +281,21 @@ interface SessionEntry {
 	overseerKey?: string;
 }
 
+/** Where an app connection comes from, as hub.log tells it. */
+interface ClientPeer {
+	/** ConnLog throttle key: the phone's IP (relay streams: `relay:<ip or node>`). */
+	logKey: string;
+	/** `from 100.64.0.5:53122` or `via relay <node>`. */
+	from: string;
+	/** The rest of the `app #N ...` connect line. */
+	connected: string;
+	/** Set for a Heliograph relay stream. */
+	relay?: { node: string; ip?: string };
+}
+
 interface AppClient {
-	ws: WsConnection;
+	ws: AppSocket;
+	peer: ClientPeer;
 	/** Per-hub sequence number, ties the log lines of one connection together. */
 	conn: number;
 	/** Epoch ms of the upgrade. */
@@ -273,6 +307,8 @@ interface AppClient {
 	deviceName?: string;
 	/** A hello failure was logged; the close line would only repeat it. */
 	failLogged?: boolean;
+	/** Paired over the relay on this stream (the app usually closes it and says hello on a new one). */
+	paired?: string;
 	deviceId?: string;
 	/** `?v=` query parameter of the upgrade request, if any. */
 	protocolParam?: string;
@@ -399,8 +435,78 @@ const PAST_MAX_LIMIT = 200;
 const PAST_MAX_QUERY = 200;
 const HISTORY_MAX_AGE_MS = 2000;
 const RESUME_LIVE_GRACE_MS = 10_000;
+/** The peer key of the virtual client a mail frame runs as. */
+const MAIL_PEER_KEY = "relay:mail";
+/** Live prompt clientIds kept for mail dedup: as long as a mail item can live (contract §3), at most this many. */
+const LIVE_PROMPT_IDS_TTL_MS = 24 * 60 * 60 * 1000;
+const LIVE_PROMPT_IDS_MAX = 5000;
 /** Stored transcripts read at once (each may parse a large part of a big session file). */
 const MAX_TRANSCRIPT_READS = 2;
+/** Keepalive ping to each app WebSocket; 3 missed pongs drop it (30 s). */
+const PING_INTERVAL_MS = 10_000;
+/** A mail frame (spawn, resume, prompt) gets this long to be acked by its handler. */
+const MAIL_EXEC_TIMEOUT_MS = 120_000;
+/** The pairing link (QR) must stay this short to scan reliably (contract §7). */
+export const PAIR_LINK_MAX_LENGTH = 320;
+
+/**
+ * Pairing link v2 (contract §7): `v=2&code&name&hubId&pk&rk&relay…&url`, kept to
+ * PAIR_LINK_MAX_LENGTH characters. URLs keep `:` and `/` unescaped (both are valid in a query).
+ * To fit, the name is shortened first (the app learns it on pairing), then relay URLs after the
+ * first go (the app learns them from `welcome.relay`), and only then the Tailscale URL (a link
+ * without `url` pairs through the relay only; the app learns the URLs from `welcome.host.urls`).
+ */
+export function buildPairLinkV2(info: {
+	code: string;
+	name: string;
+	hubId: string;
+	pk: string;
+	rk: string;
+	relays: readonly string[];
+	url?: string;
+}): string {
+	const enc = (value: string) => encodeURIComponent(value).replace(/%3A/gi, ":").replace(/%2F/gi, "/");
+	const build = (name: string, relays: readonly string[], url: string | undefined) =>
+		`phiremote://pair?${[
+			"v=2",
+			`code=${enc(info.code)}`,
+			`name=${enc(name)}`,
+			`hubId=${enc(info.hubId)}`,
+			`pk=${enc(info.pk)}`,
+			`rk=${enc(info.rk)}`,
+			...relays.map((relay) => `relay=${enc(relay)}`),
+			...(url ? [`url=${enc(url)}`] : []),
+		].join("&")}`;
+	let name = info.name;
+	let relays = [...info.relays];
+	let url = info.url;
+	let link = build(name, relays, url);
+	while (link.length > PAIR_LINK_MAX_LENGTH && name.length > 1) {
+		name = name.slice(0, Math.max(1, name.length - Math.max(1, Math.ceil((link.length - PAIR_LINK_MAX_LENGTH) / 3))));
+		link = build(name, relays, url);
+	}
+	while (link.length > PAIR_LINK_MAX_LENGTH && relays.length > 1) {
+		relays = relays.slice(0, -1);
+		link = build(name, relays, url);
+	}
+	if (link.length > PAIR_LINK_MAX_LENGTH && url) {
+		url = undefined;
+		link = build(name, relays, url);
+	}
+	return link;
+}
+
+/** The one Tailscale URL a v2 link carries: the first Tailscale IP URL, else the first URL. */
+export function pairLinkTailscaleUrl(urls: readonly string[]): string | undefined {
+	const host = (url: string) => {
+		try {
+			return new URL(url).hostname;
+		} catch {
+			return "";
+		}
+	};
+	return urls.find((url) => isTailscaleIPv4(host(url))) ?? urls[0];
+}
 
 export function buildPairLink(info: { code: string; name: string; hubId: string; urls: readonly string[] }): string {
 	const parts = [
@@ -544,6 +650,10 @@ export class Hub {
 	private readonly log: (line: string) => void;
 	private readonly connLog: ConnLog;
 	private connSeq = 0;
+	/** Heliograph: links to the relay, its phone streams and mail (undefined with `relay: false`). */
+	private relay: HubRelay | undefined;
+	/** clientIds of live `session.prompt`s, so a mailed copy of one is not run again (contract §8). */
+	private readonly livePromptIds = new Map<string, { sessionId: string; at: number }>();
 
 	constructor(options: HubOptions = {}) {
 		this.opts = options;
@@ -656,6 +766,28 @@ export class Hub {
 			this.rescanTimer.unref?.();
 		}
 		this.log(`hub ${this.hubId} listening on ${this.binds.map((b) => `${b}:${this.port}`).join(", ")}`);
+		this.startRelay();
+	}
+
+	/** Heliograph links, after the listeners: the relay can never keep the hub from starting. */
+	private startRelay(): void {
+		if (this.opts.relay === false) return;
+		try {
+			this.relay = new HubRelay({
+				...this.opts.relay,
+				hubId: this.hubId,
+				name: this.hostname,
+				version: this.version,
+				log: (line) => this.log(line),
+				preAuthMaxMessage: PRE_AUTH_MAX_MESSAGE,
+				onStream: (stream) => this.onRelayStream(stream),
+				verifyDevice: (deviceId, token) => this.devices.verify(token)?.id === deviceId,
+				executeMail: (mail) => this.executeMail(mail),
+			});
+			this.relay.start();
+		} catch (error) {
+			this.log(`relay: could not start: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	/**
@@ -668,7 +800,9 @@ export class Hub {
 		return this.firstScans ?? Promise.resolve();
 	}
 
-	stop(): Promise<void> {
+	/** Stop the hub; `reason` (a signal, a local shutdown request) goes to hub.log first. */
+	stop(reason?: string): Promise<void> {
+		if (!this.stopping && reason) this.log(`hub stopping (${reason})`);
 		this.stopping ??= this.doStop();
 		return this.stopping;
 	}
@@ -707,6 +841,7 @@ export class Hub {
 		const historyClosed = this.history.close();
 		const overseersClosed = this.overseers.close();
 		for (const client of this.clients) client.ws.close(CLOSE_GOING_AWAY, "hub shutting down");
+		this.relay?.stop();
 		for (const entry of this.sessions.values()) {
 			if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
 			if (entry.pushTimer) clearTimeout(entry.pushTimer);
@@ -957,15 +1092,61 @@ export class Hub {
 			reply.json(400, { error: "bad_request" });
 			return;
 		}
-		if (!this.pairCodes.redeem(body.code)) {
+		const paired = this.redeemPairing(body, `from ${ip}`);
+		if (!paired) {
 			reply.json(401, { error: "invalid_code" });
 			return;
 		}
+		reply.json(200, paired);
+	}
+
+	/**
+	 * Redeem a pairing code and create the device (`/v1/pair` and the relay's `pair` frame). The app
+	 * races both paths with the same code: `redeem` is synchronous and single use, so exactly one of
+	 * them gets a device and the other `invalid_code`.
+	 */
+	private redeemPairing(
+		body: Record<string, unknown>,
+		where: string,
+	): { deviceId: string; token: string; hubId: string; name: string } | undefined {
+		if (!this.pairCodes.redeem(body.code)) return undefined;
 		const name = oneLine(str(body.deviceName) ?? "", 80) || "iPhone";
 		const platform = oneLine(str(body.platform) ?? "", 20) || "ios";
 		const { device, token } = this.devices.add(name, platform);
-		this.log(`paired device "${device.name}" (${device.id}) from ${ip}`);
-		reply.json(200, { deviceId: device.id, token, hubId: this.hubId, name: this.hostname });
+		this.log(`paired device "${device.name}" (${device.id}) ${where}`);
+		return { deviceId: device.id, token, hubId: this.hubId, name: this.hostname };
+	}
+
+	/**
+	 * `{t:"pair"}` on a relay stream before `hello` (contract §6.1): `/v1/pair` semantics and limits,
+	 * answered with `paired` or `error` (`invalid_code`, `rate_limited`); the stream stays open for
+	 * `hello`, which gets a fresh deadline.
+	 */
+	private relayPair(client: AppClient, frame: Record<string, unknown>): void {
+		const relay = client.peer.relay as NonNullable<ClientPeer["relay"]>;
+		const re = str(frame.id);
+		const answer = (body: Record<string, unknown>) =>
+			client.ws.send(JSON.stringify({ ...body, ...(re !== undefined ? { re } : {}) }));
+		if (!this.pairLimiter.take(`relay:${relay.ip ?? "?"}`)) {
+			this.connLog.line("fail", client.peer.logKey, `app #${client.conn} pairing rate limited ${client.peer.from}`);
+			answer({ t: "error", code: "rate_limited", message: "too many pairing attempts; wait a minute" });
+			return;
+		}
+		const paired = typeof frame.code === "string" ? this.redeemPairing(frame, client.peer.from) : undefined;
+		if (!paired) {
+			this.connLog.line(
+				"fail",
+				client.peer.logKey,
+				`app #${client.conn} pairing refused ${client.peer.from}: invalid code`,
+			);
+			answer({ t: "error", code: "invalid_code", message: "invalid or expired pairing code" });
+			return;
+		}
+		answer({ t: "paired", ...paired });
+		// The app normally closes this stream now and says hello on a fresh one (a normal close,
+		// logged as `after pairing`); hello on this stream is still allowed, with a new deadline.
+		client.paired = paired.deviceId;
+		this.armHelloTimer(client);
 	}
 
 	private onUpgrade(head: HttpHead, socket: Socket, rest: Buffer): void {
@@ -976,6 +1157,13 @@ export class Hub {
 			this.log(`websocket upgrade failed: ${error instanceof Error ? error.message : String(error)}`);
 			socket.destroy();
 		}
+	}
+
+	/** Unauthenticated connections waiting for `hello`; capped because each holds memory until then. */
+	private pendingAuth(): number {
+		let pending = 0;
+		for (const c of this.clients) if (!c.deviceId) pending++;
+		return pending;
 	}
 
 	private upgrade(req: HttpHead, socket: Socket, head: Buffer): void {
@@ -991,55 +1179,105 @@ export class Hub {
 			refuse("404 Not Found", "not /v1/ws");
 			return;
 		}
-		let pendingAuth = 0;
-		for (const c of this.clients) if (!c.deviceId) pendingAuth++;
+		const pendingAuth = this.pendingAuth();
 		if (pendingAuth >= (this.opts.maxPendingAuth ?? DEFAULT_MAX_PENDING_AUTH)) {
-			// Unauthenticated sockets hold memory until their hello deadline; cap how many may wait.
 			refuse("503 Service Unavailable", `${pendingAuth} sockets already waiting for hello`);
 			return;
 		}
 		const ws = acceptWebSocket(req, socket, head, {
-			pingIntervalMs: this.opts.pingIntervalMs ?? 20_000,
+			pingIntervalMs: this.opts.pingIntervalMs ?? PING_INTERVAL_MS,
 			maxMessageBytes: PRE_AUTH_MAX_MESSAGE,
 		});
 		if (!ws) {
 			this.connLog.line("fail", ip, `app upgrade refused from ${from}: bad WebSocket handshake`);
 			return;
 		}
-		const client: AppClient = {
+		this.attachClient(
 			ws,
-			conn: ++this.connSeq,
-			acceptedAt: Date.now(),
-			acceptedMono: performance.now(),
-			protocolParam: target.query.get("v") ?? target.query.get("protocol") ?? undefined,
-			subs: new Map(),
-			focus: null,
-			features: new Set(),
-		};
-		this.clients.add(client);
-		this.connLog.line(
-			"connect",
-			ip,
-			`app #${client.conn} connected from ${from} on ${formatAddr(ws.localAddress, ws.localPort)}`,
+			{
+				logKey: ip,
+				from: `from ${from}`,
+				connected: `connected from ${from} on ${formatAddr(ws.localAddress, ws.localPort)}`,
+			},
+			target.query.get("v") ?? target.query.get("protocol") ?? undefined,
 		);
+	}
+
+	/**
+	 * A phone stream through the Heliograph relay: the same connection handling as a WebSocket
+	 * (hello deadline, pending-auth cap, frames, limits), logged `via relay <node>`.
+	 */
+	private onRelayStream(stream: RelayStream): void {
+		const node = stream.relayNode;
+		const ip = stream.remoteAddress || undefined;
+		const logKey = `relay:${ip ?? node}`;
+		if (this.stopping) {
+			stream.close(CLOSE_GOING_AWAY, "hub shutting down");
+			return;
+		}
+		const pendingAuth = this.pendingAuth();
+		if (pendingAuth >= (this.opts.maxPendingAuth ?? DEFAULT_MAX_PENDING_AUTH)) {
+			this.connLog.line(
+				"fail",
+				logKey,
+				`app stream refused via relay ${node}: ${pendingAuth} connections already waiting for hello`,
+			);
+			stream.close(1013, "try again later");
+			return;
+		}
+		this.attachClient(stream, {
+			logKey,
+			from: `via relay ${node}`,
+			connected: `connected via relay ${node}${ip ? ` from ${ip}` : ""}`,
+			relay: { node, ...(ip ? { ip } : {}) },
+		});
+	}
+
+	/** (Re)start the `hello` deadline of an unauthenticated connection. */
+	private armHelloTimer(client: AppClient): void {
+		if (client.helloTimer) clearTimeout(client.helloTimer);
 		const helloTimeoutMs = this.opts.helloTimeoutMs ?? 5000;
 		client.helloTimer = setTimeout(() => {
 			if (!client.deviceId)
 				this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", `no hello in ${helloTimeoutMs}ms`);
 		}, helloTimeoutMs);
+	}
+
+	/** One app connection, from a WebSocket or a relay stream: everything after the transport. */
+	private attachClient(ws: AppSocket, peer: ClientPeer, protocolParam?: string): AppClient {
+		const client: AppClient = {
+			ws,
+			peer,
+			conn: ++this.connSeq,
+			acceptedAt: Date.now(),
+			acceptedMono: performance.now(),
+			protocolParam,
+			subs: new Map(),
+			focus: null,
+			features: new Set(),
+		};
+		const ip = peer.logKey;
+		this.clients.add(client);
+		this.connLog.line("connect", ip, `app #${client.conn} ${peer.connected}`);
+		this.armHelloTimer(client);
 		ws.on("message", (data) => this.onClientMessage(client, data));
 		ws.on("missedPong", (missed, max) => {
 			this.connLog.line(
 				"pong",
 				ip,
-				`app #${client.conn} missed pong ${missed}/${max}${client.label ? ` (${client.label})` : ""} from ${from}, last pong ${ws.lastPongAt ? `${formatDuration(Date.now() - ws.lastPongAt)} ago` : "never"}`,
+				`app #${client.conn} missed pong ${missed}/${max}${client.label ? ` (${client.label})` : ""} ${peer.from}, last pong ${ws.lastPongAt ? `${formatDuration(Date.now() - ws.lastPongAt)} ago` : "never"}`,
 			);
 		});
 		ws.on("close", (code, reason) => {
 			if (client.helloTimer) clearTimeout(client.helloTimer);
 			this.clients.delete(client);
 			if (!client.failLogged) {
-				const who = client.label ? client.label : `before hello, from ${from}`;
+				const handshake = (ws as Partial<RelayStream>).handshakeError;
+				const who = client.label
+					? client.label
+					: client.paired
+						? `after pairing ${client.paired}, ${peer.from}`
+						: `before hello, ${peer.from}${handshake ? ` (${logValue(handshake, 120)})` : ""}`;
 				this.connLog.line(
 					"close",
 					ip,
@@ -1057,6 +1295,7 @@ export class Hub {
 				}
 			}
 		});
+		return client;
 	}
 
 	// ----------------------------------------------------------------------------------------
@@ -1126,6 +1365,10 @@ export class Hub {
 			return;
 		}
 		if (!client.deviceId) {
+			if (frame.t === "pair" && client.peer.relay) {
+				this.relayPair(client, frame);
+				return;
+			}
 			if (frame.t !== "hello") {
 				this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", `first frame is "${logValue(frame.t)}"`);
 				return;
@@ -1188,6 +1431,18 @@ export class Hub {
 			d.lastSeenAt = Date.now();
 			if (deviceName) d.name = deviceName;
 		});
+		// Heliograph: advertised (and its keys handed over) only to an authenticated device.
+		const relay = this.relay?.phoneInfo();
+		// The phone-reachable (Tailscale) URLs, as `pair` would list them: a phone paired through the
+		// relay alone (a link without `url`) learns them here (contract §7).
+		const urls = relay
+			? pairingUrls({
+					port: this.port,
+					binds: this.binds,
+					magicDns: this.magicDnsCache?.name,
+					explicitBinds: this.explicitBinds !== undefined,
+				})
+			: [];
 		this.send(client, {
 			t: "welcome",
 			host: {
@@ -1195,6 +1450,7 @@ export class Hub {
 				hubId: this.hubId,
 				hubVersion: this.version,
 				protocol: REMOTE_PROTOCOL_VERSION,
+				...(urls.length > 0 ? { urls } : {}),
 				features: [
 					REMOTE_HOST_FEATURE_HISTORY,
 					REMOTE_HOST_FEATURE_OVERSEER,
@@ -1202,28 +1458,29 @@ export class Hub {
 					REMOTE_HOST_FEATURE_COMMANDS_USAGE,
 					REMOTE_FEATURE_TRANSFER,
 					REMOTE_HOST_FEATURE_QUEUE,
+					...(relay ? [REMOTE_HOST_FEATURE_RELAY, REMOTE_HOST_FEATURE_MAIL] : []),
 				],
 			},
 			deviceId: device.id,
+			...(relay ? { relay } : {}),
 		});
 		client.deviceName = deviceName || device.name;
 		client.label = `${device.id} "${logValue(client.deviceName, 80)}"`;
 		const app = isObject(frame.app) ? frame.app : {};
 		this.connLog.line(
 			"hello",
-			plainIp(client.ws.remoteAddress),
-			`app #${client.conn} hello ok: ${client.label}, app ${logValue(app.version)} (${logValue(app.build)}), protocol ${logValue(protocol ?? client.protocolParam ?? REMOTE_PROTOCOL_VERSION)}, welcome in ${Math.round(performance.now() - client.acceptedMono)}ms`,
+			client.peer.logKey,
+			`app #${client.conn} hello ok: ${client.label}, app ${logValue(app.version)} (${logValue(app.build)}), protocol ${logValue(protocol ?? client.protocolParam ?? REMOTE_PROTOCOL_VERSION)}, welcome in ${Math.round(performance.now() - client.acceptedMono)}ms${client.peer.relay ? `, via relay ${client.peer.relay.node}` : ""}`,
 		);
 	}
 
 	/** Refuse an unauthenticated socket: one log line (never the token), then the close frame. */
 	private failHello(client: AppClient, code: number, reason: string, why: string): void {
 		client.failLogged = true;
-		const from = formatAddr(client.ws.remoteAddress, client.ws.remotePort);
 		this.connLog.line(
 			"fail",
-			plainIp(client.ws.remoteAddress),
-			`app #${client.conn} hello failed from ${from}: ${why}, close ${code}, after ${formatDuration(performance.now() - client.acceptedMono)}`,
+			client.peer.logKey,
+			`app #${client.conn} hello failed ${client.peer.from}: ${why}, close ${code}, after ${formatDuration(performance.now() - client.acceptedMono)}`,
 		);
 		client.ws.close(code, reason);
 	}
@@ -1314,6 +1571,15 @@ export class Hub {
 					typeof f.clientId === "string" && f.clientId.length > 0 && f.clientId.length <= 200
 						? f.clientId
 						: undefined;
+				// A prompt the app sent live AND mailed (its live ack was late, contract §8) runs once: the
+				// mail id is its clientId. Mail got here first (ran or running): ack the live copy only.
+				if (clientId && client.peer.logKey !== MAIL_PEER_KEY) {
+					if (this.relay?.mailSeen(clientId)) {
+						this.sendAck(client, id);
+						return;
+					}
+					this.noteLivePrompt(clientId, sid);
+				}
 				const args = {
 					text,
 					mode,
@@ -3137,8 +3403,13 @@ export class Hub {
 					return this.revokeDevice(str(op.deviceId) ?? "") ? ok() : err("not_found", "no such device");
 				case "push.test":
 					return ok(await this.pushTest(str(op.deviceId)));
+				case "relay.status":
+					return this.relay ? ok(this.relay.status()) : err("not_found", "this hub runs without the relay");
+				case "relay.reload":
+					return this.relay ? ok(this.relay.reload()) : err("not_found", "this hub runs without the relay");
 				case "shutdown":
 					ok();
+					this.log("hub stopping (shutdown requested over hub.sock)");
 					setImmediate(() => (this.opts.onShutdownRequested ? this.opts.onShutdownRequested() : void this.stop()));
 					return;
 				default:
@@ -3298,6 +3569,7 @@ export class Hub {
 			push: this.pushEnabled(),
 			allowRoots: this.allowRoots,
 			history: this.history.stats(),
+			...(this.relay ? { relay: this.relay.status() } : {}),
 		};
 	}
 
@@ -3309,10 +3581,15 @@ export class Hub {
 				conn: client.conn,
 				deviceId: client.deviceId,
 				name: client.deviceName ?? "",
-				remote: formatAddr(client.ws.remoteAddress, client.ws.remotePort),
-				local: formatAddr(client.ws.localAddress, client.ws.localPort),
+				remote: client.peer.relay
+					? (client.peer.relay.ip ?? "?")
+					: formatAddr(client.ws.remoteAddress, client.ws.remotePort),
+				local: client.peer.relay
+					? `relay ${client.peer.relay.node}`
+					: formatAddr(client.ws.localAddress, client.ws.localPort),
 				connectedAt: client.acceptedAt,
 				...(client.ws.lastPongAt !== undefined ? { lastPongAt: client.ws.lastPongAt } : {}),
+				...(client.peer.relay ? { relayNode: client.peer.relay.node } : {}),
 			});
 		}
 		return out;
@@ -3327,14 +3604,123 @@ export class Hub {
 			magicDns,
 			explicitBinds: this.explicitBinds !== undefined,
 		});
+		const relay = this.relay?.phoneInfo();
 		return {
 			code,
 			expiresAt,
 			hubId: this.hubId,
 			name: this.hostname,
 			urls,
-			link: buildPairLink({ code, name: this.hostname, hubId: this.hubId, urls }),
+			link: relay
+				? buildPairLinkV2({
+						code,
+						name: this.hostname,
+						hubId: this.hubId,
+						pk: relay.hubKey,
+						rk: relay.phoneKey,
+						relays: relay.urls,
+						url: pairLinkTailscaleUrl(urls),
+					})
+				: buildPairLink({ code, name: this.hostname, hubId: this.hubId, urls }),
+			...(relay ? { relay: { urls: relay.urls, person: relay.person } } : {}),
 		};
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Heliograph mail
+	// ----------------------------------------------------------------------------------------
+
+	/**
+	 * Run one opened mail frame through the normal app handlers, as the device that sealed it would
+	 * over a live connection (contract §6.2), and turn the handler's answer into the mail outcome:
+	 * `delivered` with the session id, or `rejected` with the error code.
+	 */
+	private async executeMail(mail: OpenedMail): Promise<{ state: MailState; detail?: string }> {
+		// Mail is pushed the moment the relay link comes up, which right after a hub (re)start is before
+		// the sessions that outlived the old hub have re-registered: give a prompt's session the same
+		// grace a resume gets, or it would be rejected `session_offline` while its session reconnects.
+		const sid = mail.frame.t === "session.prompt" ? str(mail.frame.sessionId) : undefined;
+		const graceEnd = this.startedAt + (this.opts.mailSessionGraceMs ?? RESUME_LIVE_GRACE_MS);
+		while (sid && !this.stopping && !this.liveSession(sid) && Date.now() < graceEnd) {
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		return this.runMail(mail);
+	}
+
+	/** Remember a live prompt's clientId (bounded, for the longest a mail copy can live). */
+	private noteLivePrompt(clientId: string, sessionId: string): void {
+		const now = Date.now();
+		this.livePromptIds.delete(clientId);
+		this.livePromptIds.set(clientId, { sessionId, at: now });
+		for (const [key, value] of this.livePromptIds) {
+			if (this.livePromptIds.size <= LIVE_PROMPT_IDS_MAX && now - value.at <= LIVE_PROMPT_IDS_TTL_MS) break;
+			this.livePromptIds.delete(key);
+		}
+	}
+
+	private runMail(mail: OpenedMail): Promise<{ state: MailState; detail?: string }> {
+		const t = String(mail.frame.t);
+		const re = `mail:${mail.id}`;
+		// The same prompt already came over a live connection (its ack was late): it is not run twice.
+		const live = t === "session.prompt" ? this.livePromptIds.get(mail.id) : undefined;
+		if (live) return Promise.resolve({ state: "delivered", detail: live.sessionId });
+		const frame: Record<string, unknown> = { ...mail.frame, id: re };
+		// The mail id is the app's clientId: the delivered prompt matches the phone's optimistic copy.
+		if (t === "session.prompt" && frame.clientId === undefined) frame.clientId = mail.id;
+		const device = this.devices.get(mail.deviceId);
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (outcome: { state: MailState; detail?: string }) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				socket.close();
+				resolve(outcome);
+			};
+			const socket = new CaptureSocket((reply) => {
+				if (reply.re !== re) return;
+				if (reply.t === "ack" && reply.ok === true) {
+					const sid = str(reply.sessionId) ?? (t === "session.prompt" ? str(frame.sessionId) : undefined);
+					finish({ state: "delivered", ...(sid ? { detail: sid } : {}) });
+					return;
+				}
+				if (reply.t === "ack" || reply.t === "error") {
+					const error = (reply.t === "ack" ? reply.error : reply) as { code?: unknown } | undefined;
+					let code = typeof error?.code === "string" ? error.code : "internal";
+					// A prompt to a session that is not live: the phone's word for it.
+					if (t === "session.prompt" && code === "not_found") code = "session_offline";
+					finish({ state: "rejected", detail: code });
+				}
+			});
+			const timer = setTimeout(() => finish({ state: "rejected", detail: "timeout" }), MAIL_EXEC_TIMEOUT_MS);
+			timer.unref?.();
+			const client: AppClient = {
+				ws: socket,
+				peer: { logKey: MAIL_PEER_KEY, from: "via relay mail", connected: "mail", relay: { node: "mail" } },
+				conn: 0,
+				acceptedAt: Date.now(),
+				acceptedMono: performance.now(),
+				deviceId: mail.deviceId,
+				deviceName: device?.name ?? "",
+				label: `${mail.deviceId} (mail)`,
+				subs: new Map(),
+				focus: null,
+				// The phone that can see a subagent thread can prompt it.
+				features: new Set([REMOTE_FEATURE_SUBAGENTS]),
+			};
+			if (this.stopping) {
+				finish({ state: "rejected", detail: "hub_stopping" });
+				return;
+			}
+			try {
+				this.dispatch(client, t, re, frame);
+			} catch (error) {
+				finish({
+					state: "rejected",
+					detail: `internal: ${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		});
 	}
 
 	private async magicDns(): Promise<string | undefined> {

@@ -79,6 +79,16 @@ export function hubLogPath(): string {
 	return join(remoteDir(), "hub.log");
 }
 
+/** Heliograph relay identity and settings: hub key, hub secret, phone key, person, URLs (0600). */
+export function relayJsonPath(): string {
+	return join(remoteDir(), "relay.json");
+}
+
+/** Mail ids the hub has already handled, with their outcome, kept 7 days (0600). */
+export function mailSeenPath(): string {
+	return join(remoteDir(), "mail-seen.json");
+}
+
 /** stderr of headless sessions spawned by the hub (rotated). */
 export function headlessLogPath(): string {
 	return join(remoteDir(), "headless.log");

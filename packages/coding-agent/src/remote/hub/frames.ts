@@ -16,6 +16,7 @@ import type {
 	PastSession,
 	PromptImage,
 	PromptMode,
+	RelayWelcomeInfo,
 	RemoteError,
 	RemoteErrorCode,
 	SessionSummary,
@@ -24,6 +25,7 @@ import type {
 	TransferProgress,
 	TransferResult,
 } from "../protocol.ts";
+import type { RelayStatus } from "../relay/service.ts";
 
 // ------------------------------------------------------------------------------------------
 // Client -> hub
@@ -110,7 +112,7 @@ export interface HostInfo {
 }
 
 export type HubFrame =
-	| { t: "welcome"; host: HostInfo; deviceId: string }
+	| { t: "welcome"; host: HostInfo; deviceId: string; relay?: RelayWelcomeInfo }
 	| { t: "pong"; re: string }
 	| { t: "ack"; re: string; ok: boolean; error?: RemoteError; sessionId?: string; cwd?: string; cwdFallback?: true }
 	/** `session.prompt` that was queued (feature `queue`). */
@@ -152,7 +154,12 @@ export const CLOSE_PROTOCOL_MISMATCH = 4426;
 // ------------------------------------------------------------------------------------------
 
 /** `push.test`: send a test alert to one device (or every device with a push registration). */
-export type HubControlOp = ControlOp | { op: "push.test"; deviceId?: string };
+export type HubControlOp =
+	| ControlOp
+	| { op: "push.test"; deviceId?: string }
+	/** Heliograph: the relay's state (`RelayStatus`), or re-read relay.json first (`relay.reload`). */
+	| { op: "relay.status" }
+	| { op: "relay.reload" };
 
 /** `status` reply data. */
 export interface HubStatus {
@@ -171,6 +178,8 @@ export interface HubStatus {
 	appConnections?: AppConnectionInfo[];
 	push: boolean;
 	allowRoots: string[];
+	/** Heliograph relay links and mail; absent from older hubs. */
+	relay?: RelayStatus;
 	/** Session history index (`sessions.past`); absent from older hubs. */
 	history?: {
 		files: number;
@@ -194,8 +203,10 @@ export interface AppConnectionInfo {
 	local: string;
 	/** Epoch ms of the WebSocket upgrade. */
 	connectedAt: number;
-	/** Epoch ms of the last keepalive pong, if any yet. */
+	/** Epoch ms of the last keepalive pong (relay streams: the last frame), if any yet. */
 	lastPongAt?: number;
+	/** The connection came through the Heliograph relay, via this node. */
+	relayNode?: string;
 }
 
 /** `push.test` reply data. */

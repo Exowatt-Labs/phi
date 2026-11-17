@@ -8,6 +8,8 @@ a directory, and get a notification when a session finishes.
 ```
 iPhone app ──WebSocket──▶ phi remote hub (one per user per machine) ◀──unix socket── each phi session
             over Tailscale    `phi remote serve`, port 7717              (built-in remote extension)
+     │                               │
+     └──HTTPS──▶ Heliograph relay ◀──┘ the hub keeps outbound links to it (end-to-end encrypted)
 ```
 
 - **The hub** is a small background process. It owns the network listener, device pairing,
@@ -16,12 +18,18 @@ iPhone app ──WebSocket──▶ phi remote hub (one per user per machine) �
   hub is running and registers itself. Sessions never open network ports. A session that cannot
   reach the hub carries on as usual.
 
+The phone reaches the hub two ways and uses whichever answers first: directly over Tailscale, and
+through [Heliograph](#heliograph-relay), an Exowatt relay the hub dials out to. With Heliograph the
+phone needs no Tailscale at all, and prompts sent while the computer is unreachable wait in the
+relay's mailbox. Everything else (sessions, transcript, prompts, models, new sessions, push) works
+the same either way.
+
 The wire contract between the hub and the app is in [phi remote protocol](remote-protocol.md).
 
 ## Quick start
 
-1. Install [Tailscale](https://tailscale.com) on the computer and the iPhone, signed in to the same
-   tailnet.
+1. Optional: install [Tailscale](https://tailscale.com) on the computer and the iPhone, signed in
+   to the same tailnet. Without it the phone uses the Heliograph relay.
 2. Pair the phone:
 
    ```bash
@@ -47,9 +55,13 @@ You can also start pairing from inside a session with `/remote`.
 | `phi remote start [same flags]` | Start the hub in the background; logs go to `hub.log`. |
 | `phi remote stop` | Stop the hub. Headless sessions it started are ended. |
 | `phi remote status [--json]` | Show the hub, its URLs, the live sessions and the paired devices. |
-| `phi remote pair` | Show a pairing QR code and wait for the phone. |
+| `phi remote pair [--link] [--json]` | Show a pairing QR code and wait for the phone. `--link` prints only the pairing link and the code; `--json` prints the pairing info as JSON; neither waits. |
 | `phi remote devices [--json]` | List paired devices. |
-| `phi remote doctor [--json]` | Check the hub, Tailscale and each paired phone's recent connections, with a next step per problem (see [Troubleshooting](#troubleshooting)). Read-only; exit code = number of failed checks. |
+| `phi remote doctor [--json]` | Check the hub, the relay, Tailscale and each paired phone's recent connections, with a next step per problem (see [Troubleshooting](#troubleshooting)). Read-only; exit code = number of failed checks. |
+| `phi remote relay [status] [--json]` | The Heliograph relay: on or off, links per relay node (age, last heartbeat), mail counts. |
+| `phi remote relay enable` / `disable` | Turn the relay on (the default) or off for this hub. |
+| `phi remote relay urls <url...>` / `urls reset` | Pin the relay URLs, or go back to the ones the hub learns from the relay. |
+| `phi remote relay person <handle>` / `person reset` | Set the person handle the relay files this hub under (default: see below). |
 | `phi remote revoke <device-id>` | Unpair a device and close its connections at once. |
 | `phi remote install [flags]` / `uninstall` | Run the hub at login (launchd on macOS, `systemd --user` on Linux). |
 | `phi remote push setup ...` / `push test` | Configure and test push notifications (see below). |
@@ -79,7 +91,52 @@ Only one hub runs per user. `serve` and `start` report the existing hub if one i
 - The pairing link lists the URLs the phone tries in order: the MagicDNS name (from
   `tailscale status`, when available), the Tailscale IPs, then any other non-loopback address the
   hub is bound to. `127.0.0.1` is included only when the hub is bound to loopback alone
-  (`--bind 127.0.0.1`), which is useful for the iOS Simulator.
+  (`--bind 127.0.0.1`), which is useful for the iOS Simulator. With the relay on, the link is
+  version 2: it also carries the hub's public key, the relay key and the relay URLs, and only one
+  Tailscale URL (the whole link stays within 320 characters; the app learns the rest on connect).
+- The hub keeps sending keepalive pings every 10 seconds; an app that misses three in a row is
+  dropped.
+
+## Heliograph relay
+
+Heliograph is an Exowatt relay on AWS (CloudFront in front, HTTPS/WSS on port 443 only). The hub
+keeps one outbound WebSocket link to every live relay node, so a phone that lands on any node finds
+the hub there. Nothing listens for it on this computer, it works behind any NAT or firewall that
+allows HTTPS out, and it works with no Tailscale address at all. It is on by default.
+
+- **End to end encrypted.** The relay only forwards bytes. Each phone stream runs a Noise NK
+  handshake against the hub's own X25519 key, then carries the same protocol frames as a Tailscale
+  WebSocket. The hub treats a relay stream exactly like a Tailscale connection: same `hello` and
+  device token, same limits, same close codes (4401, 4426). Phones can also pair through the relay
+  (`pair` frame before `hello`, the same codes and limits as `/v1/pair`).
+- **Mailbox.** When the computer is asleep or offline, the app can leave a sealed `session.prompt`,
+  `session.spawn` or `session.resume` at the relay (readable only by this hub). When the hub links
+  again it opens each item, checks the device token and expiry, runs it like a live request and
+  acks `delivered` (with the session id) or `rejected` (with the reason). Ids are remembered for 7
+  days in `mail-seen.json`, so an item never runs twice; one that was running when the hub stopped is
+  rejected as `interrupted` rather than run again.
+- **Identity.** `relay.json` (0600, created on the hub's first start) holds the hub's key pair, the
+  hub secret that proves the hub to the relay, the relay key it hands to paired phones, and the relay
+  URLs. Phones paired before Heliograph get the relay details in `welcome` the next time they
+  connect over Tailscale; no re-pairing.
+- **Person.** The relay files each hub under a person handle, which also picks the person's own
+  CloudFront URL. First match wins: `PHI_REMOTE_PERSON`; `phi remote relay person`; the local part
+  of `git config --global user.email` when it ends in `@exowatt.com`; the OS user name (on devboxes
+  that is the owner's email local part). On start the hub asks the relay root for the person's URL
+  and keeps it first in `relay.json`, with the root after it. Each relay link's welcome carries it
+  too, so a person record created after the hub started is picked up on the next link, no restart.
+- **Turning it off.** `phi remote relay disable` (kept in `relay.json`; the running hub follows at
+  once), or `PHI_REMOTE_RELAY=0` in the hub's environment. `PI_OFFLINE` turns it off too. With the
+  relay off, everything works over Tailscale as before.
+- The relay never keeps the hub from running: no relay, a refused link or a crashed node only
+  shows up in `phi remote relay status`, `doctor` and `hub.log` (`relay:` lines). Links reconnect
+  with a 0.5 s to 10 s backoff; a node that is going away (`bye`) is replaced at once.
+
+`phi remote status` shows a `relay` line (linked or not, person, URL), one line per relay node (up
+time, last heartbeat) and the mail counts since the hub started. In `hub.log`, app connections
+through the relay say `connected via relay <node> from <phone ip>` and `hello ok: ... via relay
+<node>`, and mail lines say `mail <id> via relay <node>: <frame> from <device>` then `delivered` or
+`rejected (<reason>)`.
 
 ## Starting sessions from the phone (headless)
 
@@ -334,6 +391,8 @@ files are written atomically: a temp file, then a rename.
 | `hub-id` | The hub's stable id, created once (0600). |
 | `hub.lock` | Held by the running hub so that two hubs cannot start at the same time (0600). |
 | `devices.json` | Paired devices: names, token hashes, push registrations (0600). |
+| `relay.json` | Heliograph identity and settings: hub key pair, hub secret, relay key, person, URLs, on/off (0600). |
+| `mail-seen.json` | Relay mail ids handled in the last 7 days, with their outcome (0600). |
 | `apns.json`, `apns/` | Push configuration and the copied `.p8` key (0600). |
 | `hub.log` | Hub output when started with `start`, `install` or `/remote` (0600). Past 5 MiB it is copied to `hub.log.1` and truncated. |
 | `headless.log` | stderr of the headless sessions the hub started (0600). |
@@ -372,6 +431,11 @@ the number of `FAIL`s.
 
 - **hub:** running (pid, version; a hub older than this `phi` is only noted), listening on a
   Tailscale address, and `GET http://<tailscale ip>:<port>/v1/info` answers.
+- **relay:** on or off (and why), linked to the relay with every live node covered (a node without
+  a link is a `FAIL` naming it), mail counts, and a round trip: the doctor opens a phone stream to
+  this hub through the relay and runs the encryption handshake (it never says `hello`, so the hub
+  logs it as a spare connection). No link: the check shows the last error and the fix (can this
+  computer reach the relay URL? `curl <url>/healthz` prints `ok`).
 - **tailscale:** the CLI, `BackendState` `Running`, this computer's 100.x address, and whether UDP
   works from this network (`tailscale netcheck`; without UDP no direct connection is possible).
 - **each paired device:** last seen, its last Tailscale IP, and how its recent connections in this
@@ -400,9 +464,21 @@ the number of `FAIL`s.
   file. When the netmap is unreadable (no root, no `sudo -n`) the check is skipped (`..`), never
   failed; `sudo tailscale set --operator=$USER` once lets the doctor read it.
 
-- **The phone cannot connect.** Run `phi remote status` and check the `urls` line. If it shows no
-  Tailscale address, Tailscale is not running on this machine. The hub binds the address within
-  30 seconds of Tailscale coming up.
+- **The phone cannot connect.** Run `phi remote status` and check the `relay` and `urls` lines.
+  If the relay is linked, the phone reaches the hub through it even without Tailscale (the app must
+  have the relay details: pair again with a v2 link, or connect once over Tailscale). If `urls`
+  shows no Tailscale address, Tailscale is not running on this machine; the hub keeps running on
+  `127.0.0.1` and the relay, and binds the Tailscale address within 30 seconds of it coming up.
+- **The relay is not linked.** `phi remote relay status` shows the last error. `curl <relay
+  url>/healthz` should print `ok`; if it does not, this network blocks the relay (a proxy, a
+  captive portal). `the relay refused this hub's secret (4401)` means another hub uses this hub's
+  id with a different `relay.json` (a copied home directory): move one of them to a fresh
+  `PI_REMOTE_DIR`. `relay: off (PHI_REMOTE_RELAY=0)` in `hub.log` means the variable is set in the
+  login service's or the shell's environment.
+- **A prompt sent from the phone while the computer slept did not run.** `hub.log` has a `mail`
+  line per item with its outcome: `expired` (it waited longer than the app allows), `bad_token`
+  (the phone's pairing is gone), `session_offline` (the session it was for has ended; resume it from
+  the phone), `interrupted` (the hub stopped while running it).
 - **A session is missing from the app.** Sessions connect when the hub's socket exists. Sessions
   started before the hub connect on their own after a short delay. Subagents appear as threads under
   the session that launched them, and only in app versions that support them.
@@ -421,4 +497,8 @@ the number of `FAIL`s.
   DNS, the phone's network). Per address, failures and missed pongs are written at most once a
   second and other lines at most 4 times a second; the next line written says how many were folded
   (`+N suppressed`). Tokens and headers are never logged.
+- **The hub went away.** `hub.log` says why it stopped: `hub stopping (SIGTERM)` (the login
+  service or the system ended it, e.g. a logout or an OS update), `hub stopping (shutdown requested
+  over hub.sock)` (`phi remote stop`), or a `fatal:` line (a crash; the service restarts it). A Mac
+  that installed an update overnight and waits at the login window runs no hub until you log in.
 - **Logs:** `~/.pi/agent/remote/hub.log` and `headless.log`.

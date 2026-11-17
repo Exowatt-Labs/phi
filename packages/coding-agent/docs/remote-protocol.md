@@ -32,6 +32,8 @@ iPhone app ──WebSocket (JSON)──▶ phi remote hub (one per machine/user)
 | `hub.json` | 0600 | `{ hubId, pid, port, binds: string[], startedAt, version }` |
 | `devices.json` | 0600 | paired devices: `{ id, name, platform, tokenSha256, createdAt, lastSeenAt, push?: { apnsToken, env, bundleId } }[]` |
 | `apns.json` | 0600 | optional: `{ teamId, keyId, keyPath, bundleId }` (keyPath → `.p8`, 0600) |
+| `relay.json` | 0600 | Heliograph identity and settings (contract §2): `{ version, enabled, hubKey: { priv, pub }, hubSecret, phoneKey, person?, urls, urlsPinned? }` |
+| `mail-seen.json` | 0600 | Heliograph mail ids handled in the last 7 days: `{ [id]: { state, detail?, at } }` |
 
 `hubId` is a random stable id (created once, kept across restarts). Secrets never go in the
 macOS keychain — files only.
@@ -52,7 +54,7 @@ macOS keychain — files only.
   closes its sockets immediately.
 - `GET /v1/ws` → WebSocket upgrade. **First frame must be `hello`** within 5 s, else close
   `4401`. Bad/revoked token → close `4401`. Protocol mismatch → close `4426`.
-- Inbound frame cap 12 MiB (prompts may carry images). Hub sends WS pings every 20 s; a client
+- Inbound frame cap 12 MiB (prompts may carry images). Hub sends WS pings every 10 s; a client
   missing 3 pongs is dropped. Clients may also send `ping`.
 
 ## Pairing QR / deep link
@@ -63,6 +65,9 @@ phiremote://pair?v=1&code=K7Q2M9XD&name=EXOMAC-FA&hubId=<id>&url=http%3A%2F%2F10
 
 `url` repeats (try in order with `GET /v1/info`, first that answers with the same `hubId`
 wins). The CLI prints the QR in the terminal plus the code and URLs for manual entry.
+
+With the Heliograph relay on, the hub emits link **v2** instead (see
+[Heliograph](#heliograph-relay-and-mailbox-addition)); the app accepts both.
 
 ## Frames (WebSocket text, one JSON object each)
 
@@ -102,7 +107,7 @@ current tool call, like pressing Enter while phi works). `followUp` queues it un
 
 | `t` | fields |
 |---|---|
-| `welcome` | `host: { name, hubId, hubVersion, protocol: 1, features?: string[] }`, `deviceId` (`features`: see [Session history](#session-history-v1-addition)) |
+| `welcome` | `host: { name, hubId, hubVersion, protocol: 1, features?: string[], urls?: string[] }`, `deviceId`, `relay?` (`features`: see [Session history](#session-history-v1-addition); `relay`: see [Heliograph](#heliograph-relay-and-mailbox-addition)) |
 | `pong` | `re` |
 | `ack` | `re`, `ok: boolean`, `error?: { code, message }`, `sessionId?` |
 | `error` | `re?`, `code`, `message` |
@@ -930,3 +935,49 @@ one `failed` frame in the phase it happened.
 - After finish, `sessions.past` rows for it carry `transferredTo: { device, host?, at }` while it is
   not live here (persisted in `~/.pi/agent/remote/transfers.json`; cleared when the session
   registers here again).
+
+## Heliograph relay and mailbox (addition)
+
+The relay path and the mailbox are specified in the Heliograph contract,
+`Exowatt-Labs/heliograph` `docs/PROTOCOL.md` (v1): §2 identities, §4 the hub's links, §5 phone
+streams, §6 end-to-end encryption (Noise NK live channel, Noise N sealed mail, framing) and §7 the
+additions to this protocol. The hub side lives in `src/remote/relay/` (the `proto/` module there is
+a byte-identical copy of the contract's `proto/src`). Summary of what changes here:
+
+- **Transport.** A phone stream through the relay is end-to-end encrypted (Noise
+  `NK_25519_ChaChaPoly_SHA256`, prologue `heliograph/1:<hubId>`); inside it, every logical message
+  is one JSON frame of this protocol. The hub hands the stream to the same connection handler as
+  `/v1/ws`: same `hello` deadline and token check, same 4401 / 4426 closes, same limits and frames.
+  The relay maps the hub's close code onto the phone's WebSocket. A stream whose Noise handshake
+  fails (the phone has a stale or wrong hub key) is closed with 4500 "handshake failed", the code
+  the app uses for an end-to-end crypto failure.
+- **`welcome`**: `host.features` adds `"relay"` and `"mail"` when the hub has Heliograph on, and
+  `relay: { hubKey, phoneKey, urls: string[], person }` (base64url keys; `urls` personal first) is
+  sent after a successful `hello` only, over either path. A phone paired before Heliograph picks
+  it up on its next connection. `host.urls` lists the hub's phone-reachable (Tailscale) URLs, as
+  `phi remote pair` shows them, so a phone paired through the relay alone learns them.
+- **Pairing over the relay**: before `hello` the phone may send
+  `{ t: "pair", id?, code, deviceName?, platform? }`; the hub answers
+  `{ t: "paired", re?, deviceId, token, hubId, name }` or
+  `{ t: "error", re?, code: "invalid_code" | "rate_limited", message }` with `POST /v1/pair`
+  semantics and limits (5 attempts/min per phone address as the relay reports it). The stream stays
+  open and gets a fresh `hello` deadline.
+- **Pairing link v2**:
+  `phiremote://pair?v=2&code=…&name=…&hubId=…&pk=<hub public key>&rk=<relay key>&relay=<url>&relay=<url>&url=<one Tailscale url>`,
+  at most 320 characters (the hub shortens the name, then drops relay URLs after the first, and
+  only then the Tailscale URL to fit). `url` is absent when the hub has no phone-reachable
+  address; such a link pairs through the relay only.
+- **Mail** (relay → hub `{t:"mail", items}`): each item is a sealed
+  `{ v: 1, id, deviceId, token, createdAt, expiresAt, frame }` with `frame` one of
+  `session.prompt`, `session.spawn`, `session.resume`. The hub checks `id`, the device token (as at
+  `hello`) and `expiresAt`, runs the frame through the normal handlers (a prompt's `clientId`
+  defaults to the mail id) and acks `delivered` (`detail` = session id) or `rejected` (`detail`:
+  `undecryptable`, `bad_payload`, `bad_id`, `expired`, `bad_token`, `bad_frame`,
+  `session_offline`, `interrupted`, `timeout`, or the handler's error code such as `bad_request`,
+  `forbidden`, `busy`). Ids are kept 7 days in `mail-seen.json`; a re-delivered id is acked with its
+  first outcome and never runs twice. A prompt also runs once when the app sent it live and mailed
+  it (its live ack was late): a mailed prompt whose id was already a live `clientId` is acked
+  `delivered` without running, and a live prompt whose `clientId` already ran (or is running) as
+  mail is acked without being forwarded. Mail is pushed as soon as a link comes up, so right after
+  a hub start a mailed prompt waits up to 10 s for its session to re-register before it is
+  rejected `session_offline`.

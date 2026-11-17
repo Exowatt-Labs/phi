@@ -32,6 +32,8 @@ import {
 } from "../src/remote/hub/hub-log.ts";
 import type { CommandResult } from "../src/remote/hub/network.ts";
 import type { DeviceInfo } from "../src/remote/protocol.ts";
+import type { RelayConfig } from "../src/remote/relay/config.ts";
+import type { RelayStatus } from "../src/remote/relay/service.ts";
 
 const FIXTURES = join(__dirname, "fixtures", "remote-hub-log");
 // hub.log.1 (rotated, starts mid-run) followed by hub.log, as the doctor reads them.
@@ -557,5 +559,121 @@ describe("runDoctor", () => {
 		expect(text).toContain("FAIL  connected 1m10s ago and has not answered one keepalive");
 		expect(text).toContain("ok    tailscale ping 100.124.10.58 (iphone171, iOS): direct via 1.2.3.4:41641 in 9 ms");
 		expect(report.fails).toBe(1);
+	});
+});
+
+describe("Heliograph relay", () => {
+	const relayStatus = (overrides: Partial<RelayStatus> = {}): RelayStatus => ({
+		enabled: true,
+		person: "farce",
+		personSource: "git",
+		urls: ["https://dzbluqxk09mfh.cloudfront.net", "https://d6dm1uovok59t.cloudfront.net"],
+		urlsPinned: false,
+		hubKey: "A".repeat(43),
+		links: [
+			{
+				id: 1,
+				url: "https://dzbluqxk09mfh.cloudfront.net",
+				node: "i-0abc",
+				state: "welcomed",
+				openedAt: at("2026-11-09T15:00:00Z"),
+				welcomedAt: at("2026-11-09T15:00:00Z"),
+				lastHbAt: at("2026-11-09T15:59:50Z"),
+			},
+		],
+		nodes: ["i-0abc"],
+		missing: [],
+		streams: 0,
+		mail: { received: 2, delivered: 1, rejected: 1, duplicates: 0, inProgress: 0, seen: 2 },
+		...overrides,
+	});
+	const config = { phoneKey: "B".repeat(43) } as RelayConfig;
+
+	it("reports links, coverage, mail and a round trip through the relay", async () => {
+		const selfTests: unknown[] = [];
+		const report = await runDoctor({
+			...deps({ hub: hubStatus({ relay: relayStatus() }) }),
+			readRelayConfig: () => config,
+			relaySelfTest: async (options) => {
+				selfTests.push(options);
+				return { ok: true, ms: 84 };
+			},
+		});
+		const text = plain(formatDoctorReport(report));
+		expect(text).toContain("ok    on for farce (git) via https://dzbluqxk09mfh.cloudfront.net");
+		expect(text).toContain("ok    linked to 1 relay node");
+		expect(text).toContain("ok    every live relay node covered (1)");
+		expect(text).toContain("mail since the hub started: 1 delivered, 1 rejected");
+		expect(text).toContain("ok    round trip through https://dzbluqxk09mfh.cloudfront.net to this hub in 84 ms");
+		expect(selfTests).toEqual([
+			{
+				url: "https://dzbluqxk09mfh.cloudfront.net",
+				hubId: "a8ec3ca6d2f76b20",
+				phoneKey: config.phoneKey,
+				hubKey: "A".repeat(43),
+			},
+		]);
+		expect(report.relay?.selfTest).toMatchObject({ ok: true, ms: 84 });
+	});
+
+	it("fails with the last error and a fix when there is no link, and names uncovered nodes", async () => {
+		const noLink = await runDoctor({
+			...deps({
+				hub: hubStatus({
+					relay: relayStatus({
+						links: [],
+						lastError: { at: at("2026-11-09T15:59:00Z"), message: "link attempt to https://x failed (1006)" },
+					}),
+				}),
+			}),
+			readRelayConfig: () => config,
+			relaySelfTest: async () => ({ ok: true }),
+		});
+		const text = plain(formatDoctorReport(noLink));
+		expect(text).toContain("FAIL  no link to the relay: link attempt to https://x failed (1006)");
+		expect(text).toContain("curl https://dzbluqxk09mfh.cloudfront.net/healthz");
+		expect(noLink.relay?.selfTest).toBeUndefined();
+
+		const partial = await runDoctor({
+			...deps({ hub: hubStatus({ relay: relayStatus({ nodes: ["i-0abc", "i-0def"], missing: ["i-0def"] }) }) }),
+			readRelayConfig: () => config,
+			relaySelfTest: async () => ({ ok: false, error: "the relay does not see this hub (no live link)" }),
+		});
+		const partialText = plain(formatDoctorReport(partial));
+		expect(partialText).toContain("FAIL  no link yet to 1 of 2 live relay nodes (i-0def)");
+		expect(partialText).toContain("FAIL  round trip through https://dzbluqxk09mfh.cloudfront.net failed");
+	});
+
+	it("explains a relay turned off, and an older hub without one", async () => {
+		const off = plain(
+			formatDoctorReport(
+				await runDoctor(deps({ hub: hubStatus({ relay: relayStatus({ enabled: false, disabledBy: "env" }) }) })),
+			),
+		);
+		expect(off).toContain("..    off (PHI_REMOTE_RELAY=0 in the hub's environment)");
+		const old = plain(formatDoctorReport(await runDoctor(deps({ hub: hubStatus() }))));
+		expect(old).toContain("has no Heliograph relay");
+	});
+
+	it("parses `via relay` connections in hub.log apart from Tailscale ones", () => {
+		const log = [
+			"[2026-11-17T10:00:00.000Z] hub abc listening on 127.0.0.1:7717",
+			"[2026-11-17T10:00:01.000Z] app #1 connected via relay i-0abc from 203.0.113.7",
+			'[2026-11-17T10:00:01.050Z] app #1 hello ok: dev_1 "iPhone", app 0.2.0 (1), protocol 1, welcome in 40ms, via relay i-0abc',
+			'[2026-11-17T10:05:00.000Z] app #1 closed by client: dev_1 "iPhone", code 1000, after 5m00s',
+			"[2026-11-17T10:06:00.000Z] app #2 connected via relay i-0abc",
+			"[2026-11-17T10:06:00.100Z] app #2 hello failed via relay i-0abc: unknown device token, close 4401, after 100ms",
+			"[2026-11-17T10:07:00.000Z] app #3 connected from 100.124.10.58:5000 on 100.81.216.52:7717",
+			'[2026-11-17T10:07:00.050Z] app #3 hello ok: dev_1 "iPhone", app 0.2.0 (1), protocol 1, welcome in 40ms',
+		].join("\n");
+		const [run] = parseHubLog(log);
+		expect(conn(run, 1)).toMatchObject({ relayNode: "i-0abc", helloOk: true, closedBy: "client" });
+		expect(conn(run, 1).ip).toBeUndefined();
+		expect(conn(run, 2)).toMatchObject({ relayNode: "i-0abc", helloFailed: "unknown device token" });
+		const history = deviceHistory([run], "dev_1", run);
+		expect(history.last?.conn).toBe(3);
+		expect(history.lastRelay?.conn).toBe(1);
+		// Refused relay apps have no Tailscale IP to group by.
+		expect(refusedApps(run)).toEqual([]);
 	});
 });

@@ -1,6 +1,7 @@
 /**
- * `phi remote doctor [--json]`: read-only checks of the hub, Tailscale on this computer and each
- * paired phone's recent connections (from hub.log), each with a plain-English next step. Talks to
+ * `phi remote doctor [--json]`: read-only checks of the hub, the Heliograph relay (links, nodes,
+ * a handshake-only round trip), Tailscale on this computer and each paired phone's recent
+ * connections (from hub.log), each with a plain-English next step. Talks to
  * the hub only through `status` (so it works against an older running hub), reads files, and runs
  * the Tailscale CLI with hard timeouts (`debug netmap` via `sudo -n` on Linux when it needs root;
  * never prompts). Starts, stops and changes nothing.
@@ -31,6 +32,10 @@ import {
 import { type CommandResult, findTailscaleCli, isTailscaleIPv4, runCommand, tailscaleIPv4s } from "./hub/network.ts";
 import { hubLogPath } from "./paths.ts";
 import type { DeviceInfo } from "./protocol.ts";
+import { type RelayConfig, readRelayConfig, relayDisabledByEnv } from "./relay/config.ts";
+import { isPlaceholderRelayUrl } from "./relay/defaults.ts";
+import { type RelaySelfTestResult, relaySelfTest } from "./relay/selftest.ts";
+import type { RelayStatus } from "./relay/service.ts";
 
 export type CheckLevel = "ok" | "fail" | "info";
 
@@ -103,6 +108,8 @@ export interface DoctorReport {
 		infoOk?: boolean;
 	};
 	tailscale: { cli?: string; backendState?: string; ip?: string; dnsName?: string; udp?: boolean };
+	/** Heliograph, as the hub reports it (plus the round trip, when it ran). */
+	relay?: { status?: RelayStatus; selfTest?: RelaySelfTestResult & { url: string } };
 	devices: DoctorDevice[];
 }
 
@@ -122,6 +129,17 @@ export interface DoctorDeps {
 	platform?: NodeJS.Platform;
 	/** GET a URL and parse JSON; throws on any failure. */
 	getJson(url: string, timeoutMs: number): Promise<unknown>;
+	/** relay.json (its phone key is needed for the round trip); undefined when missing. */
+	readRelayConfig?(): RelayConfig | undefined;
+	/** A phone stream through the relay to this hub, handshake only. Omitted: no round trip. */
+	relaySelfTest?(options: {
+		url: string;
+		hubId: string;
+		phoneKey: string;
+		hubKey: string;
+	}): Promise<RelaySelfTestResult>;
+	/** Environment of this process (`PHI_REMOTE_RELAY`). */
+	env?: NodeJS.ProcessEnv;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -516,7 +534,10 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 		}
 	}
 
-	// 2. Tailscale on this computer
+	// 2. Heliograph relay
+	sections.push({ title: "relay", checks: await relayChecks(deps, hub, report) });
+
+	// 3. Tailscale on this computer
 	const tsChecks: DoctorCheck[] = [];
 	sections.push({ title: "tailscale", checks: tsChecks });
 	if (!cli) {
@@ -607,7 +628,13 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 		});
 		const details = entry.recent.map((r) => `#${r.conn} ${when(r.at)}: ${r.text}`);
 		const live = hub?.appConnections?.find((app) => app.deviceId === device.id);
-		if (live && live.lastPongAt === undefined && now - live.connectedAt > NO_PONG_MS) {
+		if (history.lastRelay) {
+			checks.push({
+				level: "info",
+				text: `last connection through the relay: #${history.lastRelay.conn} via ${history.lastRelay.relayNode} on ${when(history.lastRelay.firstAt)}`,
+			});
+		}
+		if (live && !live.relayNode && live.lastPongAt === undefined && now - live.connectedAt > NO_PONG_MS) {
 			entry.verdict = "one-way";
 			checks.push({
 				level: "fail",
@@ -616,7 +643,10 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 			});
 		} else if (device.connected) {
 			entry.verdict = "open";
-			checks.push({ level: "ok", text: "connected now" });
+			checks.push({
+				level: "ok",
+				text: `connected now${live?.relayNode ? ` (through the relay, node ${live.relayNode})` : ""}`,
+			});
 		} else if (run) {
 			const verdict = deviceVerdict(history.recent);
 			entry.verdict = verdict ?? "none";
@@ -717,6 +747,113 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 	return report;
 }
 
+/** Heliograph: on/off, links to every live node, mail, and a round trip through the relay. */
+async function relayChecks(deps: DoctorDeps, hub: HubStatus | undefined, report: DoctorReport): Promise<DoctorCheck[]> {
+	const { now } = deps;
+	const checks: DoctorCheck[] = [];
+	const config = deps.readRelayConfig?.();
+	const envOff = relayDisabledByEnv(deps.env ?? process.env);
+	if (!hub) {
+		const on = config?.enabled !== false && !envOff;
+		checks.push({
+			level: "info",
+			text: `the hub is not running; the relay is ${on ? "on" : "off"} for it${config ? "" : " (relay.json is created on its first start)"}`,
+		});
+		return checks;
+	}
+	const status = hub.relay;
+	report.relay = status ? { status } : {};
+	if (!status) {
+		checks.push({
+			level: "info",
+			text: `hub v${hub.version} has no Heliograph relay`,
+			hint: "Restart the hub on a phi with Heliograph (`phi remote stop`, then `phi remote start`).",
+		});
+		return checks;
+	}
+	if (!status.enabled) {
+		const why =
+			status.disabledBy === "env"
+				? "PHI_REMOTE_RELAY=0 in the hub's environment"
+				: status.disabledBy === "offline"
+					? "PI_OFFLINE is set in the hub's environment"
+					: "turned off in relay.json";
+		checks.push({
+			level: "info",
+			text: `off (${why}): phones reach this hub over Tailscale only`,
+			hint:
+				status.disabledBy === "config"
+					? "Turn it on with `phi remote relay enable`."
+					: "Remove the variable from the hub's environment (login service or shell), then restart the hub.",
+		});
+		return checks;
+	}
+	const urls = status.urls.filter((url) => !isPlaceholderRelayUrl(url));
+	checks.push({
+		level: "ok",
+		text: `on for ${status.person} (${status.personSource}) via ${urls.join(", ") || "no URL"}`,
+	});
+	if (urls.length === 0) {
+		checks.push({
+			level: "fail",
+			text: "no relay URL",
+			hint: "Set one with `phi remote relay urls <https://...>`.",
+		});
+		return checks;
+	}
+	const welcomed = status.links.filter((link) => link.state === "welcomed");
+	const draining = status.links.filter((link) => link.state === "draining");
+	if (welcomed.length === 0) {
+		checks.push({
+			level: "fail",
+			text: `no link to the relay${status.lastError ? `: ${status.lastError.message} (${relativeTime(status.lastError.at, now)})` : ""}`,
+			hint: `Check that this computer reaches ${urls[0]} (\`curl ${urls[0]}/healthz\` prints ok). The hub retries at least every 10 s; see ${hubLogPath()}.`,
+		});
+	} else {
+		const details = status.links.map(
+			(link) =>
+				`${link.node ?? "?"} ${link.state}${link.welcomedAt ? `, up ${formatDuration(now - link.welcomedAt)}` : ""}${link.lastHbAt ? `, last hb ${formatDuration(now - link.lastHbAt)} ago` : ""} (${link.url})`,
+		);
+		checks.push({
+			level: "ok",
+			text: `linked to ${welcomed.length} relay node${welcomed.length === 1 ? "" : "s"}${draining.length ? ` (+${draining.length} draining)` : ""}`,
+			details,
+		});
+		if (status.missing.length > 0) {
+			checks.push({
+				level: "fail",
+				text: `no link yet to ${status.missing.length} of ${status.nodes.length} live relay nodes (${status.missing.join(", ")})`,
+				hint: "Phones that land on those nodes wait for a retry. Usually clears within seconds (a node just started); if it stays, see hub.log `relay:` lines.",
+			});
+		} else if (status.nodes.length > 0) {
+			checks.push({ level: "ok", text: `every live relay node covered (${status.nodes.length})` });
+		}
+	}
+	const mail = status.mail;
+	if (mail.received > 0 || mail.duplicates > 0 || mail.inProgress > 0) {
+		checks.push({
+			level: "info",
+			text: `mail since the hub started: ${mail.delivered} delivered, ${mail.rejected} rejected, ${mail.inProgress} running, ${mail.duplicates} re-delivered${mail.lastAt ? `; last ${relativeTime(mail.lastAt, now)}` : ""}`,
+		});
+	}
+	const phoneKey = config?.phoneKey;
+	if (welcomed.length > 0 && deps.relaySelfTest && phoneKey && status.hubKey) {
+		const url = urls[0];
+		const result = await deps.relaySelfTest({ url, hubId: hub.hubId, phoneKey, hubKey: status.hubKey });
+		report.relay = { status, selfTest: { url, ...result } };
+		checks.push(
+			result.ok
+				? { level: "ok", text: `round trip through ${url} to this hub in ${result.ms} ms` }
+				: {
+						level: "fail",
+						text: `round trip through ${url} failed: ${result.error}`,
+						hint: "The links are up but a phone stream does not reach the hub. Check hub.log for `via relay` lines; restarting the hub re-creates its links.",
+					},
+		);
+	}
+	return checks;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------------------------
@@ -781,6 +918,8 @@ export function defaultDoctorDeps(): DoctorDeps {
 		tailscaleCli: () => findTailscaleCli(),
 		run: runCommand,
 		getJson,
+		readRelayConfig: () => readRelayConfig(),
+		relaySelfTest: (options) => relaySelfTest(options),
 	};
 }
 

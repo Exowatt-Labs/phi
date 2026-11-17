@@ -97,6 +97,10 @@ export async function showPairing(ctx: ExtensionCommandContext, info: PairInfo):
 			info.urls.forEach((url, index) => {
 				rows.push(`${label(index === 0 ? "URL" : "")}${url}`);
 			});
+			// Heliograph: the phone can pair and connect through the relay, Tailscale or not.
+			if (info.relay)
+				rows.push(`${label("Relay")}${info.relay.urls[0] ?? ""} ${theme.fg("dim", `(${info.relay.person})`)}`);
+			else if (info.urls.length === 0) rows.push(theme.fg("dim", "No Tailscale address and the relay is off."));
 			rows.push("");
 			rows.push(
 				theme.fg(

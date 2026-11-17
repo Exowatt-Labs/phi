@@ -23,21 +23,41 @@ import { cleanChildEnv, resolvePhiInvocation } from "./hub/spawn.ts";
 import { hubIdPath, hubLogPath } from "./paths.ts";
 import type { DeviceInfo, PairInfo } from "./protocol.ts";
 import { colorizeQrLines, renderQrLines } from "./qr.ts";
+import {
+	effectiveRelayUrls,
+	loadOrCreateRelayConfig,
+	normalizeRelayUrl,
+	type RelayConfig,
+	relayDisabledByEnv,
+	relayEnabled,
+	resolvePerson,
+	sanitizeHandle,
+	writeRelayConfig,
+} from "./relay/config.ts";
+import type { RelayStatus } from "./relay/service.ts";
 
 export const REMOTE_USAGE = `Usage: phi remote <command>
 
-Drive every phi session on this machine from the phi iPhone app (over Tailscale).
+Drive every phi session on this machine from the phi iPhone app (over Tailscale, or through the
+Heliograph relay when the phone is not on Tailscale).
 
 Commands:
   serve [--port N] [--bind a,b] [--allow-root dir]   Run the hub in the foreground
   start [--port N] [--bind a,b] [--allow-root dir]   Start the hub in the background
   stop                                               Stop the hub
   status [--json]                                    Hub, sessions and paired devices
-  pair                                               Show a pairing QR code and wait for the phone
+  pair [--link] [--json]                             Show a pairing QR code and wait for the phone
+                                                     (--link: print only the link and code, no wait;
+                                                     --json: print the pairing info as JSON, no wait)
   devices [--json]                                   List paired devices
-  doctor [--json]                                    Check the hub, Tailscale and each phone's connection
+  doctor [--json]                                    Check the hub, the relay, Tailscale and each phone's
+                                                     connection
                                                      (read-only; exit code = number of failed checks)
   revoke <device-id>                                 Unpair a device (closes its connections)
+  relay [status] [--json]                            Heliograph relay: links, nodes, mail
+  relay enable | disable                             Turn the relay on (default) or off for this hub
+  relay urls <url...> | urls reset                   Pin the relay URLs, or go back to the learned ones
+  relay person <handle> | person reset               Set the person handle the relay files this hub under
   install [--port N] [--bind a,b] [--allow-root dir] Run the hub at login (launchd / systemd --user)
   uninstall                                          Remove the login service
   push setup --key <AuthKey.p8> --key-id <id> --team-id <id> --bundle-id <id>
@@ -53,6 +73,7 @@ Options:
                     use 0.0.0.0 to listen on every interface)
   --allow-root dir  Also allow starting sessions under dir (default: only inside $HOME)
 
+PHI_REMOTE_RELAY=0 in the hub's environment turns the relay off too.
 State lives in ~/.pi/agent/remote (PI_REMOTE_DIR overrides). Docs: docs/remote.md`;
 
 interface ParsedArgs {
@@ -62,6 +83,8 @@ interface ParsedArgs {
 	allowRoots: string[];
 	json: boolean;
 	help: boolean;
+	/** `pair --link`: print the link and code only. */
+	link: boolean;
 	device?: string;
 	key?: string;
 	keyId?: string;
@@ -70,7 +93,7 @@ interface ParsedArgs {
 }
 
 export function parseRemoteArgs(args: readonly string[]): ParsedArgs {
-	const out: ParsedArgs = { positionals: [], binds: [], allowRoots: [], json: false, help: false };
+	const out: ParsedArgs = { positionals: [], binds: [], allowRoots: [], json: false, help: false, link: false };
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
 		const eq = arg.startsWith("--") ? arg.indexOf("=") : -1;
@@ -103,6 +126,9 @@ export function parseRemoteArgs(args: readonly string[]): ParsedArgs {
 				break;
 			case "--json":
 				out.json = true;
+				break;
+			case "--link":
+				out.link = true;
 				break;
 			case "-h":
 			case "--help":
@@ -184,6 +210,8 @@ export async function runRemoteCommand(args: readonly string[]): Promise<number>
 				return await doctor(parsed.json);
 			case "revoke":
 				return await revoke(rest[0]);
+			case "relay":
+				return await relayCommand(rest, parsed);
 			case "install":
 				return await install(parsed);
 			case "uninstall":
@@ -210,7 +238,8 @@ export async function runRemoteCommand(args: readonly string[]): Promise<number>
 
 /** What `guardHubProcess` needs from a hub. */
 export interface GuardedHub {
-	stop(): Promise<void>;
+	/** `reason` (e.g. `SIGTERM`) goes to hub.log, so an outage shows why the hub went away. */
+	stop(reason?: string): Promise<void>;
 	killChildrenSync(): void;
 }
 
@@ -241,7 +270,7 @@ export function guardHubProcess(
 			process.exit(signal === "SIGINT" ? 130 : 143);
 		}
 		stopping = true;
-		void hub.stop().finally(onStopped);
+		void hub.stop(signal).finally(onStopped);
 	};
 	const onFatal = (error: unknown) => {
 		log(`phi remote hub: fatal: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
@@ -378,6 +407,7 @@ async function status(parsed: ParsedArgs): Promise<number> {
 	out(`  listening  ${s.binds.map((b) => `${b}:${s.port}`).join(", ")}`);
 	out(`  urls       ${s.urls.join("  ") || "(none reachable from a phone; bind a Tailscale or LAN address)"}`);
 	out(`  push       ${s.push ? "configured" : "off (phi remote push setup)"}`);
+	for (const line of formatRelayStatus(s.relay, Date.now())) out(`  ${line}`);
 	out(`  apps       ${s.apps} connected`);
 	for (const app of s.appConnections ?? []) out(`    ${formatAppConnection(app, Date.now())}`);
 	// Subagent threads are listed under their parent as a count.
@@ -400,9 +430,19 @@ async function status(parsed: ParsedArgs): Promise<number> {
 // ---------------------------------------------------------------------------------------------
 
 async function pair(parsed: ParsedArgs): Promise<number> {
-	await ensureHub(parsed, false);
+	const quick = parsed.link || parsed.json;
+	await ensureHub(parsed, quick);
 	const client = await ControlClient.connect();
 	try {
+		if (quick) {
+			const info = await client.request<PairInfo>({ op: "pair.create" });
+			if (parsed.json) out(JSON.stringify(info, null, 2));
+			else {
+				out(info.link);
+				out(info.code);
+			}
+			return 0;
+		}
 		const known = new Set(
 			((await client.request<{ devices: DeviceInfo[] }>({ op: "devices.list" })).devices ?? []).map((d) => d.id),
 		);
@@ -451,7 +491,12 @@ export function formatPairInfo(info: PairInfo, colorQr: boolean): string[] {
 		`Host     ${info.name}  ·  hub ${info.hubId}`,
 		...(info.urls.length > 0
 			? info.urls.map((u, i) => `${i === 0 ? "URLs   " : "       "}  ${u}`)
-			: ["URLs     none reachable from a phone (no Tailscale IP bound; see `phi remote status`)"]),
+			: [
+					info.relay
+						? "URLs     no Tailscale address; the phone pairs through the relay"
+						: "URLs     none reachable from a phone (no Tailscale IP bound; see `phi remote status`)",
+				]),
+		...(info.relay ? [`Relay    ${info.relay.urls[0] ?? "?"}  (${info.relay.person})`] : []),
 		`Link     ${info.link}`,
 		"",
 		"Waiting for the phone to pair (Ctrl-C to stop waiting)...",
@@ -519,6 +564,160 @@ async function revoke(deviceId: string | undefined): Promise<number> {
 		throw new Error(`no such device: ${deviceId}`);
 	}
 	out(`Revoked ${deviceId}.`);
+	return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// relay (Heliograph)
+// ---------------------------------------------------------------------------------------------
+
+const RELAY_USAGE =
+	"Usage: phi remote relay [status [--json] | enable | disable | urls <url...> | urls reset | person <handle> | person reset]";
+
+/** `relay  on · 2 nodes linked (n1 12m, n2 3m) · mail 3 delivered` and its detail lines. */
+export function formatRelayStatus(relay: RelayStatus | undefined, now: number): string[] {
+	if (!relay) return ["relay      not available (hub predates Heliograph; restart it)"];
+	if (!relay.enabled) {
+		const why =
+			relay.disabledBy === "env"
+				? "PHI_REMOTE_RELAY=0"
+				: relay.disabledBy === "offline"
+					? "PI_OFFLINE"
+					: "phi remote relay enable";
+		return [`relay      off (${why})`];
+	}
+	const welcomed = relay.links.filter((link) => link.state === "welcomed" || link.state === "draining");
+	const lines = [
+		`relay      ${welcomed.length > 0 ? chalk.green("linked") : chalk.yellow("not linked")} · ${relay.person} · ${relay.urls[0] ?? "no URL"}`,
+	];
+	for (const link of relay.links) {
+		const age = link.welcomedAt ? `up ${formatDuration(now - link.welcomedAt)}` : link.state;
+		const hb = link.lastHbAt !== undefined ? `last hb ${formatDuration(now - link.lastHbAt)} ago` : "no hb yet";
+		lines.push(
+			`  node ${link.node ?? "?"}  ${chalk.dim(`${age}, ${hb}${link.state === "draining" ? ", draining" : ""}`)}`,
+		);
+	}
+	if (relay.missing.length > 0) lines.push(`  ${chalk.yellow(`missing links to ${relay.missing.join(", ")}`)}`);
+	if (welcomed.length === 0 && relay.lastError)
+		lines.push(`  ${chalk.dim(`last error ${relativeTime(relay.lastError.at, now)}: ${relay.lastError.message}`)}`);
+	const mail = relay.mail;
+	lines.push(
+		`  mail  ${chalk.dim(`${mail.delivered} delivered, ${mail.rejected} rejected, ${mail.inProgress} pending, ${mail.duplicates} re-delivered since start; ${mail.seen} ids remembered`)}`,
+	);
+	return lines;
+}
+
+/** Ask a running hub for its relay status (after re-reading relay.json when `reload`). */
+async function hubRelay(reload: boolean): Promise<RelayStatus | undefined | "old"> {
+	const client = await ControlClient.tryConnect();
+	if (!client) return undefined;
+	try {
+		return await client.request<RelayStatus>({ op: reload ? "relay.reload" : "relay.status" });
+	} catch (error) {
+		if (error instanceof HubControlError) return "old";
+		throw error;
+	} finally {
+		client.close();
+	}
+}
+
+async function relayCommand(rest: string[], parsed: ParsedArgs): Promise<number> {
+	const [sub = "status", ...args] = rest;
+	secureRemoteDir();
+	if (sub === "status") {
+		const live = await hubRelay(false);
+		const { config } = loadOrCreateRelayConfig();
+		const resolved = resolvePerson(config);
+		if (parsed.json) {
+			const offline = {
+				running: false,
+				enabled: relayEnabled(config),
+				person: resolved.person,
+				personSource: resolved.source,
+				urls: effectiveRelayUrls(config),
+				urlsPinned: config.urlsPinned === true,
+				hubKey: config.hubKey.pub,
+			};
+			out(JSON.stringify(live && live !== "old" ? { running: true, ...live } : offline, null, 2));
+			return 0;
+		}
+		if (live === "old")
+			out("The running hub predates Heliograph; restart it (`phi remote stop`, then `phi remote start`).");
+		else if (live) {
+			for (const line of formatRelayStatus(live, Date.now())) out(line);
+			out(chalk.dim(`  urls ${live.urls.join("  ")}${live.urlsPinned ? " (pinned)" : ""}`));
+			return 0;
+		} else out("phi remote hub is not running; showing relay.json.");
+		out(`relay      ${relayEnabled(config) ? "on" : `off${relayDisabledByEnv() ? " (PHI_REMOTE_RELAY=0)" : ""}`}`);
+		out(`person     ${resolved.person} (${resolved.source})`);
+		out(`urls       ${effectiveRelayUrls(config).join("  ")}${config.urlsPinned ? " (pinned)" : ""}`);
+		out(`hub key    ${config.hubKey.pub}`);
+		return 0;
+	}
+	const { config } = loadOrCreateRelayConfig();
+	let next: RelayConfig;
+	let done: string;
+	switch (sub) {
+		case "enable":
+		case "on":
+			next = { ...config, enabled: true };
+			done = "Relay on.";
+			break;
+		case "disable":
+		case "off":
+			next = { ...config, enabled: false };
+			done = "Relay off: phones reach this hub over Tailscale only.";
+			break;
+		case "urls": {
+			if (args.length === 1 && args[0] === "reset") {
+				const { urlsPinned: _pinned, ...rest2 } = config;
+				next = { ...rest2, urls: [] };
+				done = "Relay URLs reset: the hub learns them from the relay again.";
+				break;
+			}
+			const urls = args.map((arg) => normalizeRelayUrl(arg));
+			if (urls.length === 0 || urls.some((url) => !url)) {
+				err(`Give one or more http(s) URLs. ${RELAY_USAGE}`);
+				return 2;
+			}
+			next = { ...config, urls: [...new Set(urls as string[])], urlsPinned: true };
+			done = `Relay URLs pinned: ${next.urls.join(", ")}`;
+			break;
+		}
+		case "person": {
+			if (args.length !== 1) {
+				err(RELAY_USAGE);
+				return 2;
+			}
+			if (args[0] === "reset") {
+				const { person: _person, ...rest2 } = config;
+				next = rest2;
+				done = `Person reset: ${resolvePerson(next).person} (${resolvePerson(next).source}).`;
+				break;
+			}
+			const person = sanitizeHandle(args[0]);
+			if (!person) {
+				err("The handle needs letters or digits.");
+				return 2;
+			}
+			next = { ...config, person };
+			done = `Person set to ${person}.`;
+			break;
+		}
+		default:
+			err(RELAY_USAGE);
+			return 2;
+	}
+	writeRelayConfig(next);
+	out(done);
+	if (next.enabled && relayDisabledByEnv())
+		out("Note: PHI_REMOTE_RELAY=0 is set in this shell; a hub started from it keeps the relay off.");
+	const live = await hubRelay(true);
+	if (live === "old") out("The running hub predates Heliograph; restart it to use the relay.");
+	else if (live) {
+		out("The running hub picked it up.");
+		for (const line of formatRelayStatus(live, Date.now())) out(line);
+	}
 	return 0;
 }
 

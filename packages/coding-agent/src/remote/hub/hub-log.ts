@@ -12,9 +12,12 @@ export interface LoggedConnection {
 	conn: number;
 	/** Epoch ms of the first line about it (normally `connected from`). */
 	firstAt: number;
-	/** `ip:port` of the phone. */
+	/** `ip:port` of the phone (direct connections only). */
 	remote?: string;
+	/** The phone's Tailscale/LAN IP; unset for a connection through the relay. */
 	ip?: string;
+	/** Heliograph: the relay node the connection came through (`via relay <node>`). */
+	relayNode?: string;
 	deviceId?: string;
 	deviceName?: string;
 	helloOk: boolean;
@@ -56,8 +59,9 @@ const TIMESTAMP = /^\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] (.*)$/;
 const RECORD_START = /\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\] /g;
 const RUN_START = /^hub (\S+) listening on /;
 const CONNECT = /^app #(\d+) connected from (\S+) on /;
+const CONNECT_RELAY = /^app #(\d+) connected via relay (\S+)/;
 const HELLO_OK = /^app #(\d+) hello ok: (\S+) "([^"]*)"/;
-const HELLO_FAILED = /^app #(\d+) hello failed from (\S+): (.*), close \d+, after /;
+const HELLO_FAILED = /^app #(\d+) hello failed (?:from (\S+)|via relay (\S+)): (.*), close \d+, after /;
 const MISSED_PONG = /^app #(\d+) missed pong \d+\/\d+.* from (\S+), last pong (never|.+ ago)$/;
 const CLOSED = /^app #(\d+) closed by (\S+): (.*), code (\d+)(?: "(.*)")?, after \S+$/;
 const SUPPRESSED = / \(\+\d+ suppressed\)$/;
@@ -125,6 +129,11 @@ export function parseHubLog(text: string): HubRun[] {
 			from(connection(connect[1], at), connect[2]);
 			continue;
 		}
+		const viaRelay = CONNECT_RELAY.exec(line);
+		if (viaRelay) {
+			connection(viaRelay[1], at).relayNode = viaRelay[2];
+			continue;
+		}
 		const hello = HELLO_OK.exec(line);
 		if (hello) {
 			const c = connection(hello[1], at);
@@ -136,8 +145,9 @@ export function parseHubLog(text: string): HubRun[] {
 		const failed = HELLO_FAILED.exec(line);
 		if (failed) {
 			const c = connection(failed[1], at);
-			from(c, failed[2]);
-			c.helloFailed = failed[3];
+			if (failed[2]) from(c, failed[2]);
+			else c.relayNode ??= failed[3];
+			c.helloFailed = failed[4];
 			continue;
 		}
 		const pong = MISSED_PONG.exec(line);
@@ -171,8 +181,13 @@ export function connectionOutcome(c: LoggedConnection): ConnectionOutcome {
 	return c.closedBy === "ping-timeout" ? "went-quiet" : "dropped";
 }
 
-/** `connected, never answered a keepalive; ping-timeout after 1m20s`. */
+/** `connected, never answered a keepalive; ping-timeout after 1m20s` (`via relay n1: …` through the relay). */
 export function describeConnection(c: LoggedConnection, outcome = connectionOutcome(c)): string {
+	const text = describeOutcome(c, outcome);
+	return c.relayNode !== undefined ? `via relay ${c.relayNode}: ${text}` : text;
+}
+
+function describeOutcome(c: LoggedConnection, outcome: ConnectionOutcome): string {
 	const after = c.closedAt === undefined ? "" : ` after ${formatDuration(c.closedAt - c.firstAt)}`;
 	const reason = c.closeReason ? ` "${c.closeReason}"` : "";
 	switch (outcome) {
@@ -204,17 +219,23 @@ export function runStartedAt(runs: readonly HubRun[], startedAt: number): HubRun
 }
 
 export interface DeviceHistory {
-	/** Most recent hello-ok connection of the device in any run. */
+	/** Most recent direct (Tailscale/LAN) hello-ok connection of the device in any run. */
 	last?: LoggedConnection;
+	/** Most recent hello-ok connection through the Heliograph relay, in any run. */
+	lastRelay?: LoggedConnection;
 	/** The device's connections in `run` that count (not spare), newest first. */
 	recent: { connection: LoggedConnection; outcome: ConnectionOutcome }[];
 }
 
 export function deviceHistory(runs: readonly HubRun[], deviceId: string, run: HubRun | undefined): DeviceHistory {
 	let last: LoggedConnection | undefined;
+	let lastRelay: LoggedConnection | undefined;
 	for (const r of runs) {
 		for (const c of r.connections) {
-			if (c.deviceId === deviceId && c.helloOk && (!last || c.firstAt >= last.firstAt)) last = c;
+			if (c.deviceId !== deviceId || !c.helloOk) continue;
+			if (c.relayNode !== undefined) {
+				if (!lastRelay || c.firstAt >= lastRelay.firstAt) lastRelay = c;
+			} else if (!last || c.firstAt >= last.firstAt) last = c;
 		}
 	}
 	const recent = (run?.connections ?? [])
@@ -222,7 +243,7 @@ export function deviceHistory(runs: readonly HubRun[], deviceId: string, run: Hu
 		.map((connection) => ({ connection, outcome: connectionOutcome(connection) }))
 		.filter((entry) => entry.outcome !== "spare")
 		.reverse();
-	return { last, recent };
+	return { last, ...(lastRelay ? { lastRelay } : {}), recent };
 }
 
 /**
