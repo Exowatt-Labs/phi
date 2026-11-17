@@ -13,8 +13,9 @@
  *      sessions: { <sessionId>: SessionSummary } }`.
  *
  * Without the live file (an older `ro`, or before the first poll) the board falls back to the
- * registry's last-known state. A device whose last good poll is older than three poll intervals
- * (at least 90 s) is shown as stale: its rows keep their last-known state and the header says so.
+ * registry's last-known state, dated by the registry's mtime (the watcher rewrites it every poll).
+ * A device whose last good poll is older than three poll intervals (at least 90 s) is shown as
+ * stale: its rows keep their last-known state and the header says so.
  */
 
 import { readFileSync, statSync } from "node:fs";
@@ -178,8 +179,17 @@ export function readRemoteThreads(agentDir: string, overseerSessionId: string): 
 	const records = threads.map(toRecord).filter((record): record is ThreadRecord => record !== undefined);
 	if (records.length === 0) return EMPTY_REMOTE;
 
-	const snapshot = readJson(remoteLivePath(agentDir, overseerSessionId)) ?? {};
+	const feed = readJson(remoteLivePath(agentDir, overseerSessionId));
+	const snapshot = feed ?? {};
 	const sessions = obj(snapshot.sessions);
+	let registryTime: number | undefined;
+	if (!feed) {
+		try {
+			registryTime = statSync(remoteRegistryPath(agentDir, overseerSessionId)).mtimeMs;
+		} catch {
+			registryTime = undefined;
+		}
+	}
 	const knownDevices = obj(snapshot.devices);
 	const pollSeconds = num(snapshot.pollSeconds) ?? num(registry?.pollSeconds) ?? DEFAULT_POLL_SECONDS;
 	const staleAfter = Math.max(MIN_STALE_MS, 3 * pollSeconds * 1000);
@@ -189,7 +199,7 @@ export function readRemoteThreads(agentDir: string, overseerSessionId: string): 
 		const name = record.remote?.device as string;
 		if (devices.has(name)) continue;
 		const info = obj(knownDevices[name]);
-		const polledAt = num(info.polledAt);
+		const polledAt = num(info.polledAt) ?? registryTime;
 		const error = info.ok === false ? (str(info.error) ?? "device hub unreachable") : undefined;
 		devices.set(name, {
 			name,
@@ -204,10 +214,11 @@ export function readRemoteThreads(agentDir: string, overseerSessionId: string): 
 	for (const record of records) {
 		const device = devices.get(record.remote?.device as string);
 		if (device?.dest && record.remote) record.remote.dest = device.dest;
+		const polled = num(obj(knownDevices[record.remote?.device as string]).polledAt) !== undefined;
 		const summary =
 			validSummary(sessions[record.sessionId], record.sessionId) ??
-			// Polled and absent means gone (exited/missing); never polled means use what ro last saw.
-			(device?.polledAt === undefined ? fallbackSummary(record) : undefined);
+			// Polled by the feed and absent means gone (exited/missing); otherwise use what ro last saw.
+			(polled ? undefined : fallbackSummary(record));
 		if (summary) live.set(record.sessionId, summary);
 	}
 	return { records, live, devices };

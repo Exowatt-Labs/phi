@@ -298,7 +298,8 @@ gets a location column and the header says where the threads run:
   `{ version: 1, updatedAt, pollSeconds, devices: { <device>: { dest, polledAt, ok, error? } },
   sessions: { <id>: SessionSummary } }`. phi stats both files every 3 s (only sessions with a UI)
   and re-reads them when they change; it never contacts the device. Without the live feed (an
-  older `ro`) the rows show the registry's last-known status. Code: `remote-threads.ts`.
+  older `ro`) the rows show the registry's last-known status, dated by the registry's mtime, so
+  an abandoned registry (its session's watcher long gone) reads `stale`. Code: `remote-threads.ts`.
 
 **Thread banner** (widget `overseer-thread`, below the editor), in a session started with
 `PHI_OVERSEER_SESSION_ID`:

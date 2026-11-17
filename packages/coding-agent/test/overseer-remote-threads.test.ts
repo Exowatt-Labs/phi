@@ -171,6 +171,13 @@ describe("remote (ro) threads: reading ro's files", () => {
 		// Never seen by the watcher: starting, no summary.
 		expect(remote.records[1].registered).toBe(false);
 		expect(remote.live.has(ids.docs)).toBe(false);
+		// Dated by the registry's mtime: an abandoned registry (no watcher for days) reads stale.
+		const old = new Date(Date.now() - 3 * 24 * 3_600_000);
+		utimesSync(remoteRegistryPath(agentDir, OVERSEER), old, old);
+		const aws = readRemoteThreads(agentDir, OVERSEER).devices.get("aws");
+		expect(aws?.polledAt).toBeCloseTo(old.getTime(), -3);
+		expect(aws && deviceStale(aws, Date.now())).toBe(true);
+		expect(aws && deviceStale(aws, old.getTime() + 10_000)).toBe(false);
 	});
 
 	it("flags a device stale after three poll intervals (at least 90 s) and unreachable on a failed poll", () => {
