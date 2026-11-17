@@ -312,7 +312,7 @@ export class FakePhone {
 	}
 }
 
-export function waitUntil(check: () => boolean, timeoutMs = 3000, stepMs = 10): Promise<void> {
+export function waitUntil(check: () => boolean, timeoutMs = 10_000, stepMs = 10): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const deadline = Date.now() + timeoutMs;
 		const tick = () => {

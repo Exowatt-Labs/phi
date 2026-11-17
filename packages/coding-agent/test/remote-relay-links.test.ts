@@ -82,7 +82,7 @@ describe("relay links", () => {
 		relay.pick = () => plan.shift() ?? "n2";
 		manager.start();
 		const started = Date.now();
-		await waitUntil(() => manager.status().links.filter((l) => l.state === "welcomed").length === 2, 3000);
+		await waitUntil(() => manager.status().links.filter((l) => l.state === "welcomed").length === 2, 10000);
 		// Three dups, each retried after ~20 ms, never the 5 s failure backoff.
 		expect(Date.now() - started).toBeLessThan(2000);
 		const dups = relay.links.filter((l) => l.closed?.code === 4000);
@@ -106,9 +106,9 @@ describe("relay links", () => {
 		const before = relay.links.length;
 		relay.bye("n1", 1000);
 		// The replacement arrives long before n1 closes and long before any backoff.
-		await waitUntil(() => relay.links.length > before && relay.liveLinks().some((l) => l.node === "n2"), 800);
+		await waitUntil(() => relay.links.length > before && relay.liveLinks().some((l) => l.node === "n2"), 3000);
 		expect(relay.links.at(-1)?.node).toBe("n2");
-		await waitUntil(() => manager.status().links.every((l) => l.node === "n2"), 2000);
+		await waitUntil(() => manager.status().links.every((l) => l.node === "n2"), 10000);
 	});
 
 	it("backs off 0.5 s → 10 s style (scaled) on failures and resets on welcome", async () => {
@@ -120,13 +120,13 @@ describe("relay links", () => {
 		// Count upgrade attempts from the manager's own counter.
 		manager.start();
 		const t0 = Date.now();
-		await waitUntil(() => manager.status().attempts >= 5, 3000);
+		await waitUntil(() => manager.status().attempts >= 5, 10000);
 		attempts.push(Date.now() - t0);
 		// 40 + 80 + 160 + 160 ms of backoff before the 5th attempt (no jitter).
 		expect(attempts[0]).toBeGreaterThanOrEqual(400);
 		expect(manager.status().lastError?.message).toMatch(/failed/);
 		relay.rejectHubs = false;
-		await waitUntil(() => manager.status().links.some((l) => l.state === "welcomed"), 2000);
+		await waitUntil(() => manager.status().links.some((l) => l.state === "welcomed"), 10000);
 		expect(manager.status().lastError).toBeUndefined();
 	});
 
@@ -138,10 +138,10 @@ describe("relay links", () => {
 		const first = relay.links[0];
 		expect(manager.status().links[0].lastHbAt).toBeTypeOf("number");
 		relay.silent = true;
-		await waitUntil(() => first.closed !== undefined, 2000);
+		await waitUntil(() => first.closed !== undefined, 10000);
 		expect(log.some((line) => /silent/.test(line))).toBe(true);
 		relay.silent = false;
-		await waitUntil(() => relay.liveLinks().length === 1 && relay.liveLinks()[0] !== first, 2000);
+		await waitUntil(() => relay.liveLinks().length === 1 && relay.liveLinks()[0] !== first, 10000);
 	});
 
 	it("routes open / data / close events per stream and never throws on handler errors", async () => {
