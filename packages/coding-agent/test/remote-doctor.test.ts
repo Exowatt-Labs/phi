@@ -278,7 +278,7 @@ function hubStatus(overrides: Partial<HubStatus> = {}): HubStatus {
 		hubId: "a8ec3ca6d2f76b20",
 		name: "devbox-farce",
 		pid: 1176,
-		version: "1.4.0-exo.35",
+		version: "1.4.0-exo.36",
 		port: 7717,
 		binds: ["127.0.0.1", "100.111.138.122"],
 		urls: ["http://100.111.138.122:7717"],
@@ -342,7 +342,7 @@ function deps(
 	const calls: string[][] = [];
 	return {
 		calls,
-		cliVersion: "1.4.0-exo.35",
+		cliVersion: "1.4.0-exo.36",
 		now: at(options.now ?? "2026-11-09T16:00:00Z"),
 		probeHub: async () => options.hub,
 		storedDevices: () => [phone],
@@ -363,7 +363,7 @@ function deps(
 				return result(options.ping ?? "", options.ping ? "" : "no reply\n", options.ping ? 0 : 1);
 			return result("", "unexpected", 1);
 		},
-		getJson: async () => ({ hubId: "a8ec3ca6d2f76b20", hubVersion: "1.4.0-exo.35" }),
+		getJson: async () => ({ hubId: "a8ec3ca6d2f76b20", hubVersion: "1.4.0-exo.36" }),
 	};
 }
 
@@ -408,7 +408,7 @@ describe("runDoctor", () => {
 		);
 		const text = plain(formatDoctorReport(report));
 		expect(report.fails).toBe(0);
-		expect(text).toContain("..    the hub runs v1.4.0-exo.15, this phi is v1.4.0-exo.35");
+		expect(text).toContain("..    the hub runs v1.4.0-exo.15, this phi is v1.4.0-exo.36");
 		expect(text).toMatch(/\.\.\s+hasn't reached this computer since .* \(when the hub started\)/);
 		expect(text).toContain("Tailscale on the phone is off or on another tailnet");
 		expect(text).toContain(`ok    tailscale ping ${PHONE_IP} (iphone171, iOS): via DERP(mia) in 88 ms`);
