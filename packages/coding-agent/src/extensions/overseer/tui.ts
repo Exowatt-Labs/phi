@@ -17,6 +17,7 @@ import type { Component, TUI } from "@earendil-works/pi-tui";
 import type { ExtensionContext, ExtensionUIContext } from "../../core/extensions/types.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { SessionSummary } from "../../remote/protocol.ts";
+import type { RemoteDevice } from "./remote-threads.ts";
 import type { ThreadInfo } from "./thread.ts";
 import { buildOverseerBoardLines, buildThreadBannerLine, buildThreadViews } from "./tui-board.ts";
 import type { ThreadRecord } from "./types.ts";
@@ -35,10 +36,13 @@ type WidgetComponent = Component & { dispose?(): void };
 
 /** What the board reads on every render. */
 export interface BoardSource {
+	/** This machine's threads, then remote (`ro`) threads (records with `remote` set). */
 	records(): readonly ThreadRecord[];
 	live(): ReadonlyMap<string, SessionSummary>;
 	hubDown(): boolean;
 	now(): number;
+	/** Devices of the remote threads (unreachable/stale ones are flagged in the header). */
+	remoteDevices?(): ReadonlyMap<string, RemoteDevice>;
 }
 
 export class OverseerBoardWidget {
@@ -118,7 +122,10 @@ export class OverseerBoardWidget {
 	lines(theme: Theme, width: number): string[] {
 		const now = this.source.now();
 		const views = buildThreadViews(this.source.records(), this.source.live(), now);
-		return buildOverseerBoardLines(views, theme, width, now, { hubDown: this.source.hubDown() });
+		return buildOverseerBoardLines(views, theme, width, now, {
+			hubDown: this.source.hubDown(),
+			remoteDevices: this.source.remoteDevices?.(),
+		});
 	}
 
 	private syncTicker(records: readonly ThreadRecord[]): void {

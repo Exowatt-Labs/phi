@@ -122,10 +122,13 @@ export function formatBoard(
 		const model = summary?.model ? `${summary.model.provider}/${summary.model.id}` : record.model;
 		const thinking = summary?.thinkingLevel ?? record.thinking;
 		const lastActivity = summary?.lastActivityAt ?? record.lastActivityAt;
+		const where = record.remote
+			? `${record.remote.device}${record.remote.dest ? ` (${record.remote.dest})` : ""}`
+			: record.backend;
 		rows.push([
 			oneLine(record.name, 24),
 			ids.get(record.sessionId) ?? record.sessionId.slice(0, 8),
-			record.adopted ? `${record.backend}*` : record.backend,
+			record.adopted ? `${where}*` : where,
 			summary ? summary.status : record.state === "running" ? "-" : record.state,
 			threadHealth(record, summary, now),
 			modelLabel(model, thinking),
@@ -136,7 +139,8 @@ export function formatBoard(
 		]);
 		notes.push(activityLine(summary, record));
 	}
-	const lines = table(["NAME", "ID", "BACKEND", "STATUS", "HEALTH", "MODEL", "COST", "CTX", "AGE", "QUIET"], rows);
+	const where = records.some((record) => record.remote) ? "DEVICE" : "BACKEND";
+	const lines = table(["NAME", "ID", where, "STATUS", "HEALTH", "MODEL", "COST", "CTX", "AGE", "QUIET"], rows);
 	const out: string[] = [];
 	if (options.title) out.push(options.title);
 	if (options.hubDown) out.push("(phi remote hub unreachable: live status unknown)");

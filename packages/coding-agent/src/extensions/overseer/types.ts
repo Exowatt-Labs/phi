@@ -44,6 +44,17 @@ export interface WatchConfig {
 
 export const DEFAULT_WATCH: WatchConfig = { onIdle: true, stallMinutes: 15, heartbeatMinutes: 0 };
 
+/**
+ * Where a remote thread runs: a thread the `ro` CLI (/remote-overseer) started on another machine
+ * for this overseer session. Display-only; never written to this extension's registry.
+ */
+export interface RemoteLocation {
+	/** `db device` alias the thread runs on (`aws`, `macmini`). */
+	device: string;
+	/** ssh target of the device (`farce@devbox`), when known. */
+	dest?: string;
+}
+
 export interface SubagentModels {
 	default?: string;
 	allow?: string[];
@@ -98,6 +109,8 @@ export interface ThreadRecord {
 	awaitingReplySince?: number;
 	exitedAt?: number;
 	closedAt?: number;
+	/** Set only on remote (`ro`) threads merged into the board; local threads never have it. */
+	remote?: RemoteLocation;
 }
 
 export type OverseerEventKind = "idle" | "error" | "stalled" | "exited" | "heartbeat";

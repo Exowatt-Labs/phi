@@ -18,7 +18,8 @@ import type { SessionSummary } from "../../remote/protocol.ts";
 import { spinnerFrame } from "../subagents/format.ts";
 import { formatAge, formatCost, type Health, oneLine, shortIds, threadHealth, toolActivityText } from "./format.ts";
 import { modelLabel } from "./model.ts";
-import type { ThreadRecord } from "./types.ts";
+import { deviceStale, type RemoteDevice } from "./remote-threads.ts";
+import type { RemoteLocation, ThreadRecord } from "./types.ts";
 
 /** Up to this many threads get two lines each (stats, then current tool / error / reply). */
 export const FULL_ROWS_MAX = 3;
@@ -33,6 +34,11 @@ const HEALTH_WIDTH = 8; // "starting"
 const NOTE_MIN = 12;
 /** Below this much room for a longer note, line two drops `backend · id · age` for the note. */
 const NOTE_SHARE_MIN = 32;
+/** Remote threads (`ro`, /remote-overseer): the location badge and header color. */
+const REMOTE_COLOR: ThemeColor = "mdLink";
+const REMOTE_GLYPH = "⇄";
+const LOCAL_LABEL = "local";
+const DEVICE_MAX = 10;
 
 export type ThreadStatusView = "working" | "idle" | "offline";
 
@@ -46,8 +52,13 @@ export interface ThreadView {
 	name: string;
 	/** Short session id (one length per board). */
 	id: string;
-	/** Backend, `*` appended for an adopted thread. */
+	/**
+	 * Backend, `*` appended for an adopted thread. Remote threads: the device's ssh target (or the
+	 * device alias when it is unknown) instead.
+	 */
 	backend: string;
+	/** Set when the thread runs on another machine (`ro`); absent for this machine's threads. */
+	remote?: RemoteLocation;
 	status: ThreadStatusView;
 	health: Health;
 	/** `provider/id[:thinking]`. */
@@ -65,9 +76,21 @@ function noteOf(summary: SessionSummary | undefined, record: ThreadRecord, healt
 		return { kind: "tool", text: toolActivityText(summary.activity, 200) };
 	const error = summary?.lastError ?? (record.state !== "running" ? record.lastError : undefined);
 	if (error) return { kind: "error", text: oneLine(error, 200) };
-	if (health === "starting") return { kind: "info", text: "waiting for the session to register with the hub" };
-	if (health === "exited") return { kind: "info", text: "process gone · resume or close it" };
-	if (health === "missing") return { kind: "info", text: "not listed by the hub" };
+	const device = record.remote?.device;
+	if (health === "starting")
+		return {
+			kind: "info",
+			text: device
+				? `waiting for the session to register with the ${device} hub`
+				: "waiting for the session to register with the hub",
+		};
+	if (health === "exited")
+		return {
+			kind: "info",
+			text: device ? `left the ${device} hub · ro resume or ro close it` : "process gone · resume or close it",
+		};
+	if (health === "missing")
+		return { kind: "info", text: device ? `not listed by the ${device} hub` : "not listed by the hub" };
 	const text = summary?.lastText ?? record.lastText;
 	if (text) return { kind: "reply", text: oneLine(text, 200) };
 	if (summary?.status === "working") return { kind: "info", text: "thinking" };
@@ -86,10 +109,12 @@ export function buildThreadViews(
 		const model = summary?.model ? `${summary.model.provider}/${summary.model.id}` : record.model;
 		const thinking = summary?.thinkingLevel ?? record.thinking;
 		const health = threadHealth(record, summary, now);
+		const backend = record.remote ? (record.remote.dest ?? record.remote.device) : record.backend;
 		return {
 			name: record.name,
 			id: ids.get(record.sessionId) ?? record.sessionId.slice(0, 8),
-			backend: record.adopted ? `${record.backend}*` : record.backend,
+			backend: record.adopted ? `${backend}*` : backend,
+			...(record.remote ? { remote: { ...record.remote } } : {}),
 			status: summary ? summary.status : "offline",
 			health,
 			model: model ? modelLabel(model, thinking) : undefined,
@@ -235,12 +260,30 @@ function stateWord(view: ThreadView): { text: string; color: ThemeColor } {
 interface RowLayout {
 	nameWidth: number;
 	narrow: boolean;
+	/** Width of the location column (`local` / `⇄ aws`); 0 hides it (a board of local threads only). */
+	locationWidth: number;
+}
+
+/** The location badge of a row: `⇄ <device>` for a remote thread, `local` otherwise. */
+export function locationBadge(view: Pick<ThreadView, "remote">): { text: string; color: ThemeColor } {
+	if (!view.remote) return { text: LOCAL_LABEL, color: "dim" };
+	return { text: `${REMOTE_GLYPH} ${cut(view.remote.device, DEVICE_MAX)}`, color: REMOTE_COLOR };
+}
+
+/** Location column width for a board: 0 when every thread is local (the column is hidden then). */
+function locationWidth(views: readonly ThreadView[]): number {
+	if (!views.some((view) => view.remote)) return 0;
+	return Math.max(...views.map((view) => visibleWidth(locationBadge(view).text)));
 }
 
 function rowHead(view: ThreadView, theme: Theme, now: number, layout: RowLayout): string {
 	const { glyph, color } = threadGlyph(view, now);
 	const name = padVisible(theme.fg("text", theme.bold(cut(view.name, layout.nameWidth))), layout.nameWidth);
 	let head = `  ${theme.fg(color, glyph)} ${name}  `;
+	if (layout.locationWidth > 0) {
+		const badge = locationBadge(view);
+		head += `${padVisible(theme.fg(badge.color, badge.text), layout.locationWidth)}  `;
+	}
 	if (layout.narrow) {
 		const word = stateWord(view);
 		head += `${padVisible(theme.fg(word.color, word.text), HEALTH_WIDTH)}  `;
@@ -320,6 +363,8 @@ function compactRow(view: ThreadView, theme: Theme, width: number, now: number, 
 
 export interface BoardLineOptions {
 	hubDown?: boolean;
+	/** Devices of the remote threads on the board: an unreachable or stale one is flagged. */
+	remoteDevices?: ReadonlyMap<string, RemoteDevice>;
 	/** Override FULL_ROWS_MAX / COMPACT_ROWS_MAX (tests). */
 	fullRowsMax?: number;
 	compactRowsMax?: number;
@@ -329,22 +374,49 @@ function countWord(count: number, word: string): string {
 	return `${count} ${word}`;
 }
 
-function boardHeader(views: readonly ThreadView[], theme: Theme, width: number, options: BoardLineOptions): string {
+function boardHeader(
+	views: readonly ThreadView[],
+	theme: Theme,
+	width: number,
+	now: number,
+	options: BoardLineOptions,
+): string {
 	const working = views.filter((view) => view.status === "working").length;
 	const idle = views.filter((view) => view.status === "idle").length;
 	const by = (health: Health) => views.filter((view) => view.health === health).length;
 	const errors = by("error") + by("exited");
 	const warnings = by("stalled") + by("missing");
+	const troubled = [...(options.remoteDevices?.values() ?? [])].filter(
+		(device) =>
+			views.some((view) => view.remote?.device === device.name) && (device.error || deviceStale(device, now)),
+	);
 	const marker =
 		errors > 0
 			? theme.fg("error", "◉")
-			: warnings > 0 || options.hubDown
+			: warnings > 0 || options.hubDown || troubled.length > 0
 				? theme.fg("warning", "◉")
 				: working > 0
 					? theme.fg("accent", "◉")
 					: theme.fg("success", "◉");
 	const title = theme.fg("accent", theme.bold(`overseeing ${views.length} thread${views.length === 1 ? "" : "s"}`));
 	const parts: Part[] = [];
+	// Where the threads run, once any runs on another machine: `2 local · 1 on aws`.
+	const remote = views.filter((view) => view.remote);
+	if (remote.length > 0) {
+		const local = views.length - remote.length;
+		if (local > 0) parts.push({ text: countWord(local, LOCAL_LABEL), color: "muted", keep: 10 });
+		const devices = [...new Set(remote.map((view) => view.remote?.device as string))];
+		for (const device of devices) {
+			const count = remote.filter((view) => view.remote?.device === device).length;
+			parts.push({ text: `${count} on ${cut(device, DEVICE_MAX)}`, color: REMOTE_COLOR, keep: 10 });
+		}
+	}
+	// `unreachable`: the last poll failed; `stale`: nothing polled it lately (is ro's watcher running?).
+	for (const device of troubled) {
+		const since = device.polledAt !== undefined ? ` · last poll ${formatAge(now - device.polledAt)} ago` : "";
+		const word = device.error ? "unreachable" : "stale";
+		parts.push({ text: `${cut(device.name, DEVICE_MAX)} ${word}${since}`, color: "warning", keep: 9 });
+	}
 	if (working > 0) parts.push({ text: countWord(working, "working"), color: "muted", keep: Infinity });
 	if (idle > 0) parts.push({ text: countWord(idle, "idle"), color: "muted", keep: Infinity });
 	if (by("starting") > 0) parts.push({ text: countWord(by("starting"), "starting"), color: "muted", keep: 5 });
@@ -352,7 +424,12 @@ function boardHeader(views: readonly ThreadView[], theme: Theme, width: number, 
 	if (by("stalled") > 0) parts.push({ text: countWord(by("stalled"), "stalled"), color: "warning", keep: 8 });
 	if (by("exited") > 0) parts.push({ text: countWord(by("exited"), "exited"), color: "error", keep: 8 });
 	if (by("missing") > 0) parts.push({ text: countWord(by("missing"), "missing"), color: "warning", keep: 7 });
-	if (options.hubDown) parts.push({ text: "hub offline · last known", color: "warning", keep: 9 });
+	if (options.hubDown)
+		parts.push({
+			text: remote.length > 0 ? "local hub offline · last known" : "hub offline · last known",
+			color: "warning",
+			keep: 9,
+		});
 	const cost = views.reduce((sum, view) => sum + (view.costUsd ?? 0), 0);
 	if (cost > 0) parts.push({ text: formatCost(cost), color: "dim", keep: 2 });
 	parts.push({ text: "/threads", color: "dim", keep: 1 });
@@ -377,11 +454,12 @@ export function buildOverseerBoardLines(
 	const fullMax = options.fullRowsMax ?? FULL_ROWS_MAX;
 	const compactMax = options.compactRowsMax ?? COMPACT_ROWS_MAX;
 
-	const lines = [boardHeader(views, theme, safeWidth, options)];
+	const lines = [boardHeader(views, theme, safeWidth, now, options)];
 	if (views.length <= fullMax) {
 		const layout = {
 			nameWidth: Math.max(1, ...views.map((view) => Math.min(visibleWidth(view.name), nameCap))),
 			narrow,
+			locationWidth: locationWidth(views),
 		};
 		for (const view of views) lines.push(...fullRow(view, theme, safeWidth, now, layout));
 		return lines;
@@ -401,6 +479,7 @@ export function buildOverseerBoardLines(
 	const layout = {
 		nameWidth: Math.max(1, ...shown.map((view) => Math.min(visibleWidth(view.name), NAME_MAX_NARROW))),
 		narrow: true,
+		locationWidth: locationWidth(views),
 	};
 	for (const view of shown) lines.push(compactRow(view, theme, safeWidth, now, layout));
 	const hidden = views.filter((view) => !shown.includes(view));

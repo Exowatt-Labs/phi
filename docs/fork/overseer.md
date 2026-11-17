@@ -272,6 +272,34 @@ threads and removed when it has none. It always sits above the **waiting on** an
   board adds no hub traffic. It re-renders locally every 250 ms while a thread works (spinner,
   quiet clock) and once a second otherwise.
 
+**Remote threads (`ro`).** Threads that `ro` (the `/remote-overseer` skill, hub
+`farce/remote-overseer` v3+) runs on another machine for this session appear on the same board,
+footer and `/threads` (and in the tool's `list`, in a separate "Remote threads" table). phi does not
+manage them; `ro read|send|close <name>` does. Once any thread on the board is remote, every row
+gets a location column and the header says where the threads run:
+
+```text
+◉ overseeing 2 threads · 1 local · 1 on aws · 2 working · $9.53 · /threads
+  ⠸ api-filters    local  working  ok        anthropic/claude-opus-5-5:high · ctx 38% · $1.24 · quiet 4s
+    ⚒ bash npm test -- items                                              forca · 0190f3a2 · age 12m
+  ⠼ identity-core  ⇄ aws  working  ok        anthropic/claude-opus-5-5:xhigh · ctx 35% · $8.29 · quiet 9s
+    ⚒ bash cargo test -p identity-core                             farce@devbox · 01a1eabb · age 30m
+```
+
+- `local` (dim) is this machine; `⇄ <device>` (blue) is a `db device` alias (`aws` = the devbox,
+  `macmini`). Line two shows the device's ssh target instead of the backend. Local threads come
+  first, then remote ones in `ro`'s order. A board with no remote thread looks exactly as above.
+- The header warns `aws unreachable · last poll 20s ago` when `ro`'s last poll of the device failed,
+  and `aws stale · last poll 4m ago` when nothing polled it for three poll intervals (at least 90 s;
+  usually `ro`'s watcher is not running: `ro watch start`). Rows keep their last-known state.
+- The footer adds the remote threads per device: `threads 1 working · aws 1 working`.
+- Data: `ro`'s registry `<agentDir>/remote-overseer/<session id>.json` and the live feed its
+  watcher writes every poll (15 s), `<session id>.live.json`:
+  `{ version: 1, updatedAt, pollSeconds, devices: { <device>: { dest, polledAt, ok, error? } },
+  sessions: { <id>: SessionSummary } }`. phi stats both files every 3 s (only sessions with a UI)
+  and re-reads them when they change; it never contacts the device. Without the live feed (an
+  older `ro`) the rows show the registry's last-known status. Code: `remote-threads.ts`.
+
 **Thread banner** (widget `overseer-thread`, below the editor), in a session started with
 `PHI_OVERSEER_SESSION_ID`:
 

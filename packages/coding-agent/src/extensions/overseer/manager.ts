@@ -45,6 +45,7 @@ import {
 import { type ModelLookup, modelLabel, resolveModelRef, validateThinking } from "./model.ts";
 import { ThreadMonitor } from "./monitor.ts";
 import { applySummary, backendOf, resolveTarget, ThreadRegistry } from "./registry.ts";
+import { RemoteThreadSource, readRemoteThreads, remoteStatusText } from "./remote-threads.ts";
 import { OverseerBoardWidget } from "./tui.ts";
 import {
 	type BackendChoice,
@@ -182,6 +183,9 @@ export class OverseerManager {
 	readonly monitor: ThreadMonitor;
 	/** The live threads board (phi's own TUI with PI_TUI_MODE=1 only; inert elsewhere). */
 	readonly boardWidget: OverseerBoardWidget;
+	/** Remote threads `ro` (/remote-overseer) runs for this session on other machines: board only. */
+	readonly remote: RemoteThreadSource;
+	private localStatus: string | undefined;
 	private registryRef: ThreadRegistry | undefined;
 	private ctx: ExtensionContext | undefined;
 	private readonly reserved = new Set<string>();
@@ -192,12 +196,30 @@ export class OverseerManager {
 		this.pi = pi;
 		this.deps = deps;
 		this.hub = new HubConnection(deps);
+		this.remote = new RemoteThreadSource({
+			agentDir: deps.agentDir,
+			now: deps.now,
+			onChange: () => {
+				this.updateStatus();
+				this.boardWidget.refresh();
+			},
+		});
 		this.boardWidget = new OverseerBoardWidget(
 			{
-				records: () => this.registryRef?.active() ?? [],
-				live: () => this.monitor.live,
-				hubDown: () => this.monitor.hubDown,
+				records: () => {
+					const local = this.registryRef?.active() ?? [];
+					const remote = this.remote.current.records;
+					return remote.length === 0 ? local : [...local, ...remote];
+				},
+				live: () => {
+					const remote = this.remote.current.live;
+					if (remote.size === 0) return this.monitor.live;
+					return new Map([...remote, ...this.monitor.live]);
+				},
+				// The local hub's state says nothing about remote threads.
+				hubDown: () => this.monitor.hubDown && (this.registryRef?.active().length ?? 0) > 0,
 				now: deps.now,
+				remoteDevices: () => this.remote.current.devices,
 			},
 			deps.env,
 		);
@@ -208,7 +230,8 @@ export class OverseerManager {
 			pidAlive: deps.pidAlive,
 			wake: (events) => this.wake(events),
 			status: (text) => {
-				this.setStatus(text);
+				this.localStatus = text;
+				this.updateStatus();
 				this.boardWidget.refresh();
 			},
 		});
@@ -222,6 +245,7 @@ export class OverseerManager {
 	start(ctx: ExtensionContext): void {
 		this.ctx = ctx;
 		const registry = this.registry(ctx);
+		this.bindRemote(ctx);
 		this.boardWidget.attach(ctx);
 		if (registry.active().length > 0) {
 			this.monitor.sync();
@@ -261,6 +285,7 @@ export class OverseerManager {
 
 	shutdown(): void {
 		this.monitor.dispose();
+		this.remote.dispose();
 		this.boardWidget.dispose();
 		this.hub.close();
 		try {
@@ -273,7 +298,17 @@ export class OverseerManager {
 
 	attach(ctx: ExtensionContext): void {
 		this.ctx = ctx;
+		this.bindRemote(ctx);
 		this.boardWidget.attach(ctx);
+	}
+
+	/** Follow ro's files for this session; only a session with a UI keeps re-checking them. */
+	private bindRemote(ctx: ExtensionContext): void {
+		try {
+			this.remote.bind(ctx.sessionManager.getSessionId(), ctx.hasUI === true);
+		} catch {
+			// remote threads are advisory
+		}
 	}
 
 	registry(ctx: ExtensionContext): ThreadRegistry {
@@ -294,6 +329,21 @@ export class OverseerManager {
 		const ctx = this.ctx;
 		if (!ctx?.hasUI) return;
 		ctx.ui.setStatus(STATUS_KEY, text);
+	}
+
+	/** Footer: `threads 1 working · 1 idle`, then remote threads per device (`aws 1 working`). */
+	private updateStatus(): void {
+		const remote = remoteStatusText(this.remote.current, this.deps.now());
+		const text = !remote
+			? this.localStatus
+			: this.localStatus
+				? `${this.localStatus} · ${remote}`
+				: `threads ${remote}`;
+		try {
+			this.setStatus(text);
+		} catch {
+			// stale UI context
+		}
 	}
 
 	private wake(events: OverseerEvent[]): void {
@@ -635,12 +685,29 @@ export class OverseerManager {
 		const records = registry.threads.filter((record) => record.state !== "closed");
 		if (records.length === 0) hubDown = false;
 		const closed = registry.threads.length - records.length;
-		const text =
-			formatBoard(records, live, this.deps.now(), { hubDown }) +
-			(closed > 0
-				? `\n(${closed} closed thread${closed === 1 ? "" : "s"} not shown; resume one by name or id)`
-				: "");
-		return { text, details: { action: "list", threads: records.map((record) => ({ ...record })), hubDown } };
+		const remote = readRemoteThreads(this.deps.agentDir(), registry.overseerSessionId);
+		let text =
+			records.length === 0 && remote.records.length > 0
+				? ""
+				: formatBoard(records, live, this.deps.now(), { hubDown }) +
+					(closed > 0
+						? `\n(${closed} closed thread${closed === 1 ? "" : "s"} not shown; resume one by name or id)`
+						: "");
+		if (remote.records.length > 0) {
+			if (text) text += "\n\n";
+			text += formatBoard(remote.records, remote.live, this.deps.now(), {
+				title: "Remote threads (run by `ro`, /remote-overseer; manage them with `ro read|send|close <name>`, not this tool):",
+			});
+		}
+		return {
+			text,
+			details: {
+				action: "list",
+				threads: records.map((record) => ({ ...record })),
+				hubDown,
+				...(remote.records.length > 0 ? { remoteThreads: remote.records.map((record) => ({ ...record })) } : {}),
+			},
+		};
 	}
 
 	/** A registry thread, else any live hub session (read-only uses). */
