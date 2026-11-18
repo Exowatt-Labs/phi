@@ -1089,6 +1089,119 @@ type CreateKind = "dir" | "touch" | "file";
 /** GNU tar short options that take a value (an old-style bundle gives each the next word, in order). */
 const TAR_VALUE_LETTERS = "bCfFgHIKLNTVX";
 
+type LongArg = "none" | "required" | "optional";
+/** One copy-family command's options: short flags, short value letters, and long options with their argument kind. */
+interface CopyOptions { readonly flags: string; readonly values: string; readonly longs: Readonly<Record<string, LongArg>> }
+/**
+ * cp / mv / install / ln options, GNU coreutils 9.x and BSD / macOS together. A letter that takes a value in either
+ * variant takes one here (BSD `cp -S` / `install -S` are flags; BSD `install -D DESTDIR` / `-T TAGS` take values);
+ * the raw last word is checked as a destination too, so a value read where a flag was meant cannot hide it.
+ */
+const COPY_OPTIONS: Readonly<Record<string, CopyOptions>> = {
+  cp: {
+    flags: "abcdfHilLnNpPrRsTuvxXZ",
+    values: "St",
+    longs: {
+      "--archive": "none", "--attributes-only": "none", "--backup": "optional", "--copy-contents": "none", "--debug": "none",
+      "--dereference": "none", "--force": "none", "--interactive": "none", "--keep-directory-symlink": "none", "--link": "none",
+      "--no-clobber": "none", "--no-dereference": "none", "--preserve": "optional", "--no-preserve": "required", "--parents": "none",
+      "--recursive": "none", "--reflink": "optional", "--remove-destination": "none", "--sparse": "required",
+      "--strip-trailing-slashes": "none", "--suffix": "required", "--symbolic-link": "none", "--target-directory": "required",
+      "--no-target-directory": "none", "--update": "optional", "--verbose": "none", "--one-file-system": "none",
+      "--context": "optional", "--help": "none", "--version": "none",
+    },
+  },
+  mv: {
+    flags: "bfhinTuvZ",
+    values: "St",
+    longs: {
+      "--backup": "optional", "--debug": "none", "--exchange": "none", "--force": "none", "--interactive": "none",
+      "--no-clobber": "none", "--no-copy": "none", "--strip-trailing-slashes": "none", "--suffix": "required",
+      "--target-directory": "required", "--no-target-directory": "none", "--update": "optional", "--verbose": "none",
+      "--context": "optional", "--help": "none", "--version": "none",
+    },
+  },
+  install: {
+    flags: "bcCdpPsUvZ",
+    values: "BDfghlmMoSTt",
+    longs: {
+      "--backup": "optional", "--compare": "none", "--debug": "none", "--directory": "none", "--group": "required",
+      "--mode": "required", "--owner": "required", "--preserve-timestamps": "none", "--strip": "none", "--strip-program": "required",
+      "--suffix": "required", "--target-directory": "required", "--no-target-directory": "none", "--verbose": "none",
+      "--preserve-context": "none", "--context": "optional", "--help": "none", "--version": "none",
+    },
+  },
+  ln: {
+    flags: "bdFfhiLnPrsTvw",
+    values: "St",
+    longs: {
+      "--backup": "optional", "--directory": "none", "--force": "none", "--interactive": "none", "--logical": "none",
+      "--no-dereference": "none", "--physical": "none", "--relative": "none", "--symbolic": "none", "--suffix": "required",
+      "--target-directory": "required", "--no-target-directory": "none", "--verbose": "none", "--help": "none", "--version": "none",
+    },
+  },
+};
+
+/** A parsed cp / mv / install / ln command line. `unknown`: an option the table does not know (the targets are unknown). */
+interface CopyArgs { readonly ops: string[]; readonly targetDirs: string[]; readonly written: string[]; readonly directory: boolean; readonly unknown: boolean }
+
+/**
+ * Parse cp / mv / install / ln arguments the way getopt_long does: value letters take the rest of the word or the next
+ * word, long options resolve by exact name or unique prefix (`--target=DIR`, `--suf .t`), and `--` ends the options.
+ * Target directories come only from a real `-t` / `--target-directory`, never from letters inside another option's value.
+ */
+function parseCopyArgs(verb: string, args: readonly string[], installVariant?: "gnu" | "bsd"): CopyArgs {
+  const baseSpec = COPY_OPTIONS[verb]!;
+  const spec = verb === "install" && installVariant === "gnu"
+    ? { ...baseSpec, flags: `${baseSpec.flags}DT`, values: baseSpec.values.replace(/[DT]/gu, "") }
+    : baseSpec;
+  const ops: string[] = [];
+  const targetDirs: string[] = [];
+  const written: string[] = [];
+  let directory = false;
+  let unknown = false;
+  const take = (key: string, value: string): void => {
+    if (key === "t" || key === "--target-directory") targetDirs.push(value);
+    else if (key === "M") written.push(value);
+  };
+  for (let k = 0; k < args.length; k += 1) {
+    const a = args[k]!;
+    if (a === "--") { ops.push(...args.slice(k + 1)); break; }
+    if (a.startsWith("--")) {
+      const eq = a.indexOf("=");
+      const name = eq < 0 ? a : a.slice(0, eq);
+      const names = Object.keys(spec.longs);
+      const hits = names.includes(name) ? [name] : names.filter((n) => n.startsWith(name));
+      if (hits.length !== 1) { unknown = true; continue; }
+      const long = hits[0]!;
+      const kind = spec.longs[long]!;
+      if (long === "--directory" && verb === "install") directory = true;
+      if (eq >= 0) {
+        if (kind === "none") unknown = true;
+        else take(long, a.slice(eq + 1));
+      } else if (kind === "required") {
+        if (args[k + 1] === undefined) unknown = true;
+        else take(long, args[++k]!);
+      }
+      continue;
+    }
+    if (!a.startsWith("-") || a === "-") { ops.push(a); continue; }
+    for (let j = 1; j < a.length; j += 1) {
+      const letter = a[j]!;
+      if (spec.values.includes(letter)) {
+        const rest = a.slice(j + 1);
+        if (rest !== "") take(letter, rest);
+        else if (args[k + 1] === undefined) unknown = true;
+        else take(letter, args[++k]!);
+        break;
+      }
+      if (!spec.flags.includes(letter)) { unknown = true; break; }
+      if (letter === "d" && verb === "install") directory = true;
+    }
+  }
+  return { ops, targetDirs, written, directory, unknown };
+}
+
 /**
  * Values of options naming a written path: long `--x v` / `--x=v`; short `-x v`, `-xv`, or a cluster whose first letter in
  * `shorts` takes the rest or the next word (`-sSLo v`). "-" (stdout / stdin) is not a path.
@@ -1482,9 +1595,16 @@ function analyzeCommand(c: SimpleCommand, cwd: { value: string }, ctx: CodingRul
       targetCheck(ops, cwd.value, ctx, acc, verb, { deleting: true, recursive });
       break;
     }
-    case "mv":
-      targetCheck(ops, cwd.value, ctx, acc, verb, { deleting: true });
+    case "mv": {
+      const p = parseCopyArgs(verb, args);
+      if (p.unknown) {
+        acc.cats.add("unresolved_target");
+        acc.verbs.add(`${verb} (unparsed option)`);
+        acc.hold?.add("delete_unresolved_target");
+      }
+      targetCheck([...p.ops, ...p.targetDirs, ...ops.slice(-1)], cwd.value, ctx, acc, verb, { deleting: true });
       break;
+    }
     case "tar": {
       // Old-style bundle (`tar cfz out.tgz src`, no dash): each value letter takes the next word, in order.
       const old = args[0] !== undefined && /^[A-Za-z]+$/.test(args[0]) ? args[0] : null;
@@ -1542,14 +1662,39 @@ function analyzeCommand(c: SimpleCommand, cwd: { value: string }, ctx: CodingRul
       targetCheck([...(docSet ? outs : args.includes("--spider") ? [] : dirs.length > 0 ? dirs : ["."]), ...logs], cwd.value, ctx, acc, verb, { variableLeaf: true });
       break;
     }
-    case "cp": case "install": case "ln": case "rsync": case "scp": {
-      if (verb === "install" && flags.some((f) => f === "--directory" || /^-[A-Za-z]*d/.test(f))) {
-        targetCheck(ops, cwd.value, ctx, acc, verb);
-        break;
+    case "cp": case "install": case "ln": {
+      // GNU install treats -D/-T as flags; BSD install takes a value for each. Both are plausible in an
+      // environment-free lexical gate, so classify both command interpretations and retain every possible write.
+      const parses = verb === "install"
+        ? [parseCopyArgs(verb, args, "gnu"), parseCopyArgs(verb, args, "bsd")]
+        : [parseCopyArgs(verb, args)];
+      for (const p of parses) {
+        if (p.unknown) {
+          acc.cats.add("unresolved_target");
+          acc.verbs.add(`${verb} (unparsed option)`);
+          acc.hold?.add("write_target_unresolved");
+        }
+        targetCheck(p.written, cwd.value, ctx, acc, verb);
+        if (p.directory) {
+          targetCheck([...p.ops, ...p.targetDirs], cwd.value, ctx, acc, verb);
+          continue;
+        }
+        if (p.targetDirs.length > 0) {
+          targetCheck(p.targetDirs, cwd.value, ctx, acc, verb);
+          continue;
+        }
+        // No real target directory: the last operand is the destination (a lone ln operand links into "."). The raw last
+        // word is checked too, in case a letter read as taking a value is a flag in the variant that runs.
+        const dests = new Set<string>(p.ops.length >= 2 ? [p.ops.at(-1)!] : verb === "ln" && p.ops.length === 1 ? ["."] : []);
+        if (ops.length >= 2) dests.add(ops.at(-1)!);
+        targetCheck([...dests], cwd.value, ctx, acc, verb);
       }
-      const tIdx = args.findIndex((a) => a === "-t" || a === "--target-directory");
-      const dest = tIdx >= 0 ? args[tIdx + 1] : ops.at(-1);
-      if (dest !== undefined && (tIdx >= 0 || ops.length >= 2)) targetCheck([dest], cwd.value, ctx, acc, verb);
+      break;
+    }
+    case "rsync": case "scp": {
+      // rsync -t is --times and scp -t is sink mode: the last operand is the destination.
+      const dest = ops.at(-1);
+      if (dest !== undefined && ops.length >= 2) targetCheck([dest], cwd.value, ctx, acc, verb);
       if (verb === "rsync" && flags.some((f) => f.startsWith("--delete"))) targetCheck(dest === undefined ? [] : [dest], cwd.value, ctx, acc, verb, { deleting: true, recursive: true });
       break;
     }
@@ -1677,9 +1822,25 @@ function analyzeScript(script: string, cwd: string, ctx: CodingRuleContext, acc:
   const outer = acc.mktemp ?? null;
   const scope = depth === 0 ? mktempScope(cmds, shape, script) : null;
   acc.mktemp = scope;
+  // A cd in a `( … )` subshell, a background job or a non-final pipeline element stays there; the final pipeline element
+  // runs in the current shell under zsh, so a cd there leaves the directory unknown. An unmatched `)` (case pattern) with
+  // a directory change anywhere in the script also leaves it unknown (fail closed).
+  const movesDir = cmds.some((cmd) => cmd.argv.some((w) => ["cd", "pushd", "popd"].includes(base(w))));
+  const saved: string[] = [];
   for (const [k, cmd] of cmds.entries()) {
     if (scope !== null) scope.index = k;
+    const info = shape.info?.[k];
+    for (const tok of info?.before ?? []) {
+      if (tok === "(") saved.push(c.value);
+      else if (tok === ")") c.value = saved.pop() ?? (movesDir ? "/__unresolved__" : c.value);
+    }
+    const entry = c.value;
     analyzeCommand(cmd, c, ctx, acc, depth);
+    if (c.value !== entry) {
+      const after = info?.after ?? [];
+      if (after.includes("&") || (shape.piped.has(k) && after.includes("|"))) c.value = entry;
+      else if (shape.piped.has(k)) c.value = "/__unresolved__";
+    }
     acc.mktemp = scope;
     for (const [name, v] of scope?.candidates.get(k) ?? []) scope!.live.set(name, v);
     // Router v6 safety: facts read before the script runs do not describe the tree after a mutating command.

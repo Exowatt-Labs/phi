@@ -2,10 +2,12 @@
 /**
  * Report for router v7: reads the user's LOCAL decision log and writes an aggregates-only JSON plus a short human summary.
  * The user decides whether to send the file (docs/guides/auto.md). Read-only on the log, $0, no network. Users run it as
- * `/auto report` (extensions/router-auto.ts, writePhirReport); from a shell:
+ * `/auto report` (extensions/router-auto.ts, writePhirReport); from a shell, with this file's path in the copy you run
+ * (a phi-router checkout: scripts/phir-report.ts; Phi's built-in copy:
+ * <phi>/packages/coding-agent/bundled-extensions/phi-router-auto/scripts/phir-report.ts):
  *
  *   node scripts/phir-report.ts [--log <decisions.jsonl>] [--out <report.json>]
- *   npm run phir-report -- [--log …] [--out …]
+ *   npm run phir-report -- [--log …] [--out …]     (phi-router checkout only; Phi has no such npm script)
  *
  * Defaults: --log ~/.local/state/phi-router/v7/decisions.jsonl, --out ~/.local/state/phi-router/v7/reports/
  * phir-report-<day>.json (mode 0600).
@@ -185,6 +187,8 @@ export function phirReport(rows: readonly unknown[], o: PhirReportOptions): Obj 
   const holds = { byKind: {} as Counts, userHoldTurns: 0 };
   const oneTurnCheap = { uses: 0, byReason: {} as Counts, returns: 0 };
   const lat: number[] = [], decisionMs: number[] = [];
+  // jev_late calls whose known cost settles a deadline call counted unknown on its start row.
+  let lateSettled = 0;
   const jev = { calls: 0, ok: 0, unavailable: 0, byRowKind: {} as Counts, decisionsAsked: 0, decisionsAllUnavailable: 0, defaultWhy: {} as Counts, defaultRows: 0, outcomes: {} as Counts, usd: 0, costUnknownCalls: 0 };
   const cache: Counts = {};
   const repicks = { cold: 0, compaction: 0, compactionShadow: 0 };
@@ -268,7 +272,7 @@ export function phirReport(rows: readonly unknown[], o: PhirReportOptions): Obj 
     // A jev_late row repeats calls already on their start row (outcome deadline, cost unknown) with their real outcome and
     // cost: only its known cost is added; its calls and outcomes are not counted again (spec §v7.8.7 amendment b).
     if (Array.isArray(r.jevCalls) && kind === "control" && r.control === "jev_late") {
-      for (const c of r.jevCalls) { const cost = isObj(c) && isObj(c.costUsd) && c.costUsd.state === "known" ? num(c.costUsd.value) : null; if (cost !== null) jev.usd += cost; }
+      for (const c of r.jevCalls) { const cost = isObj(c) && isObj(c.costUsd) && c.costUsd.state === "known" ? num(c.costUsd.value) : null; if (cost !== null) { jev.usd += cost; lateSettled += 1; } }
     } else if (Array.isArray(r.jevCalls)) {
       for (const c of r.jevCalls) {
         if (!isObj(c)) continue;
@@ -449,7 +453,7 @@ export function phirReport(rows: readonly unknown[], o: PhirReportOptions): Obj 
     feedback, userControls, safety,
     // Parent card $ is logged only in session summary rows (live A/B arms); without them it is unknown (null), not 0.
     cost: { parentCardUsd: summaries === 0 ? null : usd(parentCard), parentCardUnknownCalls: parentCardUnknown, phiNominalUsd: summaries === 0 ? null : usd(phiNominal),
-      subagentCardUsd: subCardRuns === 0 ? null : sa.results.cardUsd, jevUsd: usd(jev.usd) },
+      subagentCardUsd: subCardRuns === 0 ? null : sa.results.cardUsd, jevUsd: jev.costUnknownCalls > lateSettled ? null : usd(jev.usd) },
   };
 }
 
@@ -562,7 +566,7 @@ export function summaryText(r: Obj): string {
     `sub-agents: ${s.starts} briefs routed (${top(s.byRole)}); overrides ${s.overrides}, downgrades ${s.downgrades}; results ${s.results.runs} (${top(s.results.byStatus)})`,
     `feedback: good ${f.good}, bad ${f.bad}, outcome merged ${f.merged} / abandoned ${f.abandoned} / failed ${f.failed}`,
     `your controls: /router use ${u.use}, pin ${u.pin}, unpin ${u.unpin}, /model or Ctrl+P ${Object.values(u.manualSelections as Counts).reduce((a, b) => a + b, 0)}, PHI_ROUTER_V7=off ${u.rollbackV6next}`,
-    `card $: main thread ${money(r.cost.parentCardUsd)}, sub-agents ${money(r.cost.subagentCardUsd)}, Jev $${r.cost.jevUsd.toFixed(4)}`,
+    `card $: main thread ${money(r.cost.parentCardUsd)}, sub-agents ${money(r.cost.subagentCardUsd)}, classifier ${r.cost.jevUsd === null ? `$unknown (${r.jev.costUnknownCalls} calls without a price)` : `$${r.cost.jevUsd.toFixed(4)}`}`,
     `rows ${r.log.lines} (${r.log.invalidLines} unreadable, ${r.log.unknownRows} of unknown kind)`,
   ].join("\n");
 }
@@ -613,6 +617,6 @@ function main(argv: readonly string[]): void {
   console.log("It holds counts only (no message text, names, paths or ids). Look it over, then send the file to Andrew over internal channels.");
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   try { main(process.argv.slice(2)); } catch (error) { console.error(`phir-report: ${(error as Error).message}`); process.exit(1); }
 }

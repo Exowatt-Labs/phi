@@ -27,7 +27,7 @@ import {
 } from "./events.ts";
 import { defaultFetch, postEvents, type FetchLike } from "./http.ts";
 import { redactTelemetryText, type TelemetryText } from "./redact.ts";
-import { Spool, type Claimed } from "./spool.ts";
+import { sameDeleteTarget, Spool, type Claimed, type DeleteAttempt, type DeleteTarget, type DeleteTransaction, type SpoolAcceptance } from "./spool.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 export type TelemetryNotifier = (message: string, level: "info" | "warning") => void;
@@ -40,6 +40,8 @@ export interface PhirTelemetryOptions {
   readonly now?: () => number;
   readonly uuid?: () => string;
   readonly pidAlive?: (pid: number) => boolean;
+  /** Process start identity lookup (tests); default /proc or ps. */
+  readonly processStart?: (pid: number) => string | null;
   /** Upload cadence while events are pending (default 60 s). */
   readonly intervalMs?: number;
   /** First upload after a session start (default 0). */
@@ -60,6 +62,8 @@ export interface PhirTelemetryOptions {
   readonly marker?: boolean;
   /** Also require the phir installer's recorded consent (default true: the flag path). /auto sessions pass false. */
   readonly requireConsent?: boolean;
+  /** Bound deletion's cross-process lease drain before retaining a blocked transaction. */
+  readonly deleteLeaseWaitMs?: number;
   /** Spool append primitive (tests); default fs/promises appendFile. */
   readonly appendFile?: (path: string, data: string) => Promise<void>;
 }
@@ -79,6 +83,7 @@ export interface ServedNote {
 interface Pending {
   readonly base: Omit<PromptEvent, "prompt_text" | "redaction" | "route">;
   readonly route: TelemetryRoute;
+  readonly generation: number;
   readonly prepared: Promise<TelemetryText>;
   served: { readonly action: TelemetryAction | null; readonly extra: Record<string, unknown> } | undefined;
 }
@@ -93,16 +98,27 @@ export function checkoutVersion(): Promise<string> {
     const v = (globalThis as Record<symbol, unknown>)[BUNDLE_VERSION];
     return typeof v === "string" && /^[0-9a-f]{4,40}$/.test(v) ? v : "unknown";
   };
+  const version = bundled();
+  if (version !== "unknown") return Promise.resolve(version);
   return versionMemo ??= new Promise((resolve) => {
-    if (bundled() !== "unknown") { resolve(bundled()); return; } // a bundle may sit inside an unrelated git tree (dotfiles)
     try {
       execFile("git", ["-C", REPO_ROOT, "rev-parse", "--short", "HEAD"], { timeout: 2_000 }, (err, out) => {
         const v = String(out ?? "").trim();
-        resolve(err === null && /^[0-9a-f]{4,40}$/.test(v) ? v : bundled());
+        resolve(err === null && /^[0-9a-f]{4,40}$/.test(v) ? v : "unknown");
       });
-    } catch { resolve(bundled()); }
+    } catch { resolve("unknown"); }
   });
 }
+
+/**
+ * This process's deletion: running (gate closed, uploads stop between files and batches), or retained after a failure
+ * past the rotation, holding the transaction it created so this live owner alone can retry it for the same target.
+ */
+type Deletion =
+  | { readonly kind: "idle" }
+  | { readonly kind: "running" }
+  | { readonly kind: "blocked"; readonly why: string }
+  | { readonly kind: "retained"; readonly tx: DeleteTransaction; readonly target: DeleteTarget; readonly why: string };
 
 type SendResult = { remaining: string[]; held: string[]; stop: "none" | "transient" | "auth" | "malformed"; accepted: number; duplicates: number; rejected: number; batches: number; status: string };
 
@@ -124,6 +140,7 @@ export class PhirTelemetry {
   private notifier: TelemetryNotifier | null = null;
   private authStoppedToken: string | null = null;
   private authNoticed = false;
+  private coordinationNoticed = false;
   private malformedStop = false;
   private failures = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -135,6 +152,7 @@ export class PhirTelemetry {
   private closing = false;
   /** Event building (redaction, then append), in arrival order. */
   private chain: Promise<void> = Promise.resolve();
+  private deletion: Deletion = { kind: "idle" };
 
   constructor(o: PhirTelemetryOptions = {}) {
     this.o = o;
@@ -144,7 +162,8 @@ export class PhirTelemetry {
     this.now = o.now ?? Date.now;
     this.uuid = o.uuid ?? randomUUID;
     this.spool = new Spool({ dir: o.stateDir ?? telemetryStateDir(this.env), ...(o.capBytes === undefined ? {} : { capBytes: o.capBytes }),
-      now: this.now, ...(o.pidAlive === undefined ? {} : { pidAlive: o.pidAlive }), ...(o.appendFile === undefined ? {} : { appendFile: o.appendFile }) });
+      now: this.now, ...(o.pidAlive === undefined ? {} : { pidAlive: o.pidAlive }), ...(o.processStart === undefined ? {} : { processStart: o.processStart }), ...(o.appendFile === undefined ? {} : { appendFile: o.appendFile }),
+      ...(o.deleteLeaseWaitMs === undefined ? {} : { deleteLeaseWaitMs: o.deleteLeaseWaitMs }) });
   }
 
   private diag(event: string, data: Record<string, unknown> = {}): void {
@@ -154,8 +173,14 @@ export class PhirTelemetry {
   /** Route diagnostics (counts and codes only) to the host's record (the process instance outlives an extension reload). */
   setDiag(fn: ((event: string, data: Record<string, unknown>) => void) | null): void { this.diagFn = fn; }
 
-  get gate(): TelemetryGate { return this.g; }
-  get active(): boolean { return this.g.active; }
+  get gate(): TelemetryGate {
+    if (!this.g.active) return this.g;
+    if (this.deletion.kind === "running") return { active: false, why: "telemetry deletion is in progress; events are not accepted" };
+    if (this.deletion.kind === "retained" || this.deletion.kind === "blocked") return { active: false, why: this.deletion.why };
+    const status = this.spool.gateStatus();
+    return status.kind === "ready" ? this.g : { active: false, why: status.why };
+  }
+  get active(): boolean { return this.gate.active; }
   sessionId(): string | null { return this.session; }
   lastTurnId(): string | null { return this.lastTurn; }
   nextDelayMs(): number | null { return this.delay; }
@@ -170,27 +195,37 @@ export class PhirTelemetry {
     } catch {
       this.g = { active: false, why: "telemetry config unreadable" };
     }
-    return this.g;
+    const gate = this.gate;
+    if (this.g.active && this.deletion.kind !== "running" && !gate.active) {
+      if (!this.coordinationNoticed && this.notifier !== null) {
+        this.coordinationNoticed = true;
+        this.notify(`router telemetry: ${gate.why}`, "warning");
+      }
+    } else if (gate.active || !this.g.active) this.coordinationNoticed = false;
+    return gate;
   }
 
   /** A new Phi session: new session id, the previous session's pending prompt spooled, an upload soon. */
   sessionStart(arm: string): void {
     try {
       this.finalize();
+      this.coordinationNoticed = false;
       this.refresh();
       this.closing = false;
       this.arm = arm;
       this.session = this.uuid();
       this.lastTurn = null;
-      this.diag("telemetry_session", { active: this.g.active, why: this.g.why });
-      if (this.g.active && this.authStoppedToken === null && !this.malformedStop) this.schedule(this.o.startDelayMs ?? 0);
+      const gate = this.gate;
+      this.diag("telemetry_session", { active: gate.active, why: gate.why });
+      if (gate.active && this.authStoppedToken === null && !this.malformedStop) this.schedule(this.o.startDelayMs ?? 0);
     } catch { /* never reaches Phi */ }
   }
 
-  /** Re-read the config (a logout or a new login in another shell) and say whether an event may be spooled now. */
-  private canSpool(): boolean {
-    this.refresh();
-    return this.g.active && this.session !== null && this.authStoppedToken === null;
+  /** Re-read the config and bind event admission to the ready spool generation (null = not admitted). */
+  private canSpool(): number | null {
+    if (!this.refresh().active || this.session === null || this.authStoppedToken !== null) return null;
+    const status = this.spool.gateStatus();
+    return status.kind === "ready" ? status.generation : null;
   }
 
   /**
@@ -199,7 +234,8 @@ export class PhirTelemetry {
    */
   prompt(p: { readonly turnId: string; readonly text: string; readonly route: TelemetryRoute; readonly withheld?: string }): void {
     try {
-      if (!this.canSpool()) return;
+      const generation = this.canSpool();
+      if (generation === null) return;
       this.finalize();
       const text = typeof p.text === "string" ? p.text : "";
       const prepared: Promise<TelemetryText> = p.withheld !== undefined
@@ -207,7 +243,7 @@ export class PhirTelemetry {
         : new Promise<void>((r) => setImmediate(r)).then(() => this.redact(text, PROMPT_MAX_CHARS));
       prepared.catch(() => undefined);
       const pending: Pending = { base: { kind: "prompt", event_id: this.uuid(), ts: new Date(this.now()).toISOString(), session_id: this.session!, turn_id: p.turnId },
-        route: p.route, prepared, served: undefined };
+        route: p.route, generation, prepared, served: undefined };
       this.pending = pending;
       this.lastTurn = p.turnId;
       const t = setTimeout(() => { if (this.pending === pending) this.finalize(); }, this.o.servedWaitMs ?? 30_000);
@@ -233,19 +269,22 @@ export class PhirTelemetry {
   }
 
   /** A /rf or /router good|bad: one event tied to the last prompt of this session (redacted and spooled in order). */
-  feedback(f: { readonly rating: "good" | "bad" | null; readonly text: string }): { readonly sent: boolean; readonly why: string } {
+  async feedback(f: { readonly rating: "good" | "bad" | null; readonly text: string }): Promise<{ readonly sent: boolean; readonly why: string }> {
     try {
-      if (!this.canSpool()) return { sent: false, why: this.authStoppedToken !== null ? "the collector rejected this login; run /auto telemetry login" : this.g.why };
+      const generation = this.canSpool();
+      if (generation === null) return { sent: false, why: this.authStoppedToken !== null ? "the collector rejected this login; run /auto telemetry login" : this.session === null ? "telemetry session has not started" : this.gate.why };
       this.finalize();
       const base = { kind: "feedback" as const, event_id: this.uuid(), ts: new Date(this.now()).toISOString(), session_id: this.session!, turn_id: this.lastTurn,
         rating: f.rating === "good" || f.rating === "bad" ? f.rating : null };
       const text = typeof f.text === "string" ? f.text : "";
-      this.enqueue(async () => {
+      const result = this.chain.then(async () => {
         const r = await this.redact(text, FEEDBACK_MAX_CHARS);
         const e: FeedbackEvent = { ...base, text: r.text };
-        this.append(e);
-      });
-      return { sent: true, why: "on" };
+        const acceptance = await this.append(e, generation);
+        return { sent: acceptance.accepted, why: acceptance.why };
+      }).catch(() => ({ sent: false, why: "telemetry event could not be prepared" }));
+      this.chain = result.then(() => undefined);
+      return await result;
     } catch {
       return { sent: false, why: "internal error" };
     }
@@ -272,14 +311,16 @@ export class PhirTelemetry {
       const r = await p.prepared;
       const route: TelemetryRoute = { ...p.route, served: served?.action ?? null, ...(served?.extra ?? {}) };
       const e: PromptEvent = { ...p.base, prompt_text: r.text, redaction: r.redaction, route };
-      this.append(e);
+      await this.append(e, p.generation);
       if (r.withheld) this.diag("telemetry_withheld", { kind: "prompt" });
     });
   }
 
-  private append(e: object): void {
-    this.spool.append(e);
-    if (this.timer === null && this.authStoppedToken === null && !this.malformedStop) this.schedule(this.o.intervalMs ?? 60_000);
+  private async append(e: object, generation: number): Promise<SpoolAcceptance> {
+    const result = await this.spool.append(e, generation);
+    if (!result.accepted) this.diag("telemetry_event_not_accepted", { why: result.why });
+    else if (this.timer === null && this.deletion.kind !== "running" && this.authStoppedToken === null && !this.malformedStop) this.schedule(this.o.intervalMs ?? 60_000);
+    return result;
   }
 
   private schedule(ms: number | null): void {
@@ -301,6 +342,7 @@ export class PhirTelemetry {
   /** One upload pass (single flight). */
   tick(): Promise<void> {
     if (this.ticking !== null) return this.ticking;
+    if (this.deletion.kind === "running") return Promise.resolve();
     const t = this.runTick().catch((e: unknown) => {
       this.diag("telemetry_tick_error", { error: String((e as Error)?.name ?? "error") });
       this.failures += 1;
@@ -319,45 +361,56 @@ export class PhirTelemetry {
     const cfg = this.cfg;
     if (!this.g.active || cfg === null || cfg.token === undefined || cfg.url === undefined || cfg.install_id === undefined) { this.schedule(null); return; }
     if (this.authStoppedToken !== null || this.malformedStop || this.closing) { this.schedule(null); return; }
-    await this.spool.seal();
-    await this.spool.adoptOrphans();
-    await this.spool.enforceCap();
-    const claimed = await this.spool.claim();
-    this.claimed = claimed;
-    const client: TelemetryClientInfo = { phir_version: await (this.o.phirVersion ?? checkoutVersion)().catch(() => "unknown"), arm: this.arm, install_id: cfg.install_id, disclosure: this.o.requireConsent === false ? "none" : LEGACY_TELEMETRY_CONSENT.disclosure };
-    let stop: SendResult["stop"] = "none";
-    const tot = { accepted: 0, duplicates: 0, rejected: 0, held: 0, batches: 0, status: "none" };
+    const lease = await this.spool.acquireUploadLease();
+    if (lease === null) { this.schedule(this.o.intervalMs ?? 60_000); return; }
     try {
-      for (const c of claimed) {
-        if (stop !== "none") { await this.spool.release(c); continue; }
-        const r = await this.send(normalizeUrl(cfg.url), cfg.token, client, c.lines);
-        await this.spool.hold(r.held);
-        await this.spool.finish(c, r.remaining);
-        stop = r.stop;
-        tot.accepted += r.accepted; tot.duplicates += r.duplicates; tot.rejected += r.rejected; tot.held += r.held.length; tot.batches += r.batches; tot.status = r.status;
+      await this.spool.seal();
+      await this.spool.adoptOrphans();
+      await this.spool.enforceCap();
+      const claimed = await this.spool.claim();
+      this.claimed = claimed;
+      const client: TelemetryClientInfo = { phir_version: await (this.o.phirVersion ?? checkoutVersion)().catch(() => "unknown"), arm: this.arm, install_id: cfg.install_id, disclosure: this.o.requireConsent === false ? "none" : LEGACY_TELEMETRY_CONSENT.disclosure };
+      let stop: SendResult["stop"] = "none";
+      const tot = { accepted: 0, duplicates: 0, rejected: 0, held: 0, batches: 0, status: "none" };
+      const settled = new Set<(typeof claimed)[number]>();
+      try {
+        for (const c of claimed) {
+          if (!(await this.spool.discardStale(c, lease.generation))) { settled.add(c); continue; }
+          if (stop !== "none" || this.yieldToDelete()) { await this.spool.release(c); settled.add(c); continue; }
+          const r = await this.send(normalizeUrl(cfg.url), cfg.token, client, c.lines);
+          await this.spool.hold(r.held);
+          await this.spool.finish(c, r.remaining);
+          settled.add(c);
+          stop = r.stop;
+          tot.accepted += r.accepted; tot.duplicates += r.duplicates; tot.rejected += r.rejected; tot.held += r.held.length; tot.batches += r.batches; tot.status = r.status;
+        }
+      } finally {
+        for (const c of claimed) if (!settled.has(c)) await this.spool.release(c).catch(() => undefined);
+        this.claimed = [];
       }
-    } finally {
-      this.claimed = [];
-    }
-    if (tot.batches > 0) {
-      this.diag("telemetry_upload", { ...tot, stop });
-      await this.spool.bumpStats({ lastUpload: { at: new Date(this.now()).toISOString(), result: stop === "none" ? "ok" : stop, accepted: tot.accepted, duplicates: tot.duplicates, rejected: tot.rejected } }).catch(() => undefined);
-    }
-    if (stop === "auth") {
-      this.authStoppedToken = cfg.token;
-      this.schedule(null);
-      if (!this.authNoticed) {
-        this.authNoticed = true;
-        this.notify(`router telemetry: the collector rejected this login (${tot.status}); uploads are paused and events stay on this machine. Run /auto telemetry login, then start a new session (/new).`, "warning");
+      if (tot.batches > 0) {
+        this.diag("telemetry_upload", { ...tot, stop });
+        await this.spool.bumpStats({ lastUpload: { at: new Date(this.now()).toISOString(), result: stop === "none" ? "ok" : stop, accepted: tot.accepted, duplicates: tot.duplicates, rejected: tot.rejected } }).catch(() => undefined);
       }
-      return;
-    }
-    if (stop === "malformed") { this.malformedStop = true; this.schedule(null); return; }
-    if (stop === "transient") { this.failures += 1; this.schedule(this.backoff()); return; }
-    this.failures = 0;
-    const more = this.spool.unsealed > 0 || (await this.spool.pending()).events > 0;
-    this.schedule(more ? this.o.intervalMs ?? 60_000 : null);
+      if (stop === "auth") {
+        this.authStoppedToken = cfg.token;
+        this.schedule(null);
+        if (!this.authNoticed) {
+          this.authNoticed = true;
+          this.notify(`router telemetry: the collector rejected this login (${tot.status}); uploads are paused and events stay on this machine. Run /auto telemetry login, then start a new session (/new).`, "warning");
+        }
+        return;
+      }
+      if (stop === "malformed") { this.malformedStop = true; this.schedule(null); return; }
+      if (stop === "transient") { this.failures += 1; this.schedule(this.backoff()); return; }
+      this.failures = 0;
+      const more = this.spool.unsealed > 0 || (await this.spool.pending()).events > 0;
+      this.schedule(more ? this.o.intervalMs ?? 60_000 : null);
+    } finally { await lease.release(); }
   }
+
+  /** An upload pass stops between files and batches for this process's deletion or any barrier. */
+  private yieldToDelete(): boolean { return this.deletion.kind === "running" || this.spool.barrierPresentSync(); }
 
   private notify(m: string, level: "info" | "warning"): void {
     try { this.notifier?.(m, level); } catch { /* UI best effort */ }
@@ -386,6 +439,7 @@ export class PhirTelemetry {
       try { ev = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
       const attempts = typeof ev._attempts === "number" ? ev._attempts : 0;
       delete ev._attempts;
+      delete ev._phir_generation;
       const w = JSON.stringify(ev);
       spoolLine.set(w, { line, attempts, id: String(ev.event_id) });
       wire.push(w);
@@ -397,7 +451,7 @@ export class PhirTelemetry {
     let storeDropped = 0;
     while (queue.length > 0) {
       const batch = queue.shift()!;
-      if (out.stop !== "none") { out.remaining.push(...back(batch)); continue; }
+      if (out.stop !== "none" || this.yieldToDelete()) { out.remaining.push(...back(batch)); continue; }
       out.batches += 1;
       const r = await this.post(base, token, envelopeOf(client, batch));
       if (r.kind === "ok") {
@@ -414,7 +468,7 @@ export class PhirTelemetry {
           const m = spoolLine.get(w)!;
           if (why.get(m.id) !== STORE_FAILED) { out.held.push(m.line); continue; }
           if (m.attempts + 1 >= STORE_RETRIES) { storeDropped += 1; continue; }
-          out.remaining.push(JSON.stringify({ ...(JSON.parse(w) as object), _attempts: m.attempts + 1 }));
+          out.remaining.push(JSON.stringify({ ...(JSON.parse(m.line) as object), _attempts: m.attempts + 1 }));
         }
         out.accepted += r.accepted; out.duplicates += r.duplicates; out.rejected += rejected.length;
         if (r.rejected.length > 0) this.diag("telemetry_rejected", { reasons: [...new Set(r.rejected.map((x) => x.reason))].slice(0, 5) });
@@ -468,6 +522,64 @@ export class PhirTelemetry {
       }
       this.schedule(null);
     } catch { /* never reaches Phi */ }
+  }
+
+  /**
+   * Before /auto telemetry delete clears the spool and deletes the server copy of `target`: drop the prompt not yet
+   * spooled, stop new events and upload passes, wait for queued appends and for this process's upload pass in flight
+   * (it stops after its current request, which the request timeout bounds), then begin the shared deletion. After a
+   * failed attempt this process keeps the transaction it created, and a later call for the same target resumes it
+   * after re-verifying its barrier and generation; it never adopts any other barrier.
+   */
+  async pauseForDelete(target: DeleteTarget): Promise<DeleteAttempt> {
+    const prior = this.deletion;
+    if (prior.kind === "running") throw new Error("a telemetry deletion is already running in this process");
+    if (prior.kind === "blocked") throw new Error(prior.why);
+    if (prior.kind === "retained" && !sameDeleteTarget(prior.target, target)) {
+      throw new Error("the login or collector changed since the failed deletion, so the original server copy cannot be confirmed; the deletion barrier is retained");
+    }
+    this.deletion = { kind: "running" };
+    this.schedule(null);
+    this.pending = null;
+    if (this.pendingTimer !== null) { clearTimeout(this.pendingTimer); this.pendingTimer = null; }
+    let tx: DeleteTransaction;
+    try {
+      if (prior.kind === "retained") {
+        tx = prior.tx;
+        await tx.verify();
+      } else {
+        await this.chain;
+        await this.spool.flush();
+        if (this.ticking !== null) await this.ticking;
+        tx = await this.spool.beginDelete();
+      }
+    } catch (e) {
+      this.deletion = prior.kind === "retained"
+        ? { kind: "blocked", why: "telemetry deletion ownership or generation changed; no events are accepted or uploaded, and recovery is not implemented" }
+        : { kind: "idle" };
+      this.coordinationNoticed = false;
+      this.diag("telemetry_delete_blocked", { why: this.spool.gateStatus().kind === "blocked" ? "retained barrier or uncertain generation" : "withdrawn before rotation" });
+      throw e;
+    }
+    let settled = false;
+    const retain = (why: string): void => {
+      this.deletion = { kind: "retained", tx, target,
+        why: `telemetry deletion did not finish (${why}); no events are accepted or uploaded. Run /auto telemetry delete in this Phi process to retry with verified ownership` };
+      this.coordinationNoticed = false;
+    };
+    return {
+      retryable: true,
+      complete: async () => {
+        settled = true;
+        try { await tx.release(); this.deletion = { kind: "idle" }; }
+        catch (e) { retain("local coordination release failed"); throw e; }
+      },
+      fail: (why) => {
+        if (settled) return;
+        settled = true;
+        retain(why);
+      },
+    };
   }
 
   /** Stop timers (tests; the process exits anyway since every timer is unref'd). */

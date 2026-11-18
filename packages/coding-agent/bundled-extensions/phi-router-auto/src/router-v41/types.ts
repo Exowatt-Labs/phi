@@ -220,6 +220,11 @@ export type JevCallPurpose = (typeof JEV_CALL_PURPOSES)[number];
 
 /** Full Jev call record for the decision log (built from JevCallProvenance; distributions kept whole). */
 export interface JevCallLog {
+  readonly provider?: "openai";
+  readonly answerSemantics?: "decision_indicator";
+  readonly adapterRevision?: "openai-responses/v1" | "openai-responses/v2";
+  readonly classifierConfigDigest?: Digest;
+  readonly outputSchemaDigest?: Digest;
   readonly purpose: JevCallPurpose;
   /** Model id the router pins (params.jev.pinnedModel, "jev-1.13.0"). */
   readonly pinnedModel: string;
@@ -233,10 +238,10 @@ export interface JevCallLog {
   readonly outcome: "ok" | JevFailureKind | "deadline" | "model_mismatch" | "egress_refused";
   /** Full answers incl. probability distributions; null when none were usable. */
   readonly answers: Readonly<Record<string, JevAnswer>> | null;
-  readonly usage: { readonly inputTokens: number; readonly outputTokens: number } | null;
+  readonly usage: { readonly inputTokens: number; readonly outputTokens: number; readonly cachedInputTokens?: number } | null;
   readonly latencyMs: number;
   readonly attempts: number;
-  /** usage.inputTokens × JEV_USD_PER_INPUT_TOKEN when usage known; otherwise unknown. Never 0 for missing usage. */
+  /** Legacy Jev: input tokens × pinned rate when usage exists. OpenAI: unknown without a pinned input/cache/output source; never priced at the Jev rate. Missing usage is not zero spend. */
   readonly costUsd: Evidence<number>;
   /** Request serialization (client JevRequestPresentation); absent on rows before 2026-10-09 and on non-calls. */
   readonly presentation?: "sorted-keys" | "build-order";

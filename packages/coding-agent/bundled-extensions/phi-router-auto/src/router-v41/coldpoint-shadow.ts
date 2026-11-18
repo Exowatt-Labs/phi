@@ -19,7 +19,8 @@
 
 import { EFFORT_LEVELS, type EffortLevel, type ExactAction } from "../contracts/core.ts";
 import { canonicalAction, type EffortCollapseParams } from "./effort-collapse.ts";
-import { cacheTtlFor, familyOfBackend, newcombeDiff, specOf, type EvCalibration, type EvParams, type PriceTier } from "./ev-switching.ts";
+import { cacheTtlFor, familyOfBackend, newcombeDiff, specOf } from "./ev-shared.ts";
+import type { EvCalibration, EvParams, PriceTier } from "./ev-switching.ts";
 import { realizedPair, type PoolCostOptions } from "./pool-cost.ts";
 import { modelKeyOf, tokenRatioK, type TokenRatioParams } from "./token-ratio.ts";
 import type { ActionPool } from "./types.ts";

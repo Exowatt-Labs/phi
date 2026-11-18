@@ -1,6 +1,7 @@
 /** Closed nominal rate-card contract shared by every Tau2 freeze/admission boundary. */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import { digestBytes, digestOf } from "../../contracts/digest.ts";
 import { requireInstalledModelsJsonPath } from "../../observe/rate-card-provenance.ts";
@@ -342,7 +343,7 @@ export type PriceCardVersion = (typeof PRICE_CARD_VERSIONS)[number];
 /** Runner default for new runs. Old runs reproduce with `PHI_ROUTER_PRICE_CARD=installed-models-json`. */
 export const DEFAULT_RUNNER_PRICE_CARD: PriceCardVersion = "gateway-v2";
 /** LiteLLM gateway /v1/model/info card (eval/catalogue/price-card-v2/gateway-card.ts); bytes pinned below. */
-export const GATEWAY_PRICE_CARD_V2_PATH = new URL("../../../eval/catalogue/gateway-price-card-v2.json", import.meta.url).pathname;
+export const GATEWAY_PRICE_CARD_V2_PATH = fileURLToPath(new URL("../../../eval/catalogue/gateway-price-card-v2.json", import.meta.url));
 export const GATEWAY_PRICE_CARD_V2_SHA256 = "4cd3d52d97dcb256012a789e5f1ba9815a0ee6ae6b26772a5f9b91992b4f35f7";
 /**
  * Location-free reference to the pinned v2 card, accepted wherever a models.json path is (e.g. params

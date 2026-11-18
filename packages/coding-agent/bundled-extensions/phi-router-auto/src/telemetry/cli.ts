@@ -3,7 +3,7 @@
  * (extensions/router-auto.ts); scripts/phir-telemetry.ts is the same from a shell. The token is written only to the 0600
  * config file and never printed.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 
 import {
@@ -11,14 +11,14 @@ import {
   validCollectorUrl, writeTelemetryConfig, type TelemetryConfig,
 } from "./config.ts";
 import { defaultFetch, deleteMyData, devicePoll, deviceStart, getMe, logoutToken, type FetchLike } from "./http.ts";
-import { Spool } from "./spool.ts";
+import { Spool, type DeleteAttempt, type DeleteTarget } from "./spool.ts";
 import { checkoutVersion } from "./telemetry.ts";
 
 export const CLI_USAGE = `usage: phir-telemetry <command>
   login [--no-browser]   log in with your Exowatt browser session (device code); needed once per install
   status                 login, consent, unsent events, and your counts on the server
   logout                 revoke this install's token; uploads stop (unsent events stay local)
-  delete [--yes]         delete every event you uploaded, and the unsent ones on this machine`;
+  delete [--yes]         delete every event you uploaded, and the unsent ones on this machine (requires login)`;
 
 export interface CliIo {
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -31,6 +31,8 @@ export interface CliIo {
   /** Reads one line from the terminal; undefined = not interactive. */
   readonly ask?: (question: string) => Promise<string>;
   readonly platform?: string;
+  /** Pauses this process and begins (or resumes its own failed) deletion of `target` (/auto, before a delete). */
+  readonly pauseUploads?: (target: DeleteTarget) => Promise<DeleteAttempt>;
 }
 
 const sleepReal = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -57,7 +59,7 @@ export async function runCli(args: readonly string[], io: CliIo): Promise<number
         }
         const { token: _t, email: _e, ...keep } = c;
         writeTelemetryConfig(configPath, keep);
-        io.out("phir-telemetry: logged out; uploads stop. Unsent events stay in the local spool (phir-telemetry delete removes them).");
+        io.out("phir-telemetry: logged out; uploads stop. Unsent events stay in the local spool; to delete them and your server copy, run phir-telemetry login, then phir-telemetry delete.");
         return 0;
       }
       case "delete": return await del(rest, io, f, configPath, cfg());
@@ -107,10 +109,11 @@ async function login(rest: readonly string[], io: CliIo, f: FetchLike, configPat
 async function status(io: CliIo, f: FetchLike, configPath: string): Promise<number> {
   const c = readTelemetryConfig(configPath);
   const g = telemetryGate(io.env, c, true, false); // as it applies inside an /auto session (always on once logged in)
-  io.out(`router telemetry: ${g.active ? "on (in /auto sessions)" : `off (${g.why})`}`);
+  const spool = new Spool({ dir: telemetryStateDir(io.env) });
+  const coordination = spool.coordinationStatus();
+  io.out(`router telemetry: ${coordination.kind === "blocked" ? `blocked (${coordination.why})` : g.active ? "on (in /auto sessions)" : `off (${g.why})`}`);
   io.out(`  collector: ${c?.url ?? TELEMETRY_DEFAULT_URL}`);
   io.out(`  login: ${c?.token === undefined ? "not logged in" : `logged in${c.email === undefined ? "" : ` as ${c.email}`}`}`);
-  const spool = new Spool({ dir: telemetryStateDir(io.env) });
   const p = await spool.pending();
   const st = await spool.readStats();
   io.out(`  this machine: ${p.events} events waiting, ${p.held} held (not sent), ${st.droppedEvents} dropped at the spool cap; spool ${telemetryStateDir(io.env)}`);
@@ -129,11 +132,37 @@ async function del(rest: readonly string[], io: CliIo, f: FetchLike, configPath:
     const a = (await io.ask("phir-telemetry: delete every event you uploaded and the unsent ones on this machine? type delete to confirm: ")).trim();
     if (a !== "delete") { io.out("phir-telemetry: nothing deleted"); return 1; }
   }
-  const local = await new Spool({ dir: telemetryStateDir(io.env) }).clear();
-  io.out(`phir-telemetry: deleted ${local} unsent events on this machine`);
-  if (c.token === undefined || !validCollectorUrl(c.url)) { io.err("phir-telemetry: not logged in, so the server copy was not deleted; run phir-telemetry login, then phir-telemetry delete"); return 1; }
-  const r = await deleteMyData(f, normalizeUrl(c.url), c.token, timeout(15_000));
-  if (r.kind !== "ok") { io.err(`phir-telemetry: server delete failed (${r.kind === "auth" ? `HTTP ${r.status}; run phir-telemetry login` : `${r.why}; on the VPN?`}); try again`); return 1; }
-  io.out(`phir-telemetry: deleted ${String(r.body.deleted ?? "?")} events on the server`);
-  return 0;
+  if (c.token === undefined || c.url === undefined || !validCollectorUrl(c.url)) {
+    io.err("phir-telemetry: not logged in, so nothing was deleted (unsent events stay on this machine); run phir-telemetry login, then phir-telemetry delete");
+    return 1;
+  }
+  const url = normalizeUrl(c.url);
+  const target: DeleteTarget = { url, installId: c.install_id ?? null, tokenDigest: createHash("sha256").update(c.token).digest("hex") };
+  // The shared barrier excludes uploads/appends from every process using this state directory.
+  const attempt = io.pauseUploads === undefined ? await shellAttempt(io) : await io.pauseUploads(target);
+  const retry = attempt.retryable
+    ? "run phir-telemetry delete again in this Phi process to retry"
+    : "this deletion cannot be retried from a new process (recovery is not implemented), so telemetry stays blocked on this machine";
+  let failure = "local spool clear failed";
+  try {
+    const local = await new Spool({ dir: telemetryStateDir(io.env) }).clear();
+    io.out(`phir-telemetry: deleted ${local} unsent events on this machine`);
+    failure = "server delete was not confirmed";
+    const r = await deleteMyData(f, url, c.token, timeout(15_000));
+    if (r.kind !== "ok") {
+      failure = r.kind === "auth" ? `server delete rejected the login, HTTP ${r.status}` : `server delete failed, ${r.why}`;
+      const credential = r.kind === "auth" && attempt.retryable ? "completion requires the original login token; replacement-token recovery is not implemented; " : "";
+      io.err(`phir-telemetry: server delete failed (${r.kind === "auth" ? `HTTP ${r.status}` : r.why}); the deletion barrier is retained; ${credential}${retry}`);
+      return 1;
+    }
+    io.out(`phir-telemetry: deleted ${String(r.body.deleted ?? "?")} events on the server`);
+    await attempt.complete();
+    return 0;
+  } finally { attempt.fail(failure); }
+}
+
+/** A shell process owns its deletion only until it exits, so a failed attempt is not retryable. */
+async function shellAttempt(io: CliIo): Promise<DeleteAttempt> {
+  const tx = await new Spool({ dir: telemetryStateDir(io.env) }).beginDelete();
+  return { retryable: false, complete: () => tx.release(), fail: () => undefined };
 }

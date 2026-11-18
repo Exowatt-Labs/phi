@@ -118,13 +118,13 @@ export function installTelemetryHooks(pi: HookHost, deps: TelemetryHookDeps): Te
     } catch { return true; }
   };
 
-  const feedback = (ctx: Ctx, args: string): void => {
+  const feedback = async (ctx: Ctx, args: string): Promise<void> => {
     if (!live()) { say(ctx, `feedback not sent: telemetry is off (${deps.active() ? t.gate.why : "telemetry runs only in phir (router:v7)"})`, "warning"); return; }
     const f = parseFeedbackArgs(args);
     if (f.text === "" && f.rating === null) { say(ctx, `usage: ${FEEDBACK_TELEMETRY_USAGE} (uploaded with your last message's routing)`); return; }
-    const r = t.feedback(f);
-    say(ctx, r.sent ? `feedback recorded${f.rating === null ? "" : ` (${f.rating})`} for your last message; it uploads with the next telemetry batch`
-      : `feedback not sent: telemetry is off (${r.why})`, r.sent ? "info" : "warning");
+    const r = await t.feedback(f);
+    say(ctx, r.sent ? `feedback queued locally${f.rating === null ? "" : ` (${f.rating})`} for your last message; upload is not yet confirmed`
+      : `feedback not queued (${r.why})`, r.sent ? "info" : "warning");
   };
   /** `/rf` exists only in a live telemetry session (registered at its session start; Phi resolves late registrations). */
   const registerRf = (): void => {
@@ -132,7 +132,7 @@ export function installTelemetryHooks(pi: HookHost, deps: TelemetryHookDeps): Te
     rfRegistered = true;
     pi.registerCommand(FEEDBACK_COMMAND, {
       description: `Router feedback on your last message, uploaded with router telemetry: ${FEEDBACK_TELEMETRY_USAGE}`,
-      handler: async (args: string, ctx: never) => { try { feedback(ctx, args); } catch { /* never reaches Phi */ } },
+      handler: async (args: string, ctx: never) => { try { await feedback(ctx, args); } catch { /* never reaches Phi */ } },
     });
   };
 
@@ -140,7 +140,7 @@ export function installTelemetryHooks(pi: HookHost, deps: TelemetryHookDeps): Te
     try {
       // A bare `/rf …` reaches input only when another extension also registered `rf` (Phi then suffixes both).
       const fb = rfRegistered && live() ? rfFromInput(event?.text) : null;
-      if (fb !== null) { feedback(ctx, fb); return { action: "handled" }; }
+      if (fb !== null) { void feedback(ctx, fb).catch(() => undefined); return { action: "handled" }; }
       const source = typeof event?.source === "string" ? event.source : null;
       const text = typeof event?.text === "string" ? event.text : "";
       const sb = event?.streamingBehavior;
@@ -197,6 +197,6 @@ export function installTelemetryHooks(pi: HookHost, deps: TelemetryHookDeps): Te
 
   return {
     takeTyped: () => { const x = typed; typed = null; return x; },
-    routerFeedback: (_ctx, rating, note) => { try { if (live()) t.feedback({ rating, text: note ?? "" }); } catch { /* never reaches Phi */ } },
+    routerFeedback: (_ctx, rating, note) => { try { if (live()) void t.feedback({ rating, text: note ?? "" }); } catch { /* never reaches Phi */ } },
   };
 }

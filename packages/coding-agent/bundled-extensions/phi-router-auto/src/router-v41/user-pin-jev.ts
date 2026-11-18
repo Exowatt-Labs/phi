@@ -12,7 +12,7 @@ import type { JevCallResult, JevClient, JevStateValue, PublicBenchmarkState } fr
 import { jevCallLog } from "./decision-log.ts";
 import { askWave, averageRotations, type SingleQuestion, type WaveOutcome, type WaveRequest } from "./tier-choice.ts";
 import type { JevCallLog } from "./types.ts";
-import { baseLine, detectMentions, V7_PIN_DETECTOR, type AliasTable, type PinScan, type UntokenisableCause, type UserPinEntry } from "./user-pin.ts";
+import { baseLine, scanUserMessages, V7_PIN_DETECTOR, type AliasTable, type PinScan, type UntokenisableCause, type UserPinEntry } from "./user-pin.ts";
 import { USER_PIN_FAMILY_KEYS, USER_PIN_JEV_REVISION, USER_PIN_OPTIONS, type UserPinQuestions } from "./user-pin-jev-questions.ts";
 import { V7_USER_PIN_SCHEMA, V7_USER_PIN_WHYS, type UserPinRowDetail } from "./user-pin-jev-row.ts";
 export { V7_USER_PIN_CONTROL, V7_USER_PIN_SCHEMA, userPinRowShapeError, type UserPinRowDetail } from "./user-pin-jev-row.ts";
@@ -158,6 +158,8 @@ export interface MessagePin {
   readonly excluded: readonly string[];
   /** Lines the message may pin or exclude but the detector cannot tell which (briefs naming them → pin_unknown). */
   readonly ambiguous: readonly string[];
+  /** Lexical negation whose polarity is unresolved, including when Jev proposes a polarity. */
+  readonly unresolvedNegation?: readonly string[];
   /** Jev: a model outside the option list was named as a directive (briefs naming an unlisted model → pin_unknown). */
   readonly otherModel: boolean;
   /** Jev: the lines PIN_subagents_use names at or above pinAt (null: that Choice was not answered or not Jev-decided). */
@@ -186,11 +188,16 @@ function perLine(p: Readonly<Record<string, number>>): Map<string, number> {
 /** A message's directives from its Jev answers (PIN_use and PIN_avoid answered), else its twin, else the fail-safe. */
 export function resolveMessagePin(i: { readonly messageIndex: number; readonly text: string | null; readonly jev: PinJevAnswers | null; readonly table: AliasTable }): MessagePin {
   const T = USER_PIN_THRESHOLDS;
+  const lexical = scanUserMessages([{ text: i.text }], i.table);
+  const unresolvedNegation = Object.freeze(lexical.ambiguous.filter((a) => a.cause === "unresolved_negation").flatMap((a) => a.lines));
+  const unresolved = (line: string) => unresolvedNegation.some((l) => baseLine(i.table, l) === baseLine(i.table, line));
+  const uncertainty = unresolvedNegation.length === 0 ? {} : { unresolvedNegation };
   const j = i.jev;
   if (j !== null && j.use !== null && j.avoid !== null) {
     const U = perLine(j.use), A = perLine(j.avoid);
-    const pins: MessagePin["pins"][number][] = [], excluded: string[] = [], ambiguous: string[] = [];
+    const pins: MessagePin["pins"][number][] = [], excluded: string[] = [], ambiguous: string[] = [...unresolvedNegation];
     for (const line of new Set([...U.keys(), ...A.keys()])) {
+      if (unresolved(line)) continue;
       const u = U.get(line) ?? 0, a = A.get(line) ?? 0;
       if (u >= T.pinAt && a < T.pinAt) pins.push(Object.freeze({ line, effort: null, providerGiven: null }));
       else if (a >= T.excludeAt && u < T.pinAt) excluded.push(line);
@@ -211,7 +218,7 @@ export function resolveMessagePin(i: { readonly messageIndex: number; readonly t
       }
     }
     return Object.freeze({
-      messageIndex: i.messageIndex, source: "jev" as const, why: null, pins: Object.freeze(pins), excluded: Object.freeze(excluded), ambiguous: Object.freeze(ambiguous), otherModel,
+      messageIndex: i.messageIndex, source: "jev" as const, why: null, pins: Object.freeze(pins), excluded: Object.freeze(excluded), ambiguous: Object.freeze(ambiguous), ...uncertainty, otherModel,
       subagentLines: subagentLines === null ? null : Object.freeze(subagentLines), subagentOther, subagentScoped: S === null ? null : subagentLines!.length > 0 || subagentOther,
       subagentDefault, directive: pins.length + excluded.length + ambiguous.length > 0 || otherModel, unknownCause: null,
     });
@@ -220,16 +227,11 @@ export function resolveMessagePin(i: { readonly messageIndex: number; readonly t
     : j.use === null && j.avoid === null ? "jev_unavailable" as const : "jev_partial" as const;
   const empty = { messageIndex: i.messageIndex, why, otherModel: false, subagentLines: null, subagentOther: false, subagentScoped: null, subagentDefault: null } as const;
   if (i.text === null || i.text === "") return Object.freeze({ ...empty, source: "twin" as const, pins: [], excluded: [], ambiguous: [], directive: false, unknownCause: null });
-  const d = detectMentions(i.text, i.table, i.messageIndex);
-  if (d.kind === "untokenisable") return Object.freeze({ ...empty, source: "failsafe" as const, pins: [], excluded: [], ambiguous: [], directive: true, unknownCause: d.cause });
-  const pins: MessagePin["pins"][number][] = [], excluded: string[] = [], ambiguous: string[] = [];
-  for (const m of d.mentions) {
-    if (!m.directive) continue;
-    if (m.lines.length !== 1) { ambiguous.push(...m.lines); continue; }
-    if (m.negated) excluded.push(m.lines[0]!);
-    else pins.push(Object.freeze({ line: m.lines[0]!, effort: m.effort, providerGiven: m.providerGiven }));
-  }
-  return Object.freeze({ ...empty, source: "twin" as const, pins: Object.freeze(pins), excluded: Object.freeze(excluded), ambiguous: Object.freeze([...new Set(ambiguous)]),
+  if (lexical.unknown.length > 0) return Object.freeze({ ...empty, source: "failsafe" as const, pins: [], excluded: [], ambiguous: [], directive: true, unknownCause: lexical.unknown[0]!.cause });
+  const pins = [...lexical.pins.values()].map(({ line, effort, providerGiven }) => Object.freeze({ line, effort, providerGiven }));
+  const excluded = [...lexical.excluded];
+  const ambiguous = [...new Set(lexical.ambiguous.flatMap((a) => a.lines))];
+  return Object.freeze({ ...empty, source: "twin" as const, pins: Object.freeze(pins), excluded: Object.freeze(excluded), ambiguous: Object.freeze(ambiguous), ...uncertainty,
     directive: pins.length + excluded.length + ambiguous.length > 0, unknownCause: null });
 }
 
@@ -257,7 +259,7 @@ export function sessionPinScan(messages: readonly (MessagePin & { readonly textl
   const taskStart = o.taskStart ?? 0;
   const pins = new Map<string, UserPinEntry>();
   const excluded = new Set<string>();
-  const ambiguous: PinScan["ambiguous"][number][] = [];
+  let ambiguous: PinScan["ambiguous"][number][] = [];
   const unknown: PinScan["unknown"][number][] = [];
   const sources: Record<PinSource, number> = { jev: 0, twin: 0, failsafe: 0 };
   let def: UserDefault | null = null;
@@ -267,7 +269,16 @@ export function sessionPinScan(messages: readonly (MessagePin & { readonly textl
   for (const m of messages) {
     sources[m.source] += 1;
     if (m.unknownCause !== null) unknown.push(Object.freeze({ cause: m.unknownCause, messageIndex: m.messageIndex }));
-    if (m.ambiguous.length > 0) ambiguous.push(Object.freeze({ lines: Object.freeze([...m.ambiguous]), negated: false, messageIndex: m.messageIndex }));
+    const stated = [...m.pins.map((p) => p.line), ...m.excluded, ...m.ambiguous];
+    ambiguous = ambiguous.flatMap((a) => {
+      const lines = a.lines.filter((l) => !stated.some((s) => same(l, s)));
+      return lines.length === 0 ? [] : [Object.freeze({ ...a, lines: Object.freeze(lines) })];
+    });
+    for (const line of m.ambiguous) {
+      for (const k of [...pins.keys()]) if (same(k, line)) pins.delete(k);
+      ambiguous.push(Object.freeze({ lines: Object.freeze([line]), negated: false, messageIndex: m.messageIndex,
+        ...(m.unresolvedNegation?.some((l) => same(l, line)) === true ? { cause: "unresolved_negation" as const } : {}) }));
+    }
     for (const line of m.excluded) {
       for (const k of [...pins.keys()]) if (same(k, line)) pins.delete(k);
       for (const k of [...excluded]) if (same(k, line)) excluded.delete(k);

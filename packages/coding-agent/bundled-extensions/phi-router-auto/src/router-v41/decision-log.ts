@@ -12,6 +12,7 @@ import { dirname } from "node:path";
 import { known, unknown, type Evidence } from "../contracts/core.ts";
 import { canonicalJson, digestOf } from "../contracts/digest.ts";
 import { resolveJevApiKey } from "../layers/jev/api-key.ts";
+import { openAIKeyLiterals } from "../layers/openai/api-key.ts";
 import { JEV_API_KEY_ENV, JEV_USD_PER_INPUT_TOKEN, type JevCallResult } from "../layers/jev/client.ts";
 import { takeEgressRefusalCode } from "../layers/jev/egress-error.ts";
 import { parseDecisionLogRecord, RouterV41ContractError } from "./parse.ts";
@@ -29,7 +30,7 @@ export interface DecisionLogWriter {
 /** Secret shapes that must never reach disk: the live Jev key value, and bearer/auth header text. */
 function assertNoSecrets(line: string): void {
   const key = resolveJevApiKey();
-  if ((key !== undefined && key.length >= 8 && line.includes(key)) || /bearer\s+\S/i.test(line) || new RegExp(`${JEV_API_KEY_ENV}\\s*[=:]\\s*\\S`).test(line)) {
+  if (openAIKeyLiterals().some((lit) => line.includes(lit) || line.includes(JSON.stringify(lit).slice(1, -1))) || (key !== undefined && key.length >= 8 && line.includes(key)) || /bearer\s+\S/i.test(line) || new RegExp(`${JEV_API_KEY_ENV}\\s*[=:]\\s*\\S`).test(line)) {
     throw new RouterV41ContractError("record", "refusing to write a row containing a secret (API key / bearer token)");
   }
 }
@@ -102,7 +103,8 @@ export function jevCallLog(
     outcome: mismatch ? "model_mismatch" : p.outcome,
     answers: result.ok ? result.answers : null,
     usage: p.usage, latencyMs: p.latencyMs, attempts: p.attempts,
-    costUsd: p.usage === null ? unknown("no usage reported") : costOf(p.usage.inputTokens),
+    costUsd: p.provider === "openai" ? unknown("OpenAI price source not pinned; input/cache/output usage retained") : p.usage === null ? unknown("no usage reported") : costOf(p.usage.inputTokens),
+    ...(p.provider !== undefined ? { provider: p.provider, answerSemantics: p.answerSemantics, adapterRevision: p.adapterRevision, classifierConfigDigest: p.classifierConfigDigest, outputSchemaDigest: p.outputSchemaDigest } : {}),
     ...(p.presentation !== undefined ? { presentation: p.presentation } : {}),
     ...(p.requestBodySha256 !== undefined ? { requestBodySha256: p.requestBodySha256 } : {}),
   };

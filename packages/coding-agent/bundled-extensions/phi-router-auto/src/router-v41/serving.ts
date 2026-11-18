@@ -3,8 +3,10 @@
  *
  * Health is tracked per (provider, model) — every effort of a model shares it — and per provider (gateway):
  *  - model breaker: `failureThreshold` consecutive counted failures (or one deterministic `model_not_served` /
- *    `auth_or_quota`) open it for `cooldownMs`; then one half-open probe (the return to the intended action is that
- *    probe): success closes it, a failure re-opens it for a fresh cooldown. Any success closes it.
+ *    `auth_or_quota`) open it for `cooldownMs`; then one half-open probe (the next call of the action, e.g. after a
+ *    return to the intended action; marked in flight when its provider request starts, startServingCall): success closes
+ *    it, a failure re-opens it for a fresh cooldown, a call without a serving outcome releases it (releaseProbe). Any
+ *    success closes it.
  *  - gateway breaker: `gatewayFailureThreshold` consecutive gateway-scope failures (unreachable, timeout, deadline)
  *    across any model of the provider open it: every pool entry of that provider is then unhealthy. A provider answer
  *    (success or a model-scope error) resets it — the gateway is reachable.
@@ -112,7 +114,8 @@ export type OutageDecision =
 export type RefusalDecision =
   /** `refusal` null: a pre-call substitution of an action in an already-refused family (nothing failed in this call). */
   | { readonly reason: "fallback_refusal"; readonly from: ExactAction; readonly to: ExactAction; readonly intended: ExactAction; readonly refusedFamily: string; readonly scope: RefusalScope; readonly excludedFamilies: readonly string[]; readonly excludedModels: readonly string[]; readonly refusal: { readonly detail: string } | null; readonly reissue: boolean; readonly health: Record<string, ServingJsonValue> }
-  | { readonly reason: "refusal_exhausted"; readonly from: ExactAction; readonly intended: ExactAction; readonly refusedFamily: string | null; readonly why: RefusalExhaustedWhy; readonly refusal: { readonly detail: string } | null; readonly message: string; readonly health: Record<string, ServingJsonValue> };
+  /** excluded*: the task's exclusions including this refusal (committed although nothing is switched to). */
+  | { readonly reason: "refusal_exhausted"; readonly from: ExactAction; readonly intended: ExactAction; readonly refusedFamily: string | null; readonly why: RefusalExhaustedWhy; readonly excludedFamilies: readonly string[]; readonly excludedModels: readonly string[]; readonly refusal: { readonly detail: string } | null; readonly message: string; readonly health: Record<string, ServingJsonValue> };
 
 export type ServingDecision = OutageDecision | RefusalDecision;
 
@@ -552,7 +555,7 @@ export function decideOnFailure(
   if (h.usable) {
     // Wait budget spent: a capacity error fails over at once when a healthy alternative exists (else the plain retry).
     if (failure.failure === "capacity" && (state.requestWaitMs ?? 0) >= REQUEST_WAIT_BUDGET_MS) {
-      const fb = fallbackFor(state, failed, intended, failure, now, pool ?? [], params, true, scorer, servedNames, undefined, dominance);
+      const fb = fallbackFor(state, failed, intended, failure, now, pool ?? [], params, true, scorer, servedNames, gate, dominance);
       if (fb.reason === "fallback_outage") return { ...fb, health: { ...fb.health, waitBudgetSpent: true } };
     }
     const attempt = state.sameRetries + 1;
@@ -697,17 +700,27 @@ function priceRatio(pool: readonly ServingCandidate[], from: ExactAction, to: Ex
   return { in: r(t?.priceIn, f?.priceIn), out: r(t?.priceOut, f?.priceOut) };
 }
 
+/**
+ * The task's exclusions after a refusal of `from`: its family (family scope) or its (provider, model) (model scope). An
+ * unpooled action (family null) excludes its model, the narrowest scope that is known.
+ */
+function refusalExclusions(state: ServingState, from: ExactAction, family: string | null, scope: RefusalScope): { readonly excludedFamilies: readonly string[]; readonly excludedModels: readonly string[] } {
+  return {
+    excludedFamilies: [...new Set([...(state.refusedFamilies ?? []), ...(scope === "family" && family !== null ? [family] : [])])],
+    excludedModels: [...new Set([...(state.refusedModels ?? []), ...(scope === "model" || family === null ? [modelKey(from)] : [])])],
+  };
+}
+
 function refusalDecision(
   state: ServingState, from: ExactAction, refusedFamily: string, scope: RefusalScope, refusal: { readonly detail: string } | null, reissue: boolean, now: number, pool: readonly ServingCandidate[], params: ServingParams, scorer?: BandScorer, gate?: TargetWindowGate,
 ): RefusalDecision {
   const intended = logicalAction(state, from);
-  const excludedFamilies = [...new Set([...(state.refusedFamilies ?? []), ...(scope === "family" ? [refusedFamily] : [])])];
-  const excludedModels = [...new Set([...(state.refusedModels ?? []), ...(scope === "model" ? [modelKey(from)] : [])])];
+  const { excludedFamilies, excludedModels } = refusalExclusions(state, from, refusedFamily, scope);
   const ranked = (a: ExactAction) => pool.some((e) => sameAction(e.action, a) && e.rank !== null);
   const anchor = ranked(intended) ? intended : from;
   const info = { detail: refusal?.detail ?? null, family: refusedFamily, scope, excludedFamilies: [...excludedFamilies], excludedModels: [...excludedModels] };
   if (!ranked(anchor)) {
-    return { reason: "refusal_exhausted", from, intended, refusedFamily, why: "refused_unranked", refusal, message: refusalExhaustedMessage(from, "refused_unranked", []), health: healthSummary(state, { refusal: info }) };
+    return { reason: "refusal_exhausted", from, intended, refusedFamily, why: "refused_unranked", excludedFamilies, excludedModels, refusal, message: refusalExhaustedMessage(from, "refused_unranked", []), health: healthSummary(state, { refusal: info }) };
   }
   const usablePool = withoutRefused(pool, anchor, excludedFamilies, excludedModels);
   // Skipped / unhealthy candidates for the row and the exhausted message (outage order); the pick itself is below.
@@ -735,7 +748,7 @@ function refusalDecision(
       health: { ...health, priceRatio: priceRatio(pool, from, pick.action) } };
   }
   const tried = choice.skipped.filter((x) => x.why !== "failed_model").map((x) => `${x.action} (${x.why})`);
-  return { reason: "refusal_exhausted", from, intended, refusedFamily, why: "no_other_family_candidate", refusal, message: refusalExhaustedMessage(from, "no_other_family_candidate", tried), health };
+  return { reason: "refusal_exhausted", from, intended, refusedFamily, why: "no_other_family_candidate", excludedFamilies, excludedModels, refusal, message: refusalExhaustedMessage(from, "no_other_family_candidate", tried), health };
 }
 
 /**
@@ -749,11 +762,11 @@ export function decideOnRefusal(state: ServingState, refused: ExactAction, refus
   const detail = { detail: refusal.detail };
   const intended = logicalAction(state, refused);
   if (family === null) {
-    return { reason: "refusal_exhausted", from: refused, intended, refusedFamily: null, why: "refused_unranked", refusal: detail,
+    return { reason: "refusal_exhausted", from: refused, intended, refusedFamily: null, why: "refused_unranked", ...refusalExclusions(state, refused, null, scope), refusal: detail,
       message: refusalExhaustedMessage(refused, "refused_unranked", []), health: healthSummary(state, { refusal: { detail: detail.detail, family: null, scope } }) };
   }
   if (reissueCapped(state, params)) {
-    return { reason: "refusal_exhausted", from: refused, intended, refusedFamily: family, why: "reissue_cap", refusal: detail,
+    return { reason: "refusal_exhausted", from: refused, intended, refusedFamily: family, why: "reissue_cap", ...refusalExclusions(state, refused, family, scope), refusal: detail,
       message: refusalExhaustedMessage(refused, "reissue_cap", []), health: healthSummary(state, { refusal: { detail: detail.detail, family, scope } }) };
   }
   return refusalDecision(state, refused, family, scope, detail, true, now, p, params, scorer, gate);
@@ -771,6 +784,9 @@ export function decideRefusedAtBoundary(state: ServingState, current: ExactActio
   return scope === null || fam === null ? null : refusalDecision(state, current, fam, scope, null, false, now, p, params, scorer, gate);
 }
 
+const exclusionFields = (d: { readonly excludedFamilies: readonly string[]; readonly excludedModels: readonly string[] }) =>
+  ({ ...(d.excludedFamilies.length > 0 ? { refusedFamilies: [...d.excludedFamilies] } : {}), ...(d.excludedModels.length > 0 ? { refusedModels: [...d.excludedModels] } : {}) });
+
 /** Commit a decision. `applied` = the native switch succeeded (always true for retry_same / all_unhealthy / refusal_exhausted). */
 export function commitDecision(state: ServingState, d: ServingDecision, applied: boolean, now: number, params: ServingParams): ServingState {
   switch (d.reason) {
@@ -783,30 +799,63 @@ export function commitDecision(state: ServingState, d: ServingDecision, applied:
       return Object.freeze({ ...state, intended: d.intended, substitute: sameAction(d.to, d.intended) ? null : d.to, sameRetries: 0, reissues: state.reissues + (d.reissue ? 1 : 0), requestReissues: (state.requestReissues ?? 0) + (d.reissue ? 1 : 0) });
     case "fallback_refusal": {
       // The refused target stays excluded whether or not the switch applied: the declined content is in context either way.
-      const excl = { ...(d.excludedFamilies.length > 0 ? { refusedFamilies: [...d.excludedFamilies] } : {}), ...(d.excludedModels.length > 0 ? { refusedModels: [...d.excludedModels] } : {}) };
+      const excl = exclusionFields(d);
       if (!applied) return Object.freeze({ ...state, ...excl });
       return Object.freeze({ ...state, ...excl, intended: d.intended, substitute: sameAction(d.to, d.intended) ? null : d.to, sameRetries: 0, reissues: state.reissues + (d.reissue ? 1 : 0), requestReissues: (state.requestReissues ?? 0) + (d.reissue ? 1 : 0) });
     }
     case "refusal_exhausted":
-      return state;
-    case "fallback_return": {
+      // Nothing to switch to, but the refused target stays excluded for the task (a later boundary or outage never re-enters it).
+      return Object.freeze({ ...state, ...exclusionFields(d) });
+    case "fallback_return":
+      // A probe return does not mark the breaker: the probe is in flight only once its call starts (startServingCall), so a
+      // run that ends right after the return leaves the intended action probeable.
       if (!applied) return state;
-      let next: ServingState = Object.freeze({ ...state, intended: d.to, substitute: null, sameRetries: 0 });
-      if (d.probe) {
-        // The return is the half-open probe: mark the open breakers of the intended action as probing.
-        const mk = modelKey(d.to);
-        const probe = (b: Breaker | undefined): Breaker | undefined => (b !== undefined && availability(b, now, params) === "probe" ? Object.freeze({ ...b, state: "half_open" as const }) : b);
-        const m = probe(next.models[mk]);
-        const g = probe(next.gateways[d.to.providerId]);
-        next = Object.freeze({
-          ...next,
-          models: m === undefined ? next.models : Object.freeze({ ...next.models, [mk]: m }),
-          gateways: g === undefined ? next.gateways : Object.freeze({ ...next.gateways, [d.to.providerId]: g }),
-        });
-      }
-      return next;
-    }
+      return Object.freeze({ ...state, intended: d.to, substitute: null, sameRetries: 0 });
   }
+}
+
+/** Which breakers of an action a call marked as its half-open probe (startServingCall). */
+export interface ProbeMark {
+  readonly model: boolean;
+  readonly gateway: boolean;
+}
+
+/**
+ * A provider call of `action` starts: each of its breakers (model, gateway) that allows a probe is marked half-open (the
+ * probe is in flight; no other call probes it). recordOutcome settles it; a call without a serving outcome releases it.
+ */
+export function startServingCall(state: ServingState, action: ExactAction, now: number, params: ServingParams): { readonly state: ServingState; readonly probe: ProbeMark | null } {
+  const mk = modelKey(action);
+  const m = availability(state.models[mk], now, params) === "probe";
+  const g = availability(state.gateways[action.providerId], now, params) === "probe";
+  if (!m && !g) return { state, probe: null };
+  const half = (b: Breaker): Breaker => Object.freeze({ ...b, state: "half_open" as const });
+  return {
+    state: Object.freeze({
+      ...state,
+      models: m ? Object.freeze({ ...state.models, [mk]: half(state.models[mk]!) }) : state.models,
+      gateways: g ? Object.freeze({ ...state.gateways, [action.providerId]: half(state.gateways[action.providerId]!) }) : state.gateways,
+    }),
+    probe: { model: m, gateway: g },
+  };
+}
+
+/**
+ * The probe call of `action` ended without a serving outcome (user abort, refusal, context overflow: recordOutcome leaves
+ * health alone) or never settled: the breakers it marked go back to open with their original open time, so the action is
+ * probeable again rather than unavailable for ever.
+ */
+export function releaseProbe(state: ServingState, action: ExactAction, probe: ProbeMark): ServingState {
+  const mk = modelKey(action);
+  const back = (b: Breaker | undefined, marked: boolean): Breaker | undefined => (marked && b?.state === "half_open" ? Object.freeze({ ...b, state: "open" as const }) : b);
+  const m = back(state.models[mk], probe.model);
+  const g = back(state.gateways[action.providerId], probe.gateway);
+  if (m === state.models[mk] && g === state.gateways[action.providerId]) return state;
+  return Object.freeze({
+    ...state,
+    models: m === undefined ? state.models : Object.freeze({ ...state.models, [mk]: m }),
+    gateways: g === undefined ? state.gateways : Object.freeze({ ...state.gateways, [action.providerId]: g }),
+  });
 }
 
 export interface ServingNote {
