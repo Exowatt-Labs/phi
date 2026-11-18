@@ -2118,8 +2118,10 @@ export class InteractiveMode {
 		await this.session.bindExtensions({
 			uiContext,
 			mode: "tui",
-			abortHandler: () => {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+			abortHandler: (options) => {
+				// `ctx.abort({ host: true })` relays a user's cancel (the remote bridge): same as Esc.
+				if (options?.host) this.abortFromEscape();
+				else this.restoreQueuedMessagesToEditor({ abort: true });
 			},
 			commandContextActions: {
 				waitForIdle: () => this.session.waitForIdle(),
@@ -2441,8 +2443,9 @@ export class InteractiveMode {
 			isIdle: () => this.session.isIdle,
 			isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 			signal: this.session.agent.signal,
-			abort: () => {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+			abort: (options) => {
+				if (options?.host) this.abortFromEscape();
+				else this.restoreQueuedMessagesToEditor({ abort: true });
 			},
 			hasPendingMessages: () => this.session.pendingMessageCount > 0,
 			shutdown: () => {
@@ -3245,7 +3248,7 @@ export class InteractiveMode {
 		// so they work correctly regardless of which editor is active
 		this.defaultEditor.onEscape = () => {
 			if (this.session.isStreaming) {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+				this.abortFromEscape();
 			} else if (this.session.isBashRunning) {
 				this.session.abortBash();
 			} else if (this.isBashMode) {
@@ -3966,7 +3969,7 @@ export class InteractiveMode {
 				// Set up escape to abort retry
 				this.retryEscapeHandler = this.defaultEditor.onEscape;
 				this.defaultEditor.onEscape = () => {
-					this.session.abortRetry();
+					this.abortFromEscape();
 				};
 				this.showStatusIndicator(
 					new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs),
@@ -4775,7 +4778,7 @@ export class InteractiveMode {
 			// closes the panel as normal.
 			onEscape: () => {
 				if (this.session.isStreaming) {
-					this.restoreQueuedMessagesToEditor({ abort: true });
+					this.abortFromEscape();
 				} else {
 					this.closeBtwPanel();
 				}
@@ -5530,13 +5533,24 @@ export class InteractiveMode {
 		}
 	}
 
+	/**
+	 * Esc is a host abort: unlike an extension's ctx.abort(), nothing may resume the run
+	 * (retry, fallback, or queued continuation). Queued input goes back to the editor first.
+	 * An extension's `ctx.abort({ host: true })` (the remote bridge's cancel) lands here too.
+	 */
+	private abortFromEscape(): void {
+		this.restoreQueuedMessagesToEditor();
+		void this.session.abort();
+	}
+
 	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		const { steering, followUp } = this.clearAllQueues();
 		const allQueued = [...steering, ...followUp];
 		if (allQueued.length === 0) {
 			this.updatePendingMessagesDisplay();
 			if (options?.abort) {
-				void this.session.abort();
+				// Only extension ctx.abort() passes abort here; Esc uses abortFromEscape().
+				void this.session.abort({ allowContinuation: true });
 			}
 			return 0;
 		}
@@ -5546,7 +5560,7 @@ export class InteractiveMode {
 		this.editor.setText(combinedText);
 		this.updatePendingMessagesDisplay();
 		if (options?.abort) {
-			void this.session.abort();
+			void this.session.abort({ allowContinuation: true });
 		}
 		return allQueued.length;
 	}

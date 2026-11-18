@@ -69,7 +69,7 @@ A prompt sent while the session is already streaming must specify whether it sho
 
 A steering message enters after the current assistant turn and its tool calls. A follow-up enters after the current run finishes its pending work. `steer()` and `followUp()` expose those behaviors directly and return `"queued"` if the input was queued (including after an extension transformed it), or `"handled"` if an extension consumed it.
 
-`abort()` stops the active operation and waits for the session to become idle. `waitForIdle()` waits without aborting it.
+`abort()` stops the active operation and waits for the session to become idle. It is a host abort: the run active at the call does not retry, fall back, or continue with queued messages, and extension messages marked `discardOnHostAbort` are dropped; other queued messages stay queued. `abort({ allowContinuation: true })` aborts only the current call, as an extension's `ctx.abort()` does. `waitForIdle()` waits without aborting it.
 
 ## Subscribing to events
 

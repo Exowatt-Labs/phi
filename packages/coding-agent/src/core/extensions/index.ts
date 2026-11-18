@@ -76,6 +76,7 @@ export type {
 	ExecResult,
 	ExecuteToolOptions,
 	Extension,
+	ExtensionAbortOptions,
 	ExtensionActions,
 	// API
 	ExtensionAPI,

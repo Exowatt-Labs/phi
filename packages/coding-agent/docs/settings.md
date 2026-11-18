@@ -209,6 +209,8 @@ A model that is not in `chain` escalates into it at the head, so the ladder stil
 
 `sticky` defaults to `true` because the content that was declined is still in the conversation, so returning to the head of the chain on the next turn spends a guaranteed refusal per turn. Set it to `false` when the decline was about one specific prompt and you want the preferred model back afterwards.
 
+If the host cancels before a sticky fallback answers, Phi restores the pre-escalation model. A later cancellation keeps a sticky rung that already answered. Non-sticky restoration remains separate.
+
 ```json
 {
   "refusalFallback": {

@@ -228,7 +228,7 @@ describe("session bridge", () => {
 		idle = false;
 		interactive.bridge.onAgentStart();
 		await request(interactive.bridge, interactive.link, "abort");
-		expect(interactive.ctx.abort).toHaveBeenCalledOnce();
+		expect(interactive.ctx.abort).toHaveBeenCalledExactlyOnceWith({ host: true });
 		expect(await request(interactive.bridge, interactive.link, "close")).toMatchObject({
 			ok: false,
 			error: { code: "forbidden" },

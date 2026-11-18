@@ -399,6 +399,15 @@ export type SubagentSpawnHook = (
 	ctx: ExtensionContext,
 ) => Promise<Record<string, string> | undefined> | Record<string, string> | undefined;
 
+/** Options for `ctx.abort()`. */
+export interface ExtensionAbortOptions {
+	/**
+	 * Treat the abort as the user's cancel (a host abort, like Esc or RPC `abort`) instead of a
+	 * call-only abort the extension follows with its own continuation.
+	 */
+	host?: boolean;
+}
+
 export interface ExtensionContext {
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
@@ -427,8 +436,15 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** The current abort signal, or undefined when the agent is not streaming. */
 	signal: AbortSignal | undefined;
-	/** Abort the current agent operation */
-	abort(): void;
+	/**
+	 * Abort the current agent operation.
+	 *
+	 * By default this aborts only the current call: the run may continue with messages the
+	 * extension queues afterwards (a router's re-issue note). Pass `{ host: true }` to relay a
+	 * user's cancel: it behaves exactly like Esc or RPC `abort` and stops retry backoff, model
+	 * fallback, compaction and queued continuation for the run it lands in.
+	 */
+	abort(options?: ExtensionAbortOptions): void;
 	/** Whether there are queued messages waiting */
 	hasPendingMessages(): boolean;
 	/** The queued messages (as queued: skills expanded). Absent in hosts without a message queue. */
@@ -531,7 +547,11 @@ export interface ExtensionCommandContext extends ExtensionContext {
 export interface ReplacedSessionContext extends ExtensionCommandContext {
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "ephemeral">,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn";
+			discardOnHostAbort?: boolean;
+		},
 	): Promise<void>;
 
 	sendUserMessage(
@@ -1898,7 +1918,11 @@ export interface ExtensionAPI {
 	/** Send a custom message to the session. */
 	sendMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "ephemeral">,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+		options?: {
+			triggerTurn?: boolean;
+			deliverAs?: "steer" | "followUp" | "nextTurn";
+			discardOnHostAbort?: boolean;
+		},
 	): void;
 
 	/**
@@ -2270,7 +2294,7 @@ type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 
 export type SendMessageHandler = <T = unknown>(
 	message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "ephemeral">,
-	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
+	options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn"; discardOnHostAbort?: boolean },
 ) => void;
 
 export type SendUserMessageHandler = (
@@ -2397,7 +2421,7 @@ export interface ExtensionContextActions {
 	isIdle: () => boolean;
 	isProjectTrusted: () => boolean;
 	getSignal: () => AbortSignal | undefined;
-	abort: () => void;
+	abort: (options?: ExtensionAbortOptions) => void;
 	hasPendingMessages: () => boolean;
 	getQueuedMessages?: () => { steering: readonly string[]; followUp: readonly string[] };
 	clearQueue?: () => { steering: string[]; followUp: string[] };

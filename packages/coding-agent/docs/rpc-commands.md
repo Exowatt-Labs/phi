@@ -99,6 +99,8 @@ Abort the current operation and wait for the session to become idle before respo
 {"type": "abort"}
 ```
 
+The aborted run does not resume: no automatic retry, model fallback, or queued-message continuation starts. User-queued messages stay in `queue_update` / `get_state` and are delivered with the next `prompt`. Extension messages stay queued too unless the extension marked them `discardOnHostAbort`. The command and response are unchanged.
+
 Response:
 ```json
 {"type": "response", "command": "abort", "success": true}
@@ -125,7 +127,7 @@ Response:
 }
 ```
 
-To implement interactive Esc behavior, send `clear_queue` before `abort`, then restore the returned text in the client editor. `abort` continues queued messages when they remain in the session.
+To implement interactive Esc behavior, send `clear_queue` before `abort`, then restore the returned text in the client editor. Messages left queued after `abort` are delivered with the next `prompt`.
 
 ### new_session
 

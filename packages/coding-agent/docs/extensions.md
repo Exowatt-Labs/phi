@@ -474,6 +474,14 @@ pi.sendMessage({
 }, { triggerTurn: true, deliverAs: "steer" });
 ```
 
+### Extension aborts and host aborts
+
+`ctx.abort()` aborts the current provider call but lets the run continue with messages the extension queues afterwards, for example a re-issue note sent with `pi.sendMessage(..., { deliverAs: "steer" })`. In the interactive TUI it also moves user-queued messages back to the editor.
+
+A host abort (Esc in the TUI, RPC `abort`, SDK `session.abort()`, or an extension's `ctx.abort({ host: true })`) stops the run active when it lands: no automatic retry, model fallback, or queued-message continuation starts. Queued messages stay queued for the next prompt by default. Pass `discardOnHostAbort: true` to `pi.sendMessage()` for a message that must not outlive the cancelled run, such as a retry instruction. Such a message is dropped whether it is still queued, queued while the abort settles, or already taken by the loop but not yet sent with a provider request. A `triggerTurn` custom message sent from `agent_settled` of a host-aborted run waits for the next prompt instead of starting a run; a user message sent from `agent_settled` starts a new run, which the earlier abort does not cancel.
+
+An extension that relays the user's own cancel, such as the built-in remote bridge's phone abort and send-now, calls `ctx.abort({ host: true })`. It behaves exactly like Esc: it cancels a retry backoff without falling back to another model, aborts an in-flight compaction, and in the TUI moves queued messages back to the editor.
+
 ### Commands without arguments
 
 Commands that take no arguments should declare `acceptsArgs: false`. Trailing text after such a command is then treated as a normal prompt instead of being silently swallowed — `/no-feads fix the tests` runs the command, then sends "fix the tests" to the model:

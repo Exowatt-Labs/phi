@@ -285,7 +285,7 @@ describe("session bridge: queued messages", () => {
 		await request(s.bridge, s.link, "prompt", { text: "two", mode: "followUp", clientId: "c-2" });
 		const reply = await request(s.bridge, s.link, "sendNow");
 		expect(reply).toMatchObject({ ok: true, data: { sent: 2 } });
-		expect(s.ctx.abort).toHaveBeenCalledTimes(1);
+		expect(s.ctx.abort).toHaveBeenCalledExactlyOnceWith({ host: true });
 		expect(s.pi.sendUserMessage).toHaveBeenLastCalledWith("one\n\ntwo", { deliverAs: "steer" });
 		const userItem = s.link.sent.filter((f) => f.t === "event" && f.event.item?.kind === "user").at(-1);
 		expect(userItem.event.item).toMatchObject({
