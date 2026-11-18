@@ -5,6 +5,10 @@
  * line of each file is the `{ type: "session", cwd, ... }` header. We rank the per-project
  * directories by mtime (a new session file bumps it), then read only the header of the newest
  * file in each, instead of parsing whole sessions.
+ *
+ * Only the sessions directory is read here. The cwds themselves are not touched: one may sit on a
+ * volume where any file call hangs, so the hub checks them off the event loop (spawn.ts
+ * `validateSpawnCwd`).
  */
 
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
@@ -29,16 +33,11 @@ function readHeaderCwd(file: string): string | undefined {
 	}
 }
 
-export function isExistingDir(path: string): boolean {
-	try {
-		return statSync(path).isDirectory();
-	} catch {
-		return false;
-	}
-}
-
-/** Up to `limit` existing cwds of the most recently created persisted sessions, newest first. */
-export function readRecentSessionCwds(sessionsDir: string, limit = 20): string[] {
+/**
+ * The cwds of the newest session in each of the `maxDirs` most recently used project directories,
+ * newest first, without duplicates. Not checked for existence (see the module comment).
+ */
+export function readRecentSessionCwds(sessionsDir: string, maxDirs = 60): string[] {
 	if (!existsSync(sessionsDir)) return [];
 	let dirs: { path: string; mtimeMs: number }[] = [];
 	try {
@@ -55,12 +54,11 @@ export function readRecentSessionCwds(sessionsDir: string, limit = 20): string[]
 		return [];
 	}
 	dirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
-	dirs = dirs.slice(0, limit * 3);
+	dirs = dirs.slice(0, maxDirs);
 
 	const out: string[] = [];
 	const seen = new Set<string>();
 	for (const dir of dirs) {
-		if (out.length >= limit) break;
 		let newest: string | undefined;
 		try {
 			// File names start with an ISO timestamp, so the lexically largest is the newest.
@@ -72,22 +70,9 @@ export function readRecentSessionCwds(sessionsDir: string, limit = 20): string[]
 		}
 		if (!newest) continue;
 		const cwd = readHeaderCwd(join(dir.path, newest));
-		if (!cwd || seen.has(cwd) || !isExistingDir(cwd)) continue;
-		seen.add(cwd);
-		out.push(cwd);
-	}
-	return out;
-}
-
-/** Merge live session cwds (already ordered) with persisted ones; dedupe, existing dirs, max `limit`. */
-export function mergeRecentCwds(live: readonly string[], persisted: readonly string[], limit = 20): string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const cwd of [...live, ...persisted]) {
-		if (out.length >= limit) break;
 		if (!cwd || seen.has(cwd)) continue;
 		seen.add(cwd);
-		if (isExistingDir(cwd)) out.push(cwd);
+		out.push(cwd);
 	}
 	return out;
 }

@@ -115,7 +115,7 @@ import { attachNdjsonReader, ndjson } from "./ndjson.ts";
 import { displayHostname, isTailscaleIPv4, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
 import { boardData, boardThreads, countThreads, OverseerIndex, registryLink } from "./overseers.ts";
 import { PairCodes, RateLimiter } from "./pairing.ts";
-import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
+import { readRecentSessionCwds } from "./recent-cwds.ts";
 import {
 	filterThreadEnv,
 	type HeadlessChild,
@@ -146,6 +146,11 @@ export interface HubOptions {
 	version?: string;
 	/** Directory with persisted sessions, for `cwds.recent` and session history. */
 	sessionsDir?: string;
+	/**
+	 * How long `cwds.recent` and `session.spawn` wait for one folder check (default 2 s). A folder on a
+	 * volume that does not answer is left out of `cwds.recent` and refused by `session.spawn`.
+	 */
+	cwdCheckTimeoutMs?: number;
 	/**
 	 * Overseer registry files, for overseer summaries and `overseer.board`. Default: `overseer` next to
 	 * `sessionsDir` when that is set, else `<agentDir>/overseer`.
@@ -428,6 +433,8 @@ const MAX_HTTP_CONNECTIONS = 256;
 
 type HttpLiteServer = ReturnType<typeof createHttpLiteServer>;
 const RECENT_CWDS_CACHE_MS = 30_000;
+/** Folders `cwds.recent` lists at most. */
+const RECENT_CWDS_LIMIT = 20;
 const MAGIC_DNS_CACHE_MS = 60_000;
 /** `sessions.past`: default and largest page. */
 const PAST_DEFAULT_LIMIT = 50;
@@ -1725,7 +1732,11 @@ export class Hub {
 				return;
 			}
 			case "cwds.recent":
-				this.send(client, { t: "cwds", re: id, cwds: this.recentCwds() });
+				this.recentCwds().then(
+					(cwds) => this.send(client, { t: "cwds", re: id, cwds }),
+					(error: unknown) =>
+						this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
 				return;
 			case "session.spawn":
 				this.spawnSession(client, id, f).catch((error: unknown) =>
@@ -1876,7 +1887,12 @@ export class Hub {
 			.sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
 	}
 
-	private recentCwds(): string[] {
+	/**
+	 * Live session cwds, then those of recent stored sessions: the ones `session.spawn` would accept,
+	 * at most RECENT_CWDS_LIMIT. Every folder is checked off the event loop (validateSpawnCwd): one on a
+	 * volume that hangs is left out after `cwdCheckTimeoutMs` instead of freezing the hub.
+	 */
+	private async recentCwds(): Promise<string[]> {
 		const live = this.sortedSummaries()
 			.filter((s) => s.kind !== "subagent")
 			.map((s) => s.cwd);
@@ -1884,14 +1900,26 @@ export class Hub {
 		if (!this.recentCwdsCache || now - this.recentCwdsCache.at > RECENT_CWDS_CACHE_MS) {
 			let persisted: string[] = [];
 			try {
-				persisted = readRecentSessionCwds(this.opts.sessionsDir ?? getSessionsDir(), 20);
+				persisted = readRecentSessionCwds(this.opts.sessionsDir ?? getSessionsDir(), RECENT_CWDS_LIMIT * 3);
 			} catch {
 				persisted = [];
 			}
 			this.recentCwdsCache = { at: now, cwds: persisted };
 		}
-		const acceptable = (cwd: string) => !("error" in validateSpawnCwd(cwd, this.allowRoots, this.home));
-		return mergeRecentCwds(live.filter(acceptable), this.recentCwdsCache.cwds.filter(acceptable), 20);
+		const candidates = [...new Set([...live, ...this.recentCwdsCache.cwds])].filter((cwd) => cwd.length > 0);
+		const checked = await Promise.all(
+			candidates.map((cwd) => validateSpawnCwd(cwd, this.allowRoots, this.home, this.opts.cwdCheckTimeoutMs)),
+		);
+		const hanging = candidates.filter((_, i) => {
+			const result = checked[i];
+			return "error" in result && result.error.code === "internal";
+		});
+		if (hanging.length > 0) {
+			this.log(
+				`cwds.recent: no answer from ${hanging.slice(0, 3).join(", ")}${hanging.length > 3 ? ` and ${hanging.length - 3} more` : ""}; left out (volume offline or waiting for a macOS permission prompt?)`,
+			);
+		}
+		return candidates.filter((_, i) => !("error" in checked[i])).slice(0, RECENT_CWDS_LIMIT);
 	}
 
 	// ----------------------------------------------------------------------------------------
@@ -1975,7 +2003,10 @@ export class Hub {
 	 * `--append-system-prompt` and thread environment variables.
 	 */
 	private async startSpawn(f: Record<string, unknown>, waiter: Waiter, ctl: boolean): Promise<void> {
-		const checked = ctl ? resolveSpawnCwd(f.cwd, this.home) : validateSpawnCwd(f.cwd, this.allowRoots, this.home);
+		const timeoutMs = this.opts.cwdCheckTimeoutMs;
+		const checked = ctl
+			? await resolveSpawnCwd(f.cwd, this.home, timeoutMs)
+			: await validateSpawnCwd(f.cwd, this.allowRoots, this.home, timeoutMs);
 		if ("error" in checked) return waiter(checked.error);
 		let extra: Pick<SpawnArgsOptions, "name" | "appendSystemPrompt"> & { env?: Record<string, string> } = {};
 		if (ctl) {

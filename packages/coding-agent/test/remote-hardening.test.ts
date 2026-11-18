@@ -731,7 +731,7 @@ writeFileSync("probe.json", JSON.stringify({ argv: process.argv.slice(1), cwd: p
 }
 
 describe("C. spawn containment", () => {
-	it("accepts only existing directories inside the allowed roots, after resolving symlinks", () => {
+	it("accepts only existing directories inside the allowed roots, after resolving symlinks", async () => {
 		const outside = join(tmp, "outside");
 		const sibling = join(tmp, "home2"); // shares the "home" prefix
 		mkdirSync(outside);
@@ -743,30 +743,30 @@ describe("C. spawn containment", () => {
 		symlinkSync(join(home, "project"), join(home, "alias"));
 		symlinkSync(join(home, "missing-target"), join(home, "dangling"));
 		const roots = [home];
-		const code = (input: unknown) => {
-			const result = validateSpawnCwd(input, roots, home);
+		const code = async (input: unknown) => {
+			const result = await validateSpawnCwd(input, roots, home);
 			return "error" in result ? result.error.code : "ok";
 		};
-		expect(code(join(home, "project"))).toBe("ok");
-		expect(code(join(home, "project", "nested", "..", ".."))).toBe("ok"); // = home itself
-		expect(code(join(home, "..dots"))).toBe("ok");
-		expect(code("~/project")).toBe("ok");
-		expect(validateSpawnCwd(join(home, "alias"), roots, home)).toEqual({ cwd: join(home, "project") });
-		expect(code(`${home}/project/../../outside`)).toBe("forbidden");
-		expect(code(`${home}/../home2`)).toBe("forbidden");
-		expect(code(sibling)).toBe("forbidden");
-		expect(code(join(home, "escape"))).toBe("forbidden");
-		expect(code(join(home, "escape", "."))).toBe("forbidden");
-		expect(code("/")).toBe("forbidden");
-		expect(code(join(home, "dangling"))).toBe("bad_request");
-		expect(code(join(home, "nope"))).toBe("bad_request");
-		expect(code(join(home, "file.txt"))).toBe("bad_request");
-		expect(code("project")).toBe("bad_request");
-		expect(code("./project")).toBe("bad_request");
-		expect(code("~user/project")).toBe("bad_request");
-		expect(code("")).toBe("bad_request");
-		expect(code(42)).toBe("bad_request");
-		expect(validateSpawnCwd(outside, [home, outside], home)).toEqual({ cwd: outside });
+		expect(await code(join(home, "project"))).toBe("ok");
+		expect(await code(join(home, "project", "nested", "..", ".."))).toBe("ok"); // = home itself
+		expect(await code(join(home, "..dots"))).toBe("ok");
+		expect(await code("~/project")).toBe("ok");
+		expect(await validateSpawnCwd(join(home, "alias"), roots, home)).toEqual({ cwd: join(home, "project") });
+		expect(await code(`${home}/project/../../outside`)).toBe("forbidden");
+		expect(await code(`${home}/../home2`)).toBe("forbidden");
+		expect(await code(sibling)).toBe("forbidden");
+		expect(await code(join(home, "escape"))).toBe("forbidden");
+		expect(await code(join(home, "escape", "."))).toBe("forbidden");
+		expect(await code("/")).toBe("forbidden");
+		expect(await code(join(home, "dangling"))).toBe("bad_request");
+		expect(await code(join(home, "nope"))).toBe("bad_request");
+		expect(await code(join(home, "file.txt"))).toBe("bad_request");
+		expect(await code("project")).toBe("bad_request");
+		expect(await code("./project")).toBe("bad_request");
+		expect(await code("~user/project")).toBe("bad_request");
+		expect(await code("")).toBe("bad_request");
+		expect(await code(42)).toBe("bad_request");
+		expect(await validateSpawnCwd(outside, [home, outside], home)).toEqual({ cwd: outside });
 	});
 
 	it("starts children without a shell, with exact argv, and a scrubbed environment", async () => {
@@ -790,7 +790,7 @@ describe("C. spawn containment", () => {
 				PHI_REMOTE_SPAWN_ID: "stale",
 			},
 		});
-		const checked = validateSpawnCwd(weird, [home], home);
+		const checked = await validateSpawnCwd(weird, [home], home);
 		expect(checked).toEqual({ cwd: weird });
 		const child = manager.spawn({ cwd: weird, provider: "anthropic", modelId: "claude-test" });
 		await child.exitPromise;

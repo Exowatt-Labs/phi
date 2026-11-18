@@ -7,7 +7,8 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isValidThinkingLevel } from "../../cli/args.ts";
@@ -193,29 +194,77 @@ export function isInside(path: string, root: string): boolean {
 	return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-export function realOrResolved(path: string): string {
+/** How long a request waits for one folder check (`checkDirectory`) before giving up on the folder. */
+const DIR_CHECK_TIMEOUT_MS = 2000;
+
+type DirCheck = { real: string } | { error: "missing" | "not_directory" | "timeout" };
+
+/** Folder checks still running, by path. */
+const runningDirChecks = new Map<string, { startedAt: number; done: Promise<DirCheck> }>();
+
+/**
+ * `path` with symlinks resolved, if it is an existing directory. Checked on the runtime's thread
+ * pool, never on the event loop: Bun's realpath opens the path, and some volumes hold an open() as
+ * long as they like (a removable or network volume while macOS waits on a privacy prompt nobody
+ * answers on a headless Mac, a stalled mount). Done synchronously, one session folder on such a
+ * volume froze the whole hub at 0 % CPU (HTTP, relay, every app and session) as soon as the phone
+ * asked for `cwds.recent`. Here only a pool thread waits: the caller gets `timeout` after
+ * `timeoutMs` (at once if that check is already overdue), and later checks of the same path join
+ * the running one instead of parking another thread of the pool every async file operation shares.
+ */
+async function checkDirectory(path: string, timeoutMs = DIR_CHECK_TIMEOUT_MS): Promise<DirCheck> {
+	let running = runningDirChecks.get(path);
+	if (!running) {
+		const done = (async (): Promise<DirCheck> => {
+			try {
+				const real = await realpath(path);
+				return (await stat(real)).isDirectory() ? { real } : { error: "not_directory" };
+			} catch {
+				return { error: "missing" };
+			}
+		})();
+		const entry = { startedAt: Date.now(), done };
+		running = entry;
+		runningDirChecks.set(path, entry);
+		void done.then(() => {
+			if (runningDirChecks.get(path) === entry) runningDirChecks.delete(path);
+		});
+	}
+	const left = running.startedAt + timeoutMs - Date.now();
+	if (left <= 0) return { error: "timeout" };
+	let timer: NodeJS.Timeout | undefined;
+	const timedOut = new Promise<DirCheck>((resolveTimeout) => {
+		timer = setTimeout(() => resolveTimeout({ error: "timeout" }), left);
+	});
 	try {
-		return realpathSync(path);
-	} catch {
-		return resolve(path);
+		return await Promise.race([running.done, timedOut]);
+	} finally {
+		clearTimeout(timer);
 	}
 }
 
 /**
  * Check a requested working directory: absolute (or `~`-relative), existing, a directory, and
  * inside one of `roots` (after resolving symlinks, so a link cannot escape a root). Missing or
- * non-directory → `bad_request`; outside every root → `forbidden` (contract clarification 6).
- * Returns the resolved real path, which is what the child is started in: a symlink swapped after
- * the check cannot redirect it.
+ * non-directory → `bad_request`; outside every root → `forbidden` (contract clarification 6); no
+ * answer from the volume within `timeoutMs` → `internal`. Returns the resolved real path, which is
+ * what the child is started in: a symlink swapped after the check cannot redirect it.
  */
-export function validateSpawnCwd(
+export async function validateSpawnCwd(
 	input: unknown,
 	roots: readonly string[],
 	home = homedir(),
-): { cwd: string } | { error: RemoteError } {
-	const resolved = resolveSpawnCwd(input, home);
+	timeoutMs = DIR_CHECK_TIMEOUT_MS,
+): Promise<{ cwd: string } | { error: RemoteError }> {
+	const resolved = await resolveSpawnCwd(input, home, timeoutMs);
 	if ("error" in resolved) return resolved;
-	if (!roots.some((root) => isInside(resolved.cwd, realOrResolved(root)))) {
+	const realRoots = await Promise.all(
+		roots.map(async (root) => {
+			const dir = await checkDirectory(root, timeoutMs);
+			return "real" in dir ? dir.real : resolve(root);
+		}),
+	);
+	if (!realRoots.some((root) => isInside(resolved.cwd, root))) {
 		const shown = typeof input === "string" ? expandHome(input.trim(), home) : resolved.cwd;
 		return { error: { code: "forbidden", message: `${shown} is outside the allowed roots` } };
 	}
@@ -232,20 +281,29 @@ function expandHome(path: string, home: string): string {
  * `validateSpawnCwd` without the roots check (the control wire's `session.spawn`: hub.sock is this
  * user's alone): absolute or `~`-relative, existing, a directory; returns its real path.
  */
-export function resolveSpawnCwd(input: unknown, home = homedir()): { cwd: string } | { error: RemoteError } {
+export async function resolveSpawnCwd(
+	input: unknown,
+	home = homedir(),
+	timeoutMs = DIR_CHECK_TIMEOUT_MS,
+): Promise<{ cwd: string } | { error: RemoteError }> {
 	if (typeof input !== "string" || input.trim().length === 0) {
 		return { error: { code: "bad_request", message: "cwd is required" } };
 	}
 	const path = expandHome(input.trim(), home);
 	if (!isAbsolute(path)) return { error: { code: "bad_request", message: "cwd must be an absolute path" } };
-	let real: string;
-	try {
-		real = realpathSync(path);
-		if (!statSync(real).isDirectory()) return { error: { code: "bad_request", message: `Not a directory: ${path}` } };
-	} catch {
-		return { error: { code: "bad_request", message: `No such directory: ${path}` } };
+	const dir = await checkDirectory(path, timeoutMs);
+	if ("real" in dir) return { cwd: dir.real };
+	if (dir.error === "not_directory") return { error: { code: "bad_request", message: `Not a directory: ${path}` } };
+	if (dir.error === "timeout") {
+		const seconds = Math.round(timeoutMs / 100) / 10;
+		return {
+			error: {
+				code: "internal",
+				message: `${path} did not respond within ${seconds} s (its volume may be offline or waiting for a macOS permission prompt)`,
+			},
+		};
 	}
-	return { cwd: real };
+	return { error: { code: "bad_request", message: `No such directory: ${path}` } };
 }
 
 function isDirectory(path: string): boolean {

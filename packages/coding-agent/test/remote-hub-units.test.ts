@@ -27,7 +27,7 @@ import { buildPairLink } from "../src/remote/hub/hub.ts";
 import { attachNdjsonReader } from "../src/remote/hub/ndjson.ts";
 import { isTailscaleIPv4, pairingUrls, parseMagicDnsName, tailscaleIPv4s } from "../src/remote/hub/network.ts";
 import { CROCKFORD_ALPHABET, normalizePairCode, PairCodes, RateLimiter } from "../src/remote/hub/pairing.ts";
-import { mergeRecentCwds, readRecentSessionCwds } from "../src/remote/hub/recent-cwds.ts";
+import { readRecentSessionCwds } from "../src/remote/hub/recent-cwds.ts";
 import {
 	buildLaunchdPlist,
 	buildSystemdUnit,
@@ -307,7 +307,7 @@ describe("headless spawn", () => {
 		expect(isSafeModelArg("a b")).toBe(false);
 	});
 
-	it("validates the working directory against the allowed roots", () => {
+	it("validates the working directory against the allowed roots", async () => {
 		const home = join(tmp, "home");
 		const project = join(home, "project");
 		const outside = join(tmp, "outside");
@@ -316,15 +316,21 @@ describe("headless spawn", () => {
 		writeFileSync(join(home, "file.txt"), "x");
 		symlinkSync(outside, join(home, "escape"));
 		// The child starts in the real path (no symlink swap between check and spawn).
-		expect(validateSpawnCwd(project, [home], home)).toEqual({ cwd: realpathSync(project) });
-		expect(validateSpawnCwd("~/project", [home], home)).toEqual({ cwd: realpathSync(project) });
-		expect(validateSpawnCwd(outside, [home], home)).toMatchObject({ error: { code: "forbidden" } });
-		expect(validateSpawnCwd(join(home, "escape"), [home], home)).toMatchObject({ error: { code: "forbidden" } });
-		expect(validateSpawnCwd(outside, [home, outside], home)).toEqual({ cwd: realpathSync(outside) });
-		expect(validateSpawnCwd(join(home, "missing"), [home], home)).toMatchObject({ error: { code: "bad_request" } });
-		expect(validateSpawnCwd(join(home, "file.txt"), [home], home)).toMatchObject({ error: { code: "bad_request" } });
-		expect(validateSpawnCwd("relative/path", [home], home)).toMatchObject({ error: { code: "bad_request" } });
-		expect(validateSpawnCwd(undefined, [home], home)).toMatchObject({ error: { code: "bad_request" } });
+		expect(await validateSpawnCwd(project, [home], home)).toEqual({ cwd: realpathSync(project) });
+		expect(await validateSpawnCwd("~/project", [home], home)).toEqual({ cwd: realpathSync(project) });
+		expect(await validateSpawnCwd(outside, [home], home)).toMatchObject({ error: { code: "forbidden" } });
+		expect(await validateSpawnCwd(join(home, "escape"), [home], home)).toMatchObject({
+			error: { code: "forbidden" },
+		});
+		expect(await validateSpawnCwd(outside, [home, outside], home)).toEqual({ cwd: realpathSync(outside) });
+		expect(await validateSpawnCwd(join(home, "missing"), [home], home)).toMatchObject({
+			error: { code: "bad_request" },
+		});
+		expect(await validateSpawnCwd(join(home, "file.txt"), [home], home)).toMatchObject({
+			error: { code: "bad_request" },
+		});
+		expect(await validateSpawnCwd("relative/path", [home], home)).toMatchObject({ error: { code: "bad_request" } });
+		expect(await validateSpawnCwd(undefined, [home], home)).toMatchObject({ error: { code: "bad_request" } });
 	});
 
 	it("scrubs inherited session metadata from a child's environment", () => {
@@ -453,7 +459,7 @@ describe("APNs", () => {
 });
 
 describe("recent cwds", () => {
-	it("reads the newest session header per project directory, existing dirs only", () => {
+	it("reads the newest session header per project directory, without touching the cwds", () => {
 		const sessions = join(tmp, "sessions");
 		const projA = join(tmp, "projA");
 		const projB = join(tmp, "projB");
@@ -469,9 +475,10 @@ describe("recent cwds", () => {
 		write("--a--", "2026-01-01T00-00-00-000Z_1.jsonl", projA);
 		write("--b--", "2026-02-01T00-00-00-000Z_2.jsonl", projB);
 		write("--gone--", "2026-03-01T00-00-00-000Z_3.jsonl", join(tmp, "deleted"));
+		write("--b2--", "2026-02-02T00-00-00-000Z_4.jsonl", projB);
+		// Existence is checked by the hub, off the event loop (a cwd may be on a volume that hangs).
 		const cwds = readRecentSessionCwds(sessions, 20);
-		expect(cwds.sort()).toEqual([projA, projB].sort());
-		expect(mergeRecentCwds([projB, projB, join(tmp, "nope")], [projA, projB], 20)).toEqual([projB, projA]);
+		expect(cwds.sort()).toEqual([projA, projB, join(tmp, "deleted")].sort());
 		expect(readRecentSessionCwds(join(tmp, "missing"))).toEqual([]);
 	});
 });

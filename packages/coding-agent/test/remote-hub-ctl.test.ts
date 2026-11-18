@@ -774,12 +774,12 @@ describe("spawn helpers", () => {
 		).toEqual({ A: "1", PHI_SUBAGENTS: "kept" });
 	});
 
-	it("resolves a control-wire cwd anywhere, but only an existing directory", () => {
-		expect(resolveSpawnCwd(join(tmp, "outside"), home)).toEqual({ cwd: realpathSync(join(tmp, "outside")) });
-		expect(resolveSpawnCwd("~/project", home)).toEqual({ cwd: realpathSync(join(home, "project")) });
-		expect(resolveSpawnCwd("~", home)).toEqual({ cwd: realpathSync(home) });
-		expect(resolveSpawnCwd(join(tmp, "nope"), home)).toMatchObject({ error: { code: "bad_request" } });
-		expect(resolveSpawnCwd("rel", home)).toMatchObject({ error: { code: "bad_request" } });
-		expect(resolveSpawnCwd(undefined, home)).toMatchObject({ error: { code: "bad_request" } });
+	it("resolves a control-wire cwd anywhere, but only an existing directory", async () => {
+		expect(await resolveSpawnCwd(join(tmp, "outside"), home)).toEqual({ cwd: realpathSync(join(tmp, "outside")) });
+		expect(await resolveSpawnCwd("~/project", home)).toEqual({ cwd: realpathSync(join(home, "project")) });
+		expect(await resolveSpawnCwd("~", home)).toEqual({ cwd: realpathSync(home) });
+		expect(await resolveSpawnCwd(join(tmp, "nope"), home)).toMatchObject({ error: { code: "bad_request" } });
+		expect(await resolveSpawnCwd("rel", home)).toMatchObject({ error: { code: "bad_request" } });
+		expect(await resolveSpawnCwd(undefined, home)).toMatchObject({ error: { code: "bad_request" } });
 	});
 });
