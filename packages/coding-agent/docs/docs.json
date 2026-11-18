@@ -52,6 +52,10 @@
               "path": "inline-display.md"
             },
             {
+              "title": "Answer Questions in a Form",
+              "path": "questionnaire.md"
+            },
+            {
               "title": "Run Pi Safely",
               "path": "security.md"
             },

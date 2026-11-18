@@ -35,6 +35,7 @@ nav:
   - Workspace state — how a session says it is done: workspace-state.md
   - Tool display: tool-display.md
   - Inline display — frames in the transcript: inline-display.md
+  - Questionnaire — answer questions in a form: questionnaire.md
   - Fork guide:
       - We own phi — change it, then ship it: fork/ownership-and-shipping.md
       - Exowatt delta: fork/exowatt-delta.md

@@ -13,6 +13,7 @@ import memoryExtension from "./memory/index.ts";
 import noOptmemExtension from "./no-optmem/index.ts";
 import overseerExtension from "./overseer/index.ts";
 import phiRouterAutoExtension from "./phi-router-auto.ts";
+import questionnaireExtension from "./questionnaire/index.ts";
 import remoteExtension from "./remote/index.ts";
 import stallGuardExtension from "./stall-guard/index.ts";
 import subagentsExtension from "./subagents/index.ts";
@@ -52,6 +53,8 @@ export const builtInExtensions: InlineExtension[] = [
 	{ name: "waiting", factory: waitingExtension, hidden: true },
 	// `inline_display`: paints frames (colored output, exact Contract apps) in the transcript; PI_TUI_MODE only.
 	{ name: "inline-display", factory: inlineDisplayExtension, hidden: true },
+	// `questionnaire` + /questionnaire: the agent asks several questions in one checkbox form; PI_TUI_MODE only.
+	{ name: "questionnaire", factory: questionnaireExtension, hidden: true },
 	{ name: "updater", factory: updaterExtension, hidden: true },
 	{ name: "memory", factory: memoryExtension, hidden: true },
 	{ name: "phi-router-auto", factory: phiRouterAutoExtension, hidden: true },
