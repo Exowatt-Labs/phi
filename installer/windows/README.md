@@ -27,8 +27,12 @@ The runtime commit must be an ancestor of the installer source commit. Cached Gi
 its vendor Authenticode signer, native runtime bytes and installed file manifests are pinned.
 Generated artifacts are ignored. Fetch the exact prerequisites with
 `python3 installer/windows/tools/fetch-prerequisites.py --cache <folder>`.
-The Windows installer candidate workflow runs portable checks for PRs; manual dispatch builds
-an unsigned artifact with its report and MDM scripts. It never publishes or promotes an LKG.
+Roadrunner (`.woodpecker/windows-installer.yaml`) runs the portable tests and compiles every
+project for PRs and pushes that touch installer/windows/. Build the unsigned candidate on a Linux
+box with the .NET 8 SDK, Bun, Node 22 and NSIS: `npm run hydrate:model-data`, then
+`scripts/build-binaries.sh --offline-model-data --platform windows-x64 --out <runtime dir>`,
+`fetch-prerequisites.py`, and `build-candidate.py --allow-unsigned-candidate ...` as above. It never
+publishes or promotes an LKG.
 
 Release gates: complete approved runtime/third-party notices; trusted Windows signing of
 shipped product binaries and the uninstaller; full install/repair/upgrade/uninstall and

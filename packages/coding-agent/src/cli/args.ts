@@ -312,6 +312,7 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} update [source|self|phi]  Update ${APP_NAME}, extensions, or model catalogs
   ${APP_NAME} list                      List installed extensions from settings
   ${APP_NAME} config [-l]               Open TUI to enable/disable package resources (Tab switches scope)
+  ${APP_NAME} config check [paths...]   Check config the way phi loads it, without starting it (like nginx -t)
   ${APP_NAME} auth token [options]      Print the Exowatt gateway key for external clients
   ${APP_NAME} auth <command>            Print credentials or check provider readiness
   ${APP_NAME} mcp <command>             Check MCP servers, sign in to or out of OAuth servers
@@ -345,7 +346,7 @@ ${chalk.bold("Options:")}
                                  Applies to all tools, MCP tools included
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
   --service-tier <tier>          Processing tier: fast, default, flex, or ultrafast. fast = OpenAI fast tier or
-                                 Anthropic fast mode (Claude Opus 5.5/5/4.8); flex is OpenAI-only;
+                                 Anthropic fast mode (Claude Opus 5.5/5/4.8, Fable 5.2); flex is OpenAI-only;
                                  ultrafast is sent as-is (Amazon Bedrock UltraFast, e.g. GPT-6 Astra)
   --extension, -e <path>         Load an extension file or builtin:<name> (can be used multiple times)
   --no-extensions, -ne           Disable extension discovery and built-in extensions (explicit -e paths still work)

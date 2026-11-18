@@ -38,5 +38,5 @@ Terminal-state proposals — `implemented`, `superseded`, `rejected` — regroup
 Use the `/manage-proposal` skill (`docs:manage-proposal`). It handles the frontmatter, nav update, index link, status transitions, and supersede/archive moves. Once the file exists:
 
 1. Fill in motivation, proposed solution, alternatives, open questions.
-2. Deploy so reviewers can annotate (`task docs:deploy`).
+2. Merge it to `main` so reviewers can annotate: Roadrunner publishes the docs site from `main` only (`.woodpecker/docs.yaml`). `task docs:serve` previews a branch locally with the production annotations.
 3. As reviews come in, have the skill move `status` (`draft` → `under-review` → `accepted` / `rejected` → `implemented`, or `superseded` when replaced). Don't delete old proposals — they regroup under Archived (file stays put) as the decision record.

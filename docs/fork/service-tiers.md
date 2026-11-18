@@ -11,7 +11,7 @@ and how phi accounts for the bill.
   Bedrock Mantle route: they use a 1M context window and Mantle pricing, but are not Fast-mode
   aliases.
 - **Anthropic fast mode** applies to first-party `anthropic/claude-opus-5-5`, `claude-opus-5`,
-  and `claude-opus-4-8` — see [Anthropic fast mode](#anthropic-fast-mode) below. It is not
+  `claude-opus-4-8`, and `claude-fable-5-2` — see [Anthropic fast mode](#anthropic-fast-mode) below. It is not
   available on Bedrock, so the gateway's `opus` / `fable` / `sonnet` aliases ignore the tier.
 - **Bedrock UltraFast** applies to GPT-6 Astra called directly on Amazon Bedrock's OpenAI
   Responses endpoint (Mantle or bedrock-runtime `/openai/v1`): `fast` goes out as
@@ -182,16 +182,17 @@ and footer totals should say so too.
 
 ## Anthropic fast mode
 
-Anthropic serves Claude Opus 5.5, Opus 5, and Opus 4.8 at up to **2.5× output tokens per second**
-(same weights, same quality; the gain is output speed, not time-to-first-token) when a request
-carries `speed: "fast"` with the `fast-mode-2026-02-01` beta header. It is a research preview on
+Anthropic offers fast processing for Claude Opus 5.5, Opus 5, Opus 4.8, and Fable 5.2 when
+a request carries `speed: "fast"` with the `fast-mode-2026-02-01` beta header. Opus reaches
+up to **2.5× output tokens per second** (same weights, same quality; the gain is output speed,
+not time-to-first-token). It is a research preview on
 the first-party Claude API only — not Bedrock, Vertex, or Foundry — and the organization has to
 have it switched on (see [Requirements](#requirements-anthropic)).
 
-With the tier set to `fast`, phi sends `speed: "fast"` on those three models and **only** those
-three (with or without a date suffix). Every other model on the `anthropic-messages` API — Sonnet,
-Haiku, Fable, Opus 4.7 (which rejects the parameter) and Opus 4.6 (which silently ignores it) —
-gets a normal request instead of a 400, and the footer shows `fast (n/a)`. A custom `models.json`
+With the tier set to `fast`, phi sends `speed: "fast"` on those four models and **only** those
+four (with or without a date suffix). Every other model on the `anthropic-messages` API — Sonnet,
+Haiku, earlier Fable releases, Opus 4.7 (which rejects the parameter), and Opus 4.6 (which
+silently ignores it) — gets a normal request instead of a 400, and the footer shows `fast (n/a)`. A custom `models.json`
 entry can override the gate with `compat.supportsFastMode: true|false`, e.g. for a gateway
 `anthropic-messages` route that passes `speed` through.
 
@@ -205,10 +206,11 @@ Anthropic prices fast mode as a flat multiple of the standard rates, across the 
 | `claude-opus-5-5` | $4.00 / $20.00 | **$8.00 / $40.00** | $10.00 / $0.40 |
 | `claude-opus-5` | $5.00 / $25.00 | **$10.00 / $50.00** | $12.50 / $1.00 |
 | `claude-opus-4-8` | $5.00 / $25.00 | **$10.00 / $50.00** | $12.50 / $1.00 |
+| `claude-fable-5-2` | $8.00 / $40.00 | **$16.00 / $80.00** | $20.00 / $0.40 |
 
 phi applies `compat.fastModeCostMultiplier` (default **2**) to all four of the model's `cost`
 rates when — and only when — the response says fast mode served it. Fast mode also has its own
-rate limit pool, separate from the standard Opus limits and shared by all three models.
+rate limit pool, separate from the standard model limits.
 
 ### Reading the speed back
 
@@ -227,7 +229,7 @@ straight out at standard speed instead of paying a rejected round trip per call:
 
 | API answer | Diagnostic `reason` | Cooldown | Notice |
 |---|---|---|---|
-| `429` / `529` — fast-mode rate limit, capacity, or usage credits exhausted | `capacity` | `retry-after`, else 60 s (max 5 min); shared by all Opus models | "Fast mode unavailable (fast-mode rate limit or capacity)…" |
+| `429` / `529` — fast-mode rate limit, capacity, or usage credits exhausted | `capacity` | `retry-after`, else 60 s (max 5 min); shared by eligible Anthropic models | "Fast mode unavailable (fast-mode rate limit or capacity)…" |
 | `400 Fast mode is not enabled for your organization` | `disabled` | 5 min, provider-wide | "Fast mode OFF: …" — phi also turns `/fast` **off** for the session, as Claude Code does, because only an admin can change it |
 | `400` rejecting `speed` for this model | `unsupported` | 1 h, that model only | "Fast mode unavailable: …" |
 

@@ -308,7 +308,7 @@ describe("native MCP extension", () => {
 		} as unknown as ExtensionCommandContext;
 		const manager = new McpManager(pi, agentDir);
 		await manager.beginSession(await loadBridgeConfig(agentDir), sessionContext);
-		await vi.waitFor(() => expect(tools.has("mcp_demo_ping")).toBe(true));
+		await vi.waitFor(() => expect(tools.has("mcp__demo__ping")).toBe(true));
 		const finder = tools.get(FINDER_TOOL_NAME)!;
 		const firstLoad = await finder.execute(
 			"find",
@@ -317,22 +317,22 @@ describe("native MCP extension", () => {
 			undefined,
 			toolContext(sessionContext),
 		);
-		expect(firstLoad.details).toMatchObject({ added: ["mcp_demo_ping"] });
+		expect(firstLoad.details).toMatchObject({ added: ["mcp__demo__ping"] });
 		expect(firstLoad.content).toEqual([
 			expect.objectContaining({ type: "text", text: expect.stringContaining("Loaded 1 tool(s):") }),
 		]);
-		expect(active).toContain("mcp_demo_ping");
+		expect(active).toContain("mcp__demo__ping");
 		expect(persistedEntries).toEqual([
 			expect.objectContaining({ customType: "mcp_tool_loaded", data: { serverName: "demo", toolName: "ping" } }),
 		]);
 
 		await manager.reconnect("demo");
-		expect(active).toContain("mcp_demo_ping");
+		expect(active).toContain("mcp__demo__ping");
 		await manager.stop();
 
 		const recreated = new McpManager(pi, agentDir);
 		await recreated.beginSession(await loadBridgeConfig(agentDir), sessionContext);
-		await vi.waitFor(() => expect(active).toContain("mcp_demo_ping"));
+		await vi.waitFor(() => expect(active).toContain("mcp__demo__ping"));
 		await recreated.stop();
 	});
 
@@ -341,9 +341,9 @@ describe("native MCP extension", () => {
 		installFakeServer();
 		const extension = await load();
 		await invoke(extension, "session_start", { type: "session_start" });
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__ping")).toBe(true));
 
-		const lazyTool = definition(extension, "mcp_demo_ping");
+		const lazyTool = definition(extension, "mcp__demo__ping");
 		if (typeof lazyTool.autoActivateOnCall !== "function") throw new Error("lazy tool lacks eligibility predicate");
 		const inactiveContext = { systemPrompt: "", messages: [], tools: [] };
 		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(false);
@@ -351,7 +351,7 @@ describe("native MCP extension", () => {
 		const finder = definition(extension, FINDER_TOOL_NAME);
 		await finder.execute("find", { query: "ping" } as never, undefined, undefined, toolContext(context));
 		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(true);
-		expect(extensionActiveTools).toContain("mcp_demo_ping");
+		expect(extensionActiveTools).toContain("mcp__demo__ping");
 		persistedEntries.push({
 			type: "custom",
 			customType: "mcp_tool_loaded",
@@ -361,12 +361,12 @@ describe("native MCP extension", () => {
 		branchEntries = [];
 		await invoke(extension, "session_tree", { type: "session_tree", newLeafId: "branch-b", oldLeafId: "branch-a" });
 		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(false);
-		expect(extensionActiveTools).not.toContain("mcp_demo_ping");
+		expect(extensionActiveTools).not.toContain("mcp__demo__ping");
 
 		branchEntries = persistedEntries;
 		await invoke(extension, "session_tree", { type: "session_tree", newLeafId: "branch-a", oldLeafId: "branch-b" });
 		expect(lazyTool.autoActivateOnCall(inactiveContext)).toBe(true);
-		expect(extensionActiveTools).toContain("mcp_demo_ping");
+		expect(extensionActiveTools).toContain("mcp__demo__ping");
 	});
 
 	it("returns from session_start while a handshake is delayed", async () => {
@@ -379,7 +379,7 @@ describe("native MCP extension", () => {
 		// because an OAuth-capable server looks for a cached credential first.
 		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
 		expect(extension.tools.has(FINDER_TOOL_NAME)).toBe(true);
-		expect(extension.tools.has("mcp_demo_ping")).toBe(false);
+		expect(extension.tools.has("mcp__demo__ping")).toBe(false);
 		release();
 	});
 
@@ -450,7 +450,7 @@ describe("native MCP extension", () => {
 		vi.useRealTimers();
 
 		release();
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__ping")).toBe(true));
 		const nextTurn = await invoke(extension, "before_agent_start", {
 			type: "before_agent_start",
 			prompt: "next",
@@ -465,7 +465,7 @@ describe("native MCP extension", () => {
 		installFakeServer({ instructions: "Read the lazy MCP contract." });
 		const extension = await load();
 		await invoke(extension, "session_start", { type: "session_start" });
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__ping")).toBe(true));
 
 		const firstTurn = await invoke(extension, "before_agent_start", {
 			type: "before_agent_start",
@@ -560,10 +560,10 @@ describe("native MCP extension", () => {
 			if (timer) clearTimeout(timer);
 		}
 
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_current")).toBe(true));
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__current")).toBe(true));
 		release(staleClient);
 		await vi.waitFor(() => expect(staleClose).toHaveBeenCalledOnce());
-		expect(extension.tools.has("mcp_demo_stale")).toBe(false);
+		expect(extension.tools.has("mcp__demo__stale")).toBe(false);
 		const instructions = await invoke(extension, "before_agent_start", {
 			type: "before_agent_start",
 			prompt: "next",
@@ -676,7 +676,7 @@ describe("native MCP extension", () => {
 		const extension = await load();
 		await invoke(extension, "session_start", { type: "session_start" });
 
-		expect(extension.tools.has("mcp_demo_ping")).toBe(true);
+		expect(extension.tools.has("mcp__demo__ping")).toBe(true);
 		const beforeStart = await invoke(extension, "before_agent_start", {
 			type: "before_agent_start",
 			prompt: "first",
@@ -780,9 +780,9 @@ describe("native MCP extension", () => {
 		installFakeServer({ callError: { code: -32001, message: remoteMarker } });
 		const extension = await load();
 		await invoke(extension, "session_start", { type: "session_start" });
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__ping")).toBe(true));
 
-		const tool = definition(extension, "mcp_demo_ping");
+		const tool = definition(extension, "mcp__demo__ping");
 		let failure: unknown;
 		try {
 			await tool.execute("call", {}, undefined, undefined, toolContext(context));
@@ -826,14 +826,14 @@ describe("native MCP extension", () => {
 		});
 		const extension = await load();
 		await invoke(extension, "session_start", { type: "session_start" });
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_old")).toBe(true));
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__old")).toBe(true));
 
-		const oldTool = definition(extension, "mcp_demo_old");
+		const oldTool = definition(extension, "mcp__demo__old");
 		await expect(oldTool.execute("old-call", {}, undefined, undefined, toolContext(context))).rejects.toThrow(
 			"MCP OAuth server rejected the request.",
 		);
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_new")).toBe(true));
-		expect(extension.tools.has("mcp_demo_new")).toBe(true);
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__new")).toBe(true));
+		expect(extension.tools.has("mcp__demo__new")).toBe(true);
 	});
 
 	it("cleans up a superseded generation without unhandled rejections", async () => {
@@ -891,7 +891,7 @@ describe("native MCP extension", () => {
 
 		await command.handler("enable demo", context);
 		expect(notify).toHaveBeenLastCalledWith("MCP enabled 1 server.", "info");
-		await vi.waitFor(() => expect(extension.tools.has("mcp_demo_ping")).toBe(true));
+		await vi.waitFor(() => expect(extension.tools.has("mcp__demo__ping")).toBe(true));
 	});
 
 	it("parses eagerTools for lazy servers and warns when it cannot apply", async () => {
@@ -938,13 +938,13 @@ describe("native MCP extension", () => {
 		});
 		const extension = await load();
 		await invoke(extension, "session_start", { type: "session_start" });
-		await vi.waitFor(() => expect(extensionActiveTools).toContain("mcp_demo_ping"));
+		await vi.waitFor(() => expect(extensionActiveTools).toContain("mcp__demo__ping"));
 		expect(extensionActiveTools).toContain(FINDER_TOOL_NAME);
-		expect(extensionActiveTools).not.toContain("mcp_demo_pong");
+		expect(extensionActiveTools).not.toContain("mcp__demo__pong");
 
 		const inactiveContext = { systemPrompt: "", messages: [], tools: [] };
-		const ping = definition(extension, "mcp_demo_ping");
-		const pong = definition(extension, "mcp_demo_pong");
+		const ping = definition(extension, "mcp__demo__ping");
+		const pong = definition(extension, "mcp__demo__pong");
 		if (typeof ping.autoActivateOnCall !== "function" || typeof pong.autoActivateOnCall !== "function")
 			throw new Error("MCP tools lack an eligibility predicate");
 		expect(ping.autoActivateOnCall(inactiveContext)).toBe(true);
@@ -962,7 +962,7 @@ describe("native MCP extension", () => {
 			systemPromptOptions: {},
 		});
 		const prompt = (beforeStart[0] as { systemPrompt: string }).systemPrompt;
-		expect(prompt).toContain("Already in your tool list: `mcp_demo_ping`.");
+		expect(prompt).toContain("Already in your tool list: `mcp__demo__ping`.");
 		expect(prompt).toContain(FINDER_TOOL_NAME);
 
 		// Calling an eager-listed tool must not persist a redundant finder load.
@@ -982,7 +982,7 @@ describe("native MCP extension", () => {
 			undefined,
 			toolContext(context),
 		);
-		expect(extensionActiveTools).toEqual(expect.arrayContaining(["mcp_demo_ping", "mcp_demo_pong"]));
+		expect(extensionActiveTools).toEqual(expect.arrayContaining(["mcp__demo__ping", "mcp__demo__pong"]));
 		// The instructions are already in the system prompt; the finder must not repeat them.
 		expect(JSON.stringify(found.content)).not.toContain("Use ping first.");
 	});

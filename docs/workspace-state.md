@@ -65,6 +65,8 @@ warning notification, even with minimal tool display; other states print
 nothing. Without terminal mode, embedders display the record on their own
 cards. `session_notes` has the same tool description in either mode; the
 `loop_control` description keeps its separate terminal variant and is unchanged.
+Terminal mode also offers the `inline_display` tool, which paints frames into the
+transcript; see [Inline display](inline-display.md).
 
 ## Record and supersession
 

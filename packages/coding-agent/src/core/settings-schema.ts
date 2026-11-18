@@ -172,6 +172,25 @@ const SubagentsSettingsSchema = Type.Object(
 					'Whole CPUs each child cgroup may use (CPUQuota); also exported to the child as VITEST_MAX_THREADS and PYTEST_XDIST_AUTO_NUM_WORKERS. 0 or "off" removes it. Default: max(4, CPUs / 6).',
 			}),
 		),
+		models: Type.Optional(
+			Type.Object(
+				{
+					default: Type.Optional(
+						Type.String({
+							description:
+								'Model for subagent tasks that name none (and whose agent definition names none), e.g. "exowatt/luna:max". PHI_SUBAGENT_MODEL_DEFAULT overrides it.',
+						}),
+					),
+					allow: Type.Optional(
+						Type.Array(Type.String(), {
+							description:
+								'Model patterns subagents may use: "provider/id", "provider/id:level", "provider/id:l1|l2", with * globs ("exowatt/*"). A call with any task outside the list is refused. PHI_SUBAGENT_MODEL_ALLOW (comma-separated) overrides it.',
+						}),
+					),
+				},
+				{ description: "Pin the models the subagent tool may launch and the default for tasks that name none." },
+			),
+		),
 	},
 	{ description: "Liveness watchdog, budgets and isolation for subagent child processes." },
 );
@@ -554,6 +573,13 @@ export const SettingsSchema = Type.Object(
 			Type.Boolean({
 				description: "Show the condensed changelog after update; use /changelog for the full changelog.",
 				default: SETTINGS_DEFAULTS.collapseChangelog,
+			}),
+		),
+		autoUpdate: Type.Optional(
+			Type.Boolean({
+				description:
+					"Install newer phi releases from the Forca feed automatically, without running /upgrade. The new release takes effect when phi restarts.",
+				default: SETTINGS_DEFAULTS.autoUpdate,
 			}),
 		),
 		enableInstallTelemetry: Type.Optional(

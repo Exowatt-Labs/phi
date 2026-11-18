@@ -54,6 +54,11 @@ export function hubIdPath(): string {
 	return join(remoteDir(), "hub-id");
 }
 
+/** Sessions moved to another computer from here (`transferredTo` of `sessions.past`). */
+export function transfersJsonPath(): string {
+	return join(remoteDir(), "transfers.json");
+}
+
 /** Paired devices (0600). Stores token hashes only. */
 export function devicesJsonPath(): string {
 	return join(remoteDir(), "devices.json");
@@ -72,6 +77,16 @@ export function apnsKeyDir(): string {
 /** Hub log when started detached (`phi remote start`) or by launchd/systemd. */
 export function hubLogPath(): string {
 	return join(remoteDir(), "hub.log");
+}
+
+/** Heliograph relay identity and settings: hub key, hub secret, phone key, person, URLs (0600). */
+export function relayJsonPath(): string {
+	return join(remoteDir(), "relay.json");
+}
+
+/** Mail ids the hub has already handled, with their outcome, kept 7 days (0600). */
+export function mailSeenPath(): string {
+	return join(remoteDir(), "mail-seen.json");
 }
 
 /** stderr of headless sessions spawned by the hub (rotated). */

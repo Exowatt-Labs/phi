@@ -11,7 +11,7 @@ import { realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isValidThinkingLevel } from "../../cli/args.ts";
-import type { RemoteError } from "../protocol.ts";
+import { type RemoteError, THREAD_ENV_KEYS, THREAD_ENV_PREFIXES } from "../protocol.ts";
 import type { RotatingLog } from "./files.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
 
@@ -66,8 +66,16 @@ const INHERITED_SESSION_ENV = [
 	"PHI_REMOTE",
 	"PHI_REMOTE_SPAWN_ID",
 	"PHI_REMOTE_SERVICE",
+	// /no-optmem belongs to one session: a hub started from a read-only session must not make every
+	// session it starts read-only. The control wire sets it per thread (`filterThreadEnv`).
+	"PHI_NO_OPTMEM",
 ];
-const INHERITED_SESSION_ENV_PREFIXES = ["PI_SESSION_", "PI_SUBAGENT_"];
+/**
+ * `PHI_OVERSEER_*` / `PHI_SUBAGENT_MODEL_*` belong to one overseer thread: a hub started from inside
+ * a thread must not make every session it starts look like a thread of that overseer. The control
+ * wire's `session.spawn` / `session.resume` set them per child (`filterThreadEnv`).
+ */
+const INHERITED_SESSION_ENV_PREFIXES = ["PI_SESSION_", "PI_SUBAGENT_", ...THREAD_ENV_PREFIXES];
 
 /**
  * `env` without inherited session metadata; `spawnId` set as `PHI_REMOTE_SPAWN_ID` when given.
@@ -82,6 +90,30 @@ export function cleanChildEnv(env: NodeJS.ProcessEnv, spawnId?: string): NodeJS.
 		out[key] = value;
 	}
 	if (spawnId) out[SPAWN_ID_ENV] = spawnId;
+	return out;
+}
+
+/** Longest value `filterThreadEnv` keeps. */
+export const THREAD_ENV_MAX_VALUE = 4096;
+const ENV_NAME = /^[A-Z][A-Z0-9_]*$/;
+
+/**
+ * The thread variables of a control-wire `env` (`session.spawn` / `session.resume`): keys in
+ * THREAD_ENV_KEYS or starting with one of THREAD_ENV_PREFIXES, with string values of at most
+ * THREAD_ENV_MAX_VALUE characters and no NUL. Everything else is dropped.
+ */
+export function filterThreadEnv(env: unknown): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (!env || typeof env !== "object" || Array.isArray(env)) return out;
+	for (const [key, value] of Object.entries(env as Record<string, unknown>)) {
+		if (!ENV_NAME.test(key)) continue;
+		const allowed =
+			(THREAD_ENV_KEYS as readonly string[]).includes(key) ||
+			THREAD_ENV_PREFIXES.some((prefix) => key.startsWith(prefix) && key.length > prefix.length);
+		if (!allowed) continue;
+		if (typeof value !== "string" || value.length > THREAD_ENV_MAX_VALUE || value.includes("\0")) continue;
+		out[key] = value;
+	}
 	return out;
 }
 
@@ -119,13 +151,30 @@ export interface SpawnModelOptions {
 	sessionCwd?: string;
 }
 
+/** Longest `--name` / `--append-system-prompt` value a headless child is started with. */
+export const SPAWN_NAME_MAX = 200;
+export const SPAWN_SYSTEM_PROMPT_MAX = 64 * 1024;
+
+/** Child arguments beyond the model: the control wire's `session.spawn` sets these. */
+export interface SpawnArgsOptions extends SpawnModelOptions {
+	/** `--name`: the session's display name. Dropped unless non-blank, ≤ SPAWN_NAME_MAX chars, no NUL. */
+	name?: string;
+	/** `--append-system-prompt`. Dropped unless non-blank, ≤ SPAWN_SYSTEM_PROMPT_MAX chars, no NUL. */
+	appendSystemPrompt?: string;
+}
+
+function isArgText(value: unknown, max: number): value is string {
+	return typeof value === "string" && value.trim().length > 0 && value.length <= max && !value.includes("\0");
+}
+
 /**
- * Arguments for a headless child: the invocation plus `--mode rpc`, the optional model and the
- * optional thinking level. A thinking level that is not one of phi's is dropped, never passed on.
+ * Arguments for a headless child: the invocation plus `--mode rpc`, the optional model, the
+ * optional thinking level, and (control wire) `--name` / `--append-system-prompt`. A thinking level
+ * that is not one of phi's is dropped, never passed on.
  */
-export function buildSpawnArgs(base: PhiInvocation, options: SpawnModelOptions = {}): string[] {
+export function buildSpawnArgs(base: PhiInvocation, options: SpawnArgsOptions = {}): string[] {
 	const args = [...base.args, "--mode", "rpc"];
-	const { provider, modelId, thinkingLevel, sessionFile, sessionCwd } = options;
+	const { provider, modelId, thinkingLevel, sessionFile, sessionCwd, name, appendSystemPrompt } = options;
 	if (sessionFile !== undefined && isAbsolute(sessionFile) && !sessionFile.startsWith("-")) {
 		args.push("--session", sessionFile);
 		if (sessionCwd !== undefined && isAbsolute(sessionCwd)) args.push("--session-cwd", sessionCwd);
@@ -134,6 +183,8 @@ export function buildSpawnArgs(base: PhiInvocation, options: SpawnModelOptions =
 	else if (modelId) args.push("--model", modelId);
 	else if (provider) args.push("--provider", provider);
 	if (thinkingLevel !== undefined && isSpawnThinkingLevel(thinkingLevel)) args.push("--thinking", thinkingLevel);
+	if (isArgText(name, SPAWN_NAME_MAX)) args.push("--name", name.trim());
+	if (isArgText(appendSystemPrompt, SPAWN_SYSTEM_PROMPT_MAX)) args.push("--append-system-prompt", appendSystemPrompt);
 	return args;
 }
 
@@ -162,23 +213,37 @@ export function validateSpawnCwd(
 	roots: readonly string[],
 	home = homedir(),
 ): { cwd: string } | { error: RemoteError } {
+	const resolved = resolveSpawnCwd(input, home);
+	if ("error" in resolved) return resolved;
+	if (!roots.some((root) => isInside(resolved.cwd, realOrResolved(root)))) {
+		const shown = typeof input === "string" ? expandHome(input.trim(), home) : resolved.cwd;
+		return { error: { code: "forbidden", message: `${shown} is outside the allowed roots` } };
+	}
+	return resolved;
+}
+
+/** `~` and `~/x` expanded against `home`; absolute paths normalized; relative ones left as they are. */
+function expandHome(path: string, home: string): string {
+	const expanded = path === "~" ? home : path.startsWith("~/") ? join(home, path.slice(2)) : path;
+	return isAbsolute(expanded) ? resolve(expanded) : expanded;
+}
+
+/**
+ * `validateSpawnCwd` without the roots check (the control wire's `session.spawn`: hub.sock is this
+ * user's alone): absolute or `~`-relative, existing, a directory; returns its real path.
+ */
+export function resolveSpawnCwd(input: unknown, home = homedir()): { cwd: string } | { error: RemoteError } {
 	if (typeof input !== "string" || input.trim().length === 0) {
 		return { error: { code: "bad_request", message: "cwd is required" } };
 	}
-	let path = input.trim();
-	if (path === "~") path = home;
-	else if (path.startsWith("~/")) path = join(home, path.slice(2));
+	const path = expandHome(input.trim(), home);
 	if (!isAbsolute(path)) return { error: { code: "bad_request", message: "cwd must be an absolute path" } };
-	path = resolve(path);
 	let real: string;
 	try {
 		real = realpathSync(path);
 		if (!statSync(real).isDirectory()) return { error: { code: "bad_request", message: `Not a directory: ${path}` } };
 	} catch {
 		return { error: { code: "bad_request", message: `No such directory: ${path}` } };
-	}
-	if (!roots.some((root) => isInside(real, realOrResolved(root)))) {
-		return { error: { code: "forbidden", message: `${path} is outside the allowed roots` } };
 	}
 	return { cwd: real };
 }
@@ -280,12 +345,17 @@ export class HeadlessManager {
 		return undefined;
 	}
 
-	spawn(options: SpawnModelOptions & { cwd: string }): HeadlessChild {
+	/**
+	 * Start a headless child in `options.cwd`. `options.env` (control wire) passes through
+	 * `filterThreadEnv` and is merged after `cleanChildEnv`, so it can set thread variables but never
+	 * the spawn id or anything outside the thread allowlist.
+	 */
+	spawn(options: SpawnArgsOptions & { cwd: string; env?: Record<string, string> }): HeadlessChild {
 		const spawnId = randomUUID();
 		const args = buildSpawnArgs(this.invocation, options);
 		const proc = spawn(this.invocation.command, args, {
 			cwd: options.cwd,
-			env: cleanChildEnv(this.env, spawnId),
+			env: { ...cleanChildEnv(this.env, spawnId), ...filterThreadEnv(options.env) },
 			stdio: ["pipe", "pipe", "pipe"],
 			// Own process group: a Ctrl-C at the hub's terminal must not kill sessions mid-write; the
 			// hub ends them itself. Their stdin is our pipe, so they still exit if the hub dies.

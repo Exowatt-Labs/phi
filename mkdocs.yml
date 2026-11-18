@@ -28,10 +28,13 @@ nav:
   - Distribution & updates: distribution.md
   - '"/btw" — side questions': btw.md
   - Memory — persistent project knowledge: memory.md
+  - Spend attribution and telemetry: attribution.md
   - Native MCP: mcp.md
   - Feads coordination and /no-feads: feads.md
+  - OptMem read-only (/no-optmem): no-optmem.md
   - Workspace state — how a session says it is done: workspace-state.md
   - Tool display: tool-display.md
+  - Inline display — frames in the transcript: inline-display.md
   - Fork guide:
       - We own phi — change it, then ship it: fork/ownership-and-shipping.md
       - Exowatt delta: fork/exowatt-delta.md
@@ -40,9 +43,12 @@ nav:
       - Migrating from Claude Code: fork/migrating-from-claude-code.md
       - Service tiers (Fast mode): fork/service-tiers.md
       - Stall guard: fork/stall-guard.md
+      - Waiting on (non-agent waits board): fork/waiting-on.md
+      - "Remote: transfer, queue, command usage": fork/remote-transfer.md
       - Context budget: fork/context-budget.md
       - Subagents and watchdog: fork/subagents.md
       - Agent messaging: fork/agent-messaging.md
+      - Overseer (sessions that manage sessions): fork/overseer.md
       - Upstream sync: fork/upstream-sync.md
   - Proposals:
       - Overview: proposals/index.md

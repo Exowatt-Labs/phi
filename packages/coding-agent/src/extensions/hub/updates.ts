@@ -1,6 +1,7 @@
+import type { ConfigFinding } from "../../core/config-check.ts";
 import type { ExtensionContext } from "../../core/extensions/types.ts";
 import type { HubClient, HubUpdateRow } from "./client.ts";
-import { type HubEnvironment, importBundle, loadClient } from "./operations.ts";
+import { formatConfigFindingsSummary, type HubEnvironment, importBundle, loadClient } from "./operations.ts";
 import { parseBundleRef } from "./refs.ts";
 import { type HubAutoUpdateMode, readHubAutoUpdateMode } from "./settings-file.ts";
 import { type HubState, readHubStateFile, recordUpdateCheck, shouldCheckForUpdates } from "./state.ts";
@@ -27,6 +28,20 @@ export interface AppliedUpdate {
 	toVersion: number;
 	ok: boolean;
 	error?: string;
+	/** `phi config check` findings for the new version; set only on a successful update that has some. */
+	configFindings?: ConfigFinding[];
+	/** Store directory of the new version, so findings can be shown bundle-relative. */
+	path?: string;
+}
+
+/** The config-check line for an applied update, or undefined when it is clean or failed. */
+function appliedFindingsLine(entry: AppliedUpdate): string | undefined {
+	if (!entry.ok) return undefined;
+	return formatConfigFindingsSummary(`${entry.key} v${entry.toVersion}`, entry.configFindings, entry.path);
+}
+
+function hasConfigErrors(entry: AppliedUpdate): boolean {
+	return entry.ok && (entry.configFindings ?? []).some((finding) => finding.severity === "error");
 }
 
 export interface UpdateRunResult {
@@ -120,6 +135,7 @@ async function applyUpdates(
 				fromVersion: result.previousVersion ?? fromVersion,
 				toVersion: result.version,
 				ok: true,
+				...(result.configFindings.length > 0 ? { configFindings: result.configFindings, path: result.path } : {}),
 			});
 		} catch (error) {
 			applied.push({
@@ -165,6 +181,8 @@ export function formatUpdateResult(result: UpdateRunResult): string {
 		const applied = appliedByKey.get(entry.key);
 		if (applied?.ok) {
 			lines.push(`${entry.key} v${applied.fromVersion} → v${applied.toVersion}`);
+			const findings = appliedFindingsLine(applied);
+			if (findings) lines.push(`  ${findings}`);
 			continue;
 		}
 		if (applied) {
@@ -301,6 +319,8 @@ export function formatStartupNotice(outcome: StartupCheckOutcome): string | unde
 				? `  ${entry.key} v${entry.fromVersion} → v${entry.toVersion}`
 				: `  ${entry.key} v${entry.fromVersion} → v${entry.toVersion} failed: ${entry.error}`,
 		);
+		const findings = appliedFindingsLine(entry);
+		if (findings) lines.push(`    ${findings}`);
 	}
 	if (outcome.applied.some((entry) => entry.ok)) {
 		lines.push("Updated bundles are wired up already; their resources take effect in your next session.");
@@ -324,7 +344,7 @@ export async function announceStartupUpdateCheck(env: HubEnvironment, ctx: Exten
 		const status = formatStartupStatus(outcome);
 		if (status) ctx.ui.setStatus("hub", status);
 		const notice = formatStartupNotice(outcome);
-		if (notice) ctx.ui.notify(notice, "info");
+		if (notice) ctx.ui.notify(notice, outcome.applied.some(hasConfigErrors) ? "warning" : "info");
 	} catch {
 		// Silent by contract.
 	}

@@ -8,6 +8,8 @@ a directory, and get a notification when a session finishes.
 ```
 iPhone app ──WebSocket──▶ phi remote hub (one per user per machine) ◀──unix socket── each phi session
             over Tailscale    `phi remote serve`, port 7717              (built-in remote extension)
+     │                               │
+     └──HTTPS──▶ Heliograph relay ◀──┘ the hub keeps outbound links to it (end-to-end encrypted)
 ```
 
 - **The hub** is a small background process. It owns the network listener, device pairing,
@@ -16,12 +18,18 @@ iPhone app ──WebSocket──▶ phi remote hub (one per user per machine) �
   hub is running and registers itself. Sessions never open network ports. A session that cannot
   reach the hub carries on as usual.
 
+The phone reaches the hub two ways and uses whichever answers first: directly over Tailscale, and
+through [Heliograph](#heliograph-relay), an Exowatt relay the hub dials out to. With Heliograph the
+phone needs no Tailscale at all, and prompts sent while the computer is unreachable wait in the
+relay's mailbox. Everything else (sessions, transcript, prompts, models, new sessions, push) works
+the same either way.
+
 The wire contract between the hub and the app is in [phi remote protocol](remote-protocol.md).
 
 ## Quick start
 
-1. Install [Tailscale](https://tailscale.com) on the computer and the iPhone, signed in to the same
-   tailnet.
+1. Optional: install [Tailscale](https://tailscale.com) on the computer and the iPhone, signed in
+   to the same tailnet. Without it the phone uses the Heliograph relay.
 2. Pair the phone:
 
    ```bash
@@ -47,11 +55,17 @@ You can also start pairing from inside a session with `/remote`.
 | `phi remote start [same flags]` | Start the hub in the background; logs go to `hub.log`. |
 | `phi remote stop` | Stop the hub. Headless sessions it started are ended. |
 | `phi remote status [--json]` | Show the hub, its URLs, the live sessions and the paired devices. |
-| `phi remote pair` | Show a pairing QR code and wait for the phone. |
+| `phi remote pair [--link] [--json]` | Show a pairing QR code and wait for the phone. `--link` prints only the pairing link and the code; `--json` prints the pairing info as JSON; neither waits. |
 | `phi remote devices [--json]` | List paired devices. |
+| `phi remote doctor [--json]` | Check the hub, the relay, Tailscale and each paired phone's recent connections, with a next step per problem (see [Troubleshooting](#troubleshooting)). Read-only; exit code = number of failed checks. |
+| `phi remote relay [status] [--json]` | The Heliograph relay: on or off, links per relay node (age, last heartbeat), mail counts. |
+| `phi remote relay enable` / `disable` | Turn the relay on (the default) or off for this hub. |
+| `phi remote relay urls <url...>` / `urls reset` | Pin the relay URLs, or go back to the ones the hub learns from the relay. |
+| `phi remote relay person <handle>` / `person reset` | Set the person handle the relay files this hub under (default: see below). |
 | `phi remote revoke <device-id>` | Unpair a device and close its connections at once. |
 | `phi remote install [flags]` / `uninstall` | Run the hub at login (launchd on macOS, `systemd --user` on Linux). |
 | `phi remote push setup ...` / `push test` | Configure and test push notifications (see below). |
+| `phi remote ctl '<json>'` / `ctl -` | Send one control op to the hub and print the reply as JSON (see [Local control for agents](#local-control-for-agents-overseer)). |
 
 Only one hub runs per user. `serve` and `start` report the existing hub if one is already running.
 
@@ -77,7 +91,52 @@ Only one hub runs per user. `serve` and `start` report the existing hub if one i
 - The pairing link lists the URLs the phone tries in order: the MagicDNS name (from
   `tailscale status`, when available), the Tailscale IPs, then any other non-loopback address the
   hub is bound to. `127.0.0.1` is included only when the hub is bound to loopback alone
-  (`--bind 127.0.0.1`), which is useful for the iOS Simulator.
+  (`--bind 127.0.0.1`), which is useful for the iOS Simulator. With the relay on, the link is
+  version 2: it also carries the hub's public key, the relay key and the relay URLs, and only one
+  Tailscale URL (the whole link stays within 320 characters; the app learns the rest on connect).
+- The hub keeps sending keepalive pings every 10 seconds; an app that misses three in a row is
+  dropped.
+
+## Heliograph relay
+
+Heliograph is an Exowatt relay on AWS (CloudFront in front, HTTPS/WSS on port 443 only). The hub
+keeps one outbound WebSocket link to every live relay node, so a phone that lands on any node finds
+the hub there. Nothing listens for it on this computer, it works behind any NAT or firewall that
+allows HTTPS out, and it works with no Tailscale address at all. It is on by default.
+
+- **End to end encrypted.** The relay only forwards bytes. Each phone stream runs a Noise NK
+  handshake against the hub's own X25519 key, then carries the same protocol frames as a Tailscale
+  WebSocket. The hub treats a relay stream exactly like a Tailscale connection: same `hello` and
+  device token, same limits, same close codes (4401, 4426). Phones can also pair through the relay
+  (`pair` frame before `hello`, the same codes and limits as `/v1/pair`).
+- **Mailbox.** When the computer is asleep or offline, the app can leave a sealed `session.prompt`,
+  `session.spawn` or `session.resume` at the relay (readable only by this hub). When the hub links
+  again it opens each item, checks the device token and expiry, runs it like a live request and
+  acks `delivered` (with the session id) or `rejected` (with the reason). Ids are remembered for 7
+  days in `mail-seen.json`, so an item never runs twice; one that was running when the hub stopped is
+  rejected as `interrupted` rather than run again.
+- **Identity.** `relay.json` (0600, created on the hub's first start) holds the hub's key pair, the
+  hub secret that proves the hub to the relay, the relay key it hands to paired phones, and the relay
+  URLs. Phones paired before Heliograph get the relay details in `welcome` the next time they
+  connect over Tailscale; no re-pairing.
+- **Person.** The relay files each hub under a person handle, which also picks the person's own
+  CloudFront URL. First match wins: `PHI_REMOTE_PERSON`; `phi remote relay person`; the local part
+  of `git config --global user.email` when it ends in `@exowatt.com`; the OS user name (on devboxes
+  that is the owner's email local part). On start the hub asks the relay root for the person's URL
+  and keeps it first in `relay.json`, with the root after it. Each relay link's welcome carries it
+  too, so a person record created after the hub started is picked up on the next link, no restart.
+- **Turning it off.** `phi remote relay disable` (kept in `relay.json`; the running hub follows at
+  once), or `PHI_REMOTE_RELAY=0` in the hub's environment. `PI_OFFLINE` turns it off too. With the
+  relay off, everything works over Tailscale as before.
+- The relay never keeps the hub from running: no relay, a refused link or a crashed node only
+  shows up in `phi remote relay status`, `doctor` and `hub.log` (`relay:` lines). Links reconnect
+  with a 0.5 s to 10 s backoff; a node that is going away (`bye`) is replaced at once.
+
+`phi remote status` shows a `relay` line (linked or not, person, URL), one line per relay node (up
+time, last heartbeat) and the mail counts since the hub started. In `hub.log`, app connections
+through the relay say `connected via relay <node> from <phone ip>` and `hello ok: ... via relay
+<node>`, and mail lines say `mail <id> via relay <node>: <frame> from <device>` then `delivered` or
+`rejected (<reason>)`.
 
 ## Starting sessions from the phone (headless)
 
@@ -85,9 +144,9 @@ When the app starts a new session, the hub runs `phi --mode rpc` in the chosen d
 the same phi executable as the hub. The command runs without a shell, and the hub checks the model
 against the model registry before passing it on. The new session is a normal, persisted phi session
 that you can resume from a terminal later. It does not inherit the hub's session variables
-(`PI_SESSION_*`, `PI_SUBAGENT_*`, `PHI_REMOTE*`). Nobody is at its terminal, so the hub cancels any
-extension dialog (confirm, select, input, editor) that the session opens. The session's stderr goes
-to `headless.log`, which rotates at 5 MB.
+(`PI_SESSION_*`, `PI_SUBAGENT_*`, `PHI_REMOTE*`, `PHI_OVERSEER_*`, `PHI_SUBAGENT_MODEL_*`). Nobody is
+at its terminal, so the hub cancels any extension dialog (confirm, select, input, editor) that the
+session opens. The session's stderr goes to `headless.log`, which rotates at 5 MB.
 
 Headless sessions end with the hub. When the hub stops, crashes or gets a signal, it signals them.
 If the hub is killed outright, their stdin closes and they exit on their own.
@@ -98,12 +157,38 @@ app's recent-directories list shows only directories it could start a session in
 
 Only headless sessions can be closed from the phone. `phi remote stop` ends all of them.
 
-The app can also pick the new session's thinking level; the hub passes it as `--thinking`. There is
+The app can also pick the new session's thinking level; the hub passes it as `--thinking`, and
+name it (one line, at most 200 characters); the hub passes that as `--name`. There is
 no limit on how many headless sessions a hub runs; each one is a full phi process (about 100 MB of
 memory), so memory is what bounds it in practice. The hub holds about four file descriptors per
 headless session; phi's runtime raises its open-file soft limit at start, also under launchd (256
 soft by default) and systemd, so descriptors do not run out first. Sessions started together share the CPU, so the 30 s connect
 timeout grows by 1 s for every other session still starting.
+
+## Overseers on the phone
+
+An overseer is a phi session that starts and manages other phi sessions, its threads (see
+[Local control for agents](#local-control-for-agents-overseer)). Hubs since phi 1.4.0-exo.12 tell the
+app about them (`welcome.host.features` includes `overseer`):
+
+- An overseer's summary carries `isOverseer: true` and `threadCounts` (`total`, `working`, `idle`,
+  `error`, `exited`, `closed`), from its registry file (`~/.pi/agent/overseer/<id>.json`) merged
+  with the threads that are live right now. A live thread's status always wins over what the
+  registry last recorded. The hub re-sends the overseer's summary whenever a count changes: a thread
+  starts, ends, goes working or idle, errors, or the registry file changes (the hub watches the
+  folder and re-scans it every 5 s).
+- `overseer.board` returns every thread of one overseer, running, exited and closed, in the order
+  it started them: name, backend, folder, model, state, whether it is live, its status and current
+  tool, its last reply or error, cost and context. The app uses it for the overseer's board, and
+  for stepping into a thread: a live thread opens like any session, an exited one can be resumed.
+- Past sessions carry `overseer` (which overseer started this one, and the thread's name) and
+  `isOverseer`, so the phone can group them after the processes are gone.
+- The app starts an overseer as a headless session named `Overseer · <goal>` whose first prompt
+  invokes the overseer skill; no extra hub op is involved.
+
+The registry files are read-only to the hub. A file that does not parse is logged once in
+`hub.log`; its last good contents still count, and its board answers with an error until the
+overseer writes it again. Protocol: [remote-protocol.md](remote-protocol.md), "Overseers".
 
 ## Past sessions and resume
 
@@ -158,6 +243,114 @@ A session running inside tmux is named after its tmux session, unless you named 
 For a devbox tab (`devbox-<profile>-<n>-<title>`) the name is the tab's title. tmux's default
 numeric names (`0`, `1`, ...) are ignored. A rename shows up in the app within about 30 seconds.
 
+## Local control for agents (overseer)
+
+A program on this machine can drive sessions through the hub too, without the phone. The overseer
+(a phi session that starts and manages other phi sessions, its threads) works this way, and so can
+any script or agent, through `phi remote ctl`. Requests go over `hub.sock` as control frames, the
+same newline-delimited JSON the `phi remote` commands use:
+
+```
+-> {"t":"ctl","id":"c1","op":"sessions.list"}
+<- {"t":"ctl.reply","re":"c1","ok":true,"data":{"sessions":[...]}}
+<- {"t":"ctl.reply","re":"c2","ok":false,"error":{"code":"not_found","message":"no live session ..."}}
+```
+
+Every request gets exactly one reply. Error codes are the protocol's: `not_found`, `bad_request`,
+`forbidden`, `session_offline` (the session did not answer within 15 seconds, or disconnected while
+asked) and `internal`. The types are `CtlSessionOp`, `CtlSessionsData`, `CtlSpawnData` and
+`CtlSnapshotData` in `src/remote/protocol.ts`. A hub older than this phi answers the session ops
+with `bad_request` `unknown control op: ...`; restart it (`phi remote stop`, then `phi remote start`).
+
+**Trust.** `hub.sock` is mode 0600 in a 0700 directory, so only your user can connect. That is the
+same trust as `phi remote stop` or minting a pairing code. A control client needs no device token,
+sees every session (also those the phone does not), and can start sessions in any existing
+directory: the allowed roots (`--allow-root`) apply to the phone only.
+
+| Op | Fields | Reply `data` |
+|---|---|---|
+| `sessions.list` | `subagents?` | `{ sessions }`, most recently active first. Subagent threads only with `subagents: true`. |
+| `session.spawn` | `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `name?`, `appendSystemPrompt?`, `env?` | `{ sessionId, cwd, pid? }`, once the new session has registered. |
+| `session.prompt` | `sessionId`, `text`, `mode?` (`auto`, `steer`, `followUp`; default `auto`) | `{}` once the session accepted it. |
+| `session.abort` | `sessionId` | `{}` |
+| `session.setModel` | `sessionId`, `provider`, `modelId` | `{}` |
+| `session.setThinking` | `sessionId`, `level` | `{}` |
+| `session.snapshot` | `sessionId`, `limit?` (default 120, at most 500) | `{ items, hasMore, state, summary }`: the live transcript tail, the session's state and its summary. |
+| `session.history` | `sessionId`, `before` (an item id), `limit?` (default 120, at most 500) | `{ items, hasMore }`: live items before `before`. |
+| `session.transcript` | `sessionId`, `before?`, `limit?` (default 120, at most 500) | `{ items, hasMore }` of any stored session, live or not. |
+| `session.resume` | `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `env?` | `{ sessionId, cwd, pid?, cwdFallback? }`, once the session is live. |
+| `session.close` | `sessionId`, `overseer?` | `{}` |
+| `overseer.board` | `sessionId` (the overseer) | `{ sessionId, name?, threads }`: its threads, registry and live merged, as the app's `overseer.board` ([remote-protocol.md](remote-protocol.md), "Overseers"). `not_found` for an unknown overseer, `internal` for an unreadable registry file. |
+
+The `status`, `pair.create`, `devices.list`, `devices.revoke`, `push.test` and `shutdown` ops of the
+`phi remote` commands use the same wire.
+
+**`session.spawn`** starts a headless `phi --mode rpc`, as a phone spawn does: the same executable,
+no shell, the model checked against the model registry, `thinkingLevel` passed as `--thinking`.
+`cwd` is absolute or `~/...`, must exist and be a directory, and has its symlinks resolved; the
+session runs in that real path, which the reply returns as `cwd`. `name` becomes `--name` (one line,
+at most 200 characters) and `appendSystemPrompt` becomes `--append-system-prompt` (at most 64 KiB;
+phi reads it as a file when the text is the path of an existing file). `prompt` is sent once the
+session has registered, as for the phone. The reply waits for the registration, normally a few
+seconds. It fails with `internal` when the process exits first (`headless session exited (code N):
+<last stderr line>`), or when it has not registered within 30 seconds, plus 1 second for every other
+spawn still starting (`headless session did not connect in time`; the process is then ended).
+Invalid arguments fail with `bad_request` (an unknown model with `not_found`) and start nothing.
+
+**Thread environment.** `env` on `session.spawn` and `session.resume` passes overseer variables to
+the new process: `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`, `PHI_OVERSEER_THREAD`, any other
+`PHI_OVERSEER_*`, `PHI_SUBAGENT_MODEL_*` (such as `PHI_SUBAGENT_MODEL_DEFAULT` and
+`PHI_SUBAGENT_MODEL_ALLOW`), and `PHI_NO_OPTMEM` (a thread of a [`/no-optmem`](../../../docs/no-optmem.md) overseer). Values must be strings of at most 4096 characters. Every other key or
+value is dropped without an error; an `env` that is not an object is a `bad_request`. The variables
+are added after the hub removes inherited session variables, so `env` cannot change `PATH`, the spawn
+id or anything else. The hub never passes its own `PHI_OVERSEER_*`, `PHI_SUBAGENT_MODEL_*` or `PHI_NO_OPTMEM` to a
+child: a hub started from inside a thread would otherwise make every session it starts a thread too.
+
+**`session.prompt`** delivers text as the phone does. Text that starts with `/` runs as a slash
+command (see [Slash commands](#slash-commands)). `auto` steers a working session and starts a turn
+in an idle one; `followUp` holds it until a working session's current turn ends.
+
+**`session.resume`** works as from the phone (see [Past sessions and resume](#past-sessions-and-resume)).
+A live session replies at once, gets the prompt, and starts no process; `env` is then ignored.
+Any other stored session is continued by a headless `phi --mode rpc --session <file>`, and the reply
+waits until it has registered. Resumes of one session that overlap share one process, started with
+the first request's `env`. `cwdFallback: true` means the recorded folder no longer exists and `cwd`
+is the folder used instead. In the first 10 seconds after the hub starts, a resume first waits for
+sessions that ran before the hub to register again.
+
+**`session.close`.** A headless session closes as from the phone: it is asked to close, its process
+is ended, and it leaves `sessions.list` when the process exits. An interactive session closes only
+for its own overseer: `overseer` must equal the session's `summary.overseer.sessionId`. The hub
+checks this and forwards the close; the session checks it again against its own
+`PHI_OVERSEER_SESSION_ID`, replies, aborts a running turn and exits the way `/quit` does. The
+terminal it ran in stays open. Any other interactive close is `forbidden`. Subagent threads cannot be
+closed (`bad_request`).
+
+**Summary fields.** A session started with `PHI_OVERSEER_SESSION_ID` in its environment reports
+`overseer: { sessionId, name?, thread? }` (from `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`,
+`PHI_OVERSEER_THREAD`), so an overseer can find its threads again after a restart. Every session
+reports `lastError` when its last assistant message ended in an error: one line of at most 200
+characters, gone once a later assistant message ends without one. An abort is not an error, nor is an
+error whose message is an abort's (`The operation was aborted.`). The hub adds `isOverseer` and `threadCounts` to an
+overseer's summary (see [Overseers on the phone](#overseers-on-the-phone)).
+
+### `phi remote ctl`
+
+`phi remote ctl '<json>'` sends one op and prints the reply `data` as JSON on stdout (exit 0). The
+JSON is the request object without `t` and `id`, which the command adds. On failure it prints
+`{"code": ..., "message": ...}` on stderr and exits 1; `code` is the hub's error code,
+`hub_offline` when no hub is running, or `bad_request` when the input is not a JSON object with an
+`op`. A missing or extra argument prints the usage and exits 2. With `-` it reads the JSON from
+stdin, for long prompts or for use over ssh. It waits up to 90 seconds for `session.spawn` and `session.resume`, 15 seconds for
+any other op.
+
+```bash
+phi remote ctl '{"op":"sessions.list"}'
+phi remote ctl '{"op":"session.spawn","cwd":"~/src/app","name":"tests","prompt":"Run the tests and fix failures"}'
+phi remote ctl '{"op":"session.snapshot","sessionId":"<id>","limit":20}'
+echo '{"op":"session.prompt","sessionId":"<id>","text":"/compact"}' | ssh box phi remote ctl -
+```
+
 ## Push notifications
 
 The hub sends pushes directly to Apple Push Notification service (APNs). No third-party service is
@@ -193,13 +386,15 @@ files are written atomically: a temp file, then a rename.
 
 | File | Content |
 |---|---|
-| `hub.sock` | Local socket used by sessions and by the `phi remote` commands (0600). |
+| `hub.sock` | Local socket used by sessions, the `phi remote` commands and other local control clients (0600). |
 | `hub.json` | The running hub: `hubId`, pid, port, bound addresses, start time, version (0600). |
 | `hub-id` | The hub's stable id, created once (0600). |
 | `hub.lock` | Held by the running hub so that two hubs cannot start at the same time (0600). |
 | `devices.json` | Paired devices: names, token hashes, push registrations (0600). |
+| `relay.json` | Heliograph identity and settings: hub key pair, hub secret, relay key, person, URLs, on/off (0600). |
+| `mail-seen.json` | Relay mail ids handled in the last 7 days, with their outcome (0600). |
 | `apns.json`, `apns/` | Push configuration and the copied `.p8` key (0600). |
-| `hub.log` | Hub output when started with `start`, `install` or `/remote` (0600). |
+| `hub.log` | Hub output when started with `start`, `install` or `/remote` (0600). Past 5 MiB it is copied to `hub.log.1` and truncated. |
 | `headless.log` | stderr of the headless sessions the hub started (0600). |
 
 Secrets are kept only in these files. phi never uses the macOS keychain for them.
@@ -228,9 +423,62 @@ move or reinstall phi.
 
 ## Troubleshooting
 
-- **The phone cannot connect.** Run `phi remote status` and check the `urls` line. If it shows no
-  Tailscale address, Tailscale is not running on this machine. The hub binds the address within
-  30 seconds of Tailscale coming up.
+Start with `phi remote doctor`. It only reads: it asks the running hub for `status` (any hub
+version), reads `hub.log` and `hub.log.1`, and runs the Tailscale CLI with timeouts (about 15 s in
+all; on Linux, where `tailscale debug netmap` needs root, it tries `sudo -n`, which never prompts). It starts, stops and changes nothing. Each check prints `ok`, `FAIL` or `..` (information),
+with the next step under it; `--json` prints the same as one object for agents. The exit code is
+the number of `FAIL`s.
+
+- **hub:** running (pid, version; a hub older than this `phi` is only noted), listening on a
+  Tailscale address, and `GET http://<tailscale ip>:<port>/v1/info` answers.
+- **relay:** on or off (and why), linked to the relay with every live node covered (a node without
+  a link is a `FAIL` naming it), mail counts, and a round trip: the doctor opens a phone stream to
+  this hub through the relay and runs the encryption handshake (it never says `hello`, so the hub
+  logs it as a spare connection). No link: the check shows the last error and the fix (can this
+  computer reach the relay URL? `curl <url>/healthz` prints `ok`).
+- **tailscale:** the CLI, `BackendState` `Running`, this computer's 100.x address, and whether UDP
+  works from this network (`tailscale netcheck`; without UDP no direct connection is possible).
+- **each paired device:** last seen, its last Tailscale IP, and how its recent connections in this
+  hub run ended (`app #N` numbers restart with the hub, so lines are joined per run):
+  - `hello ok`, then `last pong never` and `closed by ping-timeout` or `lost`: the phone's packets
+    arrive but nothing gets back (a one-way path). When no other device shares its endpoint
+    (below), the phone's Tailscale is not delivering traffic to it: check that
+    `tailscale ping <phone>` fails from another machine too, update the Tailscale iOS app, turn
+    off any other VPN and iCloud Private Relay / Limit IP Address Tracking for that Wi-Fi, and
+    restart the phone.
+  - closed by the app (`App in background`) or by the hub: healthy.
+  - no connection since the hub started: Tailscale on the phone is off or on another tailnet, or
+    this computer was asleep or stopped.
+  - `hello failed` with `unknown device token` from an app: its pairing is gone; pair again.
+- **`tailscale ping -c 1` to the phone's last IP:** direct (endpoint, ms), relayed via DERP (works;
+  on a cloud VM allow inbound UDP 41641 for a direct path), or no reply (open Tailscale on the
+  iPhone, make sure it is on, turn it off and on).
+- **endpoint collision:** whether another device advertises one of the phone's public `ip:port`
+  endpoints too (from `tailscale status --json` `Addrs`, else `tailscale debug netmap`). Two
+  devices behind the same home NAT that both use Tailscale's default UDP port 41641 can map to the
+  same public endpoint (e.g. `174.48.78.101:41641`). The router gives that port to whichever device
+  used it last, so this computer's direct path to the phone can flip to the other device. That is
+  one possible cause of `last pong never` drops, not the only one; fix it either way. Move the
+  other device off 41641: on Linux set `PORT="0"` (or another port) in `/etc/default/tailscaled` and
+  `sudo systemctl restart tailscaled`; or add `"randomizeClientPort": true` to the tailnet policy
+  file. When the netmap is unreadable (no root, no `sudo -n`) the check is skipped (`..`), never
+  failed; `sudo tailscale set --operator=$USER` once lets the doctor read it.
+
+- **The phone cannot connect.** Run `phi remote status` and check the `relay` and `urls` lines.
+  If the relay is linked, the phone reaches the hub through it even without Tailscale (the app must
+  have the relay details: pair again with a v2 link, or connect once over Tailscale). If `urls`
+  shows no Tailscale address, Tailscale is not running on this machine; the hub keeps running on
+  `127.0.0.1` and the relay, and binds the Tailscale address within 30 seconds of it coming up.
+- **The relay is not linked.** `phi remote relay status` shows the last error. `curl <relay
+  url>/healthz` should print `ok`; if it does not, this network blocks the relay (a proxy, a
+  captive portal). `the relay refused this hub's secret (4401)` means another hub uses this hub's
+  id with a different `relay.json` (a copied home directory): move one of them to a fresh
+  `PI_REMOTE_DIR`. `relay: off (PHI_REMOTE_RELAY=0)` in `hub.log` means the variable is set in the
+  login service's or the shell's environment.
+- **A prompt sent from the phone while the computer slept did not run.** `hub.log` has a `mail`
+  line per item with its outcome: `expired` (it waited longer than the app allows), `bad_token`
+  (the phone's pairing is gone), `session_offline` (the session it was for has ended; resume it from
+  the phone), `interrupted` (the hub stopped while running it).
 - **A session is missing from the app.** Sessions connect when the hub's socket exists. Sessions
   started before the hub connect on their own after a short delay. Subagents appear as threads under
   the session that launched them, and only in app versions that support them.
@@ -239,4 +487,18 @@ move or reinstall phi.
   files, sessions, build time).
 - **Port 7717 is in use.** Start the hub with `--port <n>`. Pairing links carry the port, so pair
   again afterwards.
+- **The app shows this computer offline.** `phi remote status` lists each connected app with its
+  address, how long it has been connected and its last keepalive pong. `hub.log` has one line per
+  app connection event, numbered per connection (`app #12`): `connected from <phone ip:port> on
+  <hub ip:port>`, `hello ok` (device, app version and build, protocol, time to `welcome`), `hello
+  failed` (reason and close code, e.g. `unknown device token, close 4401`), `missed pong n/3`, and
+  `closed by client|server|ping-timeout|lost` (code, reason, duration; `lost` means TCP ended with no
+  close frame). No line in `hub.log` for a phone's attempt means it never reached the hub (Tailscale,
+  DNS, the phone's network). Per address, failures and missed pongs are written at most once a
+  second and other lines at most 4 times a second; the next line written says how many were folded
+  (`+N suppressed`). Tokens and headers are never logged.
+- **The hub went away.** `hub.log` says why it stopped: `hub stopping (SIGTERM)` (the login
+  service or the system ended it, e.g. a logout or an OS update), `hub stopping (shutdown requested
+  over hub.sock)` (`phi remote stop`), or a `fatal:` line (a crash; the service restarts it). A Mac
+  that installed an update overnight and waits at the login window runs no hub until you log in.
 - **Logs:** `~/.pi/agent/remote/hub.log` and `headless.log`.

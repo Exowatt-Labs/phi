@@ -34,10 +34,13 @@ You can send more input while Pi is working:
 |---|---|
 | Adjust the current task | Type a message and press `Enter` |
 | Add work after the current task | Type a message and press `Alt+Enter` |
+| Interrupt and send it now | Type a message and press `Ctrl+Enter` |
 | Return queued messages to the editor | Press `Alt+Up` |
 | Stop the current task | Press `Escape` |
 
-A message sent with `Enter` waits until the current response and its tool calls finish, then guides the next response. A follow-up sent with `Alt+Enter` waits until Pi finishes the current task. Aborting returns queued messages to the editor.
+A message sent with `Enter` waits until the current response and its tool calls finish, then guides the next response. A follow-up sent with `Alt+Enter` waits until Pi finishes the current task. `Ctrl+Enter` (`Ctrl+Shift+Enter` on Windows and WSL) stops the current task and sends the queued messages plus what you typed right away, as one message; with nothing running it works like `Enter`. Aborting with `Escape` returns queued messages to the editor.
+
+`Ctrl+Enter` needs a terminal that reports modified `Enter`; in Apple Terminal it sends a plain `Enter`, which only queues the message. See [Terminal Setup](terminal-setup.md#troubleshooting).
 
 Windows Terminal reserves some Alt shortcuts. See [Terminal Setup](terminal-setup.md) for the Windows alternatives.
 

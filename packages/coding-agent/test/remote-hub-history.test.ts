@@ -69,6 +69,9 @@ async function startHub(options: Partial<HubOptions> = {}): Promise<Hub> {
 		historyMaxAgeMs: 0,
 		resumeLiveGraceMs: 0,
 		log: () => {},
+		// No `tailscale status` child per pairing: its latency hid the index race below on machines with
+		// Tailscale installed, while CI (no tailscale) saw it every run.
+		magicDnsLookup: async () => undefined,
 		...options,
 	});
 	await hub.start();
@@ -208,7 +211,7 @@ async function startResumeHub(options: Partial<HubOptions> = {}): Promise<Hub> {
 }
 
 describe("capability", () => {
-	it("advertises history in welcome.host.features to every app, old ones included", async () => {
+	it("advertises history and overseer in welcome.host.features to every app, old ones included", async () => {
 		await startHub();
 		const { app, welcome } = await connectApp(); // an app that predates hello.features
 		expect(welcome.host).toEqual({
@@ -216,7 +219,7 @@ describe("capability", () => {
 			hubId: hub!.hubId,
 			hubVersion: "9.9.9",
 			protocol: 1,
-			features: ["history"],
+			features: ["history", "overseer", "waits", "commandsUsage", "transfer", "queue"],
 		});
 		// Everything an old app does still works the same.
 		const session = await connectSession();
@@ -225,7 +228,7 @@ describe("capability", () => {
 		expect(list).toMatchObject({ t: "sessions", sessions: [{ sessionId: "live-1" }] });
 		expect(await request(app, { t: "nope.unknown" })).toMatchObject({ t: "error", code: "bad_request" });
 		const { welcome: other } = await connectApp(["subagents"]);
-		expect(other.host.features).toEqual(["history"]);
+		expect(other.host.features).toEqual(["history", "overseer", "waits", "commandsUsage", "transfer", "queue"]);
 	});
 });
 
@@ -241,6 +244,7 @@ describe("sessions.past", () => {
 		const live = await connectSession();
 		await live.register(summary(b.id, { cwd: join(home, "project") }));
 		const { app } = await connectApp();
+		await hub!.indexed();
 		const past = await request(app, { t: "sessions.past" });
 		expect(past.t).toBe("sessions.past");
 		expect(past.nextCursor).toBeUndefined();
@@ -271,6 +275,7 @@ describe("sessions.past", () => {
 		const fine = storeSession(join(home, "project"), "readable");
 		await startHub();
 		const { app } = await connectApp();
+		await hub!.indexed();
 		const first = await request(app, { t: "sessions.past" });
 		expect(first.sessions.map((s: any) => [s.sessionId, s.resumable])).toEqual([
 			[fine.id, true],
@@ -291,6 +296,7 @@ describe("sessions.past", () => {
 		ids.unshift(other.id);
 		await startHub();
 		const { app } = await connectApp();
+		await hub!.indexed();
 		const seen: string[] = [];
 		let cursor: string | undefined;
 		for (let guard = 0; guard < 10; guard++) {
@@ -329,6 +335,7 @@ describe("sessions.past", () => {
 	it("sees sessions created or extended after the hub started", async () => {
 		await startHub();
 		const { app } = await connectApp();
+		await hub!.indexed();
 		expect((await request(app, { t: "sessions.past" })).sessions).toEqual([]);
 		const s = storeSession(join(home, "project"), "late arrivals");
 		const listed = await request(app, { t: "sessions.past" });
@@ -358,11 +365,8 @@ describe("sessions.past", () => {
 		const { app } = await connectApp();
 		const first = await request(app, { t: "sessions.past", limit: 200 });
 		if (first.indexing) expect(first.sessions.length).toBeLessThan(300);
-		let last = first;
-		for (let tries = 0; last.indexing && tries < 200; tries++) {
-			await sleep(25);
-			last = await request(app, { t: "sessions.past", limit: 200 });
-		}
+		await hub!.indexed();
+		const last = await request(app, { t: "sessions.past", limit: 200 });
 		expect(last.indexing).toBeUndefined();
 		expect(last.sessions).toHaveLength(200);
 		expect(last.nextCursor).toBeDefined();

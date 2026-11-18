@@ -387,8 +387,10 @@ describe("executeRun semantic liveness and shutdown", () => {
 			),
 			watchdog: {
 				enabled: true,
-				streamSoftMs: 50,
-				streamHardMs: 100,
+				// Stream thresholds never trip either: under CI load the child's node startup alone
+				// can outlast a short stream fuse and stall-kill it before the tool even starts.
+				streamSoftMs: 60_000,
+				streamHardMs: 120_000,
 				// Idle-based tool thresholds never trip: updates arrive every 10ms.
 				toolSoftMs: 60_000,
 				toolHardMs: 120_000,
@@ -430,7 +432,9 @@ describe("executeRun semantic liveness and shutdown", () => {
 				toolSoftMs: 60_000,
 				toolHardMs: 120_000,
 				maxRuntimeMs: 100,
-				maxHardRuntimeMs: 400,
+				// Far past the soft budget: a busy CI event loop must still see over-budget first
+				// (the first tick comes after the 250 ms startup gate).
+				maxHardRuntimeMs: 1_500,
 				checkIntervalMs: 10,
 				budgetRecheckMs: 60_000,
 				spawnGraceMs: 0,
@@ -441,7 +445,7 @@ describe("executeRun semantic liveness and shutdown", () => {
 		expect(run.killedBy).toBe("budget");
 		expect(run.status).toBe("failed");
 		expect(run.errorMessage).toMatch(/absolute run ceiling \(subagents\.maxHardRunMinutes/);
-		expect((run.endedAt ?? 0) - (run.startedAt ?? 0)).toBeGreaterThanOrEqual(400);
+		expect((run.endedAt ?? 0) - (run.startedAt ?? 0)).toBeGreaterThanOrEqual(1_500);
 	}, 5_000);
 
 	it("leaves an event-producing child alone when it exits before any fuse", async () => {

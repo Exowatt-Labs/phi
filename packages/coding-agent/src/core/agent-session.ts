@@ -1673,11 +1673,14 @@ export class AgentSession {
 	}
 
 	private _emitQueueUpdate(): void {
-		this._emit({
-			type: "queue_update",
-			steering: [...this._steeringMessages],
-			followUp: [...this._followUpMessages],
-		});
+		const steering = [...this._steeringMessages];
+		const followUp = [...this._followUpMessages];
+		this._emit({ type: "queue_update", steering, followUp });
+		// Extensions too (phi remote shows the queue on the phone). Not awaited: the first handler
+		// runs now, before a delivered message's message_start reaches extensions.
+		if (this._extensionRunner?.hasHandlers("queue_update")) {
+			void this._extensionRunner.emit({ type: "queue_update", steering, followUp }).catch(() => undefined);
+		}
 	}
 
 	private async _emitSessionCompactFailed(event: Omit<SessionCompactFailedEvent, "type">): Promise<void> {
@@ -5022,6 +5025,8 @@ export class AgentSession {
 					void this.abort();
 				},
 				hasPendingMessages: () => this.pendingMessageCount > 0,
+				getQueuedMessages: () => ({ steering: this._steeringMessages, followUp: this._followUpMessages }),
+				clearQueue: () => this.clearQueue(),
 				shutdown: () => {
 					this._extensionShutdownHandler?.();
 				},

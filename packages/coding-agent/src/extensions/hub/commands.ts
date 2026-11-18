@@ -5,6 +5,7 @@ import { discoverExportCandidates, type ExportCandidate, inferBundleKind } from 
 import type { HubEnvironment } from "./operations.ts";
 import {
 	commitSettingsApply,
+	formatConfigFindingsSummary,
 	formatSearchResults,
 	formatStatus,
 	formatSyncRows,
@@ -75,6 +76,7 @@ function formatImportResult(result: ImportResult): string {
 		result.enabled ? RELOAD_HINT : "The bundle stays disabled; enable it with /hub enable.",
 		result.enabled && !result.linked ? UNLINKED_HINT : "",
 		result.hasSettingsFragment ? `Settings fragment available: /hub apply-settings ${result.key}` : "",
+		formatConfigFindingsSummary(`${result.key} v${result.version}`, result.configFindings, result.path) ?? "",
 	]
 		.filter(Boolean)
 		.join("\n");
@@ -288,14 +290,19 @@ async function runSubcommand(ctx: ExtensionCommandContext, env: HubEnvironment, 
 				return;
 			}
 			const result = subcommand === "install" ? await installBundle(env, rest) : await importBundle(env, rest);
-			ctx.ui.notify(formatImportResult(result), "info");
+			const broken = result.configFindings.some((finding) => finding.severity === "error");
+			ctx.ui.notify(formatImportResult(result), broken ? "warning" : "info");
 			return;
 		}
 		case "update": {
 			const onlyKeys = rest ? [bundleKey(parseBundleRef(rest))] : undefined;
 			const result = await updateBundles(env, { onlyKeys });
 			ctx.ui.setStatus("hub", undefined);
-			const problems = result.missing.length > 0 || result.applied.some((entry) => !entry.ok);
+			const problems =
+				result.missing.length > 0 ||
+				result.applied.some(
+					(entry) => !entry.ok || entry.configFindings?.some((finding) => finding.severity === "error"),
+				);
 			ctx.ui.notify(formatUpdateResult(result), problems ? "warning" : "info");
 			return;
 		}

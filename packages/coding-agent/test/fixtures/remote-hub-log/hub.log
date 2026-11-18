@@ -1,0 +1,68 @@
+[2026-11-06T23:38:34.495Z] hub stopped
+[2026-11-06T23:38:35.263Z] hub a8ec3ca6d2f76b20 listening on 127.0.0.1:7717, 100.111.138.122:7717
+phi remote hub a8ec3ca6d2f76b20 (devbox-farce) listening on 127.0.0.1:7717, 100.111.138.122:7717
+[2026-11-06T23:39:29.818Z] app #1 connected from 100.124.10.58:58438 on 100.111.138.122:7717
+[2026-11-06T23:39:29.824Z] app #2 connected from 100.124.10.58:58433 on 100.111.138.122:7717
+[2026-11-06T23:39:29.866Z] app #1 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 48ms
+[2026-11-06T23:39:29.873Z] app #2 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 49ms
+[2026-11-06T23:39:29.967Z] app #2 closed by client: dev_bf71d9066541 "iPhone", code 1000 "Not needed", after 143ms
+[2026-11-06T23:40:40.398Z] app #1 closed by client: dev_bf71d9066541 "iPhone", code 1000 "App in background", after 1m10s
+[2026-11-07T03:37:44.423Z] app #3 connected from 100.124.10.58:59775 on 100.111.138.122:7717
+[2026-11-07T03:37:44.423Z] app #4 connected from 100.124.10.58:59780 on 100.111.138.122:7717
+[2026-11-07T03:37:44.468Z] app #4 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 46ms
+[2026-11-07T03:37:44.469Z] app #3 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 47ms
+[2026-11-07T03:37:44.555Z] app #3 closed by client: dev_bf71d9066541 "iPhone", code 1000 "Not needed", after 132ms
+[2026-11-07T03:39:24.639Z] app #4 closed by lost: dev_bf71d9066541 "iPhone", code 1006, after 1m40s
+[2026-11-07T05:02:08.603Z] app #5 connected from 100.124.10.58:59830 on 100.111.138.122:7717
+[2026-11-07T05:02:08.603Z] app #6 connected from 100.124.10.58:59833 on 100.111.138.122:7717
+[2026-11-07T05:02:08.641Z] app #5 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 38ms
+[2026-11-07T05:02:08.644Z] app #6 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 41ms
+[2026-11-07T05:02:08.732Z] app #6 closed by client: dev_bf71d9066541 "iPhone", code 1000 "Not needed", after 129ms
+[2026-11-07T05:03:08.604Z] app #5 missed pong 1/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:59830, last pong 40.0s ago
+[2026-11-07T05:03:28.604Z] app #5 missed pong 2/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:59830, last pong 60.0s ago
+[2026-11-07T05:03:48.605Z] app #5 closed by ping-timeout: dev_bf71d9066541 "iPhone", code 1001 "ping timeout", after 1m40s
+[2026-11-07T06:13:51.540Z] app #7 connected from 100.124.10.58:60321 on 100.111.138.122:7717
+[2026-11-07T06:13:51.540Z] app #8 connected from 100.124.10.58:60325 on 100.111.138.122:7717
+[2026-11-07T06:13:51.579Z] app #7 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 40ms
+[2026-11-07T06:13:51.580Z] app #8 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 40ms
+[2026-11-07T06:13:51.671Z] app #8 closed by client: dev_bf71d9066541 "iPhone", code 1000 "Not needed", after 131ms
+[2026-11-07T06:14:31.542Z] app #7 missed pong 1/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:60321, last pong never
+[2026-11-07T06:14:51.542Z] app #7 missed pong 2/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:60321, last pong never
+[2026-11-07T06:15:11.543Z] app #7 closed by ping-timeout: dev_bf71d9066541 "iPhone", code 1001 "ping timeout", after 1m20s
+[2026-11-07T06:23:51.483Z] app #9 connected from 100.124.10.58:60380 on 100.111.138.122:7717
+[2026-11-07T06:23:51.537Z] app #9 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 54ms
+[2026-11-07T06:23:51.545Z] app #10 connected from 100.124.10.58:60383 on 100.111.138.122:7717
+[2026-11-07T06:23:51.581Z] app #10 closed by lost: before hello, from 100.124.10.58:60383, code 1006, after 36ms
+[2026-11-07T06:24:31.484Z] app #9 missed pong 1/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:60380, last pong never
+[2026-11-07T06:24:51.485Z] app #9 missed pong 2/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:60380, last pong never
+[2026-11-07T06:25:01.041Z] app #9 closed by lost: dev_bf71d9066541 "iPhone", code 1006, after 1m09s
+[2026-11-07T14:16:30.258Z] app #11 connected from 100.124.10.58:61164 on 100.111.138.122:7717
+[2026-11-07T14:16:30.258Z] app #12 connected from 100.124.10.58:61169 on 100.111.138.122:7717
+[2026-11-07T14:16:30.308Z] app #12 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 50ms
+[2026-11-07T14:16:30.312Z] app #11 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 54ms
+[2026-11-07T14:16:30.429Z] app #11 closed by client: dev_bf71d9066541 "iPhone", code 1000 "Not needed", after 171ms
+[2026-11-07T14:17:10.258Z] app #12 missed pong 1/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:61169, last pong never
+[2026-11-07T14:17:30.258Z] app #12 missed pong 2/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:61169, last pong never
+[2026-11-07T14:17:50.259Z] app #12 closed by ping-timeout: dev_bf71d9066541 "iPhone", code 1001 "ping timeout", after 1m20s
+[2026-11-08T08:31:46.558Z] hub stopped
+[2026-11-09T14:21:30.081Z] hub a8ec3ca6d2f76b20 listening on 127.0.0.1:7717
+phi remote hub a8ec3ca6d2f76b20 (devbox-farce) listening on 127.0.0.1:7717
+[2026-11-09T14:22:00.084Z] now also listening on 100.111.138.122:7717
+[2026-11-09T14:24:19.293Z] hub stopped
+[2026-11-09T14:24:53.208Z] hub a8ec3ca6d2f76b20 listening on 127.0.0.1:7717, 100.111.138.122:7717
+phi remote hub a8ec3ca6d2f76b20 (devbox-farce) listening on 127.0.0.1:7717, 100.111.138.122:7717
+[2026-11-09T14:30:43.249Z] app #1 connected from 100.124.10.58:53136 on 100.111.138.122:7717
+[2026-11-09T14:30:43.250Z] app #2 connected from 100.124.10.58:53141 on 100.111.138.122:7717
+[2026-11-09T14:30:43.304Z] app #2 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 54ms
+[2026-11-09T14:30:43.304Z] app #1 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 55ms
+[2026-11-09T14:30:43.390Z] app #1 closed by client: dev_bf71d9066541 "iPhone", code 1000 "Not needed", after 141ms
+[2026-11-09T14:31:23.250Z] app #2 missed pong 1/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:53141, last pong never
+[2026-11-09T14:31:43.250Z] app #2 missed pong 2/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:53141, last pong never
+[2026-11-09T14:32:03.250Z] app #2 closed by ping-timeout: dev_bf71d9066541 "iPhone", code 1001 "ping timeout", after 1m20s
+[2026-11-09T15:19:08.766Z] app #3 connected from 100.124.10.58:58953 on 100.111.138.122:7717
+[2026-11-09T15:19:08.775Z] app #3 closed by lost: before hello, from 100.124.10.58:58953, code 1006, after 9ms
+[2026-11-09T15:19:12.347Z] app #4 connected from 100.124.10.58:58979 on 100.111.138.122:7717
+[2026-11-09T15:19:12.420Z] app #4 hello ok: dev_bf71d9066541 "iPhone", app 0.1.0 (263091758), protocol 1, welcome in 73ms
+[2026-11-09T15:19:52.349Z] app #4 missed pong 1/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:58979, last pong never
+[2026-11-09T15:20:12.350Z] app #4 missed pong 2/3 (dev_bf71d9066541 "iPhone") from 100.124.10.58:58979, last pong never
+[2026-11-09T15:20:32.350Z] app #4 closed by ping-timeout: dev_bf71d9066541 "iPhone", code 1001 "ping timeout", after 1m20s

@@ -27,6 +27,123 @@ export interface ToolActivity {
 
 /** Client capability flags sent in `hello.features` (v1 additions). */
 export const REMOTE_FEATURE_SUBAGENTS = "subagents";
+/**
+ * `hello.features` (client) and `welcome.host.features` (hub). Hub: answers `transfer.devices`,
+ * `session.transfer`, `session.transfer.finish` and `session.transfer.cancel`. Client: also wants
+ * the `transfer.progress` events of transfers other apps started (the requesting app always gets
+ * its own). docs/remote-protocol.md, "Transfer".
+ */
+export const REMOTE_FEATURE_TRANSFER = "transfer";
+/** Hub capability: answers `commands.usage` (docs/remote-protocol.md, "Command usage"). */
+export const REMOTE_HOST_FEATURE_COMMANDS_USAGE = "commandsUsage";
+/**
+ * Hub capability: forwards `session.prompt.clientId`, the prompt ack's `queued` / `queueId`,
+ * `session.sendNow` and `session.unqueue` (docs/remote-protocol.md, "Queued messages"). A session
+ * supports them when its summary carries `queue`.
+ */
+export const REMOTE_HOST_FEATURE_QUEUE = "queue";
+
+/**
+ * Heliograph (contract: ~/src/heliograph/docs/PROTOCOL.md §7): the hub keeps links to the relay, so
+ * the app can reach it without Tailscale (`relay`) and leave sealed prompts, spawns and resumes in
+ * the relay's mailbox while it is unreachable (`mail`). Hubs with Heliograph on send `welcome.relay`.
+ */
+export const REMOTE_HOST_FEATURE_RELAY = "relay";
+export const REMOTE_HOST_FEATURE_MAIL = "mail";
+
+/** `welcome.relay`: what the app needs to use the relay path to this hub (all b64u keys). */
+export interface RelayWelcomeInfo {
+	/** The hub's static X25519 public key (the Noise NK responder key; pairing link `pk`). */
+	hubKey: string;
+	/** Relay access key for this hub's phones (pairing link `rk`). */
+	phoneKey: string;
+	/** Relay base URLs, personal first. */
+	urls: string[];
+	person: string;
+}
+
+/**
+ * A message waiting in a working session's queue (steering or follow-up), as the phone sees it.
+ * It leaves the queue when it is delivered, then shows as a normal `user` item whose `queueIds`
+ * names it.
+ */
+export interface QueuedMessage {
+	/** Process-local id, e.g. "q3". */
+	id: string;
+	/** As typed: an expanded skill reads `/skill:name args`. */
+	text: string;
+	mode: "steer" | "followUp";
+	/** Epoch ms it was queued (session host clock). */
+	ts: number;
+	/** Attached images (app prompts only). */
+	images?: number;
+	/** app: a `session.prompt`; tui: typed in this phi's terminal; other: anything else. */
+	source?: "app" | "tui" | "other";
+	/** `session.prompt.clientId` of the app prompt that queued it. */
+	clientId?: string;
+}
+
+/** `commands.usage` entry: slash-command / skill invocations on this machine over 60 days. */
+export interface CommandUsage {
+	/** As `CommandInfo.name`: `skill:use-subs`, `compact`, `mcp`. */
+	name: string;
+	uses: number;
+	/** Epoch ms. */
+	lastUsedAt: number;
+}
+
+/** `transfer.devices` entry: a `db device` alias this machine can transfer sessions to. */
+export interface TransferDevice {
+	/** `db device` alias, passed back as `session.transfer.device`. */
+	alias: string;
+	/** ssh host of the device (`devbox`, a Tailscale name, ...). */
+	host?: string;
+	/** Human label: "Devbox" for the AWS devbox, else the alias. */
+	label: string;
+	/** db's default device. */
+	default?: true;
+}
+
+export type TransferPhase = "prepare" | "sync" | "verify" | "close";
+
+/**
+ * Progress of a session transfer: hub -> app frame `{ t: "transfer.progress", ... }`, unsolicited, to
+ * the requesting app, apps subscribed to the session, and apps with hello feature `transfer`.
+ */
+export interface TransferProgress {
+	transferId: string;
+	sessionId: string;
+	phase: TransferPhase;
+	status: "active" | "done" | "failed";
+	/** Phase summary or, on `failed`, the reason in plain words. */
+	detail?: string;
+	/** One output line of the running step (`db sync`), for a dim mono line. */
+	line?: string;
+	/** 0..100 when derivable. */
+	pct?: number;
+	/** On `failed`: why, as a code (`busy`, `cancelled`, `unreachable`, `ahead`, `diverged`, `sync`, `internal`). */
+	code?: string;
+}
+
+/** `session.transfer` ack fields (`ok: true`). */
+export interface TransferResult {
+	transferId: string;
+	device: string;
+	/** ssh host of the device. */
+	remoteHost: string;
+	/** `hostname` of the target machine (its hub's `welcome.host.name` is derived from it). */
+	remoteHostname?: string;
+	/** The target hub's id (`~/.pi/agent/remote/hub.json`), when it has run a hub. */
+	remoteHubId?: string;
+	/**
+	 * Folder the session runs in on the target: the same absolute path, else the same `$HOME`-relative
+	 * path, else the target's `$HOME` (`cwdFallback: true`), as the target hub's `session.resume` picks.
+	 */
+	remoteCwd: string;
+	cwdFallback?: true;
+	/** The transcript's path on the target. */
+	sessionFile: string;
+}
 
 /**
  * Hub capability flags sent in `welcome.host.features` (v1 additions). `history`: the hub answers
@@ -34,6 +151,42 @@ export const REMOTE_FEATURE_SUBAGENTS = "subagents";
  * history").
  */
 export const REMOTE_HOST_FEATURE_HISTORY = "history";
+/**
+ * `overseer`: the hub reports `isOverseer` / `threadCounts` on summaries, `overseer` / `isOverseer` on
+ * past sessions, answers `overseer.board`, and takes `name` on `session.spawn` (docs/remote-protocol.md,
+ * "Overseers").
+ */
+export const REMOTE_HOST_FEATURE_OVERSEER = "overseer";
+/**
+ * `waits`: the hub forwards `SessionSummary.waits` and `LiveState.waits` (the session's `waiting_on`
+ * board) on `sessions.list`, `session.upsert` and `state` events (docs/remote-protocol.md, "Waits").
+ */
+export const REMOTE_HOST_FEATURE_WAITS = "waits";
+
+/** One entry of a session's `waiting_on` board, as the phone sees it. Times are epoch ms (session host clock). */
+export interface WaitView {
+	/** "w1". */
+	id: string;
+	/** Label, e.g. "4K renders on dodo-sim". */
+	what: string;
+	/** Live status line, e.g. "frame 21/36". */
+	detail?: string;
+	status: "waiting" | "done" | "failed" | "cancelled";
+	startedAt: number;
+	etaAt?: number;
+	/** 0..100. */
+	progress?: number;
+	heartbeatMinutes?: number;
+	/** Next heartbeat; only while waiting with a heartbeat that is not paused. */
+	nextBeatAt?: number;
+	/** The runaway guard paused the heartbeat (too many unanswered beats). */
+	heartbeatPaused?: true;
+	/** How the agent checks (command / URL / channel). */
+	check?: string;
+	endedAt?: number;
+	/** One-line outcome on done / failed / cancelled. */
+	result?: string;
+}
 
 /** One stored phi session in `sessions.past` (newest `modifiedAt` first). */
 export interface PastSession {
@@ -58,8 +211,67 @@ export interface PastSession {
 	/** A session with this id is registered with the hub right now. */
 	live: boolean;
 	liveKind?: "interactive" | "headless";
+	/** Set when this session was moved to another computer from here (and not continued here since). */
+	transferredTo?: { device: string; host?: string; at: number };
 	/** False only when the session file can no longer be read (the folder is not consulted). */
 	resumable: boolean;
+	/** The overseer that started (or adopted) this session: the live summary's link, else the registry files'. */
+	overseer?: OverseerLink;
+	/** This session is an overseer (registry file with at least one thread, or a live thread naming it). */
+	isOverseer?: true;
+}
+
+/** `SessionSummary.threadCounts`: an overseer's threads by state. The six buckets are disjoint and sum to `total`. */
+export interface ThreadCounts {
+	total: number;
+	/** Live and working. */
+	working: number;
+	/** Live, not working, no error. */
+	idle: number;
+	/** Live, not working, with `lastError`. */
+	error: number;
+	/** Not live and not closed (registry state exited, or running but not registered with the hub). */
+	exited: number;
+	/** Not live, registry state closed. */
+	closed: number;
+}
+
+/** One thread of an overseer in `overseer.board` (registry record merged with the live summary). */
+export interface BoardThread {
+	name: string;
+	sessionId: string;
+	backend: "forca" | "tmux" | "headless" | "external";
+	adopted?: boolean;
+	cwd: string;
+	/** `provider/id`. */
+	model?: string;
+	thinking?: string;
+	/** Registry state ("running" for a live thread the registry does not list yet). */
+	state: "running" | "exited" | "closed";
+	/** Registered with the hub right now. */
+	live: boolean;
+	/** Live summary status, when live. */
+	status?: SessionStatus;
+	/** Live summary activity as one line (`tool summary`), when live and busy. */
+	activity?: string;
+	lastText?: string;
+	lastError?: string;
+	costUsd?: number;
+	contextPercent?: number;
+	createdAt: number;
+	lastActivityAt?: number;
+	exitedAt?: number;
+	closedAt?: number;
+	subagentModels?: { default?: string; allow?: string[] };
+}
+
+/** `overseer.board` reply (app frame without `t`/`re`; ctl reply data). */
+export interface OverseerBoardData {
+	sessionId: string;
+	/** The overseer's session name, when known. */
+	name?: string;
+	/** Registry order (createdAt ascending), then live threads the registry does not list. */
+	threads: BoardThread[];
 }
 
 export type SubagentRunStatus = "running" | "done" | "failed" | "killed";
@@ -107,8 +319,11 @@ export interface SessionSummary {
 	subagent?: SubagentInfo;
 	/** Subagent sessions this session launched and still lists (only when total > 0). */
 	subagents?: { running: number; total: number };
-	/** The tmux session (and window) this phi process runs in, raw values. */
-	tmux?: { session: string; window?: string };
+	/**
+	 * The tmux session (and window) this phi process runs in, raw values, and the tmux server's
+	 * socket path (from `TMUX`; overseer threads run on a private `tmux -L phi-overseer` server).
+	 */
+	tmux?: { session: string; window?: string; socket?: string };
 	status: SessionStatus;
 	model?: { provider: string; id: string; name?: string };
 	thinkingLevel?: string;
@@ -124,7 +339,59 @@ export interface SessionSummary {
 	 * Absent on sessions that predate slash commands.
 	 */
 	commandsVersion?: string;
+	/**
+	 * Messages queued while the session works (steering, then follow-up). Always present (`[]` when
+	 * none) on sessions that support the queue; absent on older ones. Additive.
+	 */
+	queue?: QueuedMessage[];
+	/**
+	 * Set when an overseer session started this one (env `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`,
+	 * `PHI_OVERSEER_THREAD`). Lets an overseer find its threads again after a restart. Additive.
+	 */
+	overseer?: OverseerLink;
+	/**
+	 * Error of the last assistant message (one line, ≤ 200 chars) when the last turn ended in an error;
+	 * cleared by the next assistant message without one. Additive.
+	 */
+	lastError?: string;
+	/**
+	 * Set by the hub (never by a session): this session is an overseer — it has a registry file with at
+	 * least one thread, or a live session names it in `overseer.sessionId`. Additive.
+	 */
+	isOverseer?: true;
+	/** Set by the hub on overseers only: their threads by state (registry + live summaries). Additive. */
+	threadCounts?: ThreadCounts;
+	/**
+	 * The session's `waiting_on` board in store order: open waits plus settled ones still lingering.
+	 * Always present (`[]` when nothing) on sessions that support it; absent on older ones. Changes
+	 * only when the board does (clients tick clocks locally). Additive.
+	 */
+	waits?: WaitView[];
 }
+
+/** `SessionSummary.overseer`: the overseer that owns this session (a "thread"). */
+export interface OverseerLink {
+	/** The overseer's phi session id. */
+	sessionId: string;
+	/** The overseer's display name, if known. */
+	name?: string;
+	/** This thread's name as given at spawn. */
+	thread?: string;
+}
+
+/**
+ * Environment variables that pass from an overseer to a thread it starts. The hub's control-wire
+ * `session.spawn` / `session.resume` accept only keys in this list or starting with one of the
+ * prefixes; anything else is dropped. Values are strings ≤ 4 KiB.
+ */
+export const THREAD_ENV_KEYS = [
+	"PHI_OVERSEER_SESSION_ID",
+	"PHI_OVERSEER_NAME",
+	"PHI_OVERSEER_THREAD",
+	// /no-optmem: a thread of a read-only overseer is read-only too.
+	"PHI_NO_OPTMEM",
+] as const;
+export const THREAD_ENV_PREFIXES = ["PHI_OVERSEER_", "PHI_SUBAGENT_MODEL_"] as const;
 
 /** Where a slash command comes from. */
 export type CommandSource = "builtin" | "extension" | "prompt" | "skill";
@@ -143,10 +410,24 @@ export interface CommandInfo {
 export interface LiveState {
 	status: SessionStatus;
 	activity?: ToolActivity;
+	/** Same as `SessionSummary.waits`. Additive. */
+	waits?: WaitView[];
+	/** Same as `SessionSummary.queue`. Additive. */
+	queue?: QueuedMessage[];
 }
 
 export type TranscriptItem =
-	| { id: string; ts: number; kind: "user"; text: string; images?: number }
+	| {
+			id: string;
+			ts: number;
+			kind: "user";
+			text: string;
+			images?: number;
+			/** Live upserts only: the queued messages (`QueuedMessage.id`) this prompt delivered. */
+			queueIds?: string[];
+			/** Live upserts only: the `session.prompt.clientId`s this prompt carries. */
+			clientIds?: string[];
+	  }
 	| {
 			id: string;
 			ts: number;
@@ -205,7 +486,8 @@ export interface PromptImage {
 
 export type PromptMode = "auto" | "steer" | "followUp";
 
-export type RemoteErrorCode = "not_found" | "bad_request" | "session_offline" | "forbidden" | "internal";
+/** `busy`: the session is working, or being transferred (`session.transfer`, `session.prompt`). */
+export type RemoteErrorCode = "not_found" | "bad_request" | "session_offline" | "forbidden" | "internal" | "busy";
 
 export interface RemoteError {
 	code: RemoteErrorCode;
@@ -223,19 +505,26 @@ export interface RemoteError {
 export type SessionOp =
 	| { op: "snapshot"; args: { limit?: number } }
 	| { op: "history"; args: { before: string; limit?: number } }
-	| { op: "prompt"; args: { text: string; images?: PromptImage[]; mode?: PromptMode } }
+	| { op: "prompt"; args: { text: string; images?: PromptImage[]; mode?: PromptMode; clientId?: string } }
+	/** Ctrl+Enter: take the queue, abort the turn, send the queued messages as one prompt. */
+	| { op: "sendNow"; args: Record<string, never> }
+	| { op: "unqueue"; args: { queueId: string } }
 	| { op: "abort"; args: Record<string, never> }
 	| { op: "models"; args: Record<string, never> }
 	| { op: "setModel"; args: { provider: string; modelId: string } }
 	| { op: "setThinking"; args: { level: string } }
 	| { op: "commands"; args: Record<string, never> }
-	| { op: "close"; args: Record<string, never> };
+	/** `overseer`: set by a control-wire close; an interactive session closes only for its own overseer. */
+	/** `transfer`: the hub ends a session it moved to another computer (any kind; exits as /quit does). */
+	| { op: "close"; args: { overseer?: string; transfer?: true } };
 
 export type SessionOpReplyData =
 	| { items: TranscriptItem[]; hasMore: boolean; state: LiveState } // snapshot
 	| { items: TranscriptItem[]; hasMore: boolean } // history
 	| ModelsPayload // models
 	| { commands: CommandInfo[] } // commands
+	| { queued: true; queueId: string } // prompt that was queued
+	| { sent: number } // sendNow
 	| Record<string, never>; // everything else
 
 /** Session -> hub. */
@@ -274,7 +563,80 @@ export type ControlOp =
 	| { op: "pair.create" } // -> PairInfo
 	| { op: "devices.list" } // -> { devices: DeviceInfo[] }
 	| { op: "devices.revoke"; deviceId: string }
-	| { op: "shutdown" };
+	| { op: "shutdown" }
+	// --- Session control for local agents (the overseer). Same trust as the rest of hub.sock (0600,
+	// this user only), so no device token and no allowed-roots check for spawns.
+	| CtlSessionOp;
+
+/**
+ * Local-control session operations (overseer). Each mirrors the phone frame of the same name; the
+ * reply `data` is the matching `CtlSessionReply` member. Errors use the usual `RemoteError` codes.
+ */
+export type CtlSessionOp =
+	/** -> CtlSessionsData. `subagents: true` also lists subagent child sessions. */
+	| { op: "sessions.list"; subagents?: boolean }
+	/**
+	 * Start a headless `phi --mode rpc` in `cwd` (must exist; no allowed-roots check). Replies once the
+	 * child registers -> CtlSpawnData. `name` -> `--name`; `appendSystemPrompt` -> `--append-system-prompt`;
+	 * `env` filtered by THREAD_ENV_KEYS / THREAD_ENV_PREFIXES.
+	 */
+	| {
+			op: "session.spawn";
+			cwd: string;
+			prompt?: string;
+			provider?: string;
+			modelId?: string;
+			thinkingLevel?: string;
+			name?: string;
+			appendSystemPrompt?: string;
+			env?: Record<string, string>;
+	  }
+	/** -> {} once the session accepted it. A text starting with `/` runs as a slash command. */
+	| { op: "session.prompt"; sessionId: string; text: string; mode?: PromptMode }
+	| { op: "session.abort"; sessionId: string }
+	| { op: "session.setModel"; sessionId: string; provider: string; modelId: string }
+	| { op: "session.setThinking"; sessionId: string; level: string }
+	/**
+	 * End a session. Headless: as from the phone. Interactive: allowed only when the session's
+	 * `summary.overseer.sessionId === overseer` (the session shuts itself down; its terminal stays).
+	 */
+	| { op: "session.close"; sessionId: string; overseer?: string }
+	/** Live transcript tail + state + summary -> CtlSnapshotData. */
+	| { op: "session.snapshot"; sessionId: string; limit?: number }
+	/** Older live transcript items -> { items, hasMore }. */
+	| { op: "session.history"; sessionId: string; before: string; limit?: number }
+	/** Stored transcript of any session on disk (live or not) -> { items, hasMore }. */
+	| { op: "session.transcript"; sessionId: string; before?: string; limit?: number }
+	/** Resume a stored session headless (as `session.resume` from the phone) -> CtlSpawnData. */
+	| {
+			op: "session.resume";
+			sessionId: string;
+			prompt?: string;
+			provider?: string;
+			modelId?: string;
+			thinkingLevel?: string;
+			env?: Record<string, string>;
+	  }
+	/** An overseer's threads (registry + live) -> OverseerBoardData, as the app's `overseer.board`. */
+	| { op: "overseer.board"; sessionId: string };
+
+export interface CtlSessionsData {
+	sessions: SessionSummary[];
+}
+
+export interface CtlSpawnData {
+	sessionId: string;
+	cwd: string;
+	pid?: number;
+	cwdFallback?: true;
+}
+
+export interface CtlSnapshotData {
+	items: TranscriptItem[];
+	hasMore: boolean;
+	state: LiveState;
+	summary: SessionSummary;
+}
 
 export interface PairInfo {
 	code: string;
@@ -282,8 +644,10 @@ export interface PairInfo {
 	hubId: string;
 	name: string;
 	urls: string[];
-	/** phiremote://pair?... deep link (QR payload). */
+	/** phiremote://pair?... deep link (QR payload): v=2 with the relay fields when Heliograph is on. */
 	link: string;
+	/** Heliograph relay the link carries (absent when the relay is off). */
+	relay?: { urls: string[]; person: string };
 }
 
 export interface DeviceInfo {

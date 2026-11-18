@@ -32,6 +32,8 @@ iPhone app ──WebSocket (JSON)──▶ phi remote hub (one per machine/user)
 | `hub.json` | 0600 | `{ hubId, pid, port, binds: string[], startedAt, version }` |
 | `devices.json` | 0600 | paired devices: `{ id, name, platform, tokenSha256, createdAt, lastSeenAt, push?: { apnsToken, env, bundleId } }[]` |
 | `apns.json` | 0600 | optional: `{ teamId, keyId, keyPath, bundleId }` (keyPath → `.p8`, 0600) |
+| `relay.json` | 0600 | Heliograph identity and settings (contract §2): `{ version, enabled, hubKey: { priv, pub }, hubSecret, phoneKey, person?, urls, urlsPinned? }` |
+| `mail-seen.json` | 0600 | Heliograph mail ids handled in the last 7 days: `{ [id]: { state, detail?, at } }` |
 
 `hubId` is a random stable id (created once, kept across restarts). Secrets never go in the
 macOS keychain — files only.
@@ -52,7 +54,7 @@ macOS keychain — files only.
   closes its sockets immediately.
 - `GET /v1/ws` → WebSocket upgrade. **First frame must be `hello`** within 5 s, else close
   `4401`. Bad/revoked token → close `4401`. Protocol mismatch → close `4426`.
-- Inbound frame cap 12 MiB (prompts may carry images). Hub sends WS pings every 20 s; a client
+- Inbound frame cap 12 MiB (prompts may carry images). Hub sends WS pings every 10 s; a client
   missing 3 pongs is dropped. Clients may also send `ping`.
 
 ## Pairing QR / deep link
@@ -63,6 +65,9 @@ phiremote://pair?v=1&code=K7Q2M9XD&name=EXOMAC-FA&hubId=<id>&url=http%3A%2F%2F10
 
 `url` repeats (try in order with `GET /v1/info`, first that answers with the same `hubId`
 wins). The CLI prints the QR in the terminal plus the code and URLs for manual entry.
+
+With the Heliograph relay on, the hub emits link **v2** instead (see
+[Heliograph](#heliograph-relay-and-mailbox-addition)); the app accepts both.
 
 ## Frames (WebSocket text, one JSON object each)
 
@@ -102,7 +107,7 @@ current tool call, like pressing Enter while phi works). `followUp` queues it un
 
 | `t` | fields |
 |---|---|
-| `welcome` | `host: { name, hubId, hubVersion, protocol: 1, features?: string[] }`, `deviceId` (`features`: see [Session history](#session-history-v1-addition)) |
+| `welcome` | `host: { name, hubId, hubVersion, protocol: 1, features?: string[], urls?: string[] }`, `deviceId`, `relay?` (`features`: see [Session history](#session-history-v1-addition); `relay`: see [Heliograph](#heliograph-relay-and-mailbox-addition)) |
 | `pong` | `re` |
 | `ack` | `re`, `ok: boolean`, `error?: { code, message }`, `sessionId?` |
 | `error` | `re?`, `code`, `message` |
@@ -424,14 +429,36 @@ Additive. A phi process running inside tmux reports its tmux session:
 ```ts
 type SessionSummary = {
   // ...as above, plus:
-  tmux?: { session: string; window?: string };  // raw tmux session and window names
+  tmux?: { session: string; window?: string; socket?: string };  // raw tmux session and window names
 };
 ```
+
+`socket` (additive) is the tmux server's socket path from `TMUX`, e.g.
+`/tmp/tmux-1000/phi-overseer` for overseer threads on their private server; an overseer that
+re-adopts a thread uses it to reach the thread's tmux session.
 
 `name` precedence: an explicit session name (`/name`) always wins; else the tmux session name;
 else the first prompt line; else the cwd basename. A tmux session named by a devbox tab
 (`devbox-<profile>-<n>-<title>`) gives `<title>`; tmux's default numeric names (`0`, `1`, ...) are
 not used. Renames reach the app within about 30 s. The app may show `tmux.session` as a subtle tag.
+
+## Overseer threads and last error (v1 addition)
+
+Additive. Two optional summary fields, set by phi sessions that know them; apps may ignore both:
+
+```ts
+type SessionSummary = {
+  // ...as above, plus:
+  overseer?: { sessionId: string; name?: string; thread?: string }; // the phi session that started
+                              // this one (an "overseer"), its display name, and this thread's name
+  lastError?: string;         // error of the last assistant message, ≤200 chars, single line; absent
+                              // once a later assistant message ends without one (an abort is not one)
+};
+```
+
+Neither changes any frame or any other field. Sessions started by an overseer may be interactive or
+headless; `kind` keeps its meaning. See "Local control for agents (overseer)" in
+[phi remote](remote.md).
 
 ## Session history (v1 addition)
 
@@ -573,3 +600,384 @@ Informative; the contract above is what binds.
   the hub starts, a resume of a session that is not live waits (up to the rest of those 10 s) for
   it to re-register: sessions that ran before a hub restart reconnect within ~5 s, and resuming
   one of them before that would start a second process on its file.
+
+## Overseers (v1 addition)
+
+The hub (phi, Exowatt-Labs/phi) and the app (Exowatt-Labs/phi-remote) build against this text. It is
+additive to protocol v1; everything above still holds. Hubs since phi 1.4.0-exo.12 implement it.
+
+An overseer is a phi session that starts and manages other phi sessions, its **threads**, with the
+`overseer` tool. Thread sessions report `summary.overseer = { sessionId, name?, thread? }` (see
+"Overseer threads and last error" above). Each overseer keeps a registry file
+`<agentDir>/overseer/<overseerSessionId>.json` (`src/extensions/overseer/registry.ts`, `types.ts`
+`ThreadRecord`) that lists every thread it started or adopted: running, exited and closed.
+
+### Capability
+
+`welcome.host.features` includes `"overseer"` on hubs that implement this section. The app shows
+overseer UI only for those hubs. For older hubs it may still group live threads by
+`summary.overseer`, but it does not offer starting an overseer from the phone.
+
+### Summary fields
+
+```ts
+type SessionSummary = { /* existing fields, plus: */
+  isOverseer?: true;   // this session has an overseer registry file with at least one thread,
+                       // or a live session names it in summary.overseer.sessionId
+  threadCounts?: { total: number; working: number; idle: number; error: number; exited: number; closed: number };
+                       // on overseers only; computed by the hub from the registry plus live summaries.
+                       // "error": live threads with lastError. "exited": state exited, or registered but not
+                       // live. "closed": state closed.
+};
+type PastSession = { /* existing fields, plus: */
+  overseer?: { sessionId: string; name?: string; thread?: string };  // from the registry files (inverse index)
+  isOverseer?: true;
+};
+```
+
+When a registry file changes, the hub sends a `session.upsert` for the overseer, so its
+`threadCounts` stay fresh. Watch `<agentDir>/overseer/` (fs.watch, debounced) or refresh it on the
+existing 30 s rescan. It must never be slower than one update every 5 s while a thread is working.
+
+### Requests
+
+| `t` | fields | reply |
+|---|---|---|
+| `overseer.board` | `id`, `sessionId` (the overseer) | `overseer.board` |
+| `session.spawn` | adds optional `name?: string` (one line, at most 200 chars, passed as `--name`, as the ctl spawn already does) | unchanged |
+
+```ts
+// hub -> client
+type OverseerBoard = {
+  t: "overseer.board"; re: string; sessionId: string; name?: string;  // the overseer's session name
+  threads: BoardThread[];  // registry order (createdAt ascending)
+};
+type BoardThread = {
+  name: string; sessionId: string;
+  backend: "forca" | "tmux" | "headless" | "external"; adopted?: boolean;
+  cwd: string; model?: string; thinking?: string;            // model = "provider/id"
+  state: "running" | "exited" | "closed";                    // registry state
+  live: boolean;                                             // registered with the hub right now
+  status?: "working" | "idle";                               // live summary status when live
+  activity?: string;                                         // live summary activity (current tool, etc.)
+  lastText?: string; lastError?: string;                     // live summary first, else registry
+  costUsd?: number; contextPercent?: number;
+  createdAt: number; lastActivityAt?: number; exitedAt?: number; closedAt?: number;
+  subagentModels?: { default?: string; allow?: string[] };
+};
+```
+
+An unknown overseer (no registry file and no live thread naming it) gets `error not_found`. A
+corrupt registry file gets `error internal` with a short message; never crash the hub. Also add
+`overseer.board` with the same reply `data` to the ctl op table, if cheap.
+
+### Starting an overseer from the phone (app behaviour; no extra hub op)
+
+The app spawns a headless session (`session.spawn`) with `name: "Overseer · <goal, first ~40 chars>"`
+and a first `prompt` that invokes the overseer skill with the goal. Use the command the hub's
+`commands.list` reports for the overseer skill (e.g. `/skill:overseer` or `/overseer`). If none is
+listed, send plain text that starts with "Act as overseer (use the overseer tool): ". The app
+appends the user's thread defaults to that prompt in plain words: thread model and thinking,
+thread window (`auto` or `headless`), subagent model policy, how many threads at most.
+"Add a thread" on an existing overseer sends that overseer a normal `session.prompt`
+(mode `auto`): "Start a new thread: <description>" plus the same defaults.
+
+### How phi's hub implements it
+
+Informative; the contract above is what binds.
+
+- **Registry index** (`src/remote/hub/overseers.ts`). The hub watches `<agentDir>/overseer/`
+  (fs.watch, 150 ms debounce) and also re-scans it every 5 s, which picks up a directory created
+  after the hub started. A scan stats every `<id>.json` (temp files `<id>.json.<hex>.tmp` are
+  skipped) and reads a file only when its mtime, size or inode changed; all I/O is async, one scan
+  runs at a time, and files over 8 MiB are not read. Records the overseer itself would reject
+  (no `sessionId`, unknown `backend` / `state`) are skipped; text fields are cut to one line.
+  `overseer.board` re-reads the requested file first if it changed.
+- **Corrupt files.** A file that does not parse is logged once in `hub.log`, keeps its last good
+  threads for `isOverseer`, `threadCounts` and past-session links, and makes `overseer.board`
+  answer `internal` (`overseer registry of <id> is unreadable: not valid JSON`) until it parses again.
+- **Counts.** The six buckets are disjoint and sum to `total`. Live status beats registry state: a
+  live thread counts as `working` (status working), else `error` (has `lastError`), else `idle`,
+  whatever its registry state. A thread that is not live counts as `closed` (registry state closed)
+  or `exited` (anything else). Live sessions naming the overseer that its registry does not list
+  yet count as live threads. The overseer's `session.upsert` is re-sent (throttled like any upsert,
+  500 ms) whenever its counts change: a thread registers, leaves, changes status or error, or the
+  registry file changes. A session cannot set `isOverseer` / `threadCounts` itself; the hub drops
+  them from what it sends. The control wire's `sessions.list`, `session.snapshot` and `status`
+  carry the same fields.
+- **Board.** A live thread's `cwd`, `model`, `thinking`, `status`, `activity` (`"<tool> <summary>"`,
+  only while working), `lastText`, `costUsd`, `contextPercent` and `lastActivityAt` come from its
+  live summary, and its `lastError` only from the live summary (a live thread without one has
+  none). Threads the registry does not list yet follow the registry's threads, oldest first, with
+  `state: "running"`. `name` is the overseer's live session name, else its stored session's title,
+  else the `overseer.name` a live thread reports.
+- **Past sessions.** `PastSession.overseer` is the live session's own `summary.overseer` when it
+  is live, else the registry that lists it (a thread in two registries: an open record beats a
+  closed one, then the newest); `name` is filled in as for the board.
+- **Spawn `name`.** Validated as for the control wire (one non-blank line of at most 200
+  characters, trimmed); anything else is `ack` `bad_request` and starts nothing. Apps still cannot
+  pass `appendSystemPrompt` or `env`.
+
+## Waits (v1 addition)
+
+Additive to protocol v1. Sessions and hubs since phi 1.4.0-exo.20 implement it. A session's
+`waiting_on` board (the built-in `waiting` extension, `docs/fork/waiting-on.md` in the repo root:
+what the agent waits on outside itself — a render, CI, a PR merge, a reply) reaches the phone, so a
+session waiting on CI no longer looks idle or dead.
+
+### Capability
+
+`welcome.host.features` includes `"waits"` on hubs that forward the fields below.
+
+### Fields
+
+```ts
+/** One wait, as the phone sees it. Times are epoch ms (session host clock). */
+type WaitView = {
+  id: string;                 // "w1"
+  what: string;               // label, e.g. "4K renders on dodo-sim"
+  detail?: string;            // live status line, e.g. "frame 21/36"
+  status: "waiting" | "done" | "failed" | "cancelled";
+  startedAt: number;
+  etaAt?: number;
+  progress?: number;          // 0..100
+  heartbeatMinutes?: number;
+  nextBeatAt?: number;        // only while waiting with a heartbeat that is not paused
+  heartbeatPaused?: true;     // runaway guard tripped (too many unanswered heartbeats)
+  check?: string;             // how the agent checks (command / URL / channel)
+  endedAt?: number;
+  result?: string;            // one-line outcome on done / failed / cancelled
+};
+type SessionSummary = { /* existing fields, plus: */ waits?: WaitView[] };
+type LiveState = { /* existing fields, plus: */ waits?: WaitView[] };
+```
+
+### Semantics
+
+- `waits` is the wait store's current list in store order: every open wait plus settled ones still
+  lingering (the extension prunes settled waits ~8 s after the last one closes).
+- A session that supports waits always reports `waits` (`[]` when nothing), so the app can tell
+  "supports, nothing open" (`[]`) from "older session" (absent). Subagent sessions never carry it.
+- It changes only when the store does (start, update, done, a heartbeat fired, prune, restore when
+  the session starts), never per second: the app ticks elapsed / ETA / heartbeat clocks locally.
+- It rides on `sessions.list` and `session.upsert` summaries, on `state` live events and on the
+  `snapshot` reply's `state`. The hub forwards it as the session sent it (arrays only; entries
+  without a string `id` and `what` are dropped; at most 50) and keeps the summary in step with
+  `state` events.
+- Heartbeats (`customType: "waiting-heartbeat"`) are `note` items with `label: "waiting-heartbeat"`
+  and `text: "Heartbeat · re-checking <labels joined by ", ">"`, not the prompt sent to the model.
+- `waiting_on` tool calls stay ordinary `tool` items (name `waiting_on`, `args` = the call's
+  arguments, `output` = the result text, whose first line describes the wait).
+
+### App fallback for older sessions (no `waits`)
+
+Derive waits by replaying the session's `waiting_on` tool items in transcript order (`args.action`
+start / update / done; the id from the output text `w<N> "<what>"`; ETA from the output's
+`(in 1h02m)` relative to the item `ts`; progress `NN%`; heartbeat `heartbeat every Nm`). Best
+effort; never crash on odd text.
+
+## Queued messages (v1 addition)
+
+Additive to protocol v1. Sessions and hubs since phi 1.4.0-exo.21 implement it. A prompt sent
+while the agent works is queued by phi (steer: delivered at the next tool boundary; followUp: after
+the run). The phone shows that queue, as it is, the moment the message is accepted, and can
+"Send now" (the terminal's Ctrl+Enter) or remove one message.
+
+### Capability
+
+`welcome.host.features` includes `"queue"` on hubs that forward the fields and ops below. Sessions
+that support it always report `queue` (`[]` when empty); an older session leaves it absent.
+
+### Fields
+
+```ts
+type QueuedMessage = {
+  id: string;                 // process-local, "q3"; stable while queued (unqueue keeps the others' ids)
+  text: string;               // as typed: an expanded skill reads "/skill:name args"
+  mode: "steer" | "followUp";
+  ts: number;                 // epoch ms queued (session host clock)
+  images?: number;            // attached images (app prompts)
+  source?: "app" | "tui" | "other"; // session.prompt / typed in that phi's terminal / anything else
+  clientId?: string;          // session.prompt.clientId that queued it
+};
+type SessionSummary = { /* existing fields, plus: */ queue?: QueuedMessage[] };
+type LiveState = { /* existing fields, plus: */ queue?: QueuedMessage[] };
+// The user transcript item that delivered queued messages names them:
+type UserItem = { /* existing fields, plus: */ queueIds?: string[]; clientIds?: string[] };
+```
+
+`queue` rides on `sessions.list` / `session.upsert` summaries, `state` live events and the
+`snapshot` reply's `state`, in delivery order (steering first, then follow-ups). The hub keeps
+entries with a string `id` and `text` and a valid `mode` (at most 50, text capped at 4000 chars)
+and keeps the summary in step with `state` events.
+
+### Requests
+
+```ts
+// session.prompt gains an optional client-chosen id, echoed on the queued entry and the user item:
+{ t: "session.prompt", id, sessionId, text, mode?, images?, clientId?: string }
+// ack when the session was busy and the prompt was queued (else the usual { ok: true }):
+{ t: "ack", re, ok: true, queued: true, queueId: "q3" }
+
+// Send now (Ctrl+Enter): take every queued message, abort the run (shown as aborted, like Escape),
+// send them as ONE prompt (texts joined by a blank line, images kept). Idle or empty: no-op.
+{ t: "session.sendNow", id, sessionId }
+{ t: "ack", re, ok: true, sent: 2 }     // number of queued messages sent (0 = nothing to do)
+
+// Remove one queued message; the others stay queued, in order, under their ids.
+{ t: "session.unqueue", id, sessionId, queueId }
+{ t: "ack", re, ok: true }              // error not_found when it is no longer queued
+```
+
+### Semantics (no gap, no duplicate)
+
+- A queued message stays in `queue` until its user item exists: the session sends the delivered
+  `item.upsert` (kind `user`, `queueIds` = the entries it delivered, `clientIds` their client ids)
+  BEFORE the `state` event with the shorter queue. The app can drop its optimistic bubble on either
+  signal and never shows the message twice or not at all.
+- Send now: the combined user item names every sent entry in `queueIds`; they remain listed until
+  then. Unqueue: the remaining entries keep their ids while they are re-queued.
+- A message that leaves phi's queue without being delivered (the terminal user pressed Escape and
+  the queue went back into the editor) disappears after at most 1 s.
+- `session.prompt` while the session is being transferred fails with `busy` (see "Transfer").
+
+## Command usage (v1 addition)
+
+Additive to protocol v1; hubs since phi 1.4.0-exo.21 (`welcome.host.features` includes
+`"commandsUsage"`). How often each slash command / skill was invoked on this machine, so the app can
+order its quick actions by real use.
+
+```ts
+{ t: "commands.usage", id, sessionId?: string }   // sessionId is accepted and ignored (machine-wide)
+{ t: "commands.usage", re, items: { name: string; uses: number; lastUsedAt: number }[], indexing?: true }
+```
+
+- `name` is `CommandInfo.name` form: `compact`, `skill:use-subs`. Counted from user messages in
+  every stored session on this machine (subagent transcripts excluded) over the last 60 days: a
+  message starting `/name` (a single word, not a path) or an expanded `<skill name="x">` block
+  (counted as `skill:x`). `lastUsedAt` is epoch ms.
+- Sorted by `uses` descending, then `lastUsedAt`; at most 300 items. Cached for 10 minutes.
+- `indexing: true`: the session history index was still building and the counts are partial; ask
+  again later.
+
+## Transfer (v1 addition)
+
+Additive to protocol v1; hubs since phi 1.4.0-exo.21 (`welcome.host.features` includes
+`"transfer"`). Moves a session from this computer to another one in `db device` (the Exowatt devbox
+CLI): syncs the transcript there with `db sync`, verifies the copy over ssh, and, when the app says
+so, ends the session here. The app then resumes it on the target's hub (`session.resume` with the
+returned `sessionFile`'s session id), which needs the target paired. See
+[docs/fork/remote-transfer.md](../../../docs/fork/remote-transfer.md) for setup.
+
+### Requests and replies
+
+```ts
+{ t: "transfer.devices", id }
+{ t: "transfer.devices", re, devices: { alias: string; host?: string; label: string; default?: true }[], error?: string }
+// error: db missing / too old (needs 0.6.8+) / `db device` failed; devices is [] then.
+
+{ t: "session.transfer", id, sessionId, device }     // device = an alias from transfer.devices
+// success, after the copy on the target is verified (the session is NOT closed yet):
+{ t: "ack", re, ok: true,
+  transferId: "tr_…", device: "aws", remoteHost: "devbox",
+  remoteHostname?: string,   // `hostname` on the target
+  remoteHubId?: string,      // the target's ~/.pi/agent/remote/hub-id, to find it among paired hubs
+  remoteCwd: string,         // same path, else the $HOME-relative one, else the target's $HOME
+  cwdFallback?: true,        // remoteCwd is the target's $HOME (the project folder is not there)
+  sessionFile: string }      // the transcript path on the target
+// failure: { t: "ack", re, ok: false, error: { code, message } } with code
+//   busy       — the session is working, is being resumed, or is already being transferred
+//   not_found  — no transcript on disk yet, or an unknown device
+//   internal   — everything else; message is a plain-words reason (unreachable box, sync failed,
+//                the copy there is newer / diverged, cancelled). transfer.progress `code` refines it.
+
+{ t: "session.transfer.finish", id, sessionId, transferId }  // end the session here
+{ t: "ack", re, ok: true }
+// errors: not_found (no such transfer), busy (not verified yet, or the transcript changed here after
+// it was copied: cancel and transfer again), or the close failed (the session is still moved).
+
+{ t: "session.transfer.cancel", id, sessionId, transferId? } // stop; the session stays here
+{ t: "ack", re, ok: true }      // always ok (nothing to cancel is fine)
+```
+
+### Progress (unsolicited, top level — not a `session.event`)
+
+```ts
+{ t: "transfer.progress", transferId, sessionId,
+  phase: "prepare" | "sync" | "verify" | "close",
+  status: "active" | "done" | "failed",
+  detail?: string,   // human step text, or the reason on failed
+  line?: string,     // one output line of the running step (db sync), throttled to 4/s
+  pct?: number,      // 0..100 when a line carries one
+  code?: string }    // on failed: busy | cancelled | expired | changed | close | not_found | setup
+                     //            | unreachable | sync | ahead | diverged | internal
+```
+
+Sent to the app that started the transfer, apps subscribed to the session and apps whose
+`hello.features` include `"transfer"`. Order: `prepare` active/done → `sync` active, lines, done →
+`verify` active, lines, done (the ack follows) → on finish `close` active → done. A failure sends
+one `failed` frame in the phase it happened.
+
+### Semantics
+
+- While a transfer is running or verified, the session refuses `session.prompt` and a prompted
+  `session.resume` with `busy`; it is not closed until `session.transfer.finish`.
+- A verified transfer that is neither finished nor cancelled expires after 15 minutes
+  (`transfer.progress` failed, code `expired`); the session stays here.
+- The target copy must equal the local file (size + sha256). Behind or missing: one more `db sync`
+  pass. Newer there, or same size with different content: refused, nothing is overwritten.
+- ssh to the target: retries at 5 s and 10 s on connection failures, then one
+  `devbox doctor --fix`, then a plain-words failure. `db sync` reporting `<device>  skipped:` is a
+  failure (it exits 0).
+- Finish re-checks that the local transcript did not change, then closes the session here:
+  headless ends its process; an interactive one exits as `/quit` does (session op `close` with
+  `args.transfer: true`). Sessions older than 1.4.0-exo.21 answer `forbidden` (quit it by hand).
+- After finish, `sessions.past` rows for it carry `transferredTo: { device, host?, at }` while it is
+  not live here (persisted in `~/.pi/agent/remote/transfers.json`; cleared when the session
+  registers here again).
+
+## Heliograph relay and mailbox (addition)
+
+The relay path and the mailbox are specified in the Heliograph contract,
+`Exowatt-Labs/heliograph` `docs/PROTOCOL.md` (v1): §2 identities, §4 the hub's links, §5 phone
+streams, §6 end-to-end encryption (Noise NK live channel, Noise N sealed mail, framing) and §7 the
+additions to this protocol. The hub side lives in `src/remote/relay/` (the `proto/` module there is
+a byte-identical copy of the contract's `proto/src`). Summary of what changes here:
+
+- **Transport.** A phone stream through the relay is end-to-end encrypted (Noise
+  `NK_25519_ChaChaPoly_SHA256`, prologue `heliograph/1:<hubId>`); inside it, every logical message
+  is one JSON frame of this protocol. The hub hands the stream to the same connection handler as
+  `/v1/ws`: same `hello` deadline and token check, same 4401 / 4426 closes, same limits and frames.
+  The relay maps the hub's close code onto the phone's WebSocket. A stream whose Noise handshake
+  fails (the phone has a stale or wrong hub key) is closed with 4500 "handshake failed", the code
+  the app uses for an end-to-end crypto failure.
+- **`welcome`**: `host.features` adds `"relay"` and `"mail"` when the hub has Heliograph on, and
+  `relay: { hubKey, phoneKey, urls: string[], person }` (base64url keys; `urls` personal first) is
+  sent after a successful `hello` only, over either path. A phone paired before Heliograph picks
+  it up on its next connection. `host.urls` lists the hub's phone-reachable (Tailscale) URLs, as
+  `phi remote pair` shows them, so a phone paired through the relay alone learns them.
+- **Pairing over the relay**: before `hello` the phone may send
+  `{ t: "pair", id?, code, deviceName?, platform? }`; the hub answers
+  `{ t: "paired", re?, deviceId, token, hubId, name }` or
+  `{ t: "error", re?, code: "invalid_code" | "rate_limited", message }` with `POST /v1/pair`
+  semantics and limits (5 attempts/min per phone address as the relay reports it). The stream stays
+  open and gets a fresh `hello` deadline.
+- **Pairing link v2**:
+  `phiremote://pair?v=2&code=…&name=…&hubId=…&pk=<hub public key>&rk=<relay key>&relay=<url>&relay=<url>&url=<one Tailscale url>`,
+  at most 320 characters (the hub shortens the name, then drops relay URLs after the first, and
+  only then the Tailscale URL to fit). `url` is absent when the hub has no phone-reachable
+  address; such a link pairs through the relay only.
+- **Mail** (relay → hub `{t:"mail", items}`): each item is a sealed
+  `{ v: 1, id, deviceId, token, createdAt, expiresAt, frame }` with `frame` one of
+  `session.prompt`, `session.spawn`, `session.resume`. The hub checks `id`, the device token (as at
+  `hello`) and `expiresAt`, runs the frame through the normal handlers (a prompt's `clientId`
+  defaults to the mail id) and acks `delivered` (`detail` = session id) or `rejected` (`detail`:
+  `undecryptable`, `bad_payload`, `bad_id`, `expired`, `bad_token`, `bad_frame`,
+  `session_offline`, `interrupted`, `timeout`, or the handler's error code such as `bad_request`,
+  `forbidden`, `busy`). Ids are kept 7 days in `mail-seen.json`; a re-delivered id is acked with its
+  first outcome and never runs twice. A prompt also runs once when the app sent it live and mailed
+  it (its live ack was late): a mailed prompt whose id was already a live `clientId` is acked
+  `delivered` without running, and a live prompt whose `clientId` already ran (or is running) as
+  mail is acked without being forwarded. Mail is pushed as soon as a link comes up, so right after
+  a hub start a mailed prompt waits up to 10 s for its session to re-register before it is
+  rejected `session_offline`.

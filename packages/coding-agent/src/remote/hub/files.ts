@@ -7,12 +7,15 @@ import { randomBytes } from "node:crypto";
 import {
 	appendFileSync,
 	chmodSync,
+	copyFileSync,
 	existsSync,
+	fstatSync,
 	lstatSync,
 	readdirSync,
 	readFileSync,
 	renameSync,
 	statSync,
+	truncateSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -27,6 +30,8 @@ import {
 	hubJsonPath,
 	hubLockPath,
 	hubLogPath,
+	mailSeenPath,
+	relayJsonPath,
 } from "../paths.ts";
 
 export function readJsonFile<T>(path: string): T | undefined {
@@ -82,6 +87,8 @@ export function secureRemoteDir(): string {
 		hubLockPath(),
 		devicesJsonPath(),
 		apnsJsonPath(),
+		relayJsonPath(),
+		mailSeenPath(),
 		hubLogPath(),
 		headlessLogPath(),
 		`${headlessLogPath()}.1`,
@@ -133,6 +140,28 @@ export class RotatingLog {
 		} catch {
 			// Logging must never take the hub down.
 		}
+	}
+}
+
+/**
+ * Bound a log file that is some process's open stderr (hub.log under launchd / systemd / `phi
+ * remote start`, all opened for append). It cannot be renamed like RotatingLog does, because the
+ * writer keeps its descriptor; once past `maxBytes` it is copied to `<path>.1` and truncated
+ * (logrotate's copytruncate), and append-mode writes continue at the new end. Only acts when `fd`
+ * really is that file. Returns whether it rotated. Never throws.
+ */
+export function capLogFile(path: string, maxBytes: number, fd = 2): boolean {
+	try {
+		const file = statSync(path);
+		if (file.size <= maxBytes) return false;
+		const out = fstatSync(fd);
+		if (out.ino !== file.ino || out.dev !== file.dev) return false;
+		copyFileSync(path, `${path}.1`);
+		restrictFileMode(`${path}.1`);
+		truncateSync(path, 0);
+		return true;
+	} catch {
+		return false;
 	}
 }
 

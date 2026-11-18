@@ -403,7 +403,7 @@ pi.on("session_before_auto_compact", async (event, ctx) => {
 
 ### ui_prompt_start / ui_prompt_end
 
-Notification-only lifecycle events for blocking user-facing extension UI prompts. They fire around `ctx.ui.select()`, `ctx.ui.confirm()`, `ctx.ui.input()`, `ctx.ui.editor()`, and `ctx.ui.custom()` so host/status integrations can report "waiting for user" instead of just "running". This covers every dialog opened through an extension `ctx.ui`, including phi's built-in extensions (MCP elicitation, `/hub`, `/loop`) and RPC-mode dialogs; phi's own interactive selectors such as `/model` and `/settings`, and the startup project-trust prompt, are not extension prompts and do not emit them. Without a UI (print mode) no prompt is shown and nothing fires.
+Notification-only lifecycle events for blocking user-facing extension UI prompts. They fire around `ctx.ui.select()`, `ctx.ui.confirm()`, `ctx.ui.input()`, `ctx.ui.editor()`, `ctx.ui.custom()`, and `ctx.ui.runInTerminal()` (kind `custom`, title `terminal`) so host/status integrations can report "waiting for user" instead of just "running". This covers every dialog opened through an extension `ctx.ui`, including phi's built-in extensions (MCP elicitation, `/hub`, `/loop`) and RPC-mode dialogs; phi's own interactive selectors such as `/model` and `/settings`, and the startup project-trust prompt, are not extension prompts and do not emit them. Without a UI (print mode) no prompt is shown and nothing fires.
 
 Nested or overlapping prompts are coalesced into one outer waiting span. Handlers are invoked best-effort and are not awaited before showing or closing the prompt.
 
@@ -508,6 +508,25 @@ content in both modes. See [Tool Display](tool-display.md).
 Writing `renderResult` yourself is still better than the fallback when the result has a natural
 summary; read `options.collapsedLines` so a compact renderer honors the user's setting, and
 `options.display` / `context.display` (`"minimal" | "compact"`) to honor the collapsed density.
+
+<a id="ctxuiruninterminal"></a>
+
+### ctx.ui.runInTerminal()
+
+Hands the terminal to a full-screen program, the way the external editor does: the TUI stops (raw mode off, input released, cursor shown), `run()` is awaited, and the TUI is restored and fully redrawn even when `run()` rejects. Spawn the program with `stdio: "inherit"` and without `detached`, so it is the terminal's foreground job. phi ignores `SIGINT` while it runs, handoffs are serialized, and each emits `ui_prompt_start`/`ui_prompt_end`. Only the interactive terminal UI provides the method; in RPC, JSON and print modes it is `undefined`.
+
+```typescript
+if (ctx.ui.runInTerminal) {
+  const code = await ctx.ui.runInTerminal(
+    () =>
+      new Promise<number | null>((resolve) => {
+        spawn("htop", [], { stdio: "inherit" }).once("exit", resolve);
+      }),
+  );
+}
+```
+
+The built-in `inline_display` tool uses it for interactive Contract apps; see [Inline Display](inline-display.md).
 
 <a id="examples-reference"></a>
 <a id="use-examples-as-the-implementation-reference"></a>

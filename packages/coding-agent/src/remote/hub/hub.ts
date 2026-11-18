@@ -8,6 +8,8 @@
  *   every Tailscale IPv4 (or `--bind`). Phones pair with one-time codes, then authenticate each
  *   socket with a device token in the first `hello` frame.
  * - Headless sessions (`session.spawn`) and APNs pushes on working → idle.
+ * - Heliograph (../relay/): outbound links to the relay, whose phone streams reach the same
+ *   connection handler as a Tailscale WebSocket, plus the relay's mailbox.
  */
 
 import { randomBytes } from "node:crypto";
@@ -23,23 +25,43 @@ import {
 } from "node:fs";
 import { connect as connectIpc, createServer as createIpcServer, type Socket } from "node:net";
 import { homedir, type NetworkInterfaceInfo } from "node:os";
-import { basename } from "node:path";
-import { getSessionsDir, VERSION } from "../../config.ts";
-import { headlessLogPath, hubIdPath, hubJsonPath, hubLockPath, hubSocketPath } from "../paths.ts";
+import { basename, dirname, join } from "node:path";
+import { getAgentDir, getSessionsDir, VERSION } from "../../config.ts";
+import {
+	headlessLogPath,
+	hubIdPath,
+	hubJsonPath,
+	hubLockPath,
+	hubLogPath,
+	hubSocketPath,
+	transfersJsonPath,
+} from "../paths.ts";
 import {
 	type CommandInfo,
 	type ControlToHub,
+	type CtlSessionsData,
+	type CtlSnapshotData,
+	type CtlSpawnData,
 	type DeviceInfo,
 	type HubToControl,
 	type HubToSession,
 	type LiveEvent,
+	type OverseerBoardData,
 	type PairInfo,
 	type PastSession,
 	type PromptImage,
 	type PromptMode,
+	type QueuedMessage,
 	REMOTE_DEFAULT_PORT,
 	REMOTE_FEATURE_SUBAGENTS,
+	REMOTE_FEATURE_TRANSFER,
+	REMOTE_HOST_FEATURE_COMMANDS_USAGE,
 	REMOTE_HOST_FEATURE_HISTORY,
+	REMOTE_HOST_FEATURE_MAIL,
+	REMOTE_HOST_FEATURE_OVERSEER,
+	REMOTE_HOST_FEATURE_QUEUE,
+	REMOTE_HOST_FEATURE_RELAY,
+	REMOTE_HOST_FEATURE_WAITS,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
 	type RemoteErrorCode,
@@ -47,11 +69,30 @@ import {
 	type SessionOpReplyData,
 	type SessionStatus,
 	type SessionSummary,
+	type TranscriptItem,
+	type TransferPhase,
+	type TransferProgress,
+	type TransferResult,
+	type WaitView,
 } from "../protocol.ts";
+import { CaptureSocket, type MailState, type OpenedMail } from "../relay/mail.ts";
+import { HubRelay, type HubRelayOptions } from "../relay/service.ts";
+import type { RelayStream } from "../relay/stream.ts";
 import { ApnsClient, type PushAlert, type PushSender } from "./apns.ts";
+import { CommandUsageCache } from "./command-usage.ts";
+import { ConnLog, formatAddr, formatDuration, logValue, plainIp } from "./conn-log.ts";
 import { DeviceStore } from "./devices.ts";
-import { RotatingLog, readJsonFile, removeFile, secureRemoteDir, writeJsonFile, writePrivateFile } from "./files.ts";
 import {
+	capLogFile,
+	RotatingLog,
+	readJsonFile,
+	removeFile,
+	secureRemoteDir,
+	writeJsonFile,
+	writePrivateFile,
+} from "./files.ts";
+import {
+	type AppConnectionInfo,
 	CLOSE_PROTOCOL_MISMATCH,
 	CLOSE_UNAUTHORIZED,
 	type HubControlOp,
@@ -71,20 +112,27 @@ import {
 import { createHttpLiteServer, type HttpHead, type HttpReply, type HttpRequest } from "./http.ts";
 import { type ModelCatalog, PhiModelCatalog } from "./models.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
-import { displayHostname, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
+import { displayHostname, isTailscaleIPv4, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
+import { boardData, boardThreads, countThreads, OverseerIndex, registryLink } from "./overseers.ts";
 import { PairCodes, RateLimiter } from "./pairing.ts";
 import { mergeRecentCwds, readRecentSessionCwds } from "./recent-cwds.ts";
 import {
+	filterThreadEnv,
 	type HeadlessChild,
 	HeadlessManager,
 	isSafeModelArg,
 	isSpawnThinkingLevel,
 	type PhiInvocation,
 	resolveResumeCwd,
+	resolveSpawnCwd,
+	SPAWN_NAME_MAX,
+	SPAWN_SYSTEM_PROMPT_MAX,
+	type SpawnArgsOptions,
 	type SpawnModelOptions,
 	validateSpawnCwd,
 } from "./spawn.ts";
-import { acceptWebSocket, CLOSE_GOING_AWAY, type WsConnection } from "./ws.ts";
+import { fileDigest, loadDevices, runTransfer, type TransferEnv, toTransferDevice } from "./transfer.ts";
+import { type AppSocket, acceptWebSocket, CLOSE_GOING_AWAY } from "./ws.ts";
 
 export interface HubOptions {
 	/** HTTP port; 0 picks an ephemeral port (tests). Default 7717. */
@@ -98,6 +146,13 @@ export interface HubOptions {
 	version?: string;
 	/** Directory with persisted sessions, for `cwds.recent` and session history. */
 	sessionsDir?: string;
+	/**
+	 * Overseer registry files, for overseer summaries and `overseer.board`. Default: `overseer` next to
+	 * `sessionsDir` when that is set, else `<agentDir>/overseer`.
+	 */
+	overseerDir?: string;
+	/** Fallback poll of `overseerDir` besides fs.watch (default 5 s). */
+	overseerPollMs?: number;
 	/** `sessions.past` refreshes the history index first when it is older than this (default 2 s). */
 	historyMaxAgeMs?: number;
 	/**
@@ -106,6 +161,8 @@ export interface HubOptions {
 	 * and resuming one of them before it does would start a second process on its file.
 	 */
 	resumeLiveGraceMs?: number;
+	/** How long after the hub starts a mailed prompt waits for its session to re-register (tests: 0). */
+	mailSessionGraceMs?: number;
 	pingIntervalMs?: number;
 	helloTimeoutMs?: number;
 	requestTimeoutMs?: number;
@@ -140,7 +197,52 @@ export interface HubOptions {
 	/** Called when a local client asks the hub to shut down. Default: `stop()`. */
 	onShutdownRequested?: () => void;
 	log?: (line: string) => void;
+	/** App-connection log lines of one kind from one IP within this window are folded (default 1 s). */
+	connLogWindowMs?: number;
+	/** `session.transfer` tool lookup / timeouts (tests point it at fake `db` / `ssh`). */
+	transferEnv?: TransferEnv;
+	/** A verified transfer not finished or cancelled within this long is released (default 15 min). */
+	transferExpiryMs?: number;
+	/** Where `transferredTo` records are kept (default `<remote dir>/transfers.json`). */
+	transfersPath?: string;
+	/**
+	 * Heliograph relay. Default: on per relay.json and the environment (`PHI_REMOTE_RELAY=0` or
+	 * `PI_OFFLINE` turn it off). `false` leaves it out entirely; an object overrides its I/O (tests).
+	 */
+	relay?:
+		| false
+		| Partial<
+				Pick<
+					HubRelayOptions,
+					"env" | "configPath" | "mailSeenPath" | "socketFactory" | "fetchJson" | "timing" | "person" | "now"
+				>
+		  >;
 }
+
+/** A `session.transfer` in progress (`running`) or verified and waiting for finish / cancel. */
+interface TransferState {
+	id: string;
+	sessionId: string;
+	device: string;
+	host: string;
+	stage: "running" | "verified" | "closing";
+	abort: AbortController;
+	/** The app that started it: always gets its progress. */
+	client: AppClient;
+	sessionFile: string;
+	/** Transcript digest the target verified. */
+	local?: { size: number; sha: string };
+	phase: TransferPhase;
+	expiry?: NodeJS.Timeout;
+	/** Last `line` progress frame sent (throttle). */
+	lastLineAt: number;
+	pendingLine?: { line: string; pct?: number; timer: NodeJS.Timeout };
+}
+
+/** `transferredTo` records by session id, at most this many (oldest dropped). */
+const MAX_TRANSFER_RECORDS = 500;
+/** Progress `line` frames per transfer: at most one per this many ms (the last one always goes). */
+const TRANSFER_LINE_INTERVAL_MS = 250;
 
 export class HubAlreadyRunningError extends Error {
 	readonly pid: number | undefined;
@@ -175,10 +277,38 @@ interface SessionEntry {
 	pushTimer?: NodeJS.Timeout;
 	/** An app aborted the current run; the coming working → idle must not push. */
 	abortRequested?: boolean;
+	/** `threadCounts` of the last `session.upsert` broadcast ("" when it was not an overseer). */
+	overseerKey?: string;
+}
+
+/** Where an app connection comes from, as hub.log tells it. */
+interface ClientPeer {
+	/** ConnLog throttle key: the phone's IP (relay streams: `relay:<ip or node>`). */
+	logKey: string;
+	/** `from 100.64.0.5:53122` or `via relay <node>`. */
+	from: string;
+	/** The rest of the `app #N ...` connect line. */
+	connected: string;
+	/** Set for a Heliograph relay stream. */
+	relay?: { node: string; ip?: string };
 }
 
 interface AppClient {
-	ws: WsConnection;
+	ws: AppSocket;
+	peer: ClientPeer;
+	/** Per-hub sequence number, ties the log lines of one connection together. */
+	conn: number;
+	/** Epoch ms of the upgrade. */
+	acceptedAt: number;
+	/** `performance.now()` at the upgrade, for the time to `welcome`. */
+	acceptedMono: number;
+	/** `dev_x "name"` once authenticated; kept after a revoke so the close line still names it. */
+	label?: string;
+	deviceName?: string;
+	/** A hello failure was logged; the close line would only repeat it. */
+	failLogged?: boolean;
+	/** Paired over the relay on this stream (the app usually closes it and says hello on a new one). */
+	paired?: string;
 	deviceId?: string;
 	/** `?v=` query parameter of the upgrade request, if any. */
 	protocolParam?: string;
@@ -189,9 +319,26 @@ interface AppClient {
 	features: Set<string>;
 }
 
-interface Waiter {
-	client: AppClient;
-	re: string;
+/** What a spawn or resume settles with. */
+interface SpawnSettled {
+	sessionId: string;
+	/** Folder fields of an app's `ack` (resumes only; a fresh spawn's ack has none). */
+	ackCwd?: AckCwd;
+	/** The folder the session runs in. */
+	cwd: string;
+	pid?: number;
+}
+
+/**
+ * Who is answered when a spawn or resume settles: an app request (`ack`) or a control request
+ * (`ctl.reply`). Called once, with an error or with the settled session.
+ */
+type Waiter = (error: RemoteError | undefined, settled?: SpawnSettled) => void;
+
+/** The answer to one control-wire request (`ctl.reply`); only the first call is sent. */
+interface CtlReply {
+	ok(data?: unknown): void;
+	fail(error: RemoteError): void;
 }
 
 interface PendingSpawn {
@@ -226,6 +373,11 @@ interface PendingResume {
 
 const ACK_FRAMES = new Set([
 	"session.prompt",
+	"session.sendNow",
+	"session.unqueue",
+	"session.transfer",
+	"session.transfer.finish",
+	"session.transfer.cancel",
 	"session.abort",
 	"session.setModel",
 	"session.setThinking",
@@ -243,6 +395,9 @@ const SPAWN_GRACE_PER_PENDING_MS = 1000;
 /** Requests a subagent session does not take. */
 const SUBAGENT_UNSUPPORTED = new Set([
 	"session.close",
+	"session.transfer",
+	"session.sendNow",
+	"session.unqueue",
 	"models.list",
 	"session.setModel",
 	"session.setThinking",
@@ -259,6 +414,9 @@ const PRE_AUTH_MAX_MESSAGE = 64 * 1024;
 /** Largest frame after `hello` (contract: 12 MiB, prompts may carry images). */
 const MAX_MESSAGE = 12 * 1024 * 1024;
 const DEFAULT_MAX_PENDING_AUTH = 32;
+/** hub.log is copied to hub.log.1 and truncated past this size, checked every 64 KiB logged. */
+const HUB_LOG_MAX_BYTES = 5 * 1024 * 1024;
+const HUB_LOG_CHECK_BYTES = 64 * 1024;
 /**
  * hub.sock listen backlog: a burst of headless children (hundreds spawned at once) connects while
  * the hub is still busy spawning. The kernel clamps it (`somaxconn`: 128 on macOS, 4096 on current
@@ -277,8 +435,78 @@ const PAST_MAX_LIMIT = 200;
 const PAST_MAX_QUERY = 200;
 const HISTORY_MAX_AGE_MS = 2000;
 const RESUME_LIVE_GRACE_MS = 10_000;
+/** The peer key of the virtual client a mail frame runs as. */
+const MAIL_PEER_KEY = "relay:mail";
+/** Live prompt clientIds kept for mail dedup: as long as a mail item can live (contract §3), at most this many. */
+const LIVE_PROMPT_IDS_TTL_MS = 24 * 60 * 60 * 1000;
+const LIVE_PROMPT_IDS_MAX = 5000;
 /** Stored transcripts read at once (each may parse a large part of a big session file). */
 const MAX_TRANSCRIPT_READS = 2;
+/** Keepalive ping to each app WebSocket; 3 missed pongs drop it (30 s). */
+const PING_INTERVAL_MS = 10_000;
+/** A mail frame (spawn, resume, prompt) gets this long to be acked by its handler. */
+const MAIL_EXEC_TIMEOUT_MS = 120_000;
+/** The pairing link (QR) must stay this short to scan reliably (contract §7). */
+export const PAIR_LINK_MAX_LENGTH = 320;
+
+/**
+ * Pairing link v2 (contract §7): `v=2&code&name&hubId&pk&rk&relay…&url`, kept to
+ * PAIR_LINK_MAX_LENGTH characters. URLs keep `:` and `/` unescaped (both are valid in a query).
+ * To fit, the name is shortened first (the app learns it on pairing), then relay URLs after the
+ * first go (the app learns them from `welcome.relay`), and only then the Tailscale URL (a link
+ * without `url` pairs through the relay only; the app learns the URLs from `welcome.host.urls`).
+ */
+export function buildPairLinkV2(info: {
+	code: string;
+	name: string;
+	hubId: string;
+	pk: string;
+	rk: string;
+	relays: readonly string[];
+	url?: string;
+}): string {
+	const enc = (value: string) => encodeURIComponent(value).replace(/%3A/gi, ":").replace(/%2F/gi, "/");
+	const build = (name: string, relays: readonly string[], url: string | undefined) =>
+		`phiremote://pair?${[
+			"v=2",
+			`code=${enc(info.code)}`,
+			`name=${enc(name)}`,
+			`hubId=${enc(info.hubId)}`,
+			`pk=${enc(info.pk)}`,
+			`rk=${enc(info.rk)}`,
+			...relays.map((relay) => `relay=${enc(relay)}`),
+			...(url ? [`url=${enc(url)}`] : []),
+		].join("&")}`;
+	let name = info.name;
+	let relays = [...info.relays];
+	let url = info.url;
+	let link = build(name, relays, url);
+	while (link.length > PAIR_LINK_MAX_LENGTH && name.length > 1) {
+		name = name.slice(0, Math.max(1, name.length - Math.max(1, Math.ceil((link.length - PAIR_LINK_MAX_LENGTH) / 3))));
+		link = build(name, relays, url);
+	}
+	while (link.length > PAIR_LINK_MAX_LENGTH && relays.length > 1) {
+		relays = relays.slice(0, -1);
+		link = build(name, relays, url);
+	}
+	if (link.length > PAIR_LINK_MAX_LENGTH && url) {
+		url = undefined;
+		link = build(name, relays, url);
+	}
+	return link;
+}
+
+/** The one Tailscale URL a v2 link carries: the first Tailscale IP URL, else the first URL. */
+export function pairLinkTailscaleUrl(urls: readonly string[]): string | undefined {
+	const host = (url: string) => {
+		try {
+			return new URL(url).hostname;
+		} catch {
+			return "";
+		}
+	};
+	return urls.find((url) => isTailscaleIPv4(host(url))) ?? urls[0];
+}
 
 export function buildPairLink(info: { code: string; name: string; hubId: string; urls: readonly string[] }): string {
 	const parts = [
@@ -398,6 +626,12 @@ export class Hub {
 	/** `session.resume`s in progress by session id; a second resume of one session joins the first. */
 	private readonly resumes = new Map<string, PendingResume>();
 	private readonly history: SessionHistoryIndex;
+	private readonly overseers: OverseerIndex;
+	private readonly commandUsage: CommandUsageCache;
+	/** `session.transfer`s by session id. */
+	private readonly transfers = new Map<string, TransferState>();
+	private transferSeq = 0;
+	private transferredTo: Record<string, { device: string; host?: string; at: number }> | undefined;
 	private transcriptReads = 0;
 	private readonly transcriptQueue: (() => void)[] = [];
 	private readonly spawnGraceMs: number;
@@ -411,7 +645,15 @@ export class Hub {
 	private reqSeq = 0;
 	private lockHeld = false;
 	private stopping: Promise<void> | undefined;
+	/** The first history index build and overseer registry scan that `start()` began; see `indexed()`. */
+	private firstScans: Promise<void> | undefined;
 	private readonly log: (line: string) => void;
+	private readonly connLog: ConnLog;
+	private connSeq = 0;
+	/** Heliograph: links to the relay, its phone streams and mail (undefined with `relay: false`). */
+	private relay: HubRelay | undefined;
+	/** clientIds of live `session.prompt`s, so a mailed copy of one is not run again (contract §8). */
+	private readonly livePromptIds = new Map<string, { sessionId: string; at: number }>();
 
 	constructor(options: HubOptions = {}) {
 		this.opts = options;
@@ -428,6 +670,14 @@ export class Hub {
 			sessionsDir: options.sessionsDir ?? getSessionsDir(),
 			log: (line) => this.log(line),
 		});
+		this.commandUsage = new CommandUsageCache(this.history);
+		this.overseers = new OverseerIndex({
+			// Next to the sessions folder (both live in the agent dir; tests point sessionsDir at a temp dir).
+			dir:
+				options.overseerDir ??
+				(options.sessionsDir ? join(dirname(options.sessionsDir), "overseer") : join(getAgentDir(), "overseer")),
+			log: (line) => this.log(line),
+		});
 		this.pairLimiter = new RateLimiter(options.pairRateLimit?.limit ?? 5, options.pairRateLimit?.windowMs ?? 60_000);
 		if (options.pushSender) {
 			this.apns = undefined;
@@ -439,11 +689,22 @@ export class Hub {
 			this.pushSender = apns.send;
 			this.pushEnabled = options.pushEnabled ?? (() => apns.config() !== undefined);
 		}
-		this.log =
-			options.log ??
-			((line: string) => {
-				process.stderr.write(`[${new Date().toISOString()}] ${line}\n`);
-			});
+		if (options.log) {
+			this.log = options.log;
+		} else {
+			// stderr is hub.log under launchd / systemd / `phi remote start`; keep it bounded.
+			let sinceCheck = Number.POSITIVE_INFINITY;
+			this.log = (line: string) => {
+				const text = `[${new Date().toISOString()}] ${line}\n`;
+				if (sinceCheck > HUB_LOG_CHECK_BYTES) {
+					sinceCheck = 0;
+					capLogFile(hubLogPath(), HUB_LOG_MAX_BYTES);
+				}
+				sinceCheck += text.length;
+				process.stderr.write(text);
+			};
+		}
+		this.connLog = new ConnLog((line) => this.log(line), { windowMs: options.connLogWindowMs });
 	}
 
 	/** Addresses currently listening. */
@@ -484,19 +745,64 @@ export class Hub {
 		this.writeHubJson();
 		// Warm the session history index in the background; `sessions.past` answers with what it has
 		// (and `indexing: true`) until the first build is done.
-		this.history
+		const historyBuilt = this.history
 			.refresh()
 			.catch((error: unknown) =>
 				this.log(`history index failed: ${error instanceof Error ? error.message : String(error)}`),
 			);
+		// Overseer registry files: a change re-publishes that overseer's summary (threadCounts).
+		const overseersScanned = this.overseers.watch(
+			(ids) => {
+				for (const id of ids) this.syncOverseer(id);
+			},
+			{ pollMs: this.opts.overseerPollMs },
+		);
+		this.firstScans = Promise.all([historyBuilt, overseersScanned]).then(
+			() => undefined,
+			(error: unknown) => this.log(`overseer registry scan failed: ${String(error)}`),
+		);
 		if (!this.explicitBinds) {
 			this.rescanTimer = setInterval(() => void this.rescan(), this.opts.rescanIntervalMs ?? 30_000);
 			this.rescanTimer.unref?.();
 		}
 		this.log(`hub ${this.hubId} listening on ${this.binds.map((b) => `${b}:${this.port}`).join(", ")}`);
+		this.startRelay();
 	}
 
-	stop(): Promise<void> {
+	/** Heliograph links, after the listeners: the relay can never keep the hub from starting. */
+	private startRelay(): void {
+		if (this.opts.relay === false) return;
+		try {
+			this.relay = new HubRelay({
+				...this.opts.relay,
+				hubId: this.hubId,
+				name: this.hostname,
+				version: this.version,
+				log: (line) => this.log(line),
+				preAuthMaxMessage: PRE_AUTH_MAX_MESSAGE,
+				onStream: (stream) => this.onRelayStream(stream),
+				verifyDevice: (deviceId, token) => this.devices.verify(token)?.id === deviceId,
+				executeMail: (mail) => this.executeMail(mail),
+			});
+			this.relay.start();
+		} catch (error) {
+			this.log(`relay: could not start: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	/**
+	 * Resolves once the background work `start()` began is done: the first session history index build
+	 * (`sessions.past` stops answering `indexing: true`) and the first overseer registry scan (summaries
+	 * carry the registry's `threadCounts`). Never rejects; failures are logged. For callers that need a
+	 * complete view at once, such as tests, rather than one that fills in.
+	 */
+	indexed(): Promise<void> {
+		return this.firstScans ?? Promise.resolve();
+	}
+
+	/** Stop the hub; `reason` (a signal, a local shutdown request) goes to hub.log first. */
+	stop(reason?: string): Promise<void> {
+		if (!this.stopping && reason) this.log(`hub stopping (${reason})`);
 		this.stopping ??= this.doStop();
 		return this.stopping;
 	}
@@ -518,16 +824,24 @@ export class Hub {
 		const shuttingDown: RemoteError = { code: "internal", message: "hub is shutting down" };
 		for (const pending of this.pendingSpawns.values()) {
 			clearTimeout(pending.timer);
-			this.ackWaiters(pending.waiters, shuttingDown);
+			this.settleWaiters(pending.waiters, shuttingDown);
 		}
 		this.pendingSpawns.clear();
 		for (const resume of this.resumes.values()) {
-			this.ackWaiters(resume.waiters, shuttingDown);
+			this.settleWaiters(resume.waiters, shuttingDown);
 			resume.wake?.();
 		}
 		this.resumes.clear();
+		for (const transfer of this.transfers.values()) {
+			transfer.abort.abort();
+			if (transfer.expiry) clearTimeout(transfer.expiry);
+			if (transfer.pendingLine) clearTimeout(transfer.pendingLine.timer);
+		}
+		this.transfers.clear();
 		const historyClosed = this.history.close();
+		const overseersClosed = this.overseers.close();
 		for (const client of this.clients) client.ws.close(CLOSE_GOING_AWAY, "hub shutting down");
+		this.relay?.stop();
 		for (const entry of this.sessions.values()) {
 			if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
 			if (entry.pushTimer) clearTimeout(entry.pushTimer);
@@ -538,6 +852,7 @@ export class Hub {
 		}
 		for (const socket of this.ctlSockets) socket.end();
 		await historyClosed;
+		await overseersClosed;
 		await this.headless?.stopAll();
 		await this.closeServers();
 		for (const client of this.clients) client.ws.terminate();
@@ -777,15 +1092,61 @@ export class Hub {
 			reply.json(400, { error: "bad_request" });
 			return;
 		}
-		if (!this.pairCodes.redeem(body.code)) {
+		const paired = this.redeemPairing(body, `from ${ip}`);
+		if (!paired) {
 			reply.json(401, { error: "invalid_code" });
 			return;
 		}
+		reply.json(200, paired);
+	}
+
+	/**
+	 * Redeem a pairing code and create the device (`/v1/pair` and the relay's `pair` frame). The app
+	 * races both paths with the same code: `redeem` is synchronous and single use, so exactly one of
+	 * them gets a device and the other `invalid_code`.
+	 */
+	private redeemPairing(
+		body: Record<string, unknown>,
+		where: string,
+	): { deviceId: string; token: string; hubId: string; name: string } | undefined {
+		if (!this.pairCodes.redeem(body.code)) return undefined;
 		const name = oneLine(str(body.deviceName) ?? "", 80) || "iPhone";
 		const platform = oneLine(str(body.platform) ?? "", 20) || "ios";
 		const { device, token } = this.devices.add(name, platform);
-		this.log(`paired device "${device.name}" (${device.id}) from ${ip}`);
-		reply.json(200, { deviceId: device.id, token, hubId: this.hubId, name: this.hostname });
+		this.log(`paired device "${device.name}" (${device.id}) ${where}`);
+		return { deviceId: device.id, token, hubId: this.hubId, name: this.hostname };
+	}
+
+	/**
+	 * `{t:"pair"}` on a relay stream before `hello` (contract §6.1): `/v1/pair` semantics and limits,
+	 * answered with `paired` or `error` (`invalid_code`, `rate_limited`); the stream stays open for
+	 * `hello`, which gets a fresh deadline.
+	 */
+	private relayPair(client: AppClient, frame: Record<string, unknown>): void {
+		const relay = client.peer.relay as NonNullable<ClientPeer["relay"]>;
+		const re = str(frame.id);
+		const answer = (body: Record<string, unknown>) =>
+			client.ws.send(JSON.stringify({ ...body, ...(re !== undefined ? { re } : {}) }));
+		if (!this.pairLimiter.take(`relay:${relay.ip ?? "?"}`)) {
+			this.connLog.line("fail", client.peer.logKey, `app #${client.conn} pairing rate limited ${client.peer.from}`);
+			answer({ t: "error", code: "rate_limited", message: "too many pairing attempts; wait a minute" });
+			return;
+		}
+		const paired = typeof frame.code === "string" ? this.redeemPairing(frame, client.peer.from) : undefined;
+		if (!paired) {
+			this.connLog.line(
+				"fail",
+				client.peer.logKey,
+				`app #${client.conn} pairing refused ${client.peer.from}: invalid code`,
+			);
+			answer({ t: "error", code: "invalid_code", message: "invalid or expired pairing code" });
+			return;
+		}
+		answer({ t: "paired", ...paired });
+		// The app normally closes this stream now and says hello on a fresh one (a normal close,
+		// logged as `after pairing`); hello on this stream is still allowed, with a new deadline.
+		client.paired = paired.deviceId;
+		this.armHelloTimer(client);
 	}
 
 	private onUpgrade(head: HttpHead, socket: Socket, rest: Buffer): void {
@@ -798,43 +1159,131 @@ export class Hub {
 		}
 	}
 
+	/** Unauthenticated connections waiting for `hello`; capped because each holds memory until then. */
+	private pendingAuth(): number {
+		let pending = 0;
+		for (const c of this.clients) if (!c.deviceId) pending++;
+		return pending;
+	}
+
 	private upgrade(req: HttpHead, socket: Socket, head: Buffer): void {
 		const target = requestTarget(req.url);
-		const refuse = (status: string) => {
+		const ip = plainIp(socket.remoteAddress);
+		const from = formatAddr(socket.remoteAddress, socket.remotePort);
+		const refuse = (status: string, why: string) => {
+			this.connLog.line("fail", ip, `app upgrade refused from ${from}: ${status} (${why})`);
 			socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 			setTimeout(() => socket.destroy(), 2000).unref();
 		};
 		if (target?.path !== "/v1/ws") {
-			refuse("404 Not Found");
+			refuse("404 Not Found", "not /v1/ws");
 			return;
 		}
-		let pendingAuth = 0;
-		for (const c of this.clients) if (!c.deviceId) pendingAuth++;
+		const pendingAuth = this.pendingAuth();
 		if (pendingAuth >= (this.opts.maxPendingAuth ?? DEFAULT_MAX_PENDING_AUTH)) {
-			// Unauthenticated sockets hold memory until their hello deadline; cap how many may wait.
-			refuse("503 Service Unavailable");
+			refuse("503 Service Unavailable", `${pendingAuth} sockets already waiting for hello`);
 			return;
 		}
 		const ws = acceptWebSocket(req, socket, head, {
-			pingIntervalMs: this.opts.pingIntervalMs ?? 20_000,
+			pingIntervalMs: this.opts.pingIntervalMs ?? PING_INTERVAL_MS,
 			maxMessageBytes: PRE_AUTH_MAX_MESSAGE,
 		});
-		if (!ws) return;
+		if (!ws) {
+			this.connLog.line("fail", ip, `app upgrade refused from ${from}: bad WebSocket handshake`);
+			return;
+		}
+		this.attachClient(
+			ws,
+			{
+				logKey: ip,
+				from: `from ${from}`,
+				connected: `connected from ${from} on ${formatAddr(ws.localAddress, ws.localPort)}`,
+			},
+			target.query.get("v") ?? target.query.get("protocol") ?? undefined,
+		);
+	}
+
+	/**
+	 * A phone stream through the Heliograph relay: the same connection handling as a WebSocket
+	 * (hello deadline, pending-auth cap, frames, limits), logged `via relay <node>`.
+	 */
+	private onRelayStream(stream: RelayStream): void {
+		const node = stream.relayNode;
+		const ip = stream.remoteAddress || undefined;
+		const logKey = `relay:${ip ?? node}`;
+		if (this.stopping) {
+			stream.close(CLOSE_GOING_AWAY, "hub shutting down");
+			return;
+		}
+		const pendingAuth = this.pendingAuth();
+		if (pendingAuth >= (this.opts.maxPendingAuth ?? DEFAULT_MAX_PENDING_AUTH)) {
+			this.connLog.line(
+				"fail",
+				logKey,
+				`app stream refused via relay ${node}: ${pendingAuth} connections already waiting for hello`,
+			);
+			stream.close(1013, "try again later");
+			return;
+		}
+		this.attachClient(stream, {
+			logKey,
+			from: `via relay ${node}`,
+			connected: `connected via relay ${node}${ip ? ` from ${ip}` : ""}`,
+			relay: { node, ...(ip ? { ip } : {}) },
+		});
+	}
+
+	/** (Re)start the `hello` deadline of an unauthenticated connection. */
+	private armHelloTimer(client: AppClient): void {
+		if (client.helloTimer) clearTimeout(client.helloTimer);
+		const helloTimeoutMs = this.opts.helloTimeoutMs ?? 5000;
+		client.helloTimer = setTimeout(() => {
+			if (!client.deviceId)
+				this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", `no hello in ${helloTimeoutMs}ms`);
+		}, helloTimeoutMs);
+	}
+
+	/** One app connection, from a WebSocket or a relay stream: everything after the transport. */
+	private attachClient(ws: AppSocket, peer: ClientPeer, protocolParam?: string): AppClient {
 		const client: AppClient = {
 			ws,
-			protocolParam: target.query.get("v") ?? target.query.get("protocol") ?? undefined,
+			peer,
+			conn: ++this.connSeq,
+			acceptedAt: Date.now(),
+			acceptedMono: performance.now(),
+			protocolParam,
 			subs: new Map(),
 			focus: null,
 			features: new Set(),
 		};
+		const ip = peer.logKey;
 		this.clients.add(client);
-		client.helloTimer = setTimeout(() => {
-			if (!client.deviceId) ws.close(CLOSE_UNAUTHORIZED, "hello required");
-		}, this.opts.helloTimeoutMs ?? 5000);
+		this.connLog.line("connect", ip, `app #${client.conn} ${peer.connected}`);
+		this.armHelloTimer(client);
 		ws.on("message", (data) => this.onClientMessage(client, data));
-		ws.on("close", () => {
+		ws.on("missedPong", (missed, max) => {
+			this.connLog.line(
+				"pong",
+				ip,
+				`app #${client.conn} missed pong ${missed}/${max}${client.label ? ` (${client.label})` : ""} ${peer.from}, last pong ${ws.lastPongAt ? `${formatDuration(Date.now() - ws.lastPongAt)} ago` : "never"}`,
+			);
+		});
+		ws.on("close", (code, reason) => {
 			if (client.helloTimer) clearTimeout(client.helloTimer);
 			this.clients.delete(client);
+			if (!client.failLogged) {
+				const handshake = (ws as Partial<RelayStream>).handshakeError;
+				const who = client.label
+					? client.label
+					: client.paired
+						? `after pairing ${client.paired}, ${peer.from}`
+						: `before hello, ${peer.from}${handshake ? ` (${logValue(handshake, 120)})` : ""}`;
+				this.connLog.line(
+					"close",
+					ip,
+					`app #${client.conn} closed by ${ws.closedBy ?? "?"}: ${who}, code ${code}${reason ? ` "${logValue(reason, 80)}"` : ""}, after ${formatDuration(Date.now() - client.acceptedAt)}`,
+				);
+			}
 			if (client.deviceId && !this.stopping) {
 				const now = Date.now();
 				try {
@@ -846,6 +1295,7 @@ export class Hub {
 				}
 			}
 		});
+		return client;
 	}
 
 	// ----------------------------------------------------------------------------------------
@@ -907,7 +1357,7 @@ export class Hub {
 			frame = undefined;
 		}
 		if (!isObject(frame) || typeof frame.t !== "string") {
-			if (!client.deviceId) client.ws.close(CLOSE_UNAUTHORIZED, "hello required");
+			if (!client.deviceId) this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", "first frame is not JSON");
 			else {
 				const re = isObject(frame) ? str(frame.id) : undefined;
 				this.sendError(client, re, "bad_request", "frames must be JSON objects with a `t` field");
@@ -915,15 +1365,23 @@ export class Hub {
 			return;
 		}
 		if (!client.deviceId) {
+			if (frame.t === "pair" && client.peer.relay) {
+				this.relayPair(client, frame);
+				return;
+			}
 			if (frame.t !== "hello") {
-				client.ws.close(CLOSE_UNAUTHORIZED, "hello required");
+				this.failHello(client, CLOSE_UNAUTHORIZED, "hello required", `first frame is "${logValue(frame.t)}"`);
 				return;
 			}
 			try {
 				this.handleHello(client, frame);
 			} catch (error) {
-				this.log(`hello failed: ${error instanceof Error ? error.message : String(error)}`);
-				client.ws.close(1011, "internal error");
+				this.failHello(
+					client,
+					1011,
+					"internal error",
+					`internal error: ${error instanceof Error ? error.message : String(error)}`,
+				);
 			}
 			return;
 		}
@@ -945,12 +1403,18 @@ export class Hub {
 			(protocol !== undefined && protocol !== REMOTE_PROTOCOL_VERSION) ||
 			(client.protocolParam !== undefined && client.protocolParam !== String(REMOTE_PROTOCOL_VERSION))
 		) {
-			client.ws.close(CLOSE_PROTOCOL_MISMATCH, `protocol ${REMOTE_PROTOCOL_VERSION} required`);
+			this.failHello(
+				client,
+				CLOSE_PROTOCOL_MISMATCH,
+				`protocol ${REMOTE_PROTOCOL_VERSION} required`,
+				`protocol mismatch (hello ${logValue(protocol)}, url ${logValue(client.protocolParam)})`,
+			);
 			return;
 		}
 		const device = this.devices.verify(frame.token);
 		if (!device) {
-			client.ws.close(CLOSE_UNAUTHORIZED, "unauthorized");
+			const why = typeof frame.token === "string" && frame.token ? "unknown device token" : "no token";
+			this.failHello(client, CLOSE_UNAUTHORIZED, "unauthorized", why);
 			return;
 		}
 		if (client.helloTimer) clearTimeout(client.helloTimer);
@@ -967,6 +1431,18 @@ export class Hub {
 			d.lastSeenAt = Date.now();
 			if (deviceName) d.name = deviceName;
 		});
+		// Heliograph: advertised (and its keys handed over) only to an authenticated device.
+		const relay = this.relay?.phoneInfo();
+		// The phone-reachable (Tailscale) URLs, as `pair` would list them: a phone paired through the
+		// relay alone (a link without `url`) learns them here (contract §7).
+		const urls = relay
+			? pairingUrls({
+					port: this.port,
+					binds: this.binds,
+					magicDns: this.magicDnsCache?.name,
+					explicitBinds: this.explicitBinds !== undefined,
+				})
+			: [];
 		this.send(client, {
 			t: "welcome",
 			host: {
@@ -974,10 +1450,39 @@ export class Hub {
 				hubId: this.hubId,
 				hubVersion: this.version,
 				protocol: REMOTE_PROTOCOL_VERSION,
-				features: [REMOTE_HOST_FEATURE_HISTORY],
+				...(urls.length > 0 ? { urls } : {}),
+				features: [
+					REMOTE_HOST_FEATURE_HISTORY,
+					REMOTE_HOST_FEATURE_OVERSEER,
+					REMOTE_HOST_FEATURE_WAITS,
+					REMOTE_HOST_FEATURE_COMMANDS_USAGE,
+					REMOTE_FEATURE_TRANSFER,
+					REMOTE_HOST_FEATURE_QUEUE,
+					...(relay ? [REMOTE_HOST_FEATURE_RELAY, REMOTE_HOST_FEATURE_MAIL] : []),
+				],
 			},
 			deviceId: device.id,
+			...(relay ? { relay } : {}),
 		});
+		client.deviceName = deviceName || device.name;
+		client.label = `${device.id} "${logValue(client.deviceName, 80)}"`;
+		const app = isObject(frame.app) ? frame.app : {};
+		this.connLog.line(
+			"hello",
+			client.peer.logKey,
+			`app #${client.conn} hello ok: ${client.label}, app ${logValue(app.version)} (${logValue(app.build)}), protocol ${logValue(protocol ?? client.protocolParam ?? REMOTE_PROTOCOL_VERSION)}, welcome in ${Math.round(performance.now() - client.acceptedMono)}ms${client.peer.relay ? `, via relay ${client.peer.relay.node}` : ""}`,
+		);
+	}
+
+	/** Refuse an unauthenticated socket: one log line (never the token), then the close frame. */
+	private failHello(client: AppClient, code: number, reason: string, why: string): void {
+		client.failLogged = true;
+		this.connLog.line(
+			"fail",
+			client.peer.logKey,
+			`app #${client.conn} hello failed ${client.peer.from}: ${why}, close ${code}, after ${formatDuration(performance.now() - client.acceptedMono)}`,
+		);
+		client.ws.close(code, reason);
 	}
 
 	private dispatch(client: AppClient, t: string, re: string | undefined, f: Record<string, unknown>): void {
@@ -997,7 +1502,7 @@ export class Hub {
 				this.send(client, {
 					t: "sessions",
 					re: id,
-					sessions: this.sortedSummaries().filter((summary) => this.visibleTo(client, summary)),
+					sessions: this.presentAll(this.sortedSummaries().filter((summary) => this.visibleTo(client, summary))),
 				});
 				return;
 			case "session.subscribe":
@@ -1057,10 +1562,96 @@ export class Hub {
 					this.fail(client, t, id, { code: "bad_request", message: "a subagent takes text only" });
 					return;
 				}
-				const args = { text, mode, ...(images && images.length > 0 ? { images } : {}) };
-				this.forward(client, t, id, sid, { op: "prompt", args }, () => this.sendAck(client, id));
+				const transferring = this.transferBlock(sid);
+				if (transferring) {
+					this.fail(client, t, id, transferring);
+					return;
+				}
+				const clientId =
+					typeof f.clientId === "string" && f.clientId.length > 0 && f.clientId.length <= 200
+						? f.clientId
+						: undefined;
+				// A prompt the app sent live AND mailed (its live ack was late, contract §8) runs once: the
+				// mail id is its clientId. Mail got here first (ran or running): ack the live copy only.
+				if (clientId && client.peer.logKey !== MAIL_PEER_KEY) {
+					if (this.relay?.mailSeen(clientId)) {
+						this.sendAck(client, id);
+						return;
+					}
+					this.noteLivePrompt(clientId, sid);
+				}
+				const args = {
+					text,
+					mode,
+					...(images && images.length > 0 ? { images } : {}),
+					...(clientId ? { clientId } : {}),
+				};
+				this.forward(client, t, id, sid, { op: "prompt", args }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					if (d.queued === true && typeof d.queueId === "string") {
+						this.send(client, { t: "ack", re: id, ok: true, queued: true, queueId: d.queueId });
+					} else this.sendAck(client, id);
+				});
 				return;
 			}
+			case "session.sendNow": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const transferring = this.transferBlock(sid);
+				if (transferring) {
+					this.fail(client, t, id, transferring);
+					return;
+				}
+				const entry = this.sessions.get(sid);
+				if (entry && entry.status === "working") entry.abortRequested = true;
+				this.forward(client, t, id, sid, { op: "sendNow", args: {} }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					this.send(client, { t: "ack", re: id, ok: true, sent: typeof d.sent === "number" ? d.sent : 0 });
+				});
+				return;
+			}
+			case "session.unqueue": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const queueId = str(f.queueId);
+				if (!queueId) {
+					this.fail(client, t, id, { code: "bad_request", message: "queueId is required" });
+					return;
+				}
+				this.forward(client, t, id, sid, { op: "unqueue", args: { queueId } }, () => this.sendAck(client, id));
+				return;
+			}
+			case "commands.usage":
+				this.commandUsage.get().then(
+					(result) => this.send(client, { t: "commands.usage", re: id, ...result }),
+					(error: unknown) =>
+						this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
+				return;
+			case "transfer.devices":
+				this.transferDevices(client, id).catch((error: unknown) =>
+					this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
+				return;
+			case "session.transfer":
+				this.startTransfer(client, id, f).catch((error: unknown) =>
+					this.fail(client, t, id, {
+						code: "internal",
+						message: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				return;
+			case "session.transfer.finish":
+				this.finishTransfer(client, id, f).catch((error: unknown) =>
+					this.fail(client, t, id, {
+						code: "internal",
+						message: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				return;
+			case "session.transfer.cancel":
+				this.cancelTransfer(client, id, f);
+				return;
 			case "session.abort": {
 				const sid = this.requireSession(client, t, id, f);
 				if (!sid) return;
@@ -1146,6 +1737,16 @@ export class Hub {
 				return;
 			case "session.close":
 				this.closeSession(client, id, f);
+				return;
+			case "overseer.board":
+				this.overseerBoard(f.sessionId).then(
+					(board) =>
+						"error" in board
+							? this.sendError(client, id, board.error.code, board.error.message)
+							: this.send(client, { t: "overseer.board", re: id, ...board }),
+					(error: unknown) =>
+						this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
 				return;
 			case "sessions.past":
 			case "session.transcript":
@@ -1341,21 +1942,68 @@ export class Hub {
 		return { args: { provider, modelId, thinkingLevel } };
 	}
 
-	private async spawnSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
-		const t = "session.spawn";
-		const checked = validateSpawnCwd(f.cwd, this.allowRoots, this.home);
-		if ("error" in checked) return this.fail(client, t, re, checked.error);
+	/** An app request answered with an `ack` when its spawn or resume settles. */
+	private appWaiter(client: AppClient, re: string): Waiter {
+		return (error, settled) => this.sendAck(client, re, error, settled?.sessionId, settled?.ackCwd);
+	}
+
+	/** A control request answered with `CtlSpawnData` when its spawn or resume settles. */
+	private ctlWaiter(reply: CtlReply): Waiter {
+		return (error, settled) => {
+			if (error || !settled) {
+				reply.fail(error ?? { code: "internal", message: "the session did not start" });
+				return;
+			}
+			const data: CtlSpawnData = {
+				sessionId: settled.sessionId,
+				cwd: settled.cwd,
+				...(settled.pid !== undefined ? { pid: settled.pid } : {}),
+				...(settled.ackCwd?.cwdFallback ? { cwdFallback: true as const } : {}),
+			};
+			reply.ok(data);
+		};
+	}
+
+	private spawnSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		return this.startSpawn(f, this.appWaiter(client, re), false);
+	}
+
+	/**
+	 * Start a headless session; `waiter` is answered once it registers, fails or times out. App spawns
+	 * (`ctl` false) must stay inside the allowed roots. Control-wire spawns (`ctl` true, hub.sock is
+	 * this user's alone) need only an existing directory, and may set `--name`,
+	 * `--append-system-prompt` and thread environment variables.
+	 */
+	private async startSpawn(f: Record<string, unknown>, waiter: Waiter, ctl: boolean): Promise<void> {
+		const checked = ctl ? resolveSpawnCwd(f.cwd, this.home) : validateSpawnCwd(f.cwd, this.allowRoots, this.home);
+		if ("error" in checked) return waiter(checked.error);
+		let extra: Pick<SpawnArgsOptions, "name" | "appendSystemPrompt"> & { env?: Record<string, string> } = {};
+		if (ctl) {
+			const parsed = ctlSpawnExtras(f);
+			if ("error" in parsed) return waiter(parsed.error);
+			extra = parsed.args;
+		} else if (f.name !== undefined && f.name !== null) {
+			// Apps may name the session (an overseer started from the phone); nothing else of the ctl extras.
+			if (!isLineText(f.name, SPAWN_NAME_MAX)) {
+				return waiter({
+					code: "bad_request",
+					message: `name must be one non-blank line of at most ${SPAWN_NAME_MAX} characters`,
+				});
+			}
+			extra = { name: f.name.trim() };
+		}
 		const model = await this.checkModelArgs(f);
-		if ("error" in model) return this.fail(client, t, re, model.error);
+		if ("error" in model) return waiter(model.error);
+		if (this.stopping) return waiter({ code: "internal", message: "hub is shutting down" });
 		let child: HeadlessChild;
 		try {
-			child = this.headless.spawn({ cwd: checked.cwd, ...model.args });
+			child = this.headless.spawn({ cwd: checked.cwd, ...model.args, ...extra });
 		} catch (error) {
-			return this.fail(client, t, re, { code: "internal", message: `spawn failed: ${(error as Error).message}` });
+			return waiter({ code: "internal", message: `spawn failed: ${(error as Error).message}` });
 		}
 		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
-		this.trackSpawn(child, [{ client, re }], prompt ? [prompt] : []);
-		this.log(`spawned headless session pid=${child.pid ?? "?"} in ${checked.cwd}`);
+		this.trackSpawn(child, [waiter], prompt ? [prompt] : []);
+		this.log(`spawned headless session pid=${child.pid ?? "?"} in ${checked.cwd}${ctl ? " (local control)" : ""}`);
 	}
 
 	/** Wait for `child` to register: then ack `waiters` with its session id and send `prompts`. */
@@ -1382,7 +2030,7 @@ export class Hub {
 			}
 			this.pendingSpawns.delete(child.spawnId);
 			this.forgetResume(pending);
-			this.ackWaiters(pending.waiters, { code: "internal", message: "headless session did not connect in time" });
+			this.settleWaiters(pending.waiters, { code: "internal", message: "headless session did not connect in time" });
 			void this.headless.end(child);
 		};
 		const pending: PendingSpawn = {
@@ -1396,8 +2044,25 @@ export class Hub {
 		this.pendingSpawns.set(child.spawnId, pending);
 	}
 
-	private ackWaiters(waiters: readonly Waiter[], error?: RemoteError, sessionId?: string, cwd?: AckCwd): void {
-		for (const waiter of waiters) this.sendAck(waiter.client, waiter.re, error, sessionId, cwd);
+	private settleWaiters(waiters: readonly Waiter[], error?: RemoteError, settled?: SpawnSettled): void {
+		for (const waiter of waiters) {
+			try {
+				waiter(error, settled);
+			} catch (thrown) {
+				this.log(`could not answer a spawn request: ${thrown instanceof Error ? thrown.message : String(thrown)}`);
+			}
+		}
+	}
+
+	/** A live session as a settled spawn/resume (resumed in place, nothing started). */
+	private liveSettled(entry: SessionEntry): SpawnSettled {
+		const ackCwd = liveCwd(entry);
+		return {
+			sessionId: entry.summary.sessionId,
+			...(ackCwd ? { ackCwd } : {}),
+			cwd: entry.summary.cwd,
+			...(entry.summary.pid ? { pid: entry.summary.pid } : {}),
+		};
 	}
 
 	private forgetResume(pending: PendingSpawn): void {
@@ -1413,7 +2078,7 @@ export class Hub {
 		clearTimeout(pending.timer);
 		this.forgetResume(pending);
 		const tail = child.stderrTail.trim().split("\n").pop() ?? "";
-		this.ackWaiters(pending.waiters, {
+		this.settleWaiters(pending.waiters, {
 			code: "internal",
 			message: `headless session exited (code ${child.exitCode ?? "signal"})${tail ? `: ${oneLine(tail, 300)}` : ""}`,
 		});
@@ -1439,8 +2104,19 @@ export class Hub {
 		}
 	}
 
-	private pastSession(session: IndexedSession): PastSession {
+	private pastSession(session: IndexedSession, threadsByOverseer: Map<string, SessionSummary[]>): PastSession {
 		const live = this.liveSession(session.sessionId);
+		let overseer = live?.summary.overseer ? { ...live.summary.overseer } : undefined;
+		if (!overseer) {
+			const link = this.overseers.linkOf(session.sessionId);
+			if (link) overseer = registryLink(link, undefined);
+		}
+		if (overseer && !overseer.name) {
+			const name = this.overseerName(overseer.sessionId, threadsByOverseer.get(overseer.sessionId) ?? []);
+			if (name) overseer.name = name;
+		}
+		const isOverseer =
+			this.overseers.hasThreads(session.sessionId) || (threadsByOverseer.get(session.sessionId)?.length ?? 0) > 0;
 		return {
 			sessionId: session.sessionId,
 			title: session.title,
@@ -1456,6 +2132,11 @@ export class Hub {
 				? { liveKind: live.summary.kind === "headless" ? ("headless" as const) : ("interactive" as const) }
 				: {}),
 			resumable: this.sessionReadable(session.path),
+			...(!live && this.transferRecords()[session.sessionId]
+				? { transferredTo: { ...this.transferRecords()[session.sessionId] } }
+				: {}),
+			...(overseer ? { overseer } : {}),
+			...(isOverseer ? { isOverseer: true as const } : {}),
 		};
 	}
 
@@ -1488,35 +2169,41 @@ export class Hub {
 			cwd: typeof f.cwd === "string" ? f.cwd : undefined,
 		});
 		const { page, nextCursor } = pageAfter(matching, limit, cursor);
+		const threadsByOverseer = this.liveThreadsByOverseer();
 		this.send(client, {
 			t: "sessions.past",
 			re,
-			sessions: page.map((session) => this.pastSession(session)),
+			sessions: page.map((session) => this.pastSession(session, threadsByOverseer)),
 			...(nextCursor ? { nextCursor } : {}),
 			...(this.history.indexing ? { indexing: true } : {}),
 		});
 	}
 
 	private async sessionTranscript(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
-		const t = "session.transcript";
+		const page = await this.transcriptPage(f);
+		if ("error" in page) return this.fail(client, "session.transcript", re, page.error);
+		this.send(client, { t: "session.transcript", re, ...page });
+	}
+
+	/** `session.transcript` (app and control wire): a live session's own page, else the stored file's. */
+	private async transcriptPage(
+		f: Record<string, unknown>,
+	): Promise<{ sessionId: string; items: TranscriptItem[]; hasMore: boolean } | { error: RemoteError }> {
 		const sid = str(f.sessionId);
-		if (!sid) return this.fail(client, t, re, { code: "bad_request", message: "sessionId is required" });
+		if (!sid) return { error: { code: "bad_request", message: "sessionId is required" } };
 		if (f.before !== undefined && f.before !== null && (typeof f.before !== "string" || f.before.length === 0)) {
-			return this.fail(client, t, re, { code: "bad_request", message: "before must be an item id" });
+			return { error: { code: "bad_request", message: "before must be an item id" } };
 		}
 		const before = typeof f.before === "string" ? f.before : undefined;
 		const limit = limitArg(f.limit);
 		if (limit === null) {
-			return this.fail(client, t, re, { code: "bad_request", message: "limit must be a number >= 1" });
+			return { error: { code: "bad_request", message: "limit must be a number >= 1" } };
 		}
-		const reply = (items: unknown, hasMore: unknown) =>
-			this.send(client, {
-				t: "session.transcript",
-				re,
-				sessionId: sid,
-				items: Array.isArray(items) ? items : [],
-				hasMore: hasMore === true,
-			});
+		const reply = (items: unknown, hasMore: unknown) => ({
+			sessionId: sid,
+			items: Array.isArray(items) ? (items as TranscriptItem[]) : [],
+			hasMore: hasMore === true,
+		});
 		if (this.liveSession(sid)) {
 			// The session renders its own transcript, in-flight items included.
 			const op: SessionOp = before
@@ -1530,24 +2217,26 @@ export class Hub {
 				return reply(d.items, d.hasMore);
 			}
 			// Gone while asking: its file is the transcript now.
-			if (live.error.code !== "session_offline") return this.fail(client, t, re, live.error);
+			if (live.error.code !== "session_offline") return { error: live.error };
 		}
 		const session = await this.history.lookup(sid);
-		if (!session) return this.fail(client, t, re, { code: "not_found", message: `no session ${sid}` });
+		if (!session) return { error: { code: "not_found", message: `no session ${sid}` } };
 		await this.acquireTranscriptRead();
 		try {
 			const page = await readStoredTranscript(session.path, { limit, before });
-			reply(page.items, page.hasMore);
+			return reply(page.items, page.hasMore);
 		} catch (error) {
 			if (error instanceof UnknownItemError) {
-				return this.fail(client, t, re, { code: "not_found", message: error.message });
+				return { error: { code: "not_found", message: error.message } };
 			}
 			const message = error instanceof Error ? error.message : String(error);
 			const gone = error instanceof NotASessionError || (error as NodeJS.ErrnoException).code === "ENOENT";
-			return this.fail(client, t, re, {
-				code: gone ? "not_found" : "internal",
-				message: `could not read session ${sid}: ${message}`,
-			});
+			return {
+				error: {
+					code: gone ? "not_found" : "internal",
+					message: `could not read session ${sid}: ${message}`,
+				},
+			};
 		} finally {
 			this.releaseTranscriptRead();
 		}
@@ -1573,39 +2262,55 @@ export class Hub {
 	 * `phi --mode rpc --session <file>` in its cwd, acked once it registers (same id, same file). A
 	 * second resume of a session whose resume is in progress joins it.
 	 */
-	private async resumeSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
-		const t = "session.resume";
+	private resumeSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		return this.resume(f, this.appWaiter(client, re), false);
+	}
+
+	/**
+	 * `session.resume` for an app (`ctl` false) or the control wire (`ctl` true, which may also pass
+	 * thread environment variables to a process it starts). `waiter` is answered once.
+	 */
+	private async resume(f: Record<string, unknown>, waiter: Waiter, ctl: boolean): Promise<void> {
 		const sid = str(f.sessionId);
-		if (!sid) return this.fail(client, t, re, { code: "bad_request", message: "sessionId is required" });
+		if (!sid) return waiter({ code: "bad_request", message: "sessionId is required" });
+		let env: Record<string, string> | undefined;
+		if (ctl) {
+			const parsed = ctlEnv(f.env);
+			if ("error" in parsed) return waiter(parsed.error);
+			env = parsed.env;
+		}
 		const model = await this.checkModelArgs(f);
-		if ("error" in model) return this.fail(client, t, re, model.error);
+		if ("error" in model) return waiter(model.error);
 		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
-		if (this.stopping) return this.fail(client, t, re, { code: "internal", message: "hub is shutting down" });
+		if (this.stopping) return waiter({ code: "internal", message: "hub is shutting down" });
+		const transferring = this.transferBlock(sid);
+		if (transferring && (prompt || !this.liveSession(sid))) return waiter(transferring);
 		// Synchronous from here until the resume is registered, so concurrent resumes cannot both start.
 		const live = this.liveSession(sid);
 		if (live) {
-			this.sendAck(client, re, undefined, sid, liveCwd(live));
+			waiter(undefined, this.liveSettled(live));
 			if (prompt) this.promptSession(sid, [prompt]);
 			return;
 		}
 		const joined = this.resumes.get(sid);
 		if (joined) {
-			joined.waiters.push({ client, re });
+			// The first request's process (and its environment) serves every joined resume.
+			joined.waiters.push(waiter);
 			if (prompt) joined.prompts.push(prompt);
 			return;
 		}
-		const pending: PendingResume = { sessionId: sid, waiters: [{ client, re }], prompts: prompt ? [prompt] : [] };
+		const pending: PendingResume = { sessionId: sid, waiters: [waiter], prompts: prompt ? [prompt] : [] };
 		this.resumes.set(sid, pending);
 		// Whoever takes `pending` out of `resumes` (registration, exit, shutdown, this) acks its waiters.
 		let error: RemoteError | undefined;
 		try {
-			error = await this.startResume(pending, model.args);
+			error = await this.startResume(pending, model.args, env);
 		} catch (thrown) {
 			error = { code: "internal", message: thrown instanceof Error ? thrown.message : String(thrown) };
 		}
 		if (error && this.resumes.get(sid) === pending && !pending.spawnId) {
 			this.resumes.delete(sid);
-			this.ackWaiters(pending.waiters, error);
+			this.settleWaiters(pending.waiters, error);
 		}
 	}
 
@@ -1613,13 +2318,14 @@ export class Hub {
 	private async startResume(
 		pending: PendingResume,
 		model: Omit<SpawnModelOptions, "sessionFile">,
+		env?: Record<string, string>,
 	): Promise<RemoteError | undefined> {
 		const sid = pending.sessionId;
 		const settledLive = (): boolean => {
 			const live = this.liveSession(sid);
 			if (!live) return false;
 			this.resumes.delete(sid);
-			this.ackWaiters(pending.waiters, undefined, sid, liveCwd(live));
+			this.settleWaiters(pending.waiters, undefined, this.liveSettled(live));
 			if (pending.prompts.length > 0) this.promptSession(sid, pending.prompts);
 			return true;
 		};
@@ -1645,7 +2351,13 @@ export class Hub {
 		const { cwd, fallback } = resolveResumeCwd(session.cwd, this.home);
 		let child: HeadlessChild;
 		try {
-			child = this.headless.spawn({ cwd, ...model, sessionFile: session.path, sessionCwd: cwd });
+			child = this.headless.spawn({
+				cwd,
+				...model,
+				sessionFile: session.path,
+				sessionCwd: cwd,
+				...(env ? { env } : {}),
+			});
 		} catch (error) {
 			return { code: "internal", message: `spawn failed: ${(error as Error).message}` };
 		}
@@ -1669,6 +2381,459 @@ export class Hub {
 		}
 	}
 
+	// ----------------------------------------------------------------------------------------
+	// Overseers: isOverseer / threadCounts, overseer.board (docs/remote-protocol.md, "Overseers")
+	// ----------------------------------------------------------------------------------------
+
+	private readonly liveSummary = (sessionId: string): SessionSummary | undefined =>
+		this.liveSession(sessionId)?.summary;
+
+	/** Live (non-subagent) sessions by the overseer their `summary.overseer` names. */
+	private liveThreadsByOverseer(): Map<string, SessionSummary[]> {
+		const map = new Map<string, SessionSummary[]>();
+		for (const entry of this.sessions.values()) {
+			const summary = entry.summary;
+			const overseer = summary.overseer?.sessionId;
+			if (!overseer || summary.kind === "subagent" || overseer === summary.sessionId) continue;
+			const list = map.get(overseer);
+			if (list) list.push(summary);
+			else map.set(overseer, [summary]);
+		}
+		return map;
+	}
+
+	private liveThreadsOf(overseerSessionId: string): SessionSummary[] {
+		const out: SessionSummary[] = [];
+		for (const entry of this.sessions.values()) {
+			const summary = entry.summary;
+			if (
+				summary.overseer?.sessionId === overseerSessionId &&
+				summary.kind !== "subagent" &&
+				summary.sessionId !== overseerSessionId
+			)
+				out.push(summary);
+		}
+		return out;
+	}
+
+	/** The summary apps see: an overseer's gets `isOverseer` and `threadCounts`. */
+	private present(summary: SessionSummary, threadsByOverseer?: Map<string, SessionSummary[]>): SessionSummary {
+		if (summary.kind === "subagent") return summary;
+		const id = summary.sessionId;
+		const registry = this.overseers.get(id)?.threads ?? [];
+		const liveThreads = threadsByOverseer ? (threadsByOverseer.get(id) ?? []) : this.liveThreadsOf(id);
+		if (registry.length === 0 && liveThreads.length === 0) return summary;
+		return { ...summary, isOverseer: true, threadCounts: countThreads(registry, liveThreads, this.liveSummary) };
+	}
+
+	private presentAll(summaries: SessionSummary[]): SessionSummary[] {
+		const threadsByOverseer = this.liveThreadsByOverseer();
+		return summaries.map((summary) => this.present(summary, threadsByOverseer));
+	}
+
+	/** Broadcast the entry's `session.upsert` (as `present` shows it). */
+	private publish(entry: SessionEntry): void {
+		const summary = this.present(entry.summary);
+		entry.overseerKey = summary.threadCounts ? JSON.stringify(summary.threadCounts) : "";
+		this.broadcastSession(summary, { t: "session.upsert", session: summary });
+	}
+
+	/** An overseer's threads may have changed: upsert it (throttled) when its counts did. */
+	private syncOverseer(overseerSessionId: string): void {
+		const entry = this.liveSession(overseerSessionId);
+		if (!entry) return;
+		const summary = this.present(entry.summary);
+		const key = summary.threadCounts ? JSON.stringify(summary.threadCounts) : "";
+		if (key !== (entry.overseerKey ?? "")) this.queueUpsert(entry);
+	}
+
+	/** The overseer's name: its live summary, else its stored session's title, else a thread's link. */
+	private overseerName(overseerSessionId: string, liveThreads: readonly SessionSummary[]): string | undefined {
+		const live = this.liveSession(overseerSessionId);
+		if (live) return live.summary.name;
+		const stored = this.history.peek(overseerSessionId);
+		if (stored) return stored.title;
+		return liveThreads.find((summary) => summary.overseer?.name)?.overseer?.name;
+	}
+
+	/** `overseer.board` (app frame and control op). */
+	private async overseerBoard(value: unknown): Promise<OverseerBoardData | { error: RemoteError }> {
+		const sid = str(value);
+		if (!sid || sid.length > 200) return { error: { code: "bad_request", message: "sessionId is required" } };
+		if (await this.overseers.refreshOne(sid)) this.syncOverseer(sid);
+		const file = this.overseers.get(sid);
+		const liveThreads = this.liveThreadsOf(sid);
+		if (file?.error) {
+			return { error: { code: "internal", message: `overseer registry of ${sid} is unreadable: ${file.error}` } };
+		}
+		if (!file && liveThreads.length === 0) {
+			return { error: { code: "not_found", message: `no overseer ${sid}` } };
+		}
+		const threads = boardThreads(file?.threads ?? [], liveThreads, this.liveSummary);
+		return boardData(sid, this.overseerName(sid, liveThreads), threads);
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Transfer (docs/remote-protocol.md, "Transfer")
+	// ----------------------------------------------------------------------------------------
+
+	/** Why `sid` cannot take a prompt or a local resume now: it is being moved. */
+	private transferBlock(sid: string): RemoteError | undefined {
+		const transfer = this.transfers.get(sid);
+		if (!transfer) return undefined;
+		return {
+			code: "busy",
+			message: `This session is being moved to ${transfer.device}; it takes no prompts until that finishes or is cancelled.`,
+		};
+	}
+
+	private async transferDevices(client: AppClient, re: string): Promise<void> {
+		const loaded = await loadDevices(this.opts.transferEnv);
+		if (!loaded.ok) {
+			this.send(client, { t: "transfer.devices", re, devices: [], error: loaded.message });
+			return;
+		}
+		this.send(client, { t: "transfer.devices", re, devices: loaded.devices.map(toTransferDevice) });
+	}
+
+	/** A `transfer.progress` frame to the app that started it, apps on the session, and apps with feature `transfer`. */
+	private sendProgress(transfer: TransferState, progress: Omit<TransferProgress, "transferId" | "sessionId">): void {
+		transfer.phase = progress.phase;
+		const frame = JSON.stringify({
+			t: "transfer.progress",
+			transferId: transfer.id,
+			sessionId: transfer.sessionId,
+			...progress,
+		} satisfies HubFrame);
+		for (const client of this.clients) {
+			if (!client.deviceId) continue;
+			if (
+				client === transfer.client ||
+				client.features.has(REMOTE_FEATURE_TRANSFER) ||
+				client.subs.has(transfer.sessionId)
+			) {
+				client.ws.send(frame);
+			}
+		}
+	}
+
+	/** Throttled `line` progress; a phase change flushes the pending line first. */
+	private progressLine(transfer: TransferState, phase: TransferPhase, line: string, pct?: number): void {
+		const text = oneLine(line, 300);
+		if (!text) return;
+		const send = (l: string, p?: number) =>
+			this.sendProgress(transfer, { phase, status: "active", line: l, ...(p !== undefined ? { pct: p } : {}) });
+		const wait = transfer.lastLineAt + TRANSFER_LINE_INTERVAL_MS - Date.now();
+		if (wait <= 0 && !transfer.pendingLine) {
+			transfer.lastLineAt = Date.now();
+			send(text, pct);
+			return;
+		}
+		if (transfer.pendingLine) {
+			transfer.pendingLine.line = text;
+			if (pct !== undefined) transfer.pendingLine.pct = pct;
+			return;
+		}
+		const pending = {
+			line: text,
+			pct,
+			timer: setTimeout(
+				() => {
+					if (transfer.pendingLine !== pending) return;
+					transfer.pendingLine = undefined;
+					transfer.lastLineAt = Date.now();
+					if (this.transfers.get(transfer.sessionId) === transfer && transfer.stage === "running") {
+						send(pending.line, pending.pct);
+					}
+				},
+				Math.max(wait, 0),
+			),
+		};
+		transfer.pendingLine = pending;
+	}
+
+	private flushProgressLine(transfer: TransferState): void {
+		const pending = transfer.pendingLine;
+		if (!pending) return;
+		clearTimeout(pending.timer);
+		transfer.pendingLine = undefined;
+		transfer.lastLineAt = Date.now();
+		this.sendProgress(transfer, {
+			phase: transfer.phase,
+			status: "active",
+			line: pending.line,
+			...(pending.pct !== undefined ? { pct: pending.pct } : {}),
+		});
+	}
+
+	private endTransfer(transfer: TransferState): void {
+		if (transfer.expiry) clearTimeout(transfer.expiry);
+		if (transfer.pendingLine) clearTimeout(transfer.pendingLine.timer);
+		transfer.pendingLine = undefined;
+		if (this.transfers.get(transfer.sessionId) === transfer) this.transfers.delete(transfer.sessionId);
+	}
+
+	/**
+	 * `session.transfer { sessionId, device }`: sync the transcript to `device` and verify it there.
+	 * The session stays here, marked transferring (prompts refused) until finish or cancel.
+	 */
+	private async startTransfer(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.transfer";
+		const sid = str(f.sessionId);
+		const device = str(f.device)?.trim();
+		if (!sid || !device)
+			return this.fail(client, t, re, { code: "bad_request", message: "sessionId and device are required" });
+		const live = this.sessions.get(sid);
+		if (live && live.summary.kind === "subagent") {
+			return this.fail(client, t, re, {
+				code: "bad_request",
+				message: `${t} is not available on a subagent session`,
+			});
+		}
+		if (this.transfers.has(sid)) {
+			return this.fail(client, t, re, { code: "busy", message: "This session is already being moved." });
+		}
+		if ((live && live.status === "working") || this.resumes.has(sid)) {
+			return this.fail(client, t, re, {
+				code: "busy",
+				message: "This session is working. Stop it first, then transfer.",
+			});
+		}
+		const transfer: TransferState = {
+			id: `tr_${Date.now().toString(36)}${(++this.transferSeq).toString(36)}`,
+			sessionId: sid,
+			device,
+			host: device,
+			stage: "running",
+			abort: new AbortController(),
+			client,
+			sessionFile: "",
+			phase: "prepare",
+			lastLineAt: 0,
+		};
+		// Marked before the first await so a prompt arriving now is refused.
+		this.transfers.set(sid, transfer);
+		const failWith = (code: string, message: string) => {
+			this.flushProgressLine(transfer);
+			this.sendProgress(transfer, { phase: transfer.phase, status: "failed", detail: message, code });
+			this.endTransfer(transfer);
+			const wire: RemoteError["code"] = code === "busy" ? "busy" : code === "not_found" ? "not_found" : "internal";
+			this.fail(client, t, re, { code: wire, message });
+		};
+		const session = await this.history.lookup(sid, 0);
+		if (this.transfers.get(sid) !== transfer) return; // cancelled meanwhile (already answered)
+		if (!session) return failWith("not_found", "This session has no transcript on disk yet.");
+		transfer.sessionFile = session.path;
+		this.log(`transfer ${transfer.id}: ${sid} -> ${device}`);
+		let outcome: Awaited<ReturnType<typeof runTransfer>>;
+		try {
+			outcome = await runTransfer(
+				{ sessionFile: session.path, cwd: session.cwd, device },
+				{
+					phase: (phase, status, detail, pct) => {
+						if (this.transfers.get(sid) !== transfer) return;
+						this.flushProgressLine(transfer);
+						this.sendProgress(transfer, {
+							phase,
+							status,
+							...(detail ? { detail } : {}),
+							...(pct !== undefined ? { pct } : {}),
+						});
+					},
+					line: (phase, line, pct) => {
+						if (this.transfers.get(sid) === transfer) this.progressLine(transfer, phase, line, pct);
+					},
+				},
+				transfer.abort.signal,
+				this.opts.transferEnv,
+			);
+		} catch (error) {
+			if (transfer.abort.signal.aborted) {
+				outcome = { ok: false, code: "cancelled", message: "Transfer cancelled." };
+			} else {
+				outcome = { ok: false, code: "internal", message: error instanceof Error ? error.message : String(error) };
+			}
+		}
+		if (this.transfers.get(sid) !== transfer) {
+			// Cancelled: the cancel already sent the failed progress; answer the request.
+			this.fail(client, t, re, { code: "internal", message: "Transfer cancelled." });
+			return;
+		}
+		if (!outcome.ok) {
+			this.log(`transfer ${transfer.id} failed (${outcome.code}): ${outcome.message}`);
+			return failWith(outcome.code, outcome.message);
+		}
+		transfer.stage = "verified";
+		transfer.local = outcome.local;
+		transfer.host = outcome.device.host;
+		const expiryMs = this.opts.transferExpiryMs ?? 15 * 60_000;
+		transfer.expiry = setTimeout(() => {
+			if (this.transfers.get(sid) !== transfer || transfer.stage !== "verified") return;
+			this.log(`transfer ${transfer.id} expired (no finish or cancel)`);
+			this.sendProgress(transfer, {
+				phase: "close",
+				status: "failed",
+				code: "expired",
+				detail: "The transfer was not finished in time; the session stays here.",
+			});
+			this.endTransfer(transfer);
+		}, expiryMs);
+		transfer.expiry.unref?.();
+		const result: TransferResult = {
+			transferId: transfer.id,
+			device: outcome.device.device,
+			remoteHost: outcome.device.host,
+			...(outcome.probe.hostname ? { remoteHostname: outcome.probe.hostname } : {}),
+			...(outcome.probe.hubId ? { remoteHubId: outcome.probe.hubId } : {}),
+			remoteCwd: outcome.remoteCwd,
+			...(outcome.cwdFallback ? { cwdFallback: true as const } : {}),
+			sessionFile: outcome.remotePath,
+		};
+		this.log(`transfer ${transfer.id} verified on ${outcome.device.device} (${outcome.remotePath})`);
+		this.send(client, { t: "ack", re, ok: true, ...result });
+	}
+
+	/**
+	 * `session.transfer.finish { sessionId, transferId }`: the session runs on the target now; end it
+	 * here and remember where it went.
+	 */
+	private async finishTransfer(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
+		const t = "session.transfer.finish";
+		const sid = str(f.sessionId);
+		const transferId = str(f.transferId);
+		if (!sid || !transferId)
+			return this.fail(client, t, re, { code: "bad_request", message: "sessionId and transferId are required" });
+		const transfer = this.transfers.get(sid);
+		if (!transfer || transfer.id !== transferId) {
+			return this.fail(client, t, re, { code: "not_found", message: `no transfer ${transferId} for this session` });
+		}
+		if (transfer.stage !== "verified") {
+			return this.fail(client, t, re, {
+				code: "busy",
+				message: transfer.stage === "running" ? "The transfer has not been verified yet." : "Already finishing.",
+			});
+		}
+		transfer.stage = "closing";
+		if (transfer.expiry) clearTimeout(transfer.expiry);
+		this.sendProgress(transfer, { phase: "close", status: "active", detail: "Closing the session here" });
+		// The copy on the target must still be the whole session: nothing may have been added here since.
+		let changed = false;
+		try {
+			const now = await fileDigest(transfer.sessionFile);
+			changed = !transfer.local || now.sha !== transfer.local.sha;
+		} catch {
+			changed = false;
+		}
+		if (changed) {
+			const message = "The session changed here after it was copied. Cancel and transfer again.";
+			transfer.stage = "verified";
+			this.sendProgress(transfer, { phase: "close", status: "failed", code: "changed", detail: message });
+			return this.fail(client, t, re, { code: "busy", message });
+		}
+		const error = await this.closeTransferred(sid);
+		this.recordTransferred(sid, { device: transfer.device, host: transfer.host, at: Date.now() });
+		this.endTransfer(transfer);
+		if (error) {
+			this.log(`transfer ${transfer.id}: source not closed: ${error.message}`);
+			this.sendProgress(transfer, { phase: "close", status: "failed", code: "close", detail: error.message });
+			return this.fail(client, t, re, error);
+		}
+		this.log(`transfer ${transfer.id} finished`);
+		this.sendProgress(transfer, { phase: "close", status: "done", detail: `Moved to ${transfer.device}`, pct: 100 });
+		this.sendAck(client, re);
+	}
+
+	/** End a live session after its transfer: headless ends its process, interactive exits as /quit does. */
+	private closeTransferred(sid: string): Promise<RemoteError | undefined> {
+		const entry = this.liveSession(sid);
+		if (!entry) return Promise.resolve(undefined);
+		return new Promise((resolve) => {
+			if (entry.summary.kind === "headless" || entry.conn.headless) {
+				this.closeHeadless(sid, entry, { transfer: true }, (error) => resolve(error));
+				return;
+			}
+			this.requestSession(sid, { op: "close", args: { transfer: true } }, (error) => {
+				if (!error || error.code === "session_offline") resolve(undefined);
+				else if (error.code === "forbidden")
+					resolve({
+						code: "forbidden",
+						message:
+							"Moved, but the session here runs an older phi that cannot be closed remotely: quit it on this computer.",
+					});
+				else resolve(error);
+			});
+		});
+	}
+
+	/** `session.transfer.cancel { sessionId, transferId? }`: stop it, the session stays here. Always acks ok. */
+	private cancelTransfer(client: AppClient, re: string, f: Record<string, unknown>): void {
+		const sid = str(f.sessionId);
+		if (!sid) {
+			this.fail(client, "session.transfer.cancel", re, { code: "bad_request", message: "sessionId is required" });
+			return;
+		}
+		const transfer = this.transfers.get(sid);
+		const transferId = str(f.transferId);
+		if (transfer && (!transferId || transfer.id === transferId) && transfer.stage !== "closing") {
+			this.log(`transfer ${transfer.id} cancelled`);
+			transfer.abort.abort();
+			this.flushProgressLine(transfer);
+			this.sendProgress(transfer, {
+				phase: transfer.phase,
+				status: "failed",
+				code: "cancelled",
+				detail: "Transfer cancelled; the session stays here.",
+			});
+			this.endTransfer(transfer);
+		}
+		this.sendAck(client, re);
+	}
+
+	private transferRecords(): Record<string, { device: string; host?: string; at: number }> {
+		if (!this.transferredTo) {
+			const stored = readJsonFile<Record<string, unknown>>(this.opts.transfersPath ?? transfersJsonPath());
+			const records: Record<string, { device: string; host?: string; at: number }> = {};
+			if (isObject(stored)) {
+				for (const [sid, value] of Object.entries(stored)) {
+					if (isObject(value) && typeof value.device === "string" && typeof value.at === "number") {
+						records[sid] = {
+							device: value.device,
+							...(typeof value.host === "string" ? { host: value.host } : {}),
+							at: value.at,
+						};
+					}
+				}
+			}
+			this.transferredTo = records;
+		}
+		return this.transferredTo;
+	}
+
+	private recordTransferred(sid: string, record: { device: string; host?: string; at: number }): void {
+		const records = this.transferRecords();
+		delete records[sid];
+		records[sid] = record;
+		const ids = Object.keys(records);
+		for (const old of ids.slice(0, Math.max(0, ids.length - MAX_TRANSFER_RECORDS))) delete records[old];
+		this.saveTransferRecords();
+	}
+
+	/** The session continues here again (it registered or was resumed): no longer "moved". */
+	private clearTransferred(sid: string): void {
+		const records = this.transferRecords();
+		if (!(sid in records)) return;
+		delete records[sid];
+		this.saveTransferRecords();
+	}
+
+	private saveTransferRecords(): void {
+		try {
+			writeJsonFile(this.opts.transfersPath ?? transfersJsonPath(), this.transferRecords());
+		} catch (error) {
+			this.log(`could not save transfers.json: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	private closeSession(client: AppClient, re: string, f: Record<string, unknown>): void {
 		const t = "session.close";
 		const sid = this.requireSession(client, t, re, f);
@@ -1681,15 +2846,25 @@ export class Hub {
 			});
 			return;
 		}
+		this.closeHeadless(sid, entry, {}, (error) => this.sendAck(client, re, error));
+	}
+
+	/** Ask a headless session to close, then end its process; `done` runs once. */
+	private closeHeadless(
+		sid: string,
+		entry: SessionEntry,
+		args: { overseer?: string; transfer?: true },
+		done: (error?: RemoteError) => void,
+	): void {
 		const child = entry.conn.headless ?? this.headless.bySessionId(sid);
-		this.requestSession(sid, { op: "close", args: {} }, (error) => {
+		this.requestSession(sid, { op: "close", args }, (error) => {
 			if (child) {
 				void this.headless.end(child);
-				this.sendAck(client, re);
+				done();
 			} else if (error && error.code !== "session_offline") {
-				this.sendAck(client, re, error);
+				done(error);
 			} else {
-				this.sendAck(client, re);
+				done();
 			}
 		});
 	}
@@ -1813,6 +2988,7 @@ export class Hub {
 		}
 		this.adoptSession(conn, summary);
 		this.writeSession(conn, { t: "registered", hubId: this.hubId });
+		if (summary.kind !== "subagent") this.clearTransferred(summary.sessionId);
 
 		if (spawnId) {
 			const pending = this.pendingSpawns.get(spawnId);
@@ -1823,7 +2999,13 @@ export class Hub {
 				if (pending.resumeOf && pending.resumeOf !== summary.sessionId) {
 					this.log(`resume of ${pending.resumeOf} registered as ${summary.sessionId}`);
 				}
-				this.ackWaiters(pending.waiters, undefined, summary.sessionId, pending.ackCwd);
+				const pid = pending.child.pid ?? (summary.pid || undefined);
+				this.settleWaiters(pending.waiters, undefined, {
+					sessionId: summary.sessionId,
+					...(pending.ackCwd ? { ackCwd: pending.ackCwd } : {}),
+					cwd: pending.ackCwd?.cwd ?? pending.child.cwd,
+					...(pid !== undefined ? { pid } : {}),
+				});
 				if (pending.prompts.length > 0) this.promptSession(summary.sessionId, pending.prompts);
 			}
 		}
@@ -1853,7 +3035,8 @@ export class Hub {
 		const entry: SessionEntry = { conn, summary, status: summary.status, lastUpsertAt: Date.now() };
 		this.sessions.set(id, entry);
 		if (!existing) this.log(`session ${id} registered (${summary.kind}, ${summary.cwd})`);
-		this.broadcast({ t: "session.upsert", session: summary });
+		this.publish(entry);
+		if (summary.overseer) this.syncOverseer(summary.overseer.sessionId);
 		// A resume waiting out the startup grace: the session is live after all.
 		const resume = this.resumes.get(id);
 		if (resume && !resume.spawnId) resume.wake?.();
@@ -1898,6 +3081,7 @@ export class Hub {
 			sessionId,
 			...(replacedBy && !isChild ? { replacedBy } : {}),
 		});
+		if (entry.summary.overseer) this.syncOverseer(entry.summary.overseer.sessionId);
 	}
 
 	/** `child.upsert`: a subagent session served by `conn`, under the session `conn` registered. */
@@ -2020,15 +3204,45 @@ export class Hub {
 		if (summary.commandsVersion !== undefined && typeof summary.commandsVersion !== "string")
 			delete summary.commandsVersion;
 		if (summary.subagents !== undefined && !isObject(summary.subagents)) delete summary.subagents;
+		if (summary.queue !== undefined) {
+			const queue = sanitizeQueue(summary.queue);
+			if (queue) summary.queue = queue;
+			else delete summary.queue;
+		}
 		if (summary.tmux !== undefined && (!isObject(summary.tmux) || typeof summary.tmux.session !== "string"))
 			delete summary.tmux;
+		else if (
+			summary.tmux !== undefined &&
+			summary.tmux.socket !== undefined &&
+			typeof summary.tmux.socket !== "string"
+		)
+			delete summary.tmux.socket;
+		// Overseer fields are the hub's to compute (registry + live threads), never a session's to claim.
+		delete summary.isOverseer;
+		delete summary.threadCounts;
+		// Overseer threads (sessions.list for the control wire): well-formed or absent.
+		const overseer = overseerLink(value.overseer);
+		if (overseer) summary.overseer = overseer;
+		else delete summary.overseer;
+		if (summary.lastError !== undefined) {
+			const lastError = oneLine(summary.lastError, 200);
+			if (lastError) summary.lastError = lastError;
+			else delete summary.lastError;
+		}
+		// The `waiting_on` board: forwarded as-is when well-formed (an array), else dropped.
+		const waits = sanitizeWaits(value.waits);
+		if (waits) summary.waits = waits;
+		else delete summary.waits;
 		return summary;
 	}
 
 	private updateSummary(entry: SessionEntry, summary: SessionSummary): void {
+		const before = entry.summary.overseer?.sessionId;
 		entry.summary = summary;
 		this.setStatus(entry, summary.status);
 		this.queueUpsert(entry);
+		if (before && before !== summary.overseer?.sessionId) this.syncOverseer(before);
+		if (summary.overseer) this.syncOverseer(summary.overseer.sessionId);
 	}
 
 	/** Fan out the entry's current summary, at most once per throttle window per session. */
@@ -2040,7 +3254,7 @@ export class Hub {
 			entry.upsertTimer = undefined;
 			if (this.sessions.get(entry.summary.sessionId) !== entry) return;
 			entry.lastUpsertAt = Date.now();
-			this.broadcastSession(entry.summary, { t: "session.upsert", session: entry.summary });
+			this.publish(entry);
 		};
 		if (wait <= 0) fire();
 		else entry.upsertTimer = setTimeout(fire, wait);
@@ -2056,6 +3270,18 @@ export class Hub {
 			if (changed) {
 				entry.summary = { ...entry.summary, status, activity, lastActivityAt: Date.now() };
 				if (!activity) delete entry.summary.activity;
+				this.queueUpsert(entry);
+				if (entry.summary.overseer) this.syncOverseer(entry.summary.overseer.sessionId);
+			}
+			// The board rides on state events too; keep the summary in step (no activity bump).
+			const waits = sanitizeWaits(event.state.waits);
+			if (waits && JSON.stringify(waits) !== JSON.stringify(entry.summary.waits ?? null)) {
+				entry.summary = { ...entry.summary, waits };
+				this.queueUpsert(entry);
+			}
+			const queue = sanitizeQueue(event.state.queue);
+			if (queue && JSON.stringify(queue) !== JSON.stringify(entry.summary.queue ?? null)) {
+				entry.summary = { ...entry.summary, queue };
 				this.queueUpsert(entry);
 			}
 			this.setStatus(entry, status);
@@ -2141,14 +3367,32 @@ export class Hub {
 	private async handleCtl(socket: Socket, msg: ControlToHub): Promise<void> {
 		const op = msg as unknown as { id?: unknown } & HubControlOp;
 		const re = str(op.id) ?? "";
+		let answered = false;
 		const reply = (frame: HubToControl) => {
+			// Session ops answer later (spawns, forwarded requests); exactly one reply per request.
+			if (answered) return;
+			answered = true;
 			if (!socket.destroyed) socket.write(ndjson(frame));
 		};
 		const ok = (data?: unknown) => reply({ t: "ctl.reply", re, ok: true, ...(data !== undefined ? { data } : {}) });
 		const err = (code: RemoteErrorCode, message: string) =>
 			reply({ t: "ctl.reply", re, ok: false, error: { code, message } });
+		const answer: CtlReply = { ok, fail: (error) => err(error.code, error.message) };
 		try {
 			switch (op.op) {
+				case "sessions.list":
+				case "session.spawn":
+				case "session.prompt":
+				case "session.abort":
+				case "session.setModel":
+				case "session.setThinking":
+				case "session.close":
+				case "session.snapshot":
+				case "session.history":
+				case "session.transcript":
+				case "session.resume":
+				case "overseer.board":
+					return await this.handleCtlSession(op.op, op as unknown as Record<string, unknown>, answer);
 				case "status":
 					return ok(this.status());
 				case "pair.create":
@@ -2159,8 +3403,13 @@ export class Hub {
 					return this.revokeDevice(str(op.deviceId) ?? "") ? ok() : err("not_found", "no such device");
 				case "push.test":
 					return ok(await this.pushTest(str(op.deviceId)));
+				case "relay.status":
+					return this.relay ? ok(this.relay.status()) : err("not_found", "this hub runs without the relay");
+				case "relay.reload":
+					return this.relay ? ok(this.relay.reload()) : err("not_found", "this hub runs without the relay");
 				case "shutdown":
 					ok();
+					this.log("hub stopping (shutdown requested over hub.sock)");
 					setImmediate(() => (this.opts.onShutdownRequested ? this.opts.onShutdownRequested() : void this.stop()));
 					return;
 				default:
@@ -2169,6 +3418,133 @@ export class Hub {
 		} catch (error) {
 			err("internal", error instanceof Error ? error.message : String(error));
 		}
+	}
+
+	/**
+	 * Session operations of the control wire (`CtlSessionOp`, docs/remote.md "Local control for
+	 * agents"). Same code paths as the app's frames; the caller is this user (hub.sock is 0600), so it
+	 * sees every session, subagent threads on request, and spawns without the allowed-roots check.
+	 */
+	private async handleCtlSession(op: string, f: Record<string, unknown>, reply: CtlReply): Promise<void> {
+		const bad = (message: string) => reply.fail({ code: "bad_request", message });
+		if (op === "sessions.list") {
+			const all = f.subagents === true;
+			const data: CtlSessionsData = {
+				sessions: this.presentAll(this.sortedSummaries().filter((summary) => all || summary.kind !== "subagent")),
+			};
+			return reply.ok(data);
+		}
+		if (op === "overseer.board") {
+			const board = await this.overseerBoard(f.sessionId);
+			return "error" in board ? reply.fail(board.error) : reply.ok(board);
+		}
+		if (op === "session.spawn") return this.startSpawn(f, this.ctlWaiter(reply), true);
+		if (op === "session.resume") return this.resume(f, this.ctlWaiter(reply), true);
+		if (op === "session.transcript") {
+			const page = await this.transcriptPage(f);
+			if ("error" in page) return reply.fail(page.error);
+			return reply.ok({ items: page.items, hasMore: page.hasMore });
+		}
+
+		// Everything else acts on one live session.
+		const sid = str(f.sessionId);
+		if (!sid) return bad("sessionId is required");
+		const entry = this.sessions.get(sid);
+		if (!entry) return reply.fail({ code: "not_found", message: `no live session ${sid}` });
+		if (entry.summary.kind === "subagent" && SUBAGENT_UNSUPPORTED.has(op)) {
+			return bad(`${op} is not available on a subagent session`);
+		}
+		const forward = (sessionOp: SessionOp, onOk: (data: SessionOpReplyData | undefined) => void) =>
+			this.requestSession(sid, sessionOp, (error, data) => {
+				if (error) reply.fail(error);
+				else onOk(data);
+			});
+		switch (op) {
+			case "session.prompt": {
+				const text = f.text;
+				const mode = f.mode === undefined || f.mode === null ? "auto" : f.mode;
+				if (typeof text !== "string" || !text.trim()) return bad("text is required");
+				if (mode !== "auto" && mode !== "steer" && mode !== "followUp") {
+					return bad("mode must be auto, steer or followUp");
+				}
+				const transferring = this.transferBlock(sid);
+				if (transferring) return reply.fail(transferring);
+				return forward({ op: "prompt", args: { text, mode } }, () => reply.ok({}));
+			}
+			case "session.abort":
+				if (entry.status === "working") entry.abortRequested = true;
+				return forward({ op: "abort", args: {} }, () => reply.ok({}));
+			case "session.setModel": {
+				const provider = str(f.provider);
+				const modelId = str(f.modelId);
+				if (!provider || !modelId) return bad("provider and modelId are required");
+				return forward({ op: "setModel", args: { provider, modelId } }, () => reply.ok({}));
+			}
+			case "session.setThinking": {
+				const level = str(f.level);
+				if (!level) return bad("level is required");
+				return forward({ op: "setThinking", args: { level } }, () => reply.ok({}));
+			}
+			case "session.snapshot": {
+				const limit = limitArg(f.limit);
+				if (limit === null) return bad("limit must be a number >= 1");
+				return forward({ op: "snapshot", args: { limit } }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					const current = this.sessions.get(sid) ?? entry;
+					const snapshot: CtlSnapshotData = {
+						items: Array.isArray(d.items) ? (d.items as TranscriptItem[]) : [],
+						hasMore: d.hasMore === true,
+						state: isObject(d.state)
+							? (d.state as unknown as CtlSnapshotData["state"])
+							: {
+									status: current.status,
+									...(current.summary.activity ? { activity: current.summary.activity } : {}),
+								},
+						summary: this.present(current.summary),
+					};
+					reply.ok(snapshot);
+				});
+			}
+			case "session.history": {
+				const before = str(f.before);
+				if (!before) return bad("before is required");
+				const limit = limitArg(f.limit);
+				if (limit === null) return bad("limit must be a number >= 1");
+				return forward({ op: "history", args: { before, limit } }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					reply.ok({ items: Array.isArray(d.items) ? d.items : [], hasMore: d.hasMore === true });
+				});
+			}
+			case "session.close":
+				return this.ctlClose(sid, entry, f.overseer, reply);
+			default:
+				return bad(`unknown control op: ${op}`);
+		}
+	}
+
+	/**
+	 * Control-wire `session.close`. A headless session closes as from the app. An interactive one
+	 * closes only for its own overseer (`summary.overseer.sessionId === overseer`, checked here and
+	 * again by the session against its environment); it then shuts itself down as `/quit` would.
+	 */
+	private ctlClose(sid: string, entry: SessionEntry, overseer: unknown, reply: CtlReply): void {
+		const args = typeof overseer === "string" && overseer ? { overseer } : {};
+		if (entry.summary.kind === "headless") {
+			this.closeHeadless(sid, entry, args, (error) => (error ? reply.fail(error) : reply.ok({})));
+			return;
+		}
+		if (!args.overseer || entry.summary.overseer?.sessionId !== args.overseer) {
+			reply.fail({
+				code: "forbidden",
+				message: "an interactive session can be closed only by its own overseer",
+			});
+			return;
+		}
+		this.requestSession(sid, { op: "close", args }, (error) => {
+			// Disconnected while asking: it is gone, which is what was asked.
+			if (!error || (error.code === "session_offline" && entry.conn.socket.destroyed)) reply.ok({});
+			else reply.fail(error);
+		});
 	}
 
 	status(): HubStatus {
@@ -2186,13 +3562,37 @@ export class Hub {
 				explicitBinds: this.explicitBinds !== undefined,
 			}),
 			startedAt: this.startedAt,
-			sessions: this.sortedSummaries(),
+			sessions: this.presentAll(this.sortedSummaries()),
 			devices: this.deviceInfos(),
 			apps: [...this.clients].filter((c) => c.deviceId).length,
+			appConnections: this.appConnections(),
 			push: this.pushEnabled(),
 			allowRoots: this.allowRoots,
 			history: this.history.stats(),
+			...(this.relay ? { relay: this.relay.status() } : {}),
 		};
+	}
+
+	private appConnections(): AppConnectionInfo[] {
+		const out: AppConnectionInfo[] = [];
+		for (const client of this.clients) {
+			if (!client.deviceId) continue;
+			out.push({
+				conn: client.conn,
+				deviceId: client.deviceId,
+				name: client.deviceName ?? "",
+				remote: client.peer.relay
+					? (client.peer.relay.ip ?? "?")
+					: formatAddr(client.ws.remoteAddress, client.ws.remotePort),
+				local: client.peer.relay
+					? `relay ${client.peer.relay.node}`
+					: formatAddr(client.ws.localAddress, client.ws.localPort),
+				connectedAt: client.acceptedAt,
+				...(client.ws.lastPongAt !== undefined ? { lastPongAt: client.ws.lastPongAt } : {}),
+				...(client.peer.relay ? { relayNode: client.peer.relay.node } : {}),
+			});
+		}
+		return out;
 	}
 
 	async createPair(): Promise<PairInfo> {
@@ -2204,14 +3604,123 @@ export class Hub {
 			magicDns,
 			explicitBinds: this.explicitBinds !== undefined,
 		});
+		const relay = this.relay?.phoneInfo();
 		return {
 			code,
 			expiresAt,
 			hubId: this.hubId,
 			name: this.hostname,
 			urls,
-			link: buildPairLink({ code, name: this.hostname, hubId: this.hubId, urls }),
+			link: relay
+				? buildPairLinkV2({
+						code,
+						name: this.hostname,
+						hubId: this.hubId,
+						pk: relay.hubKey,
+						rk: relay.phoneKey,
+						relays: relay.urls,
+						url: pairLinkTailscaleUrl(urls),
+					})
+				: buildPairLink({ code, name: this.hostname, hubId: this.hubId, urls }),
+			...(relay ? { relay: { urls: relay.urls, person: relay.person } } : {}),
 		};
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Heliograph mail
+	// ----------------------------------------------------------------------------------------
+
+	/**
+	 * Run one opened mail frame through the normal app handlers, as the device that sealed it would
+	 * over a live connection (contract §6.2), and turn the handler's answer into the mail outcome:
+	 * `delivered` with the session id, or `rejected` with the error code.
+	 */
+	private async executeMail(mail: OpenedMail): Promise<{ state: MailState; detail?: string }> {
+		// Mail is pushed the moment the relay link comes up, which right after a hub (re)start is before
+		// the sessions that outlived the old hub have re-registered: give a prompt's session the same
+		// grace a resume gets, or it would be rejected `session_offline` while its session reconnects.
+		const sid = mail.frame.t === "session.prompt" ? str(mail.frame.sessionId) : undefined;
+		const graceEnd = this.startedAt + (this.opts.mailSessionGraceMs ?? RESUME_LIVE_GRACE_MS);
+		while (sid && !this.stopping && !this.liveSession(sid) && Date.now() < graceEnd) {
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		return this.runMail(mail);
+	}
+
+	/** Remember a live prompt's clientId (bounded, for the longest a mail copy can live). */
+	private noteLivePrompt(clientId: string, sessionId: string): void {
+		const now = Date.now();
+		this.livePromptIds.delete(clientId);
+		this.livePromptIds.set(clientId, { sessionId, at: now });
+		for (const [key, value] of this.livePromptIds) {
+			if (this.livePromptIds.size <= LIVE_PROMPT_IDS_MAX && now - value.at <= LIVE_PROMPT_IDS_TTL_MS) break;
+			this.livePromptIds.delete(key);
+		}
+	}
+
+	private runMail(mail: OpenedMail): Promise<{ state: MailState; detail?: string }> {
+		const t = String(mail.frame.t);
+		const re = `mail:${mail.id}`;
+		// The same prompt already came over a live connection (its ack was late): it is not run twice.
+		const live = t === "session.prompt" ? this.livePromptIds.get(mail.id) : undefined;
+		if (live) return Promise.resolve({ state: "delivered", detail: live.sessionId });
+		const frame: Record<string, unknown> = { ...mail.frame, id: re };
+		// The mail id is the app's clientId: the delivered prompt matches the phone's optimistic copy.
+		if (t === "session.prompt" && frame.clientId === undefined) frame.clientId = mail.id;
+		const device = this.devices.get(mail.deviceId);
+		return new Promise((resolve) => {
+			let settled = false;
+			const finish = (outcome: { state: MailState; detail?: string }) => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				socket.close();
+				resolve(outcome);
+			};
+			const socket = new CaptureSocket((reply) => {
+				if (reply.re !== re) return;
+				if (reply.t === "ack" && reply.ok === true) {
+					const sid = str(reply.sessionId) ?? (t === "session.prompt" ? str(frame.sessionId) : undefined);
+					finish({ state: "delivered", ...(sid ? { detail: sid } : {}) });
+					return;
+				}
+				if (reply.t === "ack" || reply.t === "error") {
+					const error = (reply.t === "ack" ? reply.error : reply) as { code?: unknown } | undefined;
+					let code = typeof error?.code === "string" ? error.code : "internal";
+					// A prompt to a session that is not live: the phone's word for it.
+					if (t === "session.prompt" && code === "not_found") code = "session_offline";
+					finish({ state: "rejected", detail: code });
+				}
+			});
+			const timer = setTimeout(() => finish({ state: "rejected", detail: "timeout" }), MAIL_EXEC_TIMEOUT_MS);
+			timer.unref?.();
+			const client: AppClient = {
+				ws: socket,
+				peer: { logKey: MAIL_PEER_KEY, from: "via relay mail", connected: "mail", relay: { node: "mail" } },
+				conn: 0,
+				acceptedAt: Date.now(),
+				acceptedMono: performance.now(),
+				deviceId: mail.deviceId,
+				deviceName: device?.name ?? "",
+				label: `${mail.deviceId} (mail)`,
+				subs: new Map(),
+				focus: null,
+				// The phone that can see a subagent thread can prompt it.
+				features: new Set([REMOTE_FEATURE_SUBAGENTS]),
+			};
+			if (this.stopping) {
+				finish({ state: "rejected", detail: "hub_stopping" });
+				return;
+			}
+			try {
+				this.dispatch(client, t, re, frame);
+			} catch (error) {
+				finish({
+					state: "rejected",
+					detail: `internal: ${error instanceof Error ? error.message : String(error)}`,
+				});
+			}
+		});
 	}
 
 	private async magicDns(): Promise<string | undefined> {
@@ -2299,6 +3808,61 @@ export async function runPushTest(
 	return { results };
 }
 
+/** `SessionSummary.overseer` as a session sent it: a non-empty `sessionId` and optional strings, else undefined. */
+function overseerLink(value: unknown): SessionSummary["overseer"] {
+	if (!isObject(value)) return undefined;
+	const sessionId = oneLine(value.sessionId, 200);
+	if (!sessionId) return undefined;
+	const name = oneLine(value.name, 200);
+	const thread = oneLine(value.thread, 200);
+	return { sessionId, ...(name ? { name } : {}), ...(thread ? { thread } : {}) };
+}
+
+/** Control-wire `env` (`session.spawn` / `session.resume`): absent, or an object filtered to thread variables. */
+function ctlEnv(value: unknown): { env?: Record<string, string> } | { error: RemoteError } {
+	if (value === undefined || value === null) return {};
+	if (!isObject(value)) return { error: { code: "bad_request", message: "env must be an object of strings" } };
+	const env = filterThreadEnv(value);
+	return Object.keys(env).length > 0 ? { env } : {};
+}
+
+/** Single-line text without NUL, non-blank, at most `max` characters. */
+function isLineText(value: unknown, max: number): value is string {
+	return typeof value === "string" && value.trim().length > 0 && value.length <= max && !/[\0\r\n]/.test(value);
+}
+
+/** `name`, `appendSystemPrompt` and `env` of a control-wire `session.spawn`. */
+function ctlSpawnExtras(
+	f: Record<string, unknown>,
+):
+	| { args: Pick<SpawnArgsOptions, "name" | "appendSystemPrompt"> & { env?: Record<string, string> } }
+	| { error: RemoteError } {
+	const bad = (message: string) => ({ error: { code: "bad_request" as const, message } });
+	const present = (value: unknown) => value !== undefined && value !== null;
+	if (present(f.name) && !isLineText(f.name, SPAWN_NAME_MAX)) {
+		return bad(`name must be one non-blank line of at most ${SPAWN_NAME_MAX} characters`);
+	}
+	const systemPrompt = f.appendSystemPrompt;
+	if (
+		present(systemPrompt) &&
+		(typeof systemPrompt !== "string" ||
+			!systemPrompt.trim() ||
+			systemPrompt.length > SPAWN_SYSTEM_PROMPT_MAX ||
+			systemPrompt.includes("\0"))
+	) {
+		return bad(`appendSystemPrompt must be non-blank text of at most ${SPAWN_SYSTEM_PROMPT_MAX} characters`);
+	}
+	const env = ctlEnv(f.env);
+	if ("error" in env) return env;
+	return {
+		args: {
+			...(present(f.name) ? { name: (f.name as string).trim() } : {}),
+			...(present(systemPrompt) ? { appendSystemPrompt: systemPrompt as string } : {}),
+			...env,
+		},
+	};
+}
+
 /** `limit` of subscribe/history: default 120, clamped to 500 (clarification 4); null when invalid. */
 function limitArg(value: unknown): number | null {
 	if (value === undefined || value === null) return 120;
@@ -2310,6 +3874,44 @@ function limitArg(value: unknown): number | null {
  * A session's `commands` reply as the contract states it: well-formed entries only, descriptions on
  * one line of ≤ 160 chars, at most 500 entries.
  */
+/** Max waits forwarded per session (a board is a handful; this only bounds a misbehaving session). */
+const MAX_WAITS = 50;
+
+/** `SessionSummary.waits` / `LiveState.waits`: entries with a string `id` and `what`, else undefined when not an array. */
+export function sanitizeWaits(value: unknown): WaitView[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	return value
+		.filter((w): w is WaitView => isObject(w) && typeof w.id === "string" && typeof w.what === "string")
+		.slice(0, MAX_WAITS);
+}
+
+const QUEUE_MAX = 50;
+const QUEUE_TEXT_MAX = 4000;
+
+/** `SessionSummary.queue` from a session: well-formed entries only, text capped; undefined when not an array. */
+export function sanitizeQueue(value: unknown): QueuedMessage[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out: QueuedMessage[] = [];
+	for (const raw of value) {
+		if (out.length >= QUEUE_MAX) break;
+		if (!isObject(raw)) continue;
+		const id = str(raw.id);
+		const text = typeof raw.text === "string" ? raw.text : undefined;
+		const mode = raw.mode === "steer" || raw.mode === "followUp" ? raw.mode : undefined;
+		if (!id || text === undefined || !mode) continue;
+		out.push({
+			id,
+			text: text.length > QUEUE_TEXT_MAX ? `${text.slice(0, QUEUE_TEXT_MAX)}…` : text,
+			mode,
+			ts: typeof raw.ts === "number" ? raw.ts : 0,
+			...(typeof raw.images === "number" && raw.images > 0 ? { images: Math.floor(raw.images) } : {}),
+			...(raw.source === "app" || raw.source === "tui" || raw.source === "other" ? { source: raw.source } : {}),
+			...(typeof raw.clientId === "string" && raw.clientId.length <= 200 ? { clientId: raw.clientId } : {}),
+		});
+	}
+	return out;
+}
+
 export function sanitizeCommands(value: unknown): CommandInfo[] {
 	if (!Array.isArray(value)) return [];
 	const commands: CommandInfo[] = [];

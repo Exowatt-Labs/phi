@@ -562,10 +562,10 @@ describe("SettingsManager", () => {
 			expect(manager.getCompactionModel("anthropic")).toBe("openai/gpt-5:low");
 		});
 
-		it("defaults to Anthropic Sonnet 5 at low thinking in TUI mode", () => {
+		it("defaults to Anthropic Sonnet 5.5 at low thinking in TUI mode", () => {
 			const manager = SettingsManager.inMemory();
 
-			expect(manager.getCompactionModel("anthropic")).toBe("anthropic/claude-sonnet-5:low");
+			expect(manager.getCompactionModel("anthropic")).toBe("anthropic/claude-sonnet-5-5:low");
 		});
 
 		it("defaults to gateway Sonnet at low thinking for other providers in TUI mode", () => {

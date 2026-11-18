@@ -70,6 +70,7 @@ import {
 } from "@earendil-works/pi-ai/utils/model-operations";
 import { getAgentDir } from "../config.ts";
 import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
+import { withGatewayAttribution } from "./attribution.ts";
 import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
 import { getModelCatalogBaseUrl } from "./exowatt-hardening.ts";
 import { ModelConfig } from "./model-config.ts";
@@ -728,7 +729,10 @@ export class ModelRuntime implements Models {
 			mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), resolution.auth.headers),
 			providerOptions.headers,
 		);
-		if (transformHeaders) headers = await transformHeaders(headers ?? {});
+		if (transformHeaders) headers = await transformHeaders(headers ?? {}, requestModel);
+		// phi: label Exowatt gateway requests for spend attribution. A session-bound caller (sdk.ts)
+		// has already added its own session; this covers requests made outside a session.
+		headers = withGatewayAttribution(headers, requestModel.baseUrl, undefined);
 		const env =
 			resolution.env || providerOptions.env
 				? { ...(resolution.env ?? {}), ...(providerOptions.env ?? {}) }

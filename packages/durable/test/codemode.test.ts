@@ -24,10 +24,10 @@ import {
 import type { CodemodeNamespace } from "../src/codemode/describe.ts";
 import { NodeExecutionEnv } from "../src/env/node.ts";
 import { openNodeSqliteStorage } from "../src/storage/sqlite/node.ts";
-import { allEntries, type ChatSetup, chatSetup, openChat } from "./chat-support.ts";
+import { allEntries, type ChatSetup, chatSetup, openChat, waitFor } from "./chat-support.ts";
 import { addHooks, addTool } from "./harness-support.ts";
 import { ControlledStorage, context } from "./session-support.ts";
-import { aborted, type Deferred, deferred, eventually } from "./task-support.ts";
+import { aborted, type Deferred, deferred } from "./task-support.ts";
 
 const Parameters = Type.Object({ text: Type.Optional(Type.String()), id: Type.Optional(Type.Number()) });
 
@@ -337,7 +337,7 @@ describe("durable code mode", () => {
 				}, context);
 			},
 			async (opened, task) => {
-				await eventually(
+				await waitFor(
 					async () => (await opened.snapshot(CodemodeJournalDoc, task, context))?.entries[0]?.issuedAfter === 2,
 				);
 			},
@@ -362,7 +362,7 @@ describe("durable code mode", () => {
 			},
 			// The live run acknowledged result 1 before the restart: it went on after it.
 			async (opened, task) => {
-				await eventually(
+				await waitFor(
 					async () => (await opened.snapshot(CodemodeJournalDoc, task, context))?.entries[0]?.issuedAfter === 2,
 				);
 			},
@@ -432,7 +432,7 @@ describe("durable code mode", () => {
 		opened.harness.resume();
 		// The replay acknowledges result 1 and goes live; the script waits on hold, and the count is already recorded.
 		await chat.holds.reached.promise;
-		await eventually(
+		await waitFor(
 			async () => (await opened.harness.snapshot(CodemodeJournalDoc, task, context))?.entries[0]?.issuedAfter === 2,
 		);
 		await opened.harness.close(context);
@@ -598,7 +598,7 @@ describe("durable code mode", () => {
 				}, context);
 			},
 			async (opened, task) => {
-				await eventually(async () => (await opened.snapshot(CodemodeJournalDoc, task, context))?.firstIssued === 2);
+				await waitFor(async () => (await opened.snapshot(CodemodeJournalDoc, task, context))?.firstIssued === 2);
 			},
 		);
 		expect(result.isError).toBe(true);
@@ -619,7 +619,7 @@ describe("durable code mode", () => {
 				}, context);
 			},
 			async (opened, task) => {
-				await eventually(async () => (await opened.snapshot(CodemodeJournalDoc, task, context))?.firstIssued === 1);
+				await waitFor(async () => (await opened.snapshot(CodemodeJournalDoc, task, context))?.firstIssued === 1);
 			},
 		);
 		expect(result.isError).toBe(true);
@@ -810,11 +810,14 @@ describe("durable code mode", () => {
 		chat.holds.block = false;
 		chat.setup.faux.setResponses([script(`await first(); await second();`), DONE]);
 		const { harness, root } = await openChat(storage, chat.setup);
-		await root.submit({ type: "input", content: "go" }, context);
-		await eventually(() => seen.includes("first"));
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(seen).toEqual(["first"]);
+		const submitted = await root.submit({ type: "input", content: "go" }, context);
+		// The lost journal commit fails the Session, which ends the turn: wait for that, not for a time or a number
+		// of turns (the sandbox is a worker; under CI load it could answer after either ran out, pipeline 229/137).
+		await expect(submitted.wait(context)).rejects.toMatchObject({ name: "SessionFailed" });
+		// Closing stops the script, so a result delivered too early would have reached second() by now.
 		await harness.close(context).catch(() => {});
+		expect(seen).toEqual(["first"]);
+		expect(chat.setup.reports).toEqual([expect.objectContaining({ message: "lost" })]);
 	});
 
 	it("refuses to resume when the sandbox's fingerprint or the code mode version changed", async () => {
@@ -840,11 +843,17 @@ describe("durable code mode", () => {
 
 	it("times a script out across a restart, without admitting new calls", async () => {
 		const chat = codemodeChat();
+		// The deadline is on the Harness clock, which the restart moves past it; no wall-clock race with the sandbox's
+		// own timeout, which a loaded runner could hit before the script reached hold (Roadrunner pipeline 140).
+		let skew = 0;
+		chat.setup.now = () => Date.now() + skew;
 		const { harness, result } = await restart(
 			chat,
-			`// @options: {"timeout_ms": 300}
+			`// @options: {"timeout_ms": 60000}
 			await tools.hold({}); await tools.echo({ text: "late" });`,
-			() => new Promise((resolve) => setTimeout(resolve, 400)),
+			async () => {
+				skew = 60_000;
+			},
 		);
 		expect(result.isError).toBe(true);
 		expect(result.text).toContain("deadline passed");

@@ -14,7 +14,7 @@ Add `"$schema": "https://pi.dev/schemas/settings.schema.json"` to `settings.json
 | `defaultModel` | string | Automatic | Startup model ID. |
 | `defaultThinkingLevel` | `"off" \| "minimal" \| "low" \| "medium" \| "high" \| "xhigh" \| "max"` | `"medium"` | Startup thinking level. |
 | `modelThinkingLevels` | object | None | Per-model startup thinking levels keyed by exact `provider/modelId`. |
-| `serviceTier` | `"fast" \| "default" \| "flex" \| "ultrafast"` | `"default"` | Processing tier: `"fast"`, `"default"`, OpenAI-only `"flex"`, or `"ultrafast"` (sent verbatim; Amazon Bedrock UltraFast, e.g. GPT-6 Astra). Fast also enables Anthropic fast mode on supported first-party Opus models. See [Service tier](#service-tier). |
+| `serviceTier` | `"fast" \| "default" \| "flex" \| "ultrafast"` | `"default"` | Processing tier: `"fast"`, `"default"`, OpenAI-only `"flex"`, or `"ultrafast"` (sent verbatim; Amazon Bedrock UltraFast, e.g. GPT-6 Astra). Fast also enables Anthropic fast mode on supported first-party Opus models and Fable 5.2. See [Service tier](#service-tier). |
 | `thinkingBudgets` | object | Built-in budgets | Token budgets for `minimal`, `low`, `medium`, and `high` thinking levels. |
 | `enabledModels` | `string[]` | All available models | Model patterns used for startup selection and model cycling. Uses the same format as `--models`. |
 | `hideThinkingBlock` | boolean | `false` | Hide thinking blocks in the transcript. |
@@ -31,7 +31,7 @@ Select **Service tier** in `/settings` to persist the default, or use `--service
 
 Use `/fast on`, `/fast off`, or `/fast status` in interactive mode for a session-only choice, restored by `/resume` without changing the default for other sessions. Codex sessions map Phi's `fast` choice to `service_tier: "priority"` on both HTTP and WebSocket requests, as required by the ChatGPT Codex endpoint. GPT-6 Astra, GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna support Fast where your account and workspace allow it; account refusals remain visible, and a response downgraded to `default` is recorded at standard speed and price. Local token-cost estimates use the 2× paid-credit rate; included subscription limits can be consumed at a different multiplier. See [OpenAI's Fast availability and billing](https://learn.chatgpt.com/docs/agent-configuration/speed).
 
-Anthropic Fast is available on Claude Opus 5.5, Opus 5, and Opus 4.8 through the Claude API, subject to organization access. Fable, Sonnet, Haiku, and the cloud-provider Claude endpoints do not offer this mode. Phi retries an eligible Fast request at standard speed when capacity or organization access prevents Fast, and reports the fallback. See [Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
+Anthropic Fast is available on Claude Opus 5.5, Opus 5, Opus 4.8, and Fable 5.2 through the Claude API, subject to organization access. Earlier Fable releases, Sonnet, Haiku, and the cloud-provider Claude endpoints do not offer this mode. Phi retries an eligible Fast request at standard speed when capacity or organization access prevents Fast, and reports the fallback. See [Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode).
 
 ## Interaction
 
@@ -103,7 +103,7 @@ CLI tool options override this setting for one invocation. `--tools` with only `
 | `compaction.reserveTokens` | number | `16384` | Free context tokens below which automatic compaction starts; phi's hard line is `effectiveWindow - reserveTokens`. |
 | `compaction.keepRecentTokens` | number | adaptive: max(`20000`, 10% of the effective window) | Recent tokens retained without summarization. |
 | `compaction.softCeilingTokens` | number | `PI_COMPACTION_SOFT_CEILING_TOKENS`, else `300000` | Caps the context window used for compaction thresholds; `0` uses the raw model window. |
-| `compaction.model` | string | session model | Summarization model as `provider/modelId[:thinkingLevel]`; when `PI_TUI_MODE=1` (unless `PI_CONTEXT_BUDGET=off`) and unset, Anthropic sessions default to `anthropic/claude-sonnet-5:low` and other providers to `exowatt/sonnet:low`. |
+| `compaction.model` | string | session model | Summarization model as `provider/modelId[:thinkingLevel]`; when `PI_TUI_MODE=1` (unless `PI_CONTEXT_BUDGET=off`) and unset, Anthropic sessions default to `anthropic/claude-sonnet-5-5:low` and other providers to `exowatt/sonnet:low`. |
 | `models.json` model `compaction.softCeilingTokens` | number | global `compaction.softCeilingTokens` | A model entry may set `compaction: { softCeilingTokens }`, which overrides the global `compaction.softCeilingTokens`. |
 | `compaction.modelOverrides` | object | None | Per-model token settings keyed by exact `provider/modelId`. |
 
@@ -294,6 +294,8 @@ The `subagent` tool supervises each child process with a liveness watchdog and, 
 | `subagents.childIsolation` | `"auto" \| "off"` | `"auto"` | Run each child in its own cgroup when the host can. `PI_SUBAGENT_ISOLATION=off` disables it for a process tree. |
 | `subagents.childMemoryMax` | string \| number | 30% of RAM, clamped to 2–16 GiB | `MemoryMax` for each child cgroup: bytes, `"8G"`, `"512M"`, or `"25%"`. `0`/`"off"` removes the ceiling. |
 | `subagents.childCpuCores` | number \| `"off"` | `max(4, CPUs / 6)` | Whole CPUs per child cgroup; also exported as test-runner worker caps. |
+| `subagents.models.default` | string | none | Model for tasks that name none and whose agent definition names none, e.g. `"exowatt/luna:max"`. `PHI_SUBAGENT_MODEL_DEFAULT` overrides it. |
+| `subagents.models.allow` | string[] | none | Model patterns subagents may use (`provider/id`, `provider/id:level`, `provider/id:l1\|l2`, `*` globs). A call with any task outside the list is refused. `PHI_SUBAGENT_MODEL_ALLOW` (comma-separated) overrides it. See "Pinning subagent models" in `docs/fork/subagents.md`. |
 | `agentMail.enabled` | boolean | `true` | Join other local UI sessions and offer the `agent_list` / `agent_message` tools. |
 
 ### /loop
@@ -323,6 +325,7 @@ Memory and the feads agent are configured through their own files and environmen
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
+| `autoUpdate` | boolean | `false` | Install newer phi releases from the Forca feed automatically, so `/upgrade` is not needed. Interactive sessions check at start and every 30 minutes (one session per machine runs the installer, under `~/.pi/agent/phi-auto-update.lock`); the footer then shows `phi <version> installed · restart phi to use it`. Toggle it in `/settings` (also `/config`). |
 | `collapseChangelog` | boolean | `false` | Show a condensed changelog after an update. |
 | `enableInstallTelemetry` | boolean | `false` in phi (`true` upstream) | Enable anonymous install/update reporting and selected provider attribution headers. Does not control update checks. `PI_TELEMETRY=1` also opts in. |
 | `enableAnalytics` | boolean | `false` | Opt in to analytics data sharing. Currently used only by the experimental first-run setup. |

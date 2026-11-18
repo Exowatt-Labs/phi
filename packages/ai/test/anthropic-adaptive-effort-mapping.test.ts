@@ -13,8 +13,10 @@ import type { Context, Model, SimpleStreamOptions } from "../src/types.ts";
  * |-------------------|-----|--------|------|-------|-----|
  * | claude-fable-5    | 200 | 400    | 400  | 400   | 400 |
  * | claude-fable-5-1  | 200 | 200    | 200  | 200   | 200 |
+ * | claude-fable-5-2* | 200 | 200    | 200  | 400   | 400 |
  * | claude-opus-5     | 200 | 200    | 200  | 200   | 200 |
  *
+ * *Fable 5.2 tested through Claude-subscription OAuth on 2026-11-10.
  * Fable 5 also answers 200 for adaptive thinking with no `output_config` at
  * all, and 400 (`"thinking.type.disabled" is not supported`) for
  * `thinking: { type: "disabled" }` — which is why its catalog entry maps
@@ -84,7 +86,11 @@ describe("anthropic adaptive effort mapping", () => {
 	it.each(["minimal", "low"] as const)("sends the mapped effort for %s", async (reasoning) => {
 		const payload = await capturePayload(makeLowEffortOnlyModel(), { reasoning });
 
-		expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
+		expect(payload.thinking).toEqual({
+			type: "adaptive",
+			display: "summarized",
+			block_binding: { prefix_mismatch_behavior: "drop_block" },
+		});
 		expect(payload.output_config).toEqual({ effort: "low" });
 	});
 
@@ -96,7 +102,11 @@ describe("anthropic adaptive effort mapping", () => {
 			// Adaptive thinking stays on; the model picks its own effort. Before this,
 			// the mapper fell through to a hardcoded switch and put "medium"/"high" on
 			// the wire for a model that rejects both.
-			expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
+			expect(payload.thinking).toEqual({
+				type: "adaptive",
+				display: "summarized",
+				block_binding: { prefix_mismatch_behavior: "drop_block" },
+			});
 			expect(payload.output_config).toBeUndefined();
 		},
 	);
@@ -136,9 +146,10 @@ describe("anthropic adaptive effort mapping", () => {
 		expect(getSupportedThinkingLevels(fable51)).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
 	});
 
-	it("applies the correction to every provider's Fable 5 entry, and to no 5.1 entry", () => {
+	it("applies each Fable release's verified effort limits across providers", () => {
 		const base = /claude-fable-5(?![.-]?\d)/;
-		const refresh = /claude-fable-5[.-]\d/;
+		const refresh = /claude-fable-5[.-]1(?:$|[^\d])/;
+		const next = /claude-fable-5[.-]2(?:$|[^\d])/;
 		let checked = 0;
 
 		for (const models of Object.values(MODELS)) {
@@ -150,6 +161,10 @@ describe("anthropic adaptive effort mapping", () => {
 				} else if (refresh.test(id)) {
 					checked++;
 					expect(getSupportedThinkingLevels(model), model.id).toContain("xhigh");
+				} else if (next.test(id)) {
+					checked++;
+					expect(getSupportedThinkingLevels(model), model.id).not.toContain("xhigh");
+					expect(getSupportedThinkingLevels(model), model.id).not.toContain("max");
 				}
 			}
 		}

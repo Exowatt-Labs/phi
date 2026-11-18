@@ -533,7 +533,7 @@ Primary anchors:
 
 - `packages/agent/src/harness/agent-harness.ts` and harness tests;
 - `packages/ai/src/api/bedrock-converse-stream.ts` and provider tests;
-- `.github/workflows/release-binaries.yml`;
+- `.woodpecker/release.yaml` and `scripts/roadrunner-release.sh`;
 - `scripts/upload-to-forca-feed.mjs`;
 - package manifests and generated release metadata.
 

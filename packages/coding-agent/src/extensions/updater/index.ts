@@ -1,6 +1,10 @@
 import { spawn } from "node:child_process";
-import type { ExtensionAPI } from "../../core/extensions/types.ts";
-import { checkForPhiUpdate, PHI_UPDATE_BASE_URL, type PhiRelease } from "./version.ts";
+import { join } from "node:path";
+import { getAgentDir } from "../../config.ts";
+import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import { SettingsManager } from "../../core/settings-manager.ts";
+import { AUTO_UPDATE_CHECK_INTERVAL_MS, autoUpdatePhi } from "./auto-update.ts";
+import { checkForPhiUpdate, PHI_UPDATE_BASE_URL, type PhiRelease, readCurrentPhiRelease } from "./version.ts";
 
 type PhiUpdate = NonNullable<Awaited<ReturnType<typeof checkForPhiUpdate>>>;
 
@@ -90,28 +94,118 @@ export async function runPhiUpgrade(
 	});
 }
 
+/** The release this process runs: what phi-version.json said when phi started. */
+let runningRelease: Promise<PhiRelease | undefined> | undefined;
+
 export default function updaterExtension(pi: ExtensionAPI): void {
 	let updateNoticeKey: string | undefined;
 	let sessionGeneration = 0;
+	let activeCtx: ExtensionContext | undefined;
+	let timer: ReturnType<typeof setInterval> | undefined;
+	let autoUpdateWasOn = false;
+	let lastAutoCheckAt = 0;
+	let autoUpdateRunning = false;
+	const reportedFailures = new Set<string>();
+	runningRelease ??= readCurrentPhiRelease();
+
+	const autoUpdateEnabled = (ctx: ExtensionContext): boolean => {
+		try {
+			return SettingsManager.create(ctx.cwd, getAgentDir(), {
+				projectTrusted: ctx.isProjectTrusted(),
+			}).getAutoUpdate();
+		} catch {
+			return false;
+		}
+	};
+
+	const showUpdateNotice = (ctx: ExtensionContext, update: PhiUpdate) => {
+		updateNoticeKey = "phi-update";
+		ctx.ui.setStatus(
+			updateNoticeKey,
+			ctx.ui.theme.fg(
+				"warning",
+				`newer phi available (${update.latest.releaseId}) · /upgrade, or turn on Auto-update in /settings`,
+			),
+		);
+	};
+
+	/** Show "restart to use it" once the release on disk differs from the one running. */
+	const showInstalledNotice = async (ctx: ExtensionContext, generation: number) => {
+		const [running, installed] = await Promise.all([runningRelease, readCurrentPhiRelease()]);
+		if (generation !== sessionGeneration || !running || !installed) return;
+		if (installed.releaseId === running.releaseId) return;
+		updateNoticeKey = "phi-update";
+		ctx.ui.setStatus(
+			updateNoticeKey,
+			ctx.ui.theme.fg("accent", `phi ${installed.version} installed · restart phi to use it`),
+		);
+	};
+
+	const runAutoUpdate = async (ctx: ExtensionContext, generation: number) => {
+		if (autoUpdateRunning) return;
+		autoUpdateRunning = true;
+		lastAutoCheckAt = Date.now();
+		try {
+			const result = await autoUpdatePhi({
+				checkForUpdate: checkForPhiUpdate,
+				upgrade: (release) => runPhiUpgrade({ release }),
+				lockPath: join(getAgentDir(), "phi-auto-update.lock"),
+			});
+			if (generation !== sessionGeneration) return;
+			if (result.status === "updated") {
+				ctx.ui.notify(`Auto-update installed phi ${result.release.version}. Restart phi to use it.`, "info");
+			} else if (result.status === "failed" && !reportedFailures.has(result.release.releaseId)) {
+				reportedFailures.add(result.release.releaseId);
+				ctx.ui.notify(`phi auto-update failed (will retry): ${result.error}`, "warning");
+			}
+			await showInstalledNotice(ctx, generation);
+		} catch {
+			// Fail quiet; the next tick retries.
+		} finally {
+			autoUpdateRunning = false;
+		}
+	};
+
+	const tick = () => {
+		const ctx = activeCtx;
+		if (!ctx) return;
+		const enabled = autoUpdateEnabled(ctx);
+		const justEnabled = enabled && !autoUpdateWasOn;
+		autoUpdateWasOn = enabled;
+		if (!enabled) return;
+		if (justEnabled || Date.now() - lastAutoCheckAt >= AUTO_UPDATE_CHECK_INTERVAL_MS) {
+			void runAutoUpdate(ctx, sessionGeneration);
+		}
+	};
 
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		const generation = ++sessionGeneration;
+		activeCtx = ctx;
+		autoUpdateWasOn = autoUpdateEnabled(ctx);
+		if (!timer) {
+			// Poll the setting every minute so turning Auto-update on in /settings acts
+			// right away; the feed itself is asked at most every 30 minutes.
+			timer = setInterval(tick, 60_000);
+			timer.unref?.();
+		}
+		if (autoUpdateWasOn) {
+			void runAutoUpdate(ctx, generation);
+			return;
+		}
 		void checkForPhiUpdate().then((update) => {
 			if (!update || generation !== sessionGeneration) return;
-			updateNoticeKey = "phi-update";
-			ctx.ui.setStatus(
-				updateNoticeKey,
-				ctx.ui.theme.fg(
-					"warning",
-					`newer phi available (${update.latest.releaseId}) · upgrade with /upgrade or \`phi update self\``,
-				),
-			);
+			showUpdateNotice(ctx, update);
 		});
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		sessionGeneration++;
+		activeCtx = undefined;
+		if (timer) {
+			clearInterval(timer);
+			timer = undefined;
+		}
 		if (updateNoticeKey) ctx.ui.setStatus(updateNoticeKey, undefined);
 	});
 

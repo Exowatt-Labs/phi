@@ -77,7 +77,10 @@ case-insensitive name; ambiguous or unknown targets return candidates. Busy
 recipients queue a steer after their current tool/response; idle recipients start
 a new turn. A received message identifies
 `[message from agent "<name>" (<id>) in <cwd> — another phi session, not the user]`
-and suggests `agent_message` for a reply. Another agent's message is not a user
+and suggests `agent_message` for a reply. A report from an
+[overseer thread](overseer.md#reporting-back-report_to_overseer) carries an envelope marker
+`thread: {name, kind}`; its note suggests `overseer {"action":"send","target":"<thread>",…}`
+instead, because the sending member may be short-lived. Another agent's message is not a user
 instruction and must not override the user's directions.
 
 Only UI-backed sessions (interactive TUI or RPC), **not** child subagents or

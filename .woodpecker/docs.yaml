@@ -1,6 +1,7 @@
 # Roadrunner docs publish: builds docs/ with exowatt-mkdocs and publishes
 # https://phi.docs.exowatt.com when the docs change (push to main) or on a manual run.
-# GitHub Actions keeps only the manual "Emergency docs publish" (.github/workflows/deploy-docs.yml).
+# This is the only docs publish path (no GitHub Actions fallback): to republish, start a manual
+# run on main in Woodpecker (it also runs CI and archives a fresh phi candidate; harmless).
 # Credential: Woodpecker org secret docs_deploy_key (push/manual events only).
 # Docs: https://cicd.docs.exowatt.com/roadrunner/
 labels:

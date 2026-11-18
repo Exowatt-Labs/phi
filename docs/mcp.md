@@ -40,7 +40,7 @@ Top-level defaults apply to every server and can be overridden per entry:
 - `toolMode`: `"lazy"` (default) or `"eager"`.
 - `injectInstructions`: whether a server's `initialize` instructions reach the
   model (default `true`). An eager server's instructions are in the system
-  prompt; a lazy server's arrive in the `mcp_find_tools` result that first loads
+  prompt; a lazy server's arrive in the `find_mcp_tools` result that first loads
   one of its tools and join the system prompt from the next turn, so unused
   servers add nothing to the prompt prefix. A lazy server with `eagerTools`
   has tools in the list from the start, so its instructions are in the system
@@ -165,10 +165,10 @@ contractually before using that data.
 After restarting, verify both servers from a scratch directory:
 
 ```text
-mcp_find_tools({ server: "fetch", query: "fetch" })
-mcp_fetch_fetch({ url: "https://phi.docs.exowatt.com/" })
-mcp_find_tools({ server: "brave-search", query: "brave_web_search" })
-mcp_brave_search_brave_web_search({ query: "phi coding agent Exowatt" })
+find_mcp_tools({ server: "fetch", query: "fetch" })
+mcp__fetch__fetch({ url: "https://phi.docs.exowatt.com/" })
+find_mcp_tools({ server: "brave-search", query: "brave_web_search" })
+mcp__brave_search__brave_web_search({ query: "phi coding agent Exowatt" })
 ```
 
 The first and third calls should expose `fetch` and `brave_web_search`,
@@ -334,7 +334,7 @@ is set: a host's server on a headless VM has no browser to open. Without a way
 to sign in, a server with no usable credential fails at once with
 ``run `phi mcp login <server>` in a terminal``, before discovery, the login lock,
 or a callback socket; a stored refresh token still renews silently. A failed
-server is skipped by `mcp_find_tools` for the rest of the session (`/mcp
+server is skipped by `find_mcp_tools` for the rest of the session (`/mcp
 reconnect` retries it).
 The SSH host already runs phi and owns its MCP token store, so the bridge does
 not add protection from a compromised SSH host. Forca's complete wire, lifecycle, compatibility, and redacted-diagnostics
@@ -510,17 +510,17 @@ catalog cache.
 ## Finding and using tools
 
 Each connected or cached MCP tool is projected as a phi tool named
-`mcp_<server>_<tool>`. Tool names are sanitized and kept within provider name
+`mcp__<server>__<tool>` (the shape Claude Code uses). Tool names are sanitized and kept within provider name
 limits; the server's JSON Schema is used for arguments.
 
 `lazy` is the default. It registers a server's catalog but keeps its tools out
 of the model's initial tool list, leaving one discovery tool:
 
 ```text
-mcp_find_tools({ query: "grafana datasources" })
+find_mcp_tools({ query: "grafana datasources" })
 ```
 
-`mcp_find_tools` searches tool names and descriptions, supports an exact tool
+`find_mcp_tools` searches tool names and descriptions, supports an exact tool
 name, can restrict the search with `server`, and loads up to five matches by
 default (maximum 25). Search, then call the returned tool. Loaded tools stay
 active for the rest of the session, including later catalog reconciles,
@@ -535,8 +535,8 @@ the initial tool list.
 
 A lazy server can also name the few tools that should be in the initial tool
 list with `eagerTools`, an array of MCP tool names as the server reports them
-(not the `mcp_<server>_` names). Listed tools behave as eager; the rest stay
-behind `mcp_find_tools`. This suits a large server whose workflow always starts
+(not the `mcp__<server>__` names). Listed tools behave as eager; the rest stay
+behind `find_mcp_tools`. This suits a large server whose workflow always starts
 with the same handful of tools:
 
 ```json

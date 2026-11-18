@@ -262,6 +262,8 @@ const EAGER_TOOL_INPUT_STREAMING_UNSUPPORTED_ANTHROPIC_MODELS = new Set([
 ]);
 const ANTHROPIC_ALLOWED_FALLBACK_MODELS = {
 	"claude-fable-5": ["claude-opus-4-8", "claude-opus-5"],
+	// Opus 4.8 cannot take per-message effort; the compatibility filter retains Opus 5 only.
+	"claude-fable-5-2": ["claude-opus-4-8", "claude-opus-5"],
 	"claude-opus-5": ["claude-opus-4-8"],
 } satisfies Record<string, string[]>;
 
@@ -601,12 +603,12 @@ function supportsAnthropicMidConvoEffort(modelId: string): boolean {
 	return (
 		/^claude-opus-(?:5|5[.-]5)(?:-\d{8})?$/.test(id) ||
 		/^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$/.test(id) ||
-		/^claude-(?:fable|mythos)-5(?:[.-]1)(?:-\d{8})?$/.test(id)
+		/^claude-(?:fable|mythos)-5[.-][12](?:-\d{8})?$/.test(id)
 	);
 }
 
 // Claude models that accept `thinking: {type: "disabled"}` alongside per-message effort.
-// Opus 5.5, Sonnet 5.5, Fable 5.1, and Mythos 5.1 reject it.
+// Opus 5.5, Sonnet 5.5, Fable 5.1/5.2, and Mythos 5.1/5.2 reject it.
 // https://platform.claude.com/docs/en/build-with-claude/thinking#configuring-thinking
 const ANTHROPIC_DISABLED_THINKING_MODELS = new Set(["claude-opus-5", "claude-haiku-5-5", "claude-haiku-5.5"]);
 
@@ -623,7 +625,7 @@ function supportsAnthropicMidConvoSystemMessages(modelId: string): boolean {
 	return (
 		/^claude-opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$/.test(modelId) ||
 		/^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$/.test(modelId) ||
-		/^claude-(?:fable|mythos)-5(?:[.-]1)?(?:-\d{8})?$/.test(modelId)
+		/^claude-(?:fable|mythos)-5(?:[.-][12])?(?:-\d{8})?$/.test(modelId)
 	);
 }
 
@@ -653,7 +655,7 @@ function isAnthropicAdaptiveThinkingModel(modelId: string): boolean {
  * catalog carries: bare (`claude-fable-5`), gateway-prefixed
  * (`anthropic/claude-fable-5`, `us.anthropic.claude-fable-5`) and suffixed
  * (`anthropic/claude-fable-5:batch`). The negative lookahead is what keeps
- * `claude-fable-5-1` / `claude-fable-5.1` out.
+ * `claude-fable-5-1` / `claude-fable-5.1` and newer refreshes out.
  */
 function isAnthropicLowEffortOnlyModel(modelId: string): boolean {
 	return /claude-fable-5(?![.\-]?\d)/.test(modelId.toLowerCase());
@@ -1168,14 +1170,20 @@ function applyThinkingLevelMetadata(model: Model<any>): void {
 	if (model.id.includes("fable-5")) {
 		mergeThinkingLevelMap(model, { off: null, xhigh: "xhigh", max: "max" });
 	}
+	if (model.id.includes("fable-5-2") || model.id.includes("fable-5.2")) {
+		// models.dev advertises xhigh/max, but direct Claude-subscription OAuth calls
+		// returned 400 "Invalid effort level" for both on 2026-11-10; low/medium/high
+		// succeeded. Do not expose rejected effort levels to the picker or wire.
+		mergeThinkingLevelMap(model, { xhigh: null, max: null });
+	}
 	if (isAnthropicLowEffortOnlyModel(model.id)) {
 		// Claude Fable 5 (the original, NOT the 5.1 refresh) accepts exactly one
 		// adaptive effort value. Verified 2026-09-12 against api.anthropic.com with a
 		// one-token prompt per level: `output_config.effort: "low"` and adaptive
 		// thinking with no `output_config` at all both answer 200, while "medium",
 		// "high", "xhigh" and "max" all answer `400 invalid_request_error: Invalid
-		// effort level`. (`claude-fable-5-1` and `claude-opus-5` accept all five, so
-		// this is the model, not the account or the beta headers.)
+		// effort level`. Fable 5.1 and Opus 5 accept all five; Fable 5.2 accepts
+		// low/medium/high on OAuth, so this is the model, not the account or headers.
 		//
 		// So the entry above is wrong for it twice over: it claims xhigh/max, and by
 		// leaving medium/high absent it declares them "passes through unchanged".

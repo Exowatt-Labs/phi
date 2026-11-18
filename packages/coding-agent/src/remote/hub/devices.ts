@@ -6,6 +6,7 @@
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { devicesJsonPath } from "../paths.ts";
+import type { DeviceInfo } from "../protocol.ts";
 import { readJsonFile, writeJsonFile } from "./files.ts";
 
 export interface PushRegistration {
@@ -41,6 +42,19 @@ function isDeviceRecord(value: unknown): value is DeviceRecord {
 	if (!value || typeof value !== "object") return false;
 	const v = value as Record<string, unknown>;
 	return typeof v.id === "string" && typeof v.tokenSha256 === "string" && /^[0-9a-f]{64}$/.test(v.tokenSha256);
+}
+
+/** Paired devices from devices.json as `DeviceInfo`, for when no hub runs to say who is connected. */
+export function offlineDeviceInfos(store = new DeviceStore()): DeviceInfo[] {
+	return store.list().map((d) => ({
+		id: d.id,
+		name: d.name,
+		platform: d.platform,
+		createdAt: d.createdAt,
+		lastSeenAt: d.lastSeenAt,
+		push: Boolean(d.push),
+		connected: false,
+	}));
 }
 
 export class DeviceStore {

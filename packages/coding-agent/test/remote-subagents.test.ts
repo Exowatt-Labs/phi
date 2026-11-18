@@ -633,7 +633,7 @@ describe("tmux session names", () => {
 		const calls: { file: string; args: string[]; timeoutMs: number }[] = [];
 		const run: ExecRunner = async (file, args, options) => {
 			calls.push({ file, args, timeoutMs: options.timeoutMs });
-			return "devbox-devbox-1-emsposhchanges\u001fphi\n";
+			return "devbox-devbox-1-emsposhchanges:phi\n";
 		};
 		expect(await queryTmux(env, run)).toEqual({ session: "devbox-devbox-1-emsposhchanges", window: "phi" });
 		expect(calls).toEqual([
@@ -646,13 +646,18 @@ describe("tmux session names", () => {
 					"-p",
 					"-t",
 					"%47",
-					"#{session_name}\u001f#{window_name}",
+					"#{session_name}:#{window_name}",
 				],
 				timeoutMs: 1000,
 			},
 		]);
 		expect(await queryTmux(env, async () => Promise.reject(new Error("no server")))).toBeUndefined();
 		expect(await queryTmux(env, async () => "\n")).toBeUndefined();
+		// The first ":" splits (tmux never puts one in a session name); a window name may contain more.
+		expect(await queryTmux(env, async () => "phi-api:node: build\n")).toEqual({
+			session: "phi-api",
+			window: "node: build",
+		});
 		expect(await queryTmux({}, run)).toBeUndefined();
 	});
 
@@ -677,7 +682,7 @@ describe("tmux session names", () => {
 	it("refreshes at most every 30 s and reports changes only", async () => {
 		let now = 0;
 		let name = "first";
-		const run = vi.fn(async () => `${name}\u001fwin\n`);
+		const run = vi.fn(async () => `${name}:win\n`);
 		const onChange = vi.fn();
 		const namer = new TmuxNamer({ env, run, now: () => now, onChange });
 		namer.refresh(true);
@@ -702,7 +707,7 @@ describe("tmux session names", () => {
 	});
 
 	it("names the session after its tmux session unless it has an explicit name", async () => {
-		const run: ExecRunner = async () => "devbox-devbox-1-emsposhchanges\u001fphi\n";
+		const run: ExecRunner = async () => "devbox-devbox-1-emsposhchanges:phi\n";
 		const { bridge, link, setName } = makeBridge({ env, execRunner: run });
 		await vi.waitFor(() => {
 			bridge.onConnected();
@@ -710,12 +715,16 @@ describe("tmux session names", () => {
 			expect(last.session.name).toBe("emsposhchanges");
 		});
 		const registered = link.sent.filter((f) => f.t === "register" || f.t === "upsert").at(-1).session;
-		expect(registered.tmux).toEqual({ session: "devbox-devbox-1-emsposhchanges", window: "phi" });
+		expect(registered.tmux).toEqual({
+			session: "devbox-devbox-1-emsposhchanges",
+			window: "phi",
+			socket: "/tmp/tmux-1001/devbox-2ff8ddd61f5e",
+		});
 		setName("my explicit name");
 		bridge.onConnected();
 		const renamed = link.sent.filter((f) => f.t === "register" || f.t === "upsert").at(-1).session;
 		expect(renamed.name).toBe("my explicit name");
-		expect(renamed.tmux).toEqual({ session: "devbox-devbox-1-emsposhchanges", window: "phi" });
+		expect(renamed.tmux).toMatchObject({ session: "devbox-devbox-1-emsposhchanges", window: "phi" });
 
 		const outside = makeBridge({ execRunner: run });
 		outside.bridge.onConnected();

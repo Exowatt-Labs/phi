@@ -181,7 +181,13 @@ describe("hello auth", () => {
 		const welcome = await app.hello(token);
 		expect(welcome).toEqual({
 			t: "welcome",
-			host: { name: "test-host", hubId: hub!.hubId, hubVersion: "9.9.9", protocol: 1, features: ["history"] },
+			host: {
+				name: "test-host",
+				hubId: hub!.hubId,
+				hubVersion: "9.9.9",
+				protocol: 1,
+				features: ["history", "overseer", "waits", "commandsUsage", "transfer", "queue"],
+			},
 			deviceId,
 		});
 		const ctl = await ControlClient.connect();
@@ -526,6 +532,40 @@ describe("routing to sessions", () => {
 		expect(last.session.name).toBe("n9");
 		await sleep(250);
 		expect(app.messages.all.filter((m) => m.t === "session.upsert").length).toBeLessThanOrEqual(3);
+	});
+
+	it("forwards waits on sessions.list, session.upsert and state events, keeping the summary in step", async () => {
+		await startHub();
+		const { token } = await pairDevice();
+		const app = await connectApp(token);
+		const session = await connectSession();
+		const ci = { id: "w1", what: "CI on main", status: "waiting", startedAt: 10, etaAt: 20, heartbeatMinutes: 5 };
+		await session.register(summary("s1", { waits: [] }));
+		expect((await app.messages.next((m) => m.t === "session.upsert")).session.waits).toEqual([]);
+		// Upsert: forwarded as sent; malformed entries dropped, a non-array dropped entirely.
+		session.send({ t: "upsert", session: summary("s1", { waits: [ci, { id: 3 }, "junk"] as never }) });
+		expect(
+			(await app.messages.next((m) => m.t === "session.upsert" && m.session.waits?.length)).session.waits,
+		).toEqual([ci]);
+		app.send({ t: "sessions.list", id: "l1" });
+		expect((await app.messages.next((m) => m.t === "sessions")).sessions[0].waits).toEqual([ci]);
+		// State event: reaches subscribers verbatim and updates the summary everyone lists.
+		app.send({ t: "session.subscribe", id: "sub", sessionId: "s1" });
+		const snap = await session.nextReq("snapshot");
+		session.reply(snap.id, { items: [], hasMore: false, state: { status: "idle", waits: [ci] } });
+		expect((await app.messages.next((m) => m.t === "session.snapshot")).state.waits).toEqual([ci]);
+		const done = { ...ci, status: "done", endedAt: 30, result: "green" };
+		session.send({ t: "event", sessionId: "s1", event: { type: "state", state: { status: "idle", waits: [done] } } });
+		expect((await app.messages.next((m) => m.t === "session.event")).event.state.waits).toEqual([done]);
+		const upsert = await app.messages.next(
+			(m) => m.t === "session.upsert" && m.session.waits?.[0]?.status === "done",
+		);
+		expect(upsert.session.waits).toEqual([done]);
+		app.send({ t: "sessions.list", id: "l2" });
+		expect((await app.messages.next((m) => m.t === "sessions" && m.re === "l2")).sessions[0].waits).toEqual([done]);
+		session.send({ t: "upsert", session: summary("s1", { name: "no waits", waits: "nope" as never }) });
+		const bare = await app.messages.next((m) => m.t === "session.upsert" && m.session.name === "no waits");
+		expect(bare.session).not.toHaveProperty("waits");
 	});
 
 	it("only lets headless sessions be closed", async () => {

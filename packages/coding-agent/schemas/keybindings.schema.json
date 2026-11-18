@@ -255,6 +255,10 @@
       "$ref": "#/$defs/KeybindingValue",
       "description": "Queue follow-up message"
     },
+    "app.message.sendNow": {
+      "$ref": "#/$defs/KeybindingValue",
+      "description": "Interrupt and send now"
+    },
     "app.message.dequeue": {
       "$ref": "#/$defs/KeybindingValue",
       "description": "Restore queued messages"

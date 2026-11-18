@@ -735,6 +735,33 @@ describe("ExtensionRunner", () => {
 			]);
 		});
 
+		it("wraps runInTerminal as a custom prompt and leaves it absent when the host has none", async () => {
+			const runner = await createRunner();
+			const handoffs: string[] = [];
+			runner.setUIContext(
+				createUI({
+					runInTerminal: async <T>(run: () => Promise<T>) => {
+						handoffs.push("handoff");
+						return run();
+					},
+				}),
+				"tui",
+			);
+			const ui = runner.createContext().ui;
+			expect(await ui.runInTerminal?.(async () => 130)).toBe(130);
+			await flush();
+			expect(handoffs).toEqual(["handoff"]);
+			expect(events().map((e) => `${e.type}:${e.kind}:${e.title}`)).toEqual([
+				"ui_prompt_start:custom:terminal",
+				"ui_prompt_end:custom:terminal",
+			]);
+
+			runner.setUIContext(createUI(), "rpc");
+			expect(runner.createContext().ui.runInTerminal).toBeUndefined();
+			runner.setUIContext(undefined);
+			expect(runner.createContext().ui.runInTerminal).toBeUndefined();
+		});
+
 		it("emits nothing without a UI and keeps the host theme getter live", async () => {
 			const runner = await createRunner();
 			runner.setUIContext(undefined);

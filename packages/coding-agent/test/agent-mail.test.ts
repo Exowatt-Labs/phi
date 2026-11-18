@@ -241,6 +241,37 @@ describe("built-in agent mail", () => {
 		expect(existsSync(socket)).toBe(false);
 	});
 
+	it("points the reply hint of an overseer thread report at overseer send, not the sender's mail id", async () => {
+		const overseer = await mount("boss", "abcdabcd-0000-4000-8000-000000000000");
+		const sender = await startMember("abcdabcd", "api thread", () => {});
+		const receipt = await sender.send("boss", "[thread api thread · question] v1 or v2?", {
+			thread: { name: "api thread", kind: "question" },
+		});
+		expect(receipt.status).toBe("delivered");
+		const delivered = overseer.sent[0].message as { content: string; details: Record<string, unknown> };
+		expect(delivered.content.split("\n")).toEqual([
+			`[message from agent "api thread" (${sender.record.id}) in /tmp/work/api thread — another phi session, not the user]`,
+			"[thread api thread · question] v1 or v2?",
+			'Reply with overseer {"action":"send","target":"api thread","message":"..."} if a reply is needed (a report from your overseer thread; do not agent_message it).',
+		]);
+		expect(delivered.content).not.toContain("agent_message {");
+		expect(delivered.details.thread).toEqual({ name: "api thread", kind: "question" });
+		// A plain message keeps the agent_message hint.
+		await sender.send("boss", "hello");
+		expect((overseer.sent[1].message as { content: string }).content).toContain(
+			`Reply with agent_message {"to":"${sender.record.id}"`,
+		);
+		// A malformed marker is refused like any other bad envelope.
+		const socket = JSON.parse(readFileSync(join(agentDir, "mail", "abcdabcd.json"), "utf8")).socket;
+		const bad = await rawRequest(socket, {
+			v: 1,
+			from: { id: sender.record.id, name: sender.record.name, cwd: sender.record.cwd },
+			message: "x",
+			thread: { name: 42, kind: "done" },
+		});
+		expect(bad).toEqual({ status: "denied", reason: "invalid envelope" });
+	});
+
 	it("rejects unknown and ambiguous names and prefixes, with candidate ids", async () => {
 		const a = await startMember("22222222", "sender", () => {});
 		const b = await startMember("22222222", "Duplicated", () => {});

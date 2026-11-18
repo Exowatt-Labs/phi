@@ -9,8 +9,8 @@
 # Never uses sudo. Requires the Exowatt network (forca.apps.exowatt.com is
 # internal-only DNS).
 #
-# This file is published verbatim to the Forca feed by
-# .github/workflows/release-binaries.yml — keep it dependency-free POSIX sh.
+# This file is published verbatim to the Forca feed by the Roadrunner release
+# (.woodpecker/release.yaml) — keep it dependency-free POSIX sh.
 
 set -eu
 
@@ -47,7 +47,7 @@ detect_platform() {
 		;;
 	esac
 
-	# Only the platforms the release workflow actually publishes.
+	# Only the platforms the release pipeline actually publishes.
 	case "$os_slug-$arch_slug" in
 	darwin-arm64 | darwin-x64 | linux-x64 | linux-arm64) ;;
 	*)

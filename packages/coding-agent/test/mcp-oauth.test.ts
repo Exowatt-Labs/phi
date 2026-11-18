@@ -137,6 +137,8 @@ interface Fake {
 	grants: string[];
 	/** The refresh credentials actually submitted, so reuse is observable. */
 	refreshTokens: Array<string | null>;
+	/** The `client_id` each refresh grant carried, in order. */
+	refreshClients: Array<string | null>;
 	authorizeUrls: string[];
 	/** The `resource` parameter each token request carried, in order. */
 	resourceParams: Array<string | null>;
@@ -157,6 +159,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 	const requests: string[] = [];
 	const grants: string[] = [];
 	const refreshTokens: Array<string | null> = [];
+	const refreshClients: Array<string | null> = [];
 	const authorizeUrls: string[] = [];
 	const resourceParams: Array<string | null> = [];
 	const browserErrors: string[] = [];
@@ -241,6 +244,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 			resourceParams.push(form.get("resource"));
 			if (grant === "refresh_token") {
 				refreshTokens.push(form.get("refresh_token"));
+				refreshClients.push(form.get("client_id"));
 				if (options.onRefreshRequest) await options.onRefreshRequest();
 				if (options.refreshRejected || form.get("refresh_token") !== refreshToken) {
 					json(response, 400, {
@@ -328,6 +332,7 @@ async function startFake(options: FakeOptions = {}): Promise<Fake> {
 		requests,
 		grants,
 		refreshTokens,
+		refreshClients,
 		authorizeUrls,
 		resourceParams,
 		get registrations() {
@@ -1011,6 +1016,218 @@ describe("MCP native OAuth", () => {
 		expect(stored.refresh_token).toBe("live-refresh");
 		expect(stored.access_token).toBe("peer-access");
 		await transport.close();
+	});
+
+	// phi-ca5: a long-lived process presented its stale in-memory refresh token
+	// after a peer had rotated it, and the peer's newer one on disk was ignored
+	// because its access token had expired too.
+	it("refreshes with the stored refresh token when a peer rotated it past the in-memory one", async () => {
+		const fake = await startFake({ accessToken: "server-side-only", refreshToken: "r2", rotateRefresh: true });
+		const store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "a1", refresh_token: "r1", expires_at: Date.now() + 600_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake, { store });
+		// Process A loads r1 into memory, then a peer rotates to r2 and its access
+		// token expires before A next needs one.
+		await authorizer.authorization(REQUEST_OPTIONS);
+		await store.writeTokens({ access_token: "a2", refresh_token: "r2", expires_at: Date.now() - 1_000 });
+
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		expect(fake.refreshTokens).toEqual(["r2"]);
+		expect(fake.grants).toEqual(["refresh_token"]);
+		expect(openBrowser).not.toHaveBeenCalled();
+		await expect(store.readTokens()).resolves.toMatchObject({
+			access_token: "refreshed-1",
+			refresh_token: "rotated-1",
+		});
+		const events = await readOAuthEvents({ env: process.env });
+		expect(events).toContainEqual(
+			expect.objectContaining({
+				event: "refresh.start",
+				detail: "disk-refresh-token",
+				refreshToken: fingerprint("r2"),
+			}),
+		);
+		expect(events.some((event) => event.event === "tokens.discarded")).toBe(false);
+		await transport.close();
+	});
+
+	it("retries once with a newer stored refresh token a peer wrote while its own was refused", async () => {
+		let store: CredentialStore | undefined;
+		let peerWrote = false;
+		const fake = await startFake({
+			accessToken: "server-side-only",
+			refreshToken: "r2",
+			rotateRefresh: true,
+			// The peer's rotation lands while r1 is in flight, and its access token is
+			// already expired, so there is nothing to adopt — only a refresh token.
+			onRefreshRequest: async () => {
+				if (peerWrote) return;
+				peerWrote = true;
+				await store?.writeTokens({ access_token: "a2", refresh_token: "r2", expires_at: Date.now() - 1_000 });
+			},
+		});
+		store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "a1", refresh_token: "r1", expires_at: Date.now() + 600_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake, { store });
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await transport.request("initialize", {}, REQUEST_OPTIONS);
+
+		expect(fake.refreshTokens).toEqual(["r1", "r2"]);
+		expect(fake.grants).toEqual(["refresh_token", "refresh_token"]);
+		expect(openBrowser).not.toHaveBeenCalled();
+		await expect(store.readTokens()).resolves.toMatchObject({
+			access_token: "refreshed-1",
+			refresh_token: "rotated-1",
+		});
+		const events = await readOAuthEvents({ env: process.env });
+		expect(events).toContainEqual(
+			expect.objectContaining({
+				event: "refresh.ok",
+				detail: "retry-newer-disk-token",
+				refreshToken: fingerprint("r2"),
+			}),
+		);
+		expect(events.some((event) => event.event === "tokens.discarded" || event.event === "login.start")).toBe(false);
+		expect(() => statSync(store.paths.lock)).toThrow();
+		await transport.close();
+	});
+
+	it("discards once and stops when the retry with the newer stored refresh token is refused too", async () => {
+		let store: CredentialStore | undefined;
+		const fake = await startFake({
+			accessToken: "server-side-only",
+			refreshToken: "r2",
+			refreshRejected: true,
+			// Every refusal sees yet another "newer" token on disk: only the one-retry
+			// cap keeps this from looping.
+			onRefreshRequest: async () => {
+				const n = fake.refreshTokens.length + 1;
+				await store?.writeTokens({ access_token: `a${n}`, refresh_token: `r${n}`, expires_at: Date.now() - 1_000 });
+			},
+		});
+		store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "a1", refresh_token: "r1", expires_at: Date.now() + 600_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer, openBrowser } = authorizerFor(fake, { store, interactive: false });
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow();
+
+		expect(fake.refreshTokens).toEqual(["r1", "r2"]);
+		expect(openBrowser).not.toHaveBeenCalled();
+		const events = await readOAuthEvents({ env: process.env });
+		expect(events.filter((event) => event.event === "tokens.discarded")).toHaveLength(1);
+		expect(events.filter((event) => event.event === "refresh.failed")).toHaveLength(2);
+		expect(authorizer.describeFailure()).toMatch(/cannot open a browser/);
+		// r3 landed after the retry and was never presented, so it stays for the
+		// next recovery instead of being deleted with the refused credential.
+		await expect(store.readTokens()).resolves.toMatchObject({ refresh_token: "r3" });
+		expect(events).toContainEqual(
+			expect.objectContaining({ event: "tokens.discarded", detail: "kept-newer-disk-token" }),
+		);
+		expect(() => statSync(store.paths.lock)).toThrow();
+		await transport.close();
+	});
+
+	it("keeps a refresh-only rotation that shares the refused bearer when the retry is refused", async () => {
+		let store: CredentialStore | undefined;
+		const fake = await startFake({
+			accessToken: "server-side-only",
+			refreshToken: "r9",
+			refreshRejected: true,
+			// The peer rotates only the refresh token, so a2 is on disk with both r2 and r3.
+			onRefreshRequest: async () => {
+				const n = fake.refreshTokens.length + 1;
+				await store?.writeTokens({ access_token: "a2", refresh_token: `r${n}`, expires_at: Date.now() - 1_000 });
+			},
+		});
+		store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "a1", refresh_token: "r1", expires_at: Date.now() + 600_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		const { authorizer } = authorizerFor(fake, { store, interactive: false });
+		const transport = createHttpTransport({ url: fake.url, authorizer });
+
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow();
+
+		expect(fake.refreshTokens).toEqual(["r1", "r2"]);
+		await expect(store.readTokens()).resolves.toMatchObject({ access_token: "a2", refresh_token: "r3" });
+		// And it is still usable: the next recovery presents it.
+		await expect(transport.request("initialize", {}, REQUEST_OPTIONS)).rejects.toThrow();
+		expect(fake.refreshTokens.slice(0, 3)).toEqual(["r1", "r2", "r3"]);
+		await transport.close();
+	});
+
+	it("presents a stored refresh token with the stored client a peer registered", async () => {
+		const fake = await startFake({
+			accessToken: "stale-access",
+			refreshToken: "r1",
+			rotateRefresh: true,
+			// Inside the expiry skew, so every request renews.
+			expiresIn: 1,
+		});
+		const store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "r1", expires_at: Date.now() - 1_000 },
+			{ client_id: "old-client", client_secret: "old-secret" },
+		);
+		const a = authorizerFor(fake, { store });
+		// A renews with old-client and caches it.
+		await a.authorizer.authorization(REQUEST_OPTIONS);
+		// A peer re-registered (a different redirect URI) and renews under its client.
+		await store.writeClientInfo({ client_id: "peer-client", client_secret: "peer-secret" });
+		const b = authorizerFor(fake, { store: storeFor(fake.url) });
+		await b.authorizer.authorization(REQUEST_OPTIONS);
+		// A now takes the peer's stored refresh token, which belongs to peer-client.
+		await expect(a.authorizer.authorization(REQUEST_OPTIONS)).resolves.toBe("Bearer refreshed-3");
+
+		expect(fake.refreshTokens).toEqual(["r1", "rotated-1", "rotated-2"]);
+		expect(fake.refreshClients).toEqual(["old-client", "peer-client", "peer-client"]);
+	});
+
+	it("keeps its own rotated refresh token when that rotation never reached the store", async () => {
+		const fake = await startFake({
+			accessToken: "stale-access",
+			refreshToken: "seeded-refresh",
+			rotateRefresh: true,
+			// Already inside the expiry skew, so the next request renews again.
+			expiresIn: 1,
+		});
+		const store = storeFor(fake.url);
+		seed(
+			fake.url,
+			{ access_token: "stale-access", refresh_token: "seeded-refresh", expires_at: Date.now() - 1_000 },
+			{ client_id: "seeded-client", client_secret: "seeded-secret" },
+		);
+		vi.spyOn(store, "writeTokens").mockRejectedValueOnce(new Error("disk full"));
+		const { authorizer, openBrowser } = authorizerFor(fake, { store });
+
+		// The first renewal rotates to rotated-1 but cannot write it; the store
+		// still holds the now-dead seeded-refresh.
+		await expect(authorizer.authorization(REQUEST_OPTIONS)).resolves.toBe("Bearer refreshed-1");
+		await expect(store.readTokens()).resolves.toMatchObject({ refresh_token: "seeded-refresh" });
+		await expect(authorizer.authorization(REQUEST_OPTIONS)).resolves.toBe("Bearer refreshed-2");
+
+		expect(fake.refreshTokens).toEqual(["seeded-refresh", "rotated-1"]);
+		expect(openBrowser).not.toHaveBeenCalled();
+		await expect(store.readTokens()).resolves.toMatchObject({ refresh_token: "rotated-2" });
 	});
 
 	it("leaves a peer's tokens alone when the credential it decided was dead is already gone", async () => {

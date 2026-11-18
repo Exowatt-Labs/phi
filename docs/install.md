@@ -74,33 +74,36 @@ It downloads the current build, swaps the whole tree atomically, and refreshes t
 curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
 ```
 
-The release workflow publishes `versions.json` beside the installer and embeds a
+The release pipeline publishes `versions.json` beside the installer and embeds a
 `phi-version.json` release identity into every archive. The identity includes the package version,
-git SHA, workflow run, and attempt. Phi orders the fork's versions as
-`X.Y.Z < X.Y.Z-exo.1 < X.Y.Z-exo.2`, then uses the workflow run and attempt to order builds of the
-same version. Contradictory signals fail closed.
+git SHA, and a run component: `r<UTC YYYYMMDDHHMMSS>.<pipeline number>` for Roadrunner builds,
+`r<run id>.<attempt>` for older GitHub Actions builds. Phi orders the fork's versions as
+`X.Y.Z < X.Y.Z-exo.1 < X.Y.Z-exo.2`, then uses the run component to order builds of the same
+version. The timestamp is larger than any GitHub run id, so Roadrunner builds sort after the old
+ones. Contradictory signals fail closed.
 
 On compiled builds `phi update self` never consults pi.dev or npm: that upstream package-manager
 path would fetch public pi rather than the internal compiled fork, so the fork routes it to the
 Forca feed instead. (npm/pnpm/bun source installs keep upstream's behaviour.)
 
-Every push to `main` archives a fresh **candidate** under an immutable release URL
-(`.github/workflows/release-binaries.yml`). Candidate publication does not change the flat
-`/downloads` files. The flat files are the current **LKG** (last known good) and change only when
-the manual `Promote phi LKG` workflow passes the exact tag and ancestry checks. This keeps a
-main build available for testing without making an unverified build the version that the team
-installs.
+Every non-docs push to `main` archives a fresh **candidate** under an immutable release URL
+(the Roadrunner release pipeline, `.woodpecker/release.yaml`). Candidate publication does not
+change the flat `/downloads` files. The flat files are the current **LKG** (last known good) and
+change only when a pushed `lkg/phi/v<VERSION>` tag passes the promote pipeline's checks
+(`.woodpecker/promote.yaml`). This keeps a main build available for testing without making an
+unverified build the version that the team installs.
 
 ## Testing a candidate archive
 
-The candidate workflow summary prints the immutable archive URL and an isolated install/test
+The `upload` step log of the release pipeline (`gh rr logs upload`, or the console at
+https://cicd.apps.exowatt.com) prints the immutable archive URL and an isolated install/test
 command. The same shape can be run manually by replacing `<release-id>`; the release id is
-`<version>+<sha12>.r<run-id>.<attempt>` in the path, so a deliberate rebuild of
-the same commit remains a separate immutable candidate:
+`<version>+<sha12>.r<UTC YYYYMMDDHHMMSS>.<pipeline number>` in the path, so a deliberate rebuild
+of the same commit remains a separate immutable candidate:
 
 ```sh
 tmp_dir="$(mktemp -d)"
-export PHI_INSTALL_BASE_URL="https://forca.apps.exowatt.com/archive/phi/<version>+<sha12>.r<run-id>.<attempt>/downloads"
+export PHI_INSTALL_BASE_URL="https://forca.apps.exowatt.com/archive/phi/<release-id>/downloads"
 export PHI_INSTALL_DIR="$tmp_dir/share/phi"
 export PHI_BIN_DIR="$tmp_dir/bin"
 curl -fsSL "$PHI_INSTALL_BASE_URL/phi-install.sh" | sh
@@ -116,9 +119,22 @@ installs the exact approved release from its immutable archive.
 
 ## Promoting or recovering LKG
 
-A maintainer promotes a tested candidate by running `Promote phi LKG` with its package version and
-full commit SHA. The workflow requires `lkg/phi/v<VERSION>` to resolve exactly to that commit and
-requires the commit to be reachable from `origin/main`. It then promotes the archived tarballs,
+A maintainer promotes a tested candidate by pushing an annotated tag on its commit:
+
+```sh
+git tag -a lkg/phi/v<VERSION> -m "phi <VERSION>" <commit>
+git push origin lkg/phi/v<VERSION>
+```
+
+The tag push runs the Roadrunner promote pipeline. It requires the tag to be exactly
+`lkg/phi/v<package version at that commit>`, annotated, and on that commit; it requires green
+Roadrunner CI on that commit (the GitHub commit status `ci/woodpecker/push/ci`, or
+`ci/woodpecker/manual/ci`, is `success`: a red, pending, or missing CI result refuses); and it
+requires an archived candidate of that version and commit in the feed catalog; candidates are built
+only from `main`, so this is also the on-`main` check. If CI or the candidate is still running,
+rerun the promote pipeline after it lands (`gh rr rerun <pipeline#>`). In an emergency,
+`PROMOTE_IGNORE_CI=1` on a manual run skips only the CI requirement, and the step log and
+promotion summary record it; `scripts/roadrunner-promote.sh` documents how. It then promotes the archived tarballs,
 installer, and `versions.json` into the flat `/downloads` names without rebuilding. The ordinary
 team command remains unchanged:
 
@@ -126,10 +142,10 @@ team command remains unchanged:
 curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
 ```
 
-To recover from a bad LKG, select any prior archived release, verify its version and commit, and
-run the same promotion workflow after the exact LKG tag has been authorized for that commit. This
-rolls the flat aliases back to the prior archive; no rebuild is required. Candidate archives are
-therefore the recovery history as well as the testing channel.
+To recover from a bad LKG, install a prior archive directly with the `PHI_INSTALL_BASE_URL`
+command above; no rebuild is required. The feed binds each LKG tag to exactly one release, so a
+tag is never moved to another build, and a new shippable build needs the next `-exo.N`. Candidate
+archives are therefore the recovery history as well as the testing channel.
 
 ## Configuring the Exowatt gateway
 

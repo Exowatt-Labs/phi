@@ -1,0 +1,145 @@
+{
+  "about": "Published Noise test vectors (cacophony / snow format) for exactly NK_25519_ChaChaPoly_SHA256 and N_25519_ChaChaPoly_SHA256, extracted verbatim. Handshake messages alternate initiator/responder; transport messages alternate for two-way patterns and all come from the initiator for one-way patterns.",
+  "fetchedAt": "2026-11-17",
+  "sources": [
+    {
+      "name": "cacophony",
+      "url": "https://raw.githubusercontent.com/haskell-cryptography/cacophony/master/vectors/cacophony.txt",
+      "lastCommitTouchingFile": "18b7348c54fd61fcd0c220298883de0d09c8364d",
+      "sha256": "3bde7c09a6f349ee11c825c50fcc02649f8f02a47c857a459206b357f9386cae"
+    },
+    {
+      "name": "snow",
+      "url": "https://raw.githubusercontent.com/mcginty/snow/main/tests/vectors/snow.txt",
+      "lastCommitTouchingFile": "d00b360cc61a7fe519ce7539974dca4f36c4654a",
+      "sha256": "69da433305fd045f6c9f01b656662a389d022688986fd39fbe7af009cd402fd3"
+    }
+  ],
+  "vectors": [
+    {
+      "source": "cacophony",
+      "protocol_name": "Noise_NK_25519_ChaChaPoly_SHA256",
+      "init_prologue": "4a6f686e2047616c74",
+      "init_ephemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+      "init_remote_static": "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+      "resp_prologue": "4a6f686e2047616c74",
+      "resp_static": "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+      "resp_ephemeral": "bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b",
+      "handshake_hash": "2efa38a9c7c93ac98f3a097af25c2f58b9e7673787717bc27e98827118c2c1a5",
+      "messages": [
+        {
+          "payload": "4c756477696720766f6e204d69736573",
+          "ciphertext": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79448134d00711fdb390a0d178fa008f6d47d2891e5ea18ae136c3b4c23ac384efb0"
+        },
+        {
+          "payload": "4d757272617920526f746862617264",
+          "ciphertext": "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f1448088438ea16e3701bc0d77744f117bee22451c9afa7f4cdbbcff00c04a8ee0913c88"
+        },
+        {
+          "payload": "462e20412e20486179656b",
+          "ciphertext": "a62de29ce27cb80245d440d986ed816c156e9d757d7008df2198b0"
+        },
+        {
+          "payload": "4361726c204d656e676572",
+          "ciphertext": "174a35f11c689f4530d7208618e0564ae12f2f50ba8eb4df5382ff"
+        },
+        {
+          "payload": "4a65616e2d426170746973746520536179",
+          "ciphertext": "337e475ebb8eae60f91974c4e455a5af38d1d8628d1803b160d60442874b0a1777"
+        },
+        {
+          "payload": "457567656e2042f6686d20766f6e2042617765726b",
+          "ciphertext": "047e80e060b7bb08b53c5a23dfe9920cae135b9d1dc6302fc475003062723700366346ac9d"
+        }
+      ]
+    },
+    {
+      "source": "cacophony",
+      "protocol_name": "Noise_N_25519_ChaChaPoly_SHA256",
+      "init_prologue": "4a6f686e2047616c74",
+      "init_ephemeral": "893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a",
+      "init_remote_static": "31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62",
+      "resp_prologue": "4a6f686e2047616c74",
+      "resp_static": "4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893",
+      "handshake_hash": "6497ab83a10e5d03b42e6f770738f62f91584b0b589380fddff642b141af56b6",
+      "messages": [
+        {
+          "payload": "4c756477696720766f6e204d69736573",
+          "ciphertext": "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c794430db5925e72ccdb0333fb13bd1f920cc34627b8fe30f81383a15d67a9ba306ca"
+        },
+        {
+          "payload": "4d757272617920526f746862617264",
+          "ciphertext": "b9546f9f6bc43ff1ab776874425ddd59a45f6294633df65c8e55ee14cbc175"
+        },
+        {
+          "payload": "462e20412e20486179656b",
+          "ciphertext": "4732bd7c598a84a15a477ce67562f54bc4fac4ef04ea178c5796c9"
+        },
+        {
+          "payload": "4361726c204d656e676572",
+          "ciphertext": "2fbd9d4fd39df3bbfc22b63525ba454cdd65d1cf9b3ae658612f5f"
+        },
+        {
+          "payload": "4a65616e2d426170746973746520536179",
+          "ciphertext": "81619224c9c0d7ec75eb670b7d3154b8f97bfbd07cf0fe3df2f538b7d19dc5f21e"
+        },
+        {
+          "payload": "457567656e2042f6686d20766f6e2042617765726b",
+          "ciphertext": "8c21c98a5236dad958a67c39829d1bfcfcb0d529af864b17902185f56f3cb7bd86998ddc29"
+        }
+      ]
+    },
+    {
+      "source": "snow",
+      "protocol_name": "Noise_N_25519_ChaChaPoly_SHA256",
+      "init_prologue": "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+      "init_psks": [],
+      "init_ephemeral": "e59ba4f0ffa28a7f95e5babf7d0c0dc91c68a5f67fbf6523dd6dbcb1e07a05c5",
+      "init_remote_static": "e35f6280e14668f491b77e45905dbab34fb75ec1f1e4611ae17103aa3773b965",
+      "resp_prologue": "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+      "resp_psks": [],
+      "resp_static": "2905d93d8e243d2a9a9019d02328abff03885fe7bf8b856633d54b09635cf7b9",
+      "resp_ephemeral": "b448e98b959cf1c2c5ba0b1a0f8bed8f9c92b245254b223ebd2fccde3073b7a4",
+      "messages": [
+        {
+          "payload": "890af5cd59c7565a6c0985ef509636798b17f8414d584aa12b319992846e1262",
+          "ciphertext": "f98ba06baf46b962ad400d01eaa826bba75ea39d084c5b930e2fb4eb3df03c615affb40fe757d88433369eeebe734e7ea2befe16ee79ed93ac58350ced83df126d9a75ea42f90f71825603b660ab6ca5"
+        },
+        {
+          "payload": "95f06325602ec56f3d0cbca58f4c4ff558660a027d5532ce5651cc63fe6cbb62",
+          "ciphertext": "b413170abfb6c90744c5097683dfa617cfbe5cbaa5812749d4bca6f47cbabb27cbd6a623916694d0411f0308e93b798f"
+        }
+      ]
+    },
+    {
+      "source": "snow",
+      "protocol_name": "Noise_NK_25519_ChaChaPoly_SHA256",
+      "init_prologue": "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+      "init_psks": [],
+      "init_ephemeral": "1b0c2affa2a0ba57c3d96a2b5def1671aa00f66a46d306618a2546a6757f5f65",
+      "init_remote_static": "a1685fa10096ad890ba2427ef08d85c44ffe7b1990ebb6ed7555f57b248b9319",
+      "resp_prologue": "5468657265206973206e6f20726967687420616e642077726f6e672e2054686572652773206f6e6c792066756e20616e6420626f72696e672e",
+      "resp_psks": [],
+      "resp_static": "eb80faf5ebe8437d8edacb3bd95d0718a4eb3e5de6f835bca4d7e161301a563e",
+      "resp_ephemeral": "908f7161432df9036325367c1592ca275fea9a44cdf70d4f3135e16d0034dedc",
+      "messages": [
+        {
+          "payload": "6b2da7554f3d4b8a27f371a0b2fb0d1b9c4830ea29e804b05d698f3f302740f4",
+          "ciphertext": "1c83e1721fadb9fc168e67da9d25503aa286e42d7d35b80c73096d29cce503096ee5516c7bd399fb1f8b0f2affa71e262626c7eb957069a46177f86530217aac9d18bbb78c297d3de7b651995c6783cc"
+        },
+        {
+          "payload": "0216bdac2fb32a7c53d9c4711e3ed995c2e856d19fb1ed465cc88efd4f347e6f",
+          "ciphertext": "d514c7509ba675f32aaaaef759846609383fb36f6081a3aed84737c800a3127c66ebfa61ba8ee2a58b5074e40e3c0ce02ac02c30f3b6afd9ace9fcc4494485e7e3e545d05f5e9f1336ab5cd9f0d8eb54"
+        },
+        {
+          "payload": "0497dfc21ec4d70f04ffc7094b9467808c043d027c87d410b62e1af3dc791dce",
+          "ciphertext": "5bd6fb7c4fd75dd4d15b6600c8df4a59509709a97affb19f4e4a72e62dc8459f89361ae710a9fd58545eee4ceb37ec01"
+        },
+        {
+          "payload": "874ba1f2539061f556a212f83c7a96faf33a451aa75099ef8a9b2aeb54c48f36",
+          "ciphertext": "1f7b7dd2a4992441bc91b6996b0079c3b0747e5aa8dc2443b1fe01331d57644647bbef13cda29f0abc9836739df52fff"
+        }
+      ]
+    }
+  ]
+}

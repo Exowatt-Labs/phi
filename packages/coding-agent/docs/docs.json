@@ -48,6 +48,10 @@
               "path": "tool-display.md"
             },
             {
+              "title": "Show Frames Inline",
+              "path": "inline-display.md"
+            },
+            {
               "title": "Run Pi Safely",
               "path": "security.md"
             },
@@ -91,6 +95,10 @@
             {
               "title": "Configure Pi",
               "path": "configuration.md"
+            },
+            {
+              "title": "Check Your Config",
+              "path": "config-check.md"
             },
             {
               "title": "Create Prompt Templates",

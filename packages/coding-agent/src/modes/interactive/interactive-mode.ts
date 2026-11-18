@@ -217,6 +217,7 @@ import {
 } from "./theme/theme.ts";
 import { InteractiveThemeController } from "./theme/theme-controller.ts";
 import { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
+import { WidgetOrder } from "./widget-order.ts";
 
 export { createInteractiveTui, createInteractiveTuiReference } from "./tui-renderer.ts";
 
@@ -502,6 +503,8 @@ export class InteractiveMode {
 	private isInitialized = false;
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
+	/** True while send-now waits for the interrupted turn to stop; further presses are ignored. */
+	private sendNowAbortPending = false;
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
 	private activeWorkingIndicatorEmbedded = false;
 	private readonly idleStatus = new IdleStatus();
@@ -536,6 +539,9 @@ export class InteractiveMode {
 
 	// Tool output expansion state
 	private toolOutputExpanded = false;
+
+	/** Tail of the queue of extension programs that own the terminal (`ctx.ui.runInTerminal`), one at a time. */
+	private terminalHandoff: Promise<unknown> = Promise.resolve();
 
 	// Thinking block visibility state
 	private hideThinkingBlock = false;
@@ -602,6 +608,8 @@ export class InteractiveMode {
 	// Extension widgets (components rendered above/below the editor)
 	private extensionWidgetsAbove = new Map<string, Component & { dispose?(): void }>();
 	private extensionWidgetsBelow = new Map<string, Component & { dispose?(): void }>();
+	// Pinned stacking order of those widgets: never by which one updated last.
+	private readonly widgetOrder = new WidgetOrder();
 	private widgetContainerAbove!: Container;
 	private widgetContainerBelow!: Container;
 
@@ -1150,6 +1158,7 @@ export class InteractiveMode {
 					rawKeyHint("!", "to run bash"),
 					rawKeyHint("!!", "to run bash (no context)"),
 					hint("app.message.followUp", "to queue follow-up"),
+					hint("app.message.sendNow", "to interrupt and send now"),
 					hint("app.message.dequeue", "to edit all queued messages"),
 					hint("app.clipboard.pasteImage", "to paste files on macOS, images, or text"),
 					rawKeyHint("drop files", "to attach"),
@@ -2698,8 +2707,9 @@ export class InteractiveMode {
 		if (leadingSpacer) {
 			container.addChild(new Spacer(1));
 		}
-		for (const component of widgets.values()) {
-			container.addChild(component);
+		for (const key of this.widgetOrder.sort(widgets.keys())) {
+			const component = widgets.get(key);
+			if (component) container.addChild(component);
 		}
 	}
 
@@ -2866,7 +2876,31 @@ export class InteractiveMode {
 			},
 			getToolsExpanded: () => this.toolOutputExpanded,
 			setToolsExpanded: (expanded) => this.setToolsExpanded(expanded),
+			runInTerminal: (run) => this.runExtensionInTerminal(run),
 		};
+	}
+
+	/** `ctx.ui.runInTerminal`: queue behind any program that already owns the terminal. */
+	private runExtensionInTerminal<T>(run: () => Promise<T>): Promise<T> {
+		const next = this.terminalHandoff.then(() => this.handOffTerminal(run));
+		this.terminalHandoff = next.catch(() => {});
+		return next;
+	}
+
+	/** Give the terminal to `run` (a full-screen program with inherited stdio), like the external editor. */
+	private async handOffTerminal<T>(run: () => Promise<T>): Promise<T> {
+		// With raw mode off, a Ctrl+C typed before the program sets up its own terminal modes would raise SIGINT in
+		// phi's process group too, and phi has no SIGINT handler in the TUI. Ignore it while the program runs.
+		const ignoreSigint = () => {};
+		process.on("SIGINT", ignoreSigint);
+		try {
+			this.ui.stop();
+			return await run();
+		} finally {
+			process.removeListener("SIGINT", ignoreSigint);
+			this.ui.start();
+			this.ui.requestRender(true);
+		}
 	}
 
 	/**
@@ -3256,6 +3290,7 @@ export class InteractiveMode {
 			() => void this.handleCopyCommand({ flashConfirmation: true, preferSelection: true }),
 		);
 		this.defaultEditor.onAction("app.message.followUp", () => this.handleFollowUp());
+		this.defaultEditor.onAction("app.message.sendNow", () => void this.handleSendNow());
 		this.defaultEditor.onAction("app.message.dequeue", () => this.handleDequeue());
 		this.defaultEditor.onAction("app.session.new", () => this.handleClearCommand());
 		this.defaultEditor.onAction("app.session.tree", () => this.showTreeSelector());
@@ -3344,7 +3379,7 @@ export class InteractiveMode {
 			if (!text) return;
 
 			// Handle commands
-			if (text === "/settings") {
+			if (text === "/settings" || text === "/config") {
 				this.showSettingsSelector();
 				this.editor.setText("");
 				return;
@@ -5201,6 +5236,58 @@ export class InteractiveMode {
 		}
 	}
 
+	/**
+	 * Send now (Ctrl+Enter): stop the current turn and send the queued messages plus the editor
+	 * text as one new prompt. When idle or compacting, and for slash and bash commands, it acts
+	 * like Enter.
+	 */
+	private async handleSendNow(): Promise<void> {
+		if (this.sendNowAbortPending) return;
+		const editorText = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
+
+		if (
+			!this.session.isStreaming ||
+			this.session.isCompacting ||
+			editorText.startsWith("/") ||
+			editorText.startsWith("!")
+		) {
+			if (editorText && this.editor.onSubmit) {
+				this.editor.setText("");
+				this.editor.onSubmit(editorText);
+			}
+			return;
+		}
+
+		// Take the queue first so the abort has nothing to hand back to the editor.
+		const { steering, followUp } = this.clearAllQueues();
+		const combined = [...steering, ...followUp, editorText].filter((text) => text.trim()).join("\n\n");
+		if (!combined) {
+			this.showStatus("Nothing to send");
+			return;
+		}
+
+		this.sendNowAbortPending = true;
+		this.editor.setText("");
+		this.editor.addToHistory?.(editorText);
+		this.updatePendingMessagesDisplay();
+		this.ui.requestRender();
+		try {
+			// Resolves once the session is idle; the turn renders as aborted, like Escape.
+			await this.session.abort();
+		} finally {
+			this.sendNowAbortPending = false;
+		}
+		// Same hand-off as Enter's idle branch, minus its addToHistory (queued messages are already
+		// in history). The main loop is either waiting in getUserInput() or still returning from the
+		// aborted prompt, in which case it picks this up from pendingUserInputs next.
+		this.flushPendingBashComponents();
+		if (this.onInputCallback) {
+			this.onInputCallback(combined);
+		} else {
+			this.pendingUserInputs.push(combined);
+		}
+	}
+
 	private handleDequeue(): void {
 		const restored = this.restoreQueuedMessagesToEditor();
 		if (restored === 0) {
@@ -5430,9 +5517,16 @@ export class InteractiveMode {
 				const text = theme.fg("dim", `Follow-up: ${message}`);
 				this.pendingMessagesContainer.addChild(new TruncatedText(text, 1, 0));
 			}
-			const dequeueHint = this.getAppKeyDisplay("app.message.dequeue");
-			const hintText = theme.fg("dim", `↳ ${dequeueHint} to edit all queued messages`);
-			this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			const sendNowKey = this.getAppKeyDisplay("app.message.sendNow");
+			const dequeueKey = this.getAppKeyDisplay("app.message.dequeue");
+			const hints = [
+				sendNowKey ? `${sendNowKey} to send now` : "",
+				dequeueKey ? `${dequeueKey} to edit all queued messages` : "",
+			].filter(Boolean);
+			if (hints.length > 0) {
+				const hintText = theme.fg("dim", `↳ ${hints.join(" · ")}`);
+				this.pendingMessagesContainer.addChild(new TruncatedText(hintText, 1, 0));
+			}
 		}
 	}
 
@@ -5636,6 +5730,7 @@ export class InteractiveMode {
 					hideThinkingBlock: this.hideThinkingBlock,
 					mermaidRenderingMode: this.settingsManager.getMermaidRenderingMode(),
 					collapseChangelog: this.settingsManager.getCollapseChangelog(),
+					autoUpdate: this.settingsManager.getAutoUpdate(),
 					enableInstallTelemetry: this.settingsManager.getEnableInstallTelemetry(),
 					doubleEscapeAction: this.settingsManager.getDoubleEscapeAction(),
 					treeFilterMode: this.settingsManager.getTreeFilterMode(),
@@ -5760,6 +5855,14 @@ export class InteractiveMode {
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						this.settingsManager.setCollapseChangelog(collapsed);
+					},
+					onAutoUpdateChange: (enabled) => {
+						this.settingsManager.setAutoUpdate(enabled);
+						this.showStatus(
+							enabled
+								? "Auto-update on: new phi releases install themselves (restart to use them)"
+								: "Auto-update off",
+						);
 					},
 					onEnableInstallTelemetryChange: (enabled) => {
 						this.settingsManager.setEnableInstallTelemetry(enabled);
@@ -7588,6 +7691,7 @@ export class InteractiveMode {
 		const cycleModelBackward = this.getAppKeyDisplay("app.model.cycleBackward");
 		const copyMessage = this.getAppKeyDisplay("app.message.copy");
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
+		const sendNow = this.getAppKeyDisplay("app.message.sendNow");
 		const dequeue = this.getAppKeyDisplay("app.message.dequeue");
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
 
@@ -7632,6 +7736,7 @@ export class InteractiveMode {
 | \`${externalEditor}\` | Edit message in external editor |
 | \`${copyMessage}\` | Copy selection or last assistant message |
 | \`${followUp}\` | Queue follow-up message |
+| \`${sendNow}\` | Interrupt and send now (queued messages plus the editor) |
 | \`${dequeue}\` | Restore queued messages |
 | \`${pasteImage}\` | Paste files on macOS, images, or text from clipboard |
 | \`/\` | Slash commands |

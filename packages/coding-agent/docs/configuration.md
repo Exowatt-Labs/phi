@@ -4,6 +4,8 @@ Pi supports user-level and project configuration. User-level configuration lives
 
 In interactive mode, use `/settings` to change common preferences. For other options, ask Pi to update the configuration or edit the relevant files directly. Run `/reload` after manually changing settings, keybindings, instructions, or resources.
 
+Run `phi config check` to find what phi would complain about in this configuration without starting it (see [Check Your Config](config-check.md)).
+
 ## Agent directory
 
 The agent directory is shown as `<agent-dir>` below. Set its location with the `PI_CODING_AGENT_DIR` environment variable or the SDK's [`agentDir`](sdk.md) option.

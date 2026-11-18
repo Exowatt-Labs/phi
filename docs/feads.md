@@ -37,12 +37,46 @@ phi's built-in Feads extension, not only by agent instructions:
 - subagent spawn makes no automatic `/api/agent/delegate` request;
 - no work flare is raised or dropped;
 - no heartbeat timer starts;
+- runtime presence (Agentwatch) stops: pending work is cancelled and nothing new is sent;
+  rows are not deleted, they expire server-side;
+- every Feads tool call is blocked before it runs: `mcp__feads__*`, `mcp__<server>__*`
+  for any MCP server whose name contains "feads" (e.g. `mcp__claude_ai_Feads__*`), legacy
+  `mcp_feads_*`, and `feads_*`;
+- the MCP bridge stops contacting Feads servers (a server whose name or HTTP host contains
+  "feads"): no handshake, OAuth refresh, catalogue refresh, tool call, or closing `DELETE`
+  for the rest of the session. A handshake already in flight when Feads was turned off
+  finishes; with `PI_NO_FEADS=1` the bridge never connects to Feads at all;
 - subagents launch normally without waiting for Feads;
 - explicit instructions still require zero manual Feads MCP/CLI calls.
 
 The state belongs to the current session. Starting a fresh session restores the normal
 default. The guard is checked at the request boundary so a no-Feads session plus subagent
 spawn produces zero built-in Feads network requests.
+
+### Plain language works too
+
+You do not have to type the command. phi matches what the human sends (TUI, RPC, or an
+extension relaying the human such as phi remote; never tool results) against the Feads GA
+contract matcher, case-insensitively, and on a match disables Feads exactly as
+`/no-feads` does, shows one line — `Feads is off for this session (you said "<phrase>");
+a new session turns it back on.` — and sends the message to the model unchanged. Phrases
+that trigger:
+
+- `/no-feads`, `/feads:no-feads`, `/skill:no-feads` anywhere in the message;
+- `no feads` / `no-feads` / `no_feads` ("no feads for this session", "no-feads please");
+- `don't` / `do not` / `never` / `stop` + use, touch, call, log, post, write, send, put or
+  track (or their -ing form) + up to 40 characters + optional to/in/into/on/with +
+  `feads` ("don't post this to feads", "stop using feads", "never log anything in Feads");
+  the typographic apostrophe (`don’t`) counts too;
+- `without feads`; `feads off`, `feads-free`, `feads disabled`;
+- `disable`, `turn off`, `switch off`, `pause`, `skip` or `stay off` + `feads`;
+- `keep`/`leave` + this/it/everything/that + `out of`/`off` + `feads` ("keep this out of
+  feads").
+
+Ordinary mentions such as "open the feads board", "set up feads" or "make a Feads epic for
+this" do not trigger. A question that names the command ("what does no-feads do?") does:
+a false positive only ever turns Feads off for the session, the privacy-safe direction.
+The matcher is `packages/coding-agent/src/extensions/feads-agent/no-feads.ts`.
 
 `/no-feads` takes no arguments, so trailing text is not swallowed: `/no-feads fix the
 tests` activates the guard and then sends "fix the tests" to the model as a normal
@@ -130,7 +164,7 @@ its Feads epic and sets that epic to `blocked`, restoring `in_progress` on the n
 That sink is fail-open and `/no-feads`-aware like everything else here; see [Workspace
 state](workspace-state.md#consumers) for the record it is driven by.
 
-The initial `PI_NO_FEADS=1`, `/no-feads`, and `/skill:no-feads` paths disable presence as
+The initial `PI_NO_FEADS=1`, `/no-feads`, `/skill:no-feads`, and plain-language paths disable presence as
 well as delegation, flares, and explicit Feads tools. The shared guard cancels pending
 presence work and clears active maps without sending cleanup traffic; local Superview
 publication and subagent launch continue normally. A new real session start resets the

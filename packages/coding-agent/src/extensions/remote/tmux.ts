@@ -23,7 +23,12 @@ export type ExecRunner = (file: string, args: string[], options: { timeoutMs: nu
 export const TMUX_QUERY_TIMEOUT_MS = 1000;
 /** How often a connected session re-reads its tmux names (renames propagate). */
 export const TMUX_REFRESH_MS = 30_000;
-const SEPARATOR = "\u001f";
+/**
+ * Between the session and window names. tmux never allows ":" in a session name (it becomes "_"),
+ * so the first ":" splits them. (A control character does not work: tmux 3.4 prints it escaped,
+ * as the four characters `\037`, and every devbox session was named `<title>\037phi`.)
+ */
+const SEPARATOR = ":";
 const MAX_NAME_CHARS = 200;
 
 export const defaultExecRunner: ExecRunner = (file, args, options) =>

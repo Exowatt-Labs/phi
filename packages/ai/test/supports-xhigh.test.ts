@@ -82,13 +82,16 @@ describe("getSupportedThinkingLevels", () => {
 	});
 
 	it("keeps the full range for the Claude Fable 5.1 refresh", () => {
-		// 5.1 accepts all five efforts (same verification run), so the narrowing above
-		// must not catch it — the id match is what separates them.
 		const model = getModel("anthropic", "claude-fable-5-1");
-		expect(model).toBeDefined();
-		expect(getSupportedThinkingLevels(model!)).toContain("xhigh");
-		expect(getSupportedThinkingLevels(model!)).toContain("max");
-		expect(getSupportedThinkingLevels(model!)).not.toContain("off");
+		expect(getSupportedThinkingLevels(model)).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
+	});
+
+	it("clamps Fable 5.2 to low/medium/high, the effort levels verified with subscription OAuth", () => {
+		// models.dev advertises xhigh/max, but both returned 400 Invalid effort level
+		// on 2026-11-10; all three lower efforts succeeded in real OAuth calls.
+		const model = getModel("anthropic", "claude-fable-5-2");
+		expect(getSupportedThinkingLevels(model)).toEqual(["minimal", "low", "medium", "high"]);
+		expect(model.thinkingLevelMap).toMatchObject({ off: null, xhigh: null, max: null });
 	});
 
 	it("does not include xhigh or max for Claude Sonnet 4.5", () => {

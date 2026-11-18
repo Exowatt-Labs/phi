@@ -1,9 +1,9 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "@earendil-works/pi-tui";
 import chalk from "chalk";
 import { CONFIG_DIR_NAME } from "../config.ts";
-import { loadThemeFromPath, type Theme } from "../modes/interactive/theme/theme.ts";
+import type { Theme } from "../modes/interactive/theme/theme.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
@@ -28,6 +28,13 @@ import { findGitPaths } from "./footer-data-provider.ts";
 import { DefaultPackageManager, type PathMetadata, type ResolvedResource } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
+import {
+	dedupePromptTemplates,
+	dedupeThemes,
+	loadThemeFiles,
+	loadThemesFromDir,
+	mapSkillResourcePath,
+} from "./resource-loading.ts";
 import { SettingsManager } from "./settings-manager.ts";
 import type { Skill } from "./skills.ts";
 import { loadSkills } from "./skills.ts";
@@ -234,6 +241,32 @@ export function isLegacyMcpBridgeExtensionPath(extensionPath: string, agentDir: 
 		hubPathParts[4] === "mcp-bridge" &&
 		(hubPathParts.length === 5 || hubPathParts[5] === "index.ts")
 	);
+}
+
+/**
+ * Return whether an extension path is the out-of-tree `phi-otel` telemetry extension, which the
+ * built-in `telemetry` extension supersedes. Loading both would export every metric twice, so the
+ * old copy is never loaded and the built-in is the one that emits.
+ *
+ * Path identity, like the MCP bridge check above: anything inside an `extensions/phi-otel`
+ * directory (the user extension directory, a project's `.pi/extensions`, a hub bundle's
+ * `extensions/phi-otel`), or inside a hub bundle whose slug is `phi-otel`
+ * (`hub/bundles/<owner>/phi-otel/v<N>/...`, for `exowatt/phi-otel` and `tchild/phi-otel`).
+ */
+export function isLegacyPhiOtelExtensionPath(extensionPath: string): boolean {
+	if (extensionPath.startsWith("<")) return false;
+	const parts = resolvePath(extensionPath).split(sep);
+	return parts.some(
+		(part, index) =>
+			part === "phi-otel" &&
+			(parts[index - 1] === "extensions" ||
+				(parts[index - 2] === "bundles" && parts[index - 3] === "hub" && /^v\d+$/u.test(parts[index + 1] ?? ""))),
+	);
+}
+
+/** Extension paths phi never loads because a built-in replaces them. */
+export function isSupersededExtensionPath(extensionPath: string, agentDir: string): boolean {
+	return isLegacyMcpBridgeExtensionPath(extensionPath, agentDir) || isLegacyPhiOtelExtensionPath(extensionPath);
 }
 
 /**
@@ -585,13 +618,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const getEnabledPaths = (resources: ResolvedResource[]): string[] =>
 			getEnabledResources(resources).map((r) => r.path);
 		const getEnabledExtensionPaths = (resources: ResolvedResource[]): string[] =>
-			this.filterLegacyMcpBridgePaths(getEnabledPaths(resources));
+			this.filterSupersededExtensionPaths(getEnabledPaths(resources));
 		const enabledExtensions = getEnabledExtensionPaths(resolvedPaths.extensions);
 		const enabledSkillResources = getEnabledResources(resolvedPaths.skills);
 		const enabledPrompts = getEnabledPaths(resolvedPaths.prompts);
 		const enabledThemes = getEnabledPaths(resolvedPaths.themes);
 
-		const enabledSkills = enabledSkillResources.map((resource) => this.mapSkillPath(resource, metadataByPath));
+		const enabledSkills = enabledSkillResources.map((resource) => mapSkillResourcePath(resource, metadataByPath));
 
 		// Add CLI paths metadata
 		for (const r of cliExtensionPaths.extensions) {
@@ -718,11 +751,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(this.additionalExtensionPaths, {
 			temporary: true,
 		});
-		// phi: legacy mcp-bridge copies are superseded by the native MCP runtime and never loaded.
-		const enabledExtensions = this.filterLegacyMcpBridgePaths(
+		// phi: legacy mcp-bridge and phi-otel copies are superseded by built-ins and never loaded.
+		const enabledExtensions = this.filterSupersededExtensionPaths(
 			resolvedPaths.extensions.filter((r) => r.enabled).map((r) => r.path),
 		);
-		const cliEnabledExtensions = this.filterLegacyMcpBridgePaths(
+		const cliEnabledExtensions = this.filterSupersededExtensionPaths(
 			cliExtensionPaths.extensions.filter((r) => r.enabled).map((r) => r.path),
 		);
 		// Built-in extensions wait for the final pass: project settings can disable them, and a loaded
@@ -789,16 +822,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return result;
 	}
 
-	private filterLegacyMcpBridgePaths(paths: string[]): string[] {
-		return paths.filter((path) => !isLegacyMcpBridgeExtensionPath(path, this.agentDir));
+	private filterSupersededExtensionPaths(paths: string[]): string[] {
+		return paths.filter((path) => !isSupersededExtensionPath(path, this.agentDir));
 	}
 
 	private async loadFinalExtensionSet(
 		extensionPaths: string[],
 		preTrustExtensions: LoadExtensionsResult | undefined,
 	): Promise<LoadExtensionsResult> {
-		// phi: legacy mcp-bridge copies are superseded by the native MCP runtime and never loaded.
-		extensionPaths = this.filterLegacyMcpBridgePaths(extensionPaths);
+		// phi: legacy mcp-bridge and phi-otel copies are superseded by built-ins and never loaded.
+		extensionPaths = this.filterSupersededExtensionPaths(extensionPaths);
 		// Without a pre-trust pass nothing is preloaded, and inline extensions load here.
 		const preloaded = preTrustExtensions?.extensions ?? [];
 		const preloadedByPath = new Map(
@@ -806,7 +839,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				.filter(
 					(extension) =>
 						!extension.path.startsWith("<inline:") &&
-						!isLegacyMcpBridgeExtensionPath(extension.resolvedPath, this.agentDir),
+						!isSupersededExtensionPath(extension.resolvedPath, this.agentDir),
 				)
 				.map((extension) => [extension.resolvedPath, extension]),
 		);
@@ -850,28 +883,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		for (const conflict of conflicts) {
 			extensionsResult.errors.push({ path: conflict.path, error: conflict.message });
 		}
-	}
-
-	private mapSkillPath(resource: ResolvedResource, metadataByPath: Map<string, PathMetadata>): string {
-		if (resource.metadata.source !== "auto" && resource.metadata.origin !== "package") {
-			return resource.path;
-		}
-		try {
-			const stats = statSync(resource.path);
-			if (!stats.isDirectory()) {
-				return resource.path;
-			}
-		} catch {
-			return resource.path;
-		}
-		const skillFile = join(resource.path, "SKILL.md");
-		if (existsSync(skillFile)) {
-			if (!metadataByPath.has(skillFile)) {
-				metadataByPath.set(skillFile, resource.metadata);
-			}
-			return skillFile;
-		}
-		return resource.path;
 	}
 
 	private normalizeExtensionPaths(
@@ -922,7 +933,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				promptPaths,
 				includeDefaults: false,
 			});
-			const deduped = this.dedupePrompts(loaded.templates);
+			const deduped = dedupePromptTemplates(loaded.templates);
 			promptsResult = {
 				prompts: deduped.prompts,
 				diagnostics: [...loaded.diagnostics, ...deduped.diagnostics],
@@ -950,7 +961,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				...this.settingsManager.getTerminalCapabilityOverrides(),
 			});
 			const loaded = this.loadThemes(themePaths, false, colorMode);
-			const deduped = this.dedupeThemes(loaded.themes);
+			const deduped = dedupeThemes(loaded.themes);
 			themesResult = { themes: deduped.themes, diagnostics: [...loaded.diagnostics, ...deduped.diagnostics] };
 		}
 		const resolvedThemes = this.themesOverride ? this.themesOverride(themesResult) : themesResult;
@@ -1105,82 +1116,17 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const defaultDirs = [join(this.agentDir, "themes"), join(this.cwd, CONFIG_DIR_NAME, "themes")];
 
 			for (const dir of defaultDirs) {
-				this.loadThemesFromDir(dir, themes, diagnostics, colorMode);
+				loadThemesFromDir(dir, themes, diagnostics, colorMode);
 			}
 		}
 
-		for (const p of paths) {
-			const resolved = this.resolveResourcePath(p);
-			if (!existsSync(resolved)) {
-				diagnostics.push({ type: "warning", message: "theme path does not exist", path: resolved });
-				continue;
-			}
-
-			try {
-				const stats = statSync(resolved);
-				if (stats.isDirectory()) {
-					this.loadThemesFromDir(resolved, themes, diagnostics, colorMode);
-				} else if (stats.isFile() && resolved.endsWith(".json")) {
-					this.loadThemeFromFile(resolved, themes, diagnostics, colorMode);
-				} else {
-					diagnostics.push({ type: "warning", message: "theme path is not a json file", path: resolved });
-				}
-			} catch (error) {
-				const message = error instanceof Error ? error.message : "failed to read theme path";
-				diagnostics.push({ type: "warning", message, path: resolved });
-			}
-		}
-
+		const loaded = loadThemeFiles(
+			paths.map((p) => this.resolveResourcePath(p)),
+			colorMode,
+		);
+		themes.push(...loaded.themes);
+		diagnostics.push(...loaded.diagnostics);
 		return { themes, diagnostics };
-	}
-
-	private loadThemesFromDir(
-		dir: string,
-		themes: Theme[],
-		diagnostics: ResourceDiagnostic[],
-		colorMode: TerminalColorMode,
-	): void {
-		if (!existsSync(dir)) {
-			return;
-		}
-
-		try {
-			const entries = readdirSync(dir, { withFileTypes: true });
-			for (const entry of entries) {
-				let isFile = entry.isFile();
-				if (entry.isSymbolicLink()) {
-					try {
-						isFile = statSync(join(dir, entry.name)).isFile();
-					} catch {
-						continue;
-					}
-				}
-				if (!isFile) {
-					continue;
-				}
-				if (!entry.name.endsWith(".json")) {
-					continue;
-				}
-				this.loadThemeFromFile(join(dir, entry.name), themes, diagnostics, colorMode);
-			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "failed to read theme directory";
-			diagnostics.push({ type: "warning", message, path: dir });
-		}
-	}
-
-	private loadThemeFromFile(
-		filePath: string,
-		themes: Theme[],
-		diagnostics: ResourceDiagnostic[],
-		colorMode: TerminalColorMode,
-	): void {
-		try {
-			themes.push(loadThemeFromPath(filePath, colorMode));
-		} catch (error) {
-			const message = error instanceof Error ? error.message : "failed to load theme";
-			diagnostics.push({ type: "warning", message, path: filePath });
-		}
 	}
 
 	private async loadExtensionFactories(runtime: ExtensionRuntime): Promise<{
@@ -1206,59 +1152,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 
 		return { extensions, errors };
-	}
-
-	private dedupePrompts(prompts: PromptTemplate[]): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] } {
-		const seen = new Map<string, PromptTemplate>();
-		const diagnostics: ResourceDiagnostic[] = [];
-
-		for (const prompt of prompts) {
-			const existing = seen.get(prompt.name);
-			if (existing) {
-				diagnostics.push({
-					type: "collision",
-					message: `name "/${prompt.name}" collision`,
-					path: prompt.filePath,
-					collision: {
-						resourceType: "prompt",
-						name: prompt.name,
-						winnerPath: existing.filePath,
-						loserPath: prompt.filePath,
-					},
-				});
-			} else {
-				seen.set(prompt.name, prompt);
-			}
-		}
-
-		return { prompts: Array.from(seen.values()), diagnostics };
-	}
-
-	private dedupeThemes(themes: Theme[]): { themes: Theme[]; diagnostics: ResourceDiagnostic[] } {
-		const seen = new Map<string, Theme>();
-		const diagnostics: ResourceDiagnostic[] = [];
-
-		for (const t of themes) {
-			const name = t.name ?? "unnamed";
-			const existing = seen.get(name);
-			if (existing) {
-				diagnostics.push({
-					type: "collision",
-					message: `name "${name}" collision`,
-					path: t.sourcePath,
-					collision: {
-						resourceType: "theme",
-						name,
-						winnerPath: existing.sourcePath ?? "<builtin>",
-						loserPath: t.sourcePath ?? "<builtin>",
-					},
-				});
-			} else {
-				seen.set(name, t);
-			}
-		}
-
-		return { themes: Array.from(seen.values()), diagnostics };
 	}
 
 	private discoverSystemPromptFile(): string | undefined {

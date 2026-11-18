@@ -466,22 +466,22 @@ function assertThemeNameIsValid(name: string): void {
 	}
 }
 
-function parseThemeJson(label: string, json: unknown): ThemeJson {
-	if (themeJsonValidator) return themeJsonValidator(label, json);
+function parseThemeJson(label: string, json: unknown, validator = themeJsonValidator): ThemeJson {
+	if (validator) return validator(label, json);
 	if (typeof json !== "object" || json === null || !("colors" in json)) {
 		throw new Error(`Invalid theme "${label}": expected an object with a "colors" map.`);
 	}
 	return json as ThemeJson;
 }
 
-function parseThemeJsonContent(label: string, content: string): ThemeJson {
+function parseThemeJsonContent(label: string, content: string, validator?: ThemeJsonValidator): ThemeJson {
 	let json: unknown;
 	try {
 		json = JSON.parse(stripBom(content));
 	} catch (error) {
 		throw new Error(`Failed to parse theme ${label}: ${error}`);
 	}
-	return parseThemeJson(label, json);
+	return parseThemeJson(label, json, validator);
 }
 
 function loadThemeJson(name: string): ThemeJson {
@@ -548,9 +548,13 @@ function createSystemTheme(mode?: TerminalColorMode): Theme {
 	});
 }
 
-export function loadThemeFromPath(themePath: string, mode?: TerminalColorMode): Theme {
+/**
+ * Load one theme file. `validator` defaults to the one installed with `setThemeJsonValidator()`;
+ * `phi config check` passes `validateThemeJson` so it validates even where none is installed.
+ */
+export function loadThemeFromPath(themePath: string, mode?: TerminalColorMode, validator?: ThemeJsonValidator): Theme {
 	const content = fs.readFileSync(themePath, "utf-8");
-	const themeJson = parseThemeJsonContent(themePath, content);
+	const themeJson = parseThemeJsonContent(themePath, content, validator);
 	return createTheme(themeJson, mode, themePath);
 }
 

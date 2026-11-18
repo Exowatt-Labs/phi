@@ -1,0 +1,36 @@
+# Roadrunner LKG promotion (https://cicd.apps.exowatt.com): pushing the annotated tag
+# lkg/phi/v<VERSION> promotes the archived Roadrunner candidate of the tagged commit into the
+# flat /downloads aliases on the Forca feed (what the curl installer and /upgrade serve). It
+# never builds or uploads bytes. No GitHub Actions.
+# scripts/roadrunner-promote.sh refuses unless the tag is exactly lkg/phi/v<package version>, is
+# annotated (when the clone has the tag object) and peels to the commit, the commit's Roadrunner
+# CI is green (GitHub status ci/woodpecker/push/ci success), and the feed catalog has an archived
+# candidate for that version and commit (candidates are built only from main). If CI or the
+# candidate is still running, wait for it and rerun this pipeline (gh rr rerun <n>). Emergency
+# override of the CI check: PROMOTE_IGNORE_CI=1 on a manual run (see the script header).
+# A tag event ignores branch filters, so `ref` alone selects the LKG tags.
+# Secrets: repo secrets forca_feed_upload_token (events push, manual, tag) and
+# gh_ci_status_app_key (events tag: the exowatt-ci-failsafe GitHub App PEM; the script trades it
+# for a statuses:read token on this repo to read the CI status).
+# Docs: https://cicd.docs.exowatt.com/roadrunner/
+labels:
+  tier: "0"
+when:
+  - event: tag
+    ref: refs/tags/lkg/phi/v*
+steps:
+  - name: promote
+    image: bash
+    environment:
+      FORCA_FEED_UPLOAD_TOKEN:
+        from_secret: forca_feed_upload_token
+      GH_CI_STATUS_APP_KEY:
+        from_secret: gh_ci_status_app_key
+    commands:
+      - bash scripts/roadrunner-promote.sh
+  - name: clean
+    image: bash
+    when:
+      - status: [success, failure]
+    commands:
+      - bash scripts/roadrunner-release.sh clean

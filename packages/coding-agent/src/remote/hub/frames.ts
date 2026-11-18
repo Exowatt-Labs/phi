@@ -6,19 +6,26 @@
 
 import type {
 	CommandInfo,
+	CommandUsage,
 	ControlOp,
 	DeviceInfo,
 	LiveEvent,
 	LiveState,
 	ModelsPayload,
+	OverseerBoardData,
 	PastSession,
 	PromptImage,
 	PromptMode,
+	RelayWelcomeInfo,
 	RemoteError,
 	RemoteErrorCode,
 	SessionSummary,
 	TranscriptItem,
+	TransferDevice,
+	TransferProgress,
+	TransferResult,
 } from "../protocol.ts";
+import type { RelayStatus } from "../relay/service.ts";
 
 // ------------------------------------------------------------------------------------------
 // Client -> hub
@@ -45,14 +52,33 @@ export type ClientFrame =
 			text: string;
 			images?: PromptImage[];
 			mode?: PromptMode;
+			/** Echoed on the queued entry and the delivered user item (feature `queue`). */
+			clientId?: string;
 	  }
 	| { t: "session.abort"; id: string; sessionId: string }
+	| { t: "session.sendNow"; id: string; sessionId: string }
+	| { t: "session.unqueue"; id: string; sessionId: string; queueId: string }
+	| { t: "commands.usage"; id: string; sessionId?: string }
+	| { t: "transfer.devices"; id: string }
+	| { t: "session.transfer"; id: string; sessionId: string; device: string }
+	| { t: "session.transfer.finish"; id: string; sessionId: string; transferId: string }
+	| { t: "session.transfer.cancel"; id: string; sessionId: string; transferId?: string }
 	| { t: "models.list"; id: string; sessionId: string }
 	| { t: "session.setModel"; id: string; sessionId: string; provider: string; modelId: string }
 	| { t: "session.setThinking"; id: string; sessionId: string; level: string }
 	| { t: "commands.list"; id: string; sessionId: string }
 	| { t: "cwds.recent"; id: string }
-	| { t: "session.spawn"; id: string; cwd: string; prompt?: string; provider?: string; modelId?: string }
+	| {
+			t: "session.spawn";
+			id: string;
+			cwd: string;
+			prompt?: string;
+			provider?: string;
+			modelId?: string;
+			thinkingLevel?: string;
+			/** Overseers (v1 addition): one line, ≤ 200 chars, passed as `--name`. */
+			name?: string;
+	  }
 	| { t: "session.close"; id: string; sessionId: string }
 	// Session history (v1 addition; hubs advertise it with welcome.host.features "history").
 	| { t: "sessions.past"; id: string; limit?: number; cursor?: string; query?: string; cwd?: string }
@@ -66,6 +92,8 @@ export type ClientFrame =
 			modelId?: string;
 			thinkingLevel?: string;
 	  }
+	// Overseers (v1 addition; hubs advertise it with welcome.host.features "overseer").
+	| { t: "overseer.board"; id: string; sessionId: string }
 	| { t: "push.register"; id: string; apnsToken: string; env: "sandbox" | "production"; bundleId: string }
 	| { t: "push.unregister"; id: string }
 	| { t: "focus"; sessionId: string | null };
@@ -84,9 +112,17 @@ export interface HostInfo {
 }
 
 export type HubFrame =
-	| { t: "welcome"; host: HostInfo; deviceId: string }
+	| { t: "welcome"; host: HostInfo; deviceId: string; relay?: RelayWelcomeInfo }
 	| { t: "pong"; re: string }
 	| { t: "ack"; re: string; ok: boolean; error?: RemoteError; sessionId?: string; cwd?: string; cwdFallback?: true }
+	/** `session.prompt` that was queued (feature `queue`). */
+	| { t: "ack"; re: string; ok: true; queued: true; queueId: string }
+	/** `session.sendNow`: how many queued messages were sent. */
+	| { t: "ack"; re: string; ok: true; sent: number }
+	| ({ t: "ack"; re: string; ok: true } & TransferResult)
+	| { t: "commands.usage"; re: string; items: CommandUsage[]; indexing?: true }
+	| { t: "transfer.devices"; re: string; devices: TransferDevice[]; error?: string }
+	| ({ t: "transfer.progress" } & TransferProgress)
 	| { t: "error"; re?: string; code: RemoteErrorCode; message: string }
 	| { t: "sessions"; re: string; sessions: SessionSummary[] }
 	| { t: "session.upsert"; session: SessionSummary }
@@ -106,7 +142,8 @@ export type HubFrame =
 	| { t: "commands"; re: string; sessionId: string; commands: CommandInfo[] }
 	| { t: "cwds"; re: string; cwds: string[] }
 	| { t: "sessions.past"; re: string; sessions: PastSession[]; nextCursor?: string; indexing?: boolean }
-	| { t: "session.transcript"; re: string; sessionId: string; items: TranscriptItem[]; hasMore: boolean };
+	| { t: "session.transcript"; re: string; sessionId: string; items: TranscriptItem[]; hasMore: boolean }
+	| ({ t: "overseer.board"; re: string } & OverseerBoardData);
 
 /** WebSocket close codes from the contract. */
 export const CLOSE_UNAUTHORIZED = 4401;
@@ -117,7 +154,12 @@ export const CLOSE_PROTOCOL_MISMATCH = 4426;
 // ------------------------------------------------------------------------------------------
 
 /** `push.test`: send a test alert to one device (or every device with a push registration). */
-export type HubControlOp = ControlOp | { op: "push.test"; deviceId?: string };
+export type HubControlOp =
+	| ControlOp
+	| { op: "push.test"; deviceId?: string }
+	/** Heliograph: the relay's state (`RelayStatus`), or re-read relay.json first (`relay.reload`). */
+	| { op: "relay.status" }
+	| { op: "relay.reload" };
 
 /** `status` reply data. */
 export interface HubStatus {
@@ -132,8 +174,12 @@ export interface HubStatus {
 	sessions: SessionSummary[];
 	devices: DeviceInfo[];
 	apps: number;
+	/** The authenticated app connections behind `apps`; absent from older hubs. */
+	appConnections?: AppConnectionInfo[];
 	push: boolean;
 	allowRoots: string[];
+	/** Heliograph relay links and mail; absent from older hubs. */
+	relay?: RelayStatus;
 	/** Session history index (`sessions.past`); absent from older hubs. */
 	history?: {
 		files: number;
@@ -143,6 +189,24 @@ export interface HubStatus {
 		lastRefreshMs?: number;
 		searchChars: number;
 	};
+}
+
+/** One authenticated app connection in `status`. */
+export interface AppConnectionInfo {
+	/** Per-hub connection number, as in hub.log (`app #12 ...`). */
+	conn: number;
+	deviceId: string;
+	name: string;
+	/** `ip:port` of the phone. */
+	remote: string;
+	/** `ip:port` of the hub address it connected to. */
+	local: string;
+	/** Epoch ms of the WebSocket upgrade. */
+	connectedAt: number;
+	/** Epoch ms of the last keepalive pong (relay streams: the last frame), if any yet. */
+	lastPongAt?: number;
+	/** The connection came through the Heliograph relay, via this node. */
+	relayNode?: string;
 }
 
 /** `push.test` reply data. */

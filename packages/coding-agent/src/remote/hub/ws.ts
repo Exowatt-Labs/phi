@@ -36,7 +36,7 @@ export const CLOSE_TRY_AGAIN_LATER = 1013;
 export interface WsOptions {
 	/** Largest inbound message (after reassembly), bytes. Default 12 MiB. */
 	maxMessageBytes?: number;
-	/** Keepalive ping interval, ms (0 disables). Default 20 s. */
+	/** Keepalive ping interval, ms (0 disables). Default 10 s. */
 	pingIntervalMs?: number;
 	/** Consecutive unanswered pings before the connection is dropped. Default 3. */
 	maxMissedPongs?: number;
@@ -51,7 +51,7 @@ const MAX_FRAGMENTS = 1024;
 
 const DEFAULTS: Required<WsOptions> = {
 	maxMessageBytes: 12 * 1024 * 1024,
-	pingIntervalMs: 20_000,
+	pingIntervalMs: 10_000,
 	maxMissedPongs: 3,
 	maxBufferedBytes: 32 * 1024 * 1024,
 	closeTimeoutMs: 2_000,
@@ -105,18 +105,56 @@ const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 export type WsState = "open" | "closing" | "closed";
 
+/**
+ * Who ended a connection: `client` sent the first close frame, `server` did (this process called
+ * `close()`, failed the connection or dropped a client that stopped reading), `ping-timeout` is the
+ * keepalive giving up, `lost` is TCP ending or resetting without any close frame.
+ */
+export type WsClosedBy = "client" | "server" | "ping-timeout" | "lost";
+
 export interface WsConnectionEvents {
 	message: [data: string | Buffer, isBinary: boolean];
 	close: [code: number, reason: string];
 	pong: [payload: Buffer];
+	/** A keepalive ping went unanswered for a whole interval (`missed` of `max` before the drop). */
+	missedPong: [missed: number, max: number];
+}
+
+/**
+ * What the hub needs from one app connection. A Tailscale/loopback WebSocket (`WsConnection`) and a
+ * Heliograph relay stream (`RelayStream`, relay/stream.ts) both implement it, so one handler serves
+ * both: same `hello` rules, limits, frames and close codes.
+ */
+export interface AppSocket extends EventEmitter<WsConnectionEvents> {
+	readonly remoteAddress: string;
+	readonly remotePort: number | undefined;
+	readonly localAddress: string;
+	readonly localPort: number | undefined;
+	/** Last sign of life from the peer (epoch ms): a keepalive pong, or any frame on a relay stream. */
+	readonly lastPongAt: number | undefined;
+	readonly closedBy: WsClosedBy | undefined;
+	readonly readyState: WsState;
+	readonly bufferedAmount: number;
+	/** Relay streams: the relay node it came through (`via relay <node>` in hub.log). */
+	readonly relayNode?: string;
+	send(text: string): boolean;
+	close(code?: number, reason?: string): void;
+	terminate(): void;
+	setMaxMessageBytes(bytes: number): void;
 }
 
 /**
  * One accepted WebSocket. Emits `message` (string for text, Buffer for binary), `pong`, and
  * `close` exactly once.
  */
-export class WsConnection extends EventEmitter<WsConnectionEvents> {
+export class WsConnection extends EventEmitter<WsConnectionEvents> implements AppSocket {
 	readonly remoteAddress: string;
+	readonly remotePort: number | undefined;
+	readonly localAddress: string;
+	readonly localPort: number | undefined;
+	/** Last pong from the peer (epoch ms), if any. */
+	lastPongAt: number | undefined;
+	private initiator: WsClosedBy | undefined;
 	private readonly socket: Duplex;
 	private readonly opts: Required<WsOptions>;
 	private state: WsState = "open";
@@ -141,6 +179,9 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
 		this.opts = { ...DEFAULTS, ...options };
 		const s = socket as Socket;
 		this.remoteAddress = s.remoteAddress ?? "";
+		this.remotePort = s.remotePort;
+		this.localAddress = s.localAddress ?? "";
+		this.localPort = s.localPort;
 		s.setNoDelay?.(true);
 		s.setTimeout?.(0);
 		s.setKeepAlive?.(true, 30_000);
@@ -162,6 +203,11 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
 
 	get readyState(): WsState {
 		return this.state;
+	}
+
+	/** Who ended the connection; undefined while it is open. */
+	get closedBy(): WsClosedBy | undefined {
+		return this.initiator;
 	}
 
 	/** Change the inbound message cap (e.g. raise it once the client has authenticated). */
@@ -190,6 +236,7 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
 	/** Start the closing handshake. The socket is destroyed if the peer does not answer in time. */
 	close(code = CLOSE_NORMAL, reason = ""): void {
 		if (this.state === "closed") return;
+		this.initiator ??= "server";
 		if (!this.closeSent) {
 			this.closeSent = true;
 			this.writeRaw(encodeFrame(OPCODE_CLOSE, closePayload(code, reason)));
@@ -222,6 +269,7 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
 		if (this.bufferedAmount > this.opts.maxBufferedBytes) {
 			// The client stopped reading; holding more would grow hub memory without bound.
 			this.receivedClose ??= { code: CLOSE_TRY_AGAIN_LATER, reason: "client not reading" };
+			this.initiator ??= "server";
 			this.terminate();
 			return false;
 		}
@@ -234,9 +282,12 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
 			this.missedPongs++;
 			if (this.missedPongs >= this.opts.maxMissedPongs) {
 				this.receivedClose ??= { code: CLOSE_GOING_AWAY, reason: "ping timeout" };
+				this.initiator ??= "ping-timeout";
 				this.terminate();
 				return;
 			}
+			this.emit("missedPong", this.missedPongs, this.opts.maxMissedPongs);
+			if ((this.state as WsState) !== "open") return;
 		}
 		this.awaitingPong = true;
 		this.ping();
@@ -244,6 +295,7 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
 
 	private finish(code: number, reason: string): void {
 		this.state = "closed";
+		this.initiator ??= "lost";
 		if (this.pingTimer) clearInterval(this.pingTimer);
 		if (this.closeTimer) clearTimeout(this.closeTimer);
 		this.pingTimer = undefined;
@@ -415,12 +467,14 @@ export class WsConnection extends EventEmitter<WsConnectionEvents> {
 			return;
 		}
 		if (opcode === OPCODE_PONG) {
+			this.lastPongAt = Date.now();
 			this.awaitingPong = false;
 			this.missedPongs = 0;
 			this.emit("pong", payload);
 			return;
 		}
 		// Close
+		this.initiator ??= "client";
 		let code = CLOSE_NO_STATUS;
 		let reason = "";
 		if (payload.length === 1) {

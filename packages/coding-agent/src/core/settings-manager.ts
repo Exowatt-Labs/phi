@@ -914,7 +914,7 @@ export class SettingsManager {
 		const configuredModel = this.settings.compaction?.model;
 		if (configuredModel !== undefined) return configuredModel;
 		if (!contextAwareCompactionEnabled()) return undefined;
-		return sessionModelProvider === "anthropic" ? "anthropic/claude-sonnet-5:low" : "exowatt/sonnet:low";
+		return sessionModelProvider === "anthropic" ? "anthropic/claude-sonnet-5-5:low" : "exowatt/sonnet:low";
 	}
 
 	/** Resolve each token setting through model override, ordinary setting, then built-in default (adaptive keep-recent). */
@@ -1200,6 +1200,16 @@ export class SettingsManager {
 	setCollapseChangelog(collapse: boolean): void {
 		this.globalSettings.collapseChangelog = collapse;
 		this.markModified("collapseChangelog");
+		this.save();
+	}
+
+	getAutoUpdate(): boolean {
+		return this.settings.autoUpdate ?? SETTINGS_DEFAULTS.autoUpdate;
+	}
+
+	setAutoUpdate(enabled: boolean): void {
+		this.globalSettings.autoUpdate = enabled;
+		this.markModified("autoUpdate");
 		this.save();
 	}
 

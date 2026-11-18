@@ -45,17 +45,23 @@ So:
   config sharing, not distribution.
 - Built-in runtime behavior such as the stall guard and subagent watchdog is
   in the binary. A settings fragment or hub bundle cannot ship those changes.
-- **Merging to `main` and cutting a build are one task, not two.** After a
-  user-visible change lands, build and archive a candidate to the feed so it
-  can be tested at its immutable release URL. Main candidate publication does
-  not change the flat current/LKG files consumed by the team installer. See
-  [Install phi](../install.md) and `.github/workflows/release-binaries.yml`.
-- **LKG changes are explicit.** A maintainer runs
-  `.github/workflows/promote-lkg.yml` only after testing the candidate. The
-  workflow requires `lkg/phi/v<VERSION>` to resolve exactly to the requested
-  commit and checks that the commit is reachable from `origin/main`, then
-  promotes the archived files into the flat `/downloads` names without a
-  rebuild. This is the only path that changes what the curl command installs.
+- **Merging to `main` and cutting a build are one task, not two.** Every
+  non-docs push to `main` runs the Roadrunner release pipeline
+  (`.woodpecker/release.yaml`), which builds and archives a candidate to the
+  feed so it can be tested at its immutable release URL (`gh rr watch <sha>`;
+  the upload step prints the URL). Candidate publication does not change the
+  flat current/LKG files consumed by the team installer. See
+  [Install phi](../install.md).
+- **LKG changes are explicit.** After testing the candidate, a maintainer
+  pushes the annotated tag `lkg/phi/v<VERSION>` on that commit. The Roadrunner
+  promote pipeline (`.woodpecker/promote.yaml`) requires the tag to match the
+  package version and the commit, requires green Roadrunner CI on that commit
+  (`ci/woodpecker/push/ci` success; `PROMOTE_IGNORE_CI=1` is the logged
+  emergency override), requires an archived candidate of that
+  commit (candidates are only built from `main`), then promotes the archived
+  files into the flat `/downloads` names without a rebuild. This is the only
+  path that changes what the curl command installs. No GitHub Actions are
+  involved in either step.
 - **Recovery uses the archive, not a rebuild — by installing it, not by
   re-promoting it.** Every candidate stays installable forever at its own
   `PHI_INSTALL_BASE_URL`, which is the supported way to put a specific build on a

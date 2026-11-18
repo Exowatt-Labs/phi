@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Build phi binaries for all platforms locally.
-# Mirrors .github/workflows/release-binaries.yml
+# The Roadrunner release (scripts/roadrunner-release.sh) calls this once per platform.
 #
 # Usage:
 #   ./scripts/build-binaries.sh [--skip-install] [--skip-build] [--offline-model-data] [--platform <platform>] [--out <dir>]

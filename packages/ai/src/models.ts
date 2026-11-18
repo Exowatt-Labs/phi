@@ -120,8 +120,11 @@ export interface ModelsRefreshResult {
 }
 
 export interface ModelsRequestTransforms {
-	/** Transform fully assembled model/auth/request headers before provider dispatch. */
-	transformHeaders?: (headers: ProviderHeaders) => ProviderHeaders | Promise<ProviderHeaders>;
+	/**
+	 * Transform fully assembled model/auth/request headers before provider dispatch. `model` is the
+	 * request model after auth resolution, so its `baseUrl` is where the request goes.
+	 */
+	transformHeaders?: (headers: ProviderHeaders, model?: AnyModel) => ProviderHeaders | Promise<ProviderHeaders>;
 }
 
 export type ModelsApiStreamOptions<TApi extends Api> = ApiStreamOptions<TApi> & ModelsRequestTransforms;
@@ -888,7 +891,7 @@ class ModelsImpl implements MutableModels {
 			mergeHeaders(getOpenCodeSessionHeaders(requestModel, sessionId), auth.headers),
 			options?.headers,
 		);
-		if (options?.transformHeaders) headers = await options.transformHeaders(headers ?? {});
+		if (options?.transformHeaders) headers = await options.transformHeaders(headers ?? {}, requestModel);
 		const env = resolution.env || options?.env ? { ...(resolution.env ?? {}), ...(options?.env ?? {}) } : undefined;
 		const identity = mergeClientIdentity(this.identity, options?.identity);
 		const { transformHeaders: _transformHeaders, ...providerOptions } = options ?? {};
@@ -925,6 +928,7 @@ class ModelsImpl implements MutableModels {
 					);
 				},
 				observeModelRequest(model, guardedOptions, false),
+				options?.signal,
 			),
 		);
 	}
@@ -948,6 +952,7 @@ class ModelsImpl implements MutableModels {
 					return provider.streamSimple(requestModel, transcript, requestOptions as SimpleStreamOptions);
 				},
 				observeModelRequest(model, guardedOptions, false),
+				options?.signal,
 			),
 		);
 	}
@@ -976,6 +981,7 @@ class ModelsImpl implements MutableModels {
 				return provider.fetchDeferred(requestModel, handle, requestOptions as DeferredFetchOptions);
 			},
 			observeModelRequest(model, options, true),
+			options?.signal,
 		);
 	}
 
@@ -1273,8 +1279,9 @@ const EXTENDED_THINKING_LEVELS: ModelThinkingLevel[] = ["off", "minimal", "low",
 /**
  * Whether Anthropic fast mode (`speed: "fast"`) is worth sending to this model.
  * Explicit `compat.supportsFastMode` wins; otherwise only first-party Claude
- * Opus 5.5, Opus 5, and Opus 4.8 on the Anthropic Messages API (with or without
- * a date suffix) qualify, which is the set the Claude API serves in fast mode.
+ * Opus 5.5, Opus 5, Opus 4.8, and Fable 5.2 on the Anthropic Messages API
+ * (with or without a date suffix) qualify; models.dev advertises a fast tier
+ * for Fable 5.2 at twice the standard price.
  * Opus 4.7 rejects the parameter and Opus 4.6 silently ignores it, so neither
  * is included; Bedrock, Vertex, and other hosts do not offer fast mode at all.
  */
@@ -1283,7 +1290,7 @@ export function supportsFastMode<TApi extends Api>(model: Model<TApi>): boolean 
 	const compat = model.compat as { supportsFastMode?: boolean } | undefined;
 	if (compat?.supportsFastMode !== undefined) return compat.supportsFastMode;
 	if (model.provider !== "anthropic") return false;
-	return /^claude-opus-(?:5-5|5|4-8)(?:-\d{8})?$/.test(model.id);
+	return /^claude-(?:opus-(?:5-5|5|4-8)|fable-5-2)(?:-\d{8})?$/.test(model.id);
 }
 
 const BEDROCK_OPENAI_BASE_URL =

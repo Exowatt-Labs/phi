@@ -3,7 +3,9 @@ import { defineTool, type ExtensionAPI, type ToolDefinition } from "../../core/e
 import { effectiveToolMode } from "./config.ts";
 import type { FinderCatalogEntry, McpFinderRuntime } from "./runtime.ts";
 
-export const FINDER_TOOL_NAME = "mcp_find_tools";
+// Not `mcp_find_tools`: Anthropic holds requests that declare any tool named `mcp_<x>` for 2-10 minutes
+// when they start within a minute of :00 or :30 (2026-11, OAuth route); see tools.ts.
+export const FINDER_TOOL_NAME = "find_mcp_tools";
 const DEFAULT_LIMIT = 5;
 const MAX_LIMIT = 25;
 const NAME_MATCH_SCORE = 3;

@@ -2,6 +2,7 @@ import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext, SubagentSpawnEvent } from "../../core/extensions/types.ts";
 import { loadBridgeConfig, type ServerManifestEntry } from "../mcp/config.ts";
 import { resolveFeadsCredential } from "./credential.ts";
+import { isFeadsTool, matchNoFeads } from "./no-feads.ts";
 import {
 	formatFeadsPresenceStatus,
 	getFeadsPresenceStatus,
@@ -13,7 +14,6 @@ import { registerWorkspaceStateSink, __testing as sinkTesting } from "./workspac
 const DEFAULT_FEADS_URL = "https://feads.apps.exowatt.com";
 const HEARTBEAT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2_500;
-const NO_FEADS_INPUT = /^\/(?:skill:)?no-feads(?:\s|$)/;
 const MISSING_TOKEN_WARNING =
 	"Feads Agentwatch can't see this session: no FEADS_AGENT_TOKEN in phi's environment or ~/.pi/agent/phi.env. Run /feads-status.";
 
@@ -169,19 +169,32 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.on("input", (event) => {
-		if (!NO_FEADS_INPUT.test(event.text.trim())) return { action: "continue" };
+	// Plain language ("no feads for this session", "don't post this to feads") and the
+	// slash forms typed mid-message disable Feads exactly like the /no-feads command.
+	// Input events carry only what was sent as a user message (TUI, RPC, or an extension
+	// relaying the human such as phi remote), never tool results. The message still
+	// reaches the model unchanged; this hook only owns deterministic runtime state.
+	// The built-in /no-feads command is handled before input handlers run.
+	pi.on("input", (event, ctx) => {
+		const phrase = matchNoFeads(event.text);
+		if (!phrase) return { action: "continue" };
+		const wasDisabled = feadsSessionState.current.disabled;
 		disable();
-		// /skill:no-feads still expands and reaches the model; this hook only owns
-		// deterministic runtime state. The built-in /no-feads command is handled first.
+		if (!wasDisabled) {
+			try {
+				ctx.ui.notify(
+					`Feads is off for this session (you said "${phrase}"); a new session turns it back on.`,
+					"info",
+				);
+			} catch {
+				// A missing or closed UI must never affect the session.
+			}
+		}
 		return { action: "continue" };
 	});
 
 	pi.on("tool_call", (event) => {
-		if (
-			!feadsSessionState.current.disabled ||
-			(!event.toolName.startsWith("mcp_feads_") && !event.toolName.startsWith("feads_"))
-		) {
+		if (!feadsSessionState.current.disabled || !isFeadsTool(event.toolName)) {
 			return;
 		}
 		return { block: true, reason: "Feads is disabled for this session by /no-feads." };
@@ -244,7 +257,7 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	};
 
 	pi.on("tool_execution_start", (event) => {
-		if (event.toolName.startsWith("mcp_feads_") || event.toolName.startsWith("feads_")) touch(event.args);
+		if (isFeadsTool(event.toolName)) touch(event.args);
 	});
 }
 
@@ -254,7 +267,8 @@ export const __testing = {
 	flareFor,
 	sink: sinkTesting,
 	NO_FEADS_ENV: sessionStateTesting.NO_FEADS_ENV,
-	NO_FEADS_INPUT,
+	matchNoFeads,
+	isFeadsTool,
 	MISSING_TOKEN_WARNING,
 	isFeadsServer,
 	resetMissingTokenWarning(): void {

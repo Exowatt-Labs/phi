@@ -189,7 +189,12 @@ describe("Anthropic mid-conversation effort", () => {
 		const { payload, message } = await capture(model, { messages: [user("one", 1)] }, { effort: "low" });
 		expect(payload.messages).toEqual([{ role: "user", content: "one" }]);
 		expect(payload.output_config).toEqual({ effort: "low" });
-		expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
+		// Fable 5.x still drops stale thinking via block_binding without managed effort.
+		expect(payload.thinking).toEqual({
+			type: "adaptive",
+			display: "summarized",
+			block_binding: { prefix_mismatch_behavior: "drop_block" },
+		});
 		expect(message.providerThinkingLevel).toBeUndefined();
 	});
 
@@ -249,8 +254,72 @@ describe("Anthropic mid-conversation effort", () => {
 			expect(model.compat?.supportsMidConvoEffort).toBe(true);
 			expect(model.thinkingLevelMap?.off).not.toBeNull();
 		}
-		for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"] as const) {
+		for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"] as const) {
 			expect(getModel("anthropic", id).thinkingLevelMap?.off).toBeNull();
+		}
+	});
+
+	it("clamps historical Opus and Fable 5.1 effort when switching into Fable 5.2", async () => {
+		const destination = getModel("anthropic", "claude-fable-5-2");
+		const opus = getModel("anthropic", "claude-opus-5");
+		const fable51 = getModel("anthropic", "claude-fable-5-1");
+		const { payload } = await capture(
+			destination,
+			{
+				messages: [
+					user("one", 1),
+					assistant(opus, "xhigh"),
+					user("two", 2),
+					assistant(fable51, "max"),
+					user("three", 3),
+				],
+			},
+			{ effort: "low" },
+		);
+		expect(effortMessages(payload)).toEqual([
+			{ role: "system", content: [], output_config: { effort: "high" } },
+			{ role: "system", content: [], output_config: { effort: "high" } },
+			{ role: "system", content: [], output_config: { effort: "low" } },
+		]);
+	});
+
+	it("clamps explicit current xhigh effort in low-level stream() too", async () => {
+		const model = getModel("anthropic", "claude-fable-5-2");
+		const { payload, message } = await capture(model, { messages: [user("one", 1)] }, { effort: "xhigh" });
+		expect(effortMessages(payload)).toEqual([{ role: "system", content: [], output_config: { effort: "high" } }]);
+		expect(message.providerThinkingLevel).toBe("high");
+	});
+
+	it("gates Fable 5.2 like Fable 5.1 and retains only fallbacks that accept per-message effort", () => {
+		const model = getModel("anthropic", "claude-fable-5-2");
+		expect(model).toMatchObject({
+			name: "Claude Fable 5.2",
+			cost: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+			contextWindow: 1_000_000,
+			maxTokens: 128_000,
+			compat: {
+				forceAdaptiveThinking: true,
+				supportsMidConvoEffort: true,
+				supportsMidConvoSystemMessages: true,
+				supportsMidConvoToolChanges: true,
+			},
+			thinkingLevelMap: { off: null, xhigh: null, max: null },
+		});
+		// Opus 4.8 cannot take per-message effort and must be filtered out.
+		expect(model.compat?.allowedFallbackModels?.map((fallback) => fallback.model)).toEqual(["claude-opus-5"]);
+		for (const id of [
+			"anthropic.claude-fable-5-2",
+			"global.anthropic.claude-fable-5-2",
+			"us.anthropic.claude-fable-5-2",
+		] as const) {
+			const bedrock = getModel("amazon-bedrock", id);
+			expect(bedrock).toMatchObject({
+				// Bedrock's US inference profile adds a regional 10% markup.
+				cost: id.startsWith("us.")
+					? { input: 8.8, output: 44, cacheRead: 0.22, cacheWrite: 11 }
+					: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+				thinkingLevelMap: { off: null, xhigh: null, max: null },
+			});
 		}
 	});
 });

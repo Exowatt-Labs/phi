@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { type FileEntry, migrateSessionEntries } from "../../src/core/session-manager.ts";
+
+// UUIDs queued here are handed out first by the session manager's randomUUID (then the real one).
+const queuedUuids = vi.hoisted(() => [] as string[]);
+vi.mock("crypto", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("crypto")>();
+	return { ...actual, randomUUID: () => queuedUuids.shift() ?? actual.randomUUID() };
+});
 
 describe("migrateSessionEntries", () => {
 	it("should add id/parentId to v1 entries", () => {
@@ -74,5 +81,23 @@ describe("migrateSessionEntries", () => {
 		expect((entries[1] as any).id).toBe("abc12345");
 		expect((entries[2] as any).id).toBe("def67890");
 		expect((entries[2] as any).parentId).toBe("abc12345");
+	});
+
+	it("never hands two v1 entries the same id (a repeated id would make the parent chain a cycle)", () => {
+		// The 8-char ids are random; force the second entry's first draw to repeat the first entry's id.
+		queuedUuids.push("aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002");
+		const entries: FileEntry[] = [
+			{ type: "session", id: "sess-1", timestamp: "2025-01-01T00:00:00Z", cwd: "/tmp" },
+			{ type: "message", timestamp: "2025-01-01T00:00:01Z", message: { role: "user", content: "a", timestamp: 1 } },
+			{ type: "message", timestamp: "2025-01-01T00:00:02Z", message: { role: "user", content: "b", timestamp: 2 } },
+		] as FileEntry[];
+
+		migrateSessionEntries(entries);
+
+		const first = entries[1] as any;
+		const second = entries[2] as any;
+		expect(first.id).toBe("aaaaaaaa");
+		expect(second.id).not.toBe(first.id);
+		expect(second.parentId).toBe(first.id);
 	});
 });

@@ -72,7 +72,7 @@ manual, and transcript-preserving behavior remain unchanged; an explicitly confi
 #### Summarizer defaults
 
 When `compaction.model` is unset, a gated TUI session defaults to
-`anthropic/claude-sonnet-5:low` for an Anthropic session and `exowatt/sonnet:low` for other
+`anthropic/claude-sonnet-5-5:low` for an Anthropic session and `exowatt/sonnet:low` (also Sonnet 5.5) for other
 providers. An explicit `compaction.model` always wins. Outside the TUI gate, an unset setting
 falls back to the session model as before.
 

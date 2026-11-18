@@ -47,7 +47,9 @@ back up from there:
 
 ## What you see
 
-While any subagent is running, a **live board** is pinned above the editor:
+While any subagent is running, a **live board** is pinned above the editor. The boards there
+always stack in one fixed order, top to bottom: `/loop`, overseer threads, **waiting on**,
+**subagents** (then any extension widget, then `/btw`), never by which one updated last:
 
 ```
 ◉ subagents 2 running · 1 done · ↑12k ↓48k · $0.42
@@ -115,7 +117,11 @@ Each task resolves its model in this order:
    Validated against the parent's catalog before anything spawns.
 2. `agent`: a named agent definition (`~/.pi/agent/agents/*.md`, or `.pi/agents/*.md` with
    `agentScope: "both"` and a confirmation prompt) supplying system prompt, tools, and model.
-3. Neither: the child **inherits the parent session's current model and thinking level**.
+3. The pinned default, `subagents.models.default` / `PHI_SUBAGENT_MODEL_DEFAULT`, when one is
+   set (see [Pinning subagent models](#pinning-subagent-models)).
+4. Otherwise the child **inherits the parent session's current model and thinking level**.
+
+A task's `model` wins over its agent definition's `model`.
 
 Children run as fresh `phi --mode json -p --no-session` processes (isolated context, no session
 files), and the parent consumes their event streams live. Feads identity delegation is
@@ -123,6 +129,88 @@ opportunistic and fail-open: it never delays process launch. When `/no-feads` is
 the parent session, the built-in runtime guard skips delegation, flares, and heartbeats
 entirely, so spawning a child makes zero built-in Feads requests. See
 [Feads coordination and `/no-feads`](../feads.md).
+
+## Pinning subagent models
+
+An orchestrating session (or you) can pin which models the `subagent` tool may launch, and
+which model a task gets when it names none. A session started with a Luna-only policy cannot
+launch Opus or Fable subagents.
+
+```json
+{
+  "subagents": {
+    "models": {
+      "default": "exowatt/luna:max",
+      "allow": ["exowatt/luna:max", "anthropic/claude-sonnet-5:medium"]
+    }
+  }
+}
+```
+
+The setting lives in `settings.json` and merges like the other `subagents` settings (project
+over global). Two environment variables override it for one process tree, key by key:
+
+| Env | Overrides | Format |
+|---|---|---|
+| `PHI_SUBAGENT_MODEL_DEFAULT` | `subagents.models.default` | One model reference |
+| `PHI_SUBAGENT_MODEL_ALLOW` | `subagents.models.allow` | Comma-separated patterns |
+
+The env wins when it is set. An empty env string counts as unset for that key, so the setting
+applies; an empty env cannot clear a configured allowlist. `PHI_SUBAGENT_MODEL_ALLOW='*'` allows
+every model.
+
+**Effective model per task:** `task.model` ?? the agent definition's `model` ?? the pinned
+default ?? the parent session's model and thinking level. The default applies only to tasks
+whose input and agent definition both name no model. It flows into the child's `--model`
+argument, so the board and status show the model that actually runs.
+
+**Allowlist.** With a non-empty `allow`, every task's effective model must match at least one
+pattern, including a model inherited from the parent. Otherwise the whole call is refused
+before anything spawns (single, parallel and chain alike; no partial launch). The error lists
+each offending task with its model and where that model came from, the allowed patterns, and
+the default:
+
+```
+Subagent call refused by the subagent model policy; nothing was launched.
+Not allowed: reviewer → anthropic/claude-opus-5-5:high (task model).
+Allowed: exowatt/luna:max, anthropic/claude-sonnet-5:medium. Default: exowatt/luna:max.
+Set "model" on those tasks to an allowed model; tasks that name no model (directly or through their agent) get the default exowatt/luna:max.
+```
+
+(The message is one line; it is wrapped here.) With an allowlist and no default, a task that
+names no model inherits the parent's model, and the refusal says to set `model` or configure
+a default.
+
+**Pattern grammar:**
+
+| Pattern | Matches |
+|---|---|
+| `provider/id` | That model at any thinking level, or none |
+| `provider/id:level` | That model at exactly that level |
+| `provider/id:l1\|l2` | That model at either level |
+| `exowatt/*` | Every model of a provider |
+| `anthropic/claude-opus-*:high\|xhigh` | `*` globs inside the provider or the id |
+| `luna:max` | No `/`: that id under any provider (here at level `max`) |
+
+Task models are canonicalized with the same resolver the runner uses, so a bare id resolves to
+its provider through the model registry before matching. Provider and id compare
+case-insensitively, the level exactly. A trailing `:…` is a level list only when every part
+is a thinking level (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`); otherwise it
+is part of the id.
+
+**What the model sees.** Only when a policy is set, the `subagent` tool description gains one
+line, for example `Subagent models are pinned: allowed exowatt/luna:max,
+anthropic/claude-sonnet-5:medium; default exowatt/luna:max. Tasks with any other model are
+refused.` That way the model picks allowed models up front. The line is computed when the
+session's tool loadout is built. The check itself reads settings and env fresh on every
+launch.
+
+**Nesting.** Subagent children never get the `subagent` tool (`PI_SUBAGENT_ID` turns the
+extension off), so the policy is enforced in the session that calls `subagent`. The runner still
+exports the resolved policy as `PHI_SUBAGENT_MODEL_DEFAULT` / `PHI_SUBAGENT_MODEL_ALLOW` to its
+children. The env pin is what binds a session other than the caller: an
+[overseer thread](overseer.md) gets it from its `subagentModels`, and any phi process started
+with these variables set follows them, whatever its cwd's project settings say.
 
 ## Liveness watchdog and budgets
 
@@ -289,11 +377,13 @@ Short `name`s keep the board readable; duplicate names are uniquified (`luna:max
 | `extensions/subagents/render.ts` | Board rows, renderCall/renderResult, settled sections |
 | `extensions/subagents/viewer.ts` | Interactive `/subagents` viewer: select / inspect / kill / pin |
 | `extensions/subagents/agents.ts` | Named-agent discovery (user + project scopes) |
+| `extensions/subagents/model-policy.ts` | Subagent model policy: settings/env resolution, pattern matching, refusal text |
 | `extensions/subagents/format.ts` | Theme-free formatting (tokens, cost, durations, tool one-liners) |
 | `extensions/subagents/types.ts` | Run snapshot / details types shared by all of the above |
 | `extensions/subagents/watchdog.ts` | Pure liveness/budget verdict logic + threshold resolution |
 | `extensions/subagents/isolation.ts` | Per-child `systemd-run --scope` cgroup (MemoryMax/CPUQuota), probe, cgroup telemetry, parent-liveness guard |
 
 Unit tests: `packages/coding-agent/test/subagents-extension.test.ts`,
+`packages/coding-agent/test/subagent-model-policy.test.ts`,
 `packages/coding-agent/test/subagents-watchdog.test.ts` (includes real child-process kill
 paths), `packages/ai/test/stream-idle-guard.test.ts`.

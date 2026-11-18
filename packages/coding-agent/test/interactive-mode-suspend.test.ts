@@ -147,3 +147,57 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		expect(ui.requestRender).not.toHaveBeenCalled();
 	});
 });
+
+type RunInTerminalThis = {
+	ui: FakeUi;
+	terminalHandoff: Promise<unknown>;
+	runExtensionInTerminal<T>(run: () => Promise<T>): Promise<T>;
+};
+
+describe("InteractiveMode.runExtensionInTerminal", () => {
+	function createContext(log: string[]): RunInTerminalThis {
+		const context = Object.create(InteractiveMode.prototype) as RunInTerminalThis;
+		context.ui = {
+			stop: () => log.push("stop"),
+			start: () => log.push("start"),
+			requestRender: (force?: boolean) => log.push(`render:${force}`),
+		};
+		context.terminalHandoff = Promise.resolve();
+		return context;
+	}
+
+	test("stops the TUI around the program, ignores SIGINT meanwhile, and redraws after", async () => {
+		const log: string[] = [];
+		const context = createContext(log);
+		const sigintListeners = process.listenerCount("SIGINT");
+		const result = await context.runExtensionInTerminal(async () => {
+			log.push(`run:sigint+${process.listenerCount("SIGINT") - sigintListeners}`);
+			return 130;
+		});
+		expect(result).toBe(130);
+		expect(log).toEqual(["stop", "run:sigint+1", "start", "render:true"]);
+		expect(process.listenerCount("SIGINT")).toBe(sigintListeners);
+	});
+
+	test("restores the TUI when the program fails, and runs programs one at a time", async () => {
+		const log: string[] = [];
+		const context = createContext(log);
+		let release!: () => void;
+		const first = context.runExtensionInTerminal(
+			() =>
+				new Promise<void>((_resolve, reject) => {
+					log.push("first");
+					release = () => reject(new Error("boom"));
+				}),
+		);
+		const second = context.runExtensionInTerminal(async () => {
+			log.push("second");
+		});
+		await vi.waitFor(() => expect(log).toContain("first"));
+		expect(log).not.toContain("second");
+		release();
+		await expect(first).rejects.toThrow("boom");
+		await second;
+		expect(log).toEqual(["stop", "first", "start", "render:true", "stop", "second", "start", "render:true"]);
+	});
+});

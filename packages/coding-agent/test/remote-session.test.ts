@@ -202,7 +202,7 @@ describe("phi remote session extension", () => {
 		expect(snapshot.ok).toBe(true);
 		const items: TranscriptItem[] = snapshot.data.items;
 		expect(snapshot.data.hasMore).toBe(false);
-		expect(snapshot.data.state).toEqual({ status: "idle" });
+		expect(snapshot.data.state).toEqual({ status: "idle", queue: [] });
 		expect(items.map((item) => item.kind)).toEqual(["user", "assistant", "tool", "tool", "assistant"]);
 
 		const [user, first, read, bash, last] = items;
