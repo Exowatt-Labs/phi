@@ -460,7 +460,7 @@ export class Agent {
 		const queuedInputFirst =
 			lastMessage.role === "assistant" ||
 			(options.queuedInputFirst === true && (lastMessage.role as string) === "custom");
-		if (queuedInputFirst) {
+		if (queuedInputFirst && !this.queueDeliverySuspended) {
 			const queuedSteering = this.steeringQueue.drain();
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });

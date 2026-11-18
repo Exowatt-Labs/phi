@@ -884,6 +884,59 @@ describe("AgentSession.abort and extension-queued continuations", () => {
 			expect(order).toEqual(["start", "next", "subagent-result"]);
 		});
 
+		it("discards a marked context-only message buffered during a run when the host aborts before turn_end", async () => {
+			const messageEnd = gate();
+			let gated = false;
+			let extensionApi: ExtensionAPI | undefined;
+			const harness = await createHarness({
+				extensionFactories: [
+					(pi) => {
+						extensionApi = pi;
+						pi.on("message_end", async (event) => {
+							if (gated || event.message.role !== "assistant") return;
+							gated = true;
+							messageEnd.enter();
+							await messageEnd.wait;
+						});
+					},
+				],
+			});
+			harnesses.push(harness);
+			let nextContext: string[] = [];
+			harness.setResponses([
+				fauxAssistantMessage("first"),
+				(context) => {
+					nextContext = context.messages.flatMap((message) =>
+						message.role === "user" && typeof message.content !== "string"
+							? message.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+							: message.role === "user" && typeof message.content === "string"
+								? [message.content]
+								: [],
+					);
+					return fauxAssistantMessage("next answer");
+				},
+			]);
+
+			const promptPromise = harness.session.prompt("start");
+			await messageEnd.entered;
+			extensionApi?.sendMessage(
+				{ customType: "router-note", content: "marked note", display: false },
+				{ triggerTurn: false, discardOnHostAbort: true },
+			);
+			extensionApi?.sendMessage(
+				{ customType: "plain-note", content: "plain note", display: false },
+				{ triggerTurn: false },
+			);
+			const abortPromise = harness.session.abort();
+			messageEnd.release();
+			await Promise.all([abortPromise, promptPromise]);
+
+			expect(customTypes(harness)).toEqual(["plain-note"]);
+			await harness.session.prompt("next");
+			expect(nextContext).not.toContain("marked note");
+			expect(nextContext).toContain("plain note");
+		});
+
 		it("discards a marked triggerTurn message queued during idle compaction on host abort", async () => {
 			const compaction = gate();
 			let extensionApi: ExtensionAPI | undefined;

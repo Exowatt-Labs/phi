@@ -3393,6 +3393,7 @@ export class AgentSession {
 			// result, which providers that validate message order reject on replay. Defer
 			// to the end of the turn. Nothing is emitted yet: message events must not
 			// describe messages the session tree does not contain.
+			if (discardOnHostAbort) this._hostAbortDiscardMessages.add(appMessage);
 			this._pendingCustomMessages.push(appMessage);
 		} else {
 			this._appendCustomMessage(appMessage);
@@ -3542,13 +3543,17 @@ export class AgentSession {
 	}
 
 	/**
-	 * Drop only custom messages explicitly marked for host-abort discard: queued ones, and ones the
-	 * loop already drained that have not been sent with a provider request yet.
+	 * Drop only custom messages explicitly marked for host-abort discard: queued ones, context-only
+	 * ones buffered until turn_end, and ones the loop already drained that have not been sent with a
+	 * provider request yet.
 	 */
 	private _discardHostAbortMessages(): void {
 		this.agent.removeQueuedMessagesForHostAbort();
 		this._pendingNextTurnMessages = this._pendingNextTurnMessages.filter(
 			({ discardOnHostAbort }) => !discardOnHostAbort,
+		);
+		this._pendingCustomMessages = this._pendingCustomMessages.filter(
+			(message) => !this._hostAbortDiscardMessages.has(message),
 		);
 		const drained = this._pendingProviderMessages.filter((message) => this._hostAbortDiscardMessages.has(message));
 		if (drained.length === 0) return;
