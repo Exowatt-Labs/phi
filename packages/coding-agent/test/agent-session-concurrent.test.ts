@@ -285,7 +285,9 @@ describe("AgentSession concurrent prompt guard", () => {
 		await session.abort();
 		await firstPrompt.catch(() => {});
 
-		expect(sawSteeringMessage).toBe(true);
+		// A host abort keeps the queued steer for the next prompt instead of resuming the aborted run.
+		expect(sawSteeringMessage).toBe(false);
+		expect(session.getSteeringMessages()).toEqual(["Steer from extension"]);
 	});
 
 	it("should allow prompt() after previous completes", async () => {

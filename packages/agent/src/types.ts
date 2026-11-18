@@ -257,6 +257,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
 
+	/** Called synchronously after context conversion and API-key resolution, immediately before each loop stream call. */
+	onProviderDispatch?: (context: TranscriptContext, signal?: AbortSignal) => void;
+
 	/**
 	 * Called after the assistant message and all tool-result messages have been emitted, immediately before `turn_end`.
 	 * `{ action: "end" }` ends the run without polling queues or preparing another request.

@@ -118,6 +118,7 @@ export interface AgentOptions {
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	streamFn: StreamFn;
 	getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
+	onProviderDispatch?: AgentLoopConfig["onProviderDispatch"];
 	resolveToolCall?: AgentLoopConfig["resolveToolCall"];
 	onPayload?: SimpleStreamOptions["onPayload"];
 	onResponse?: SimpleStreamOptions["onResponse"];
@@ -147,16 +148,21 @@ export interface AgentOptions {
 	identity?: ClientIdentity;
 }
 
+type PendingAgentMessage = {
+	message: AgentMessage;
+	discardOnHostAbort: boolean;
+};
+
 class PendingMessageQueue {
-	private messages: AgentMessage[] = [];
+	private messages: PendingAgentMessage[] = [];
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage): void {
-		this.messages.push(message);
+	enqueue(message: AgentMessage, options?: { discardOnHostAbort?: boolean }): void {
+		this.messages.push({ message, discardOnHostAbort: options?.discardOnHostAbort ?? false });
 	}
 
 	hasItems(): boolean {
@@ -164,9 +170,9 @@ class PendingMessageQueue {
 	}
 
 	peek(): AgentMessage[] {
-		if (this.mode === "all") return this.messages.slice();
+		if (this.mode === "all") return this.messages.map(({ message }) => message);
 		const first = this.messages[0];
-		return first ? [first] : [];
+		return first ? [first.message] : [];
 	}
 
 	drain(): AgentMessage[] {
@@ -177,6 +183,24 @@ class PendingMessageQueue {
 
 	clear(): void {
 		this.messages = [];
+	}
+
+	remove(predicate: (message: AgentMessage) => boolean): AgentMessage[] {
+		const removed: AgentMessage[] = [];
+		this.messages = this.messages.filter(({ message }) => {
+			if (!predicate(message)) return true;
+			removed.push(message);
+			return false;
+		});
+		return removed;
+	}
+
+	removeForHostAbort(): AgentMessage[] {
+		const removed = this.messages
+			.filter(({ discardOnHostAbort }) => discardOnHostAbort)
+			.map(({ message }) => message);
+		if (removed.length > 0) this.messages = this.messages.filter(({ discardOnHostAbort }) => !discardOnHostAbort);
+		return removed;
 	}
 }
 
@@ -211,6 +235,7 @@ export class Agent {
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	public streamFunction: StreamFn;
 	public getApiKey?: (provider: string) => Promise<string | undefined> | string | undefined;
+	public onProviderDispatch?: AgentLoopConfig["onProviderDispatch"];
 	public resolveToolCall?: AgentLoopConfig["resolveToolCall"];
 	public onPayload?: SimpleStreamOptions["onPayload"];
 	public onResponse?: SimpleStreamOptions["onResponse"];
@@ -233,6 +258,7 @@ export class Agent {
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	private activeRun?: ActiveRun;
+	private queueDeliverySuspended = false;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
 	/** Optional per-level thinking token budgets forwarded to the stream function. */
@@ -254,6 +280,7 @@ export class Agent {
 		this.transformContext = runtimeOptions.transformContext;
 		this.streamFunction = runtimeOptions.streamFn ?? getDefaultStreamFn();
 		this.getApiKey = runtimeOptions.getApiKey;
+		this.onProviderDispatch = runtimeOptions.onProviderDispatch;
 		this.resolveToolCall = runtimeOptions.resolveToolCall;
 		this.onPayload = runtimeOptions.onPayload;
 		this.onResponse = runtimeOptions.onResponse;
@@ -317,13 +344,13 @@ export class Agent {
 	}
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
-	steer(message: AgentMessage): void {
-		this.steeringQueue.enqueue(message);
+	steer(message: AgentMessage, options?: { discardOnHostAbort?: boolean }): void {
+		this.steeringQueue.enqueue(message, options);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
-	followUp(message: AgentMessage): void {
-		this.followUpQueue.enqueue(message);
+	followUp(message: AgentMessage, options?: { discardOnHostAbort?: boolean }): void {
+		this.followUpQueue.enqueue(message, options);
 	}
 
 	/** Remove all queued steering messages. */
@@ -340,6 +367,21 @@ export class Agent {
 	clearAllQueues(): void {
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();
+	}
+
+	/** Remove queued steering and follow-up messages matching `predicate`; returns the removed messages. */
+	removeQueuedMessages(predicate: (message: AgentMessage) => boolean): AgentMessage[] {
+		return [...this.steeringQueue.remove(predicate), ...this.followUpQueue.remove(predicate)];
+	}
+
+	/** Pause or resume delivery from both queues without changing their contents. */
+	setQueueDeliverySuspended(suspended: boolean): void {
+		this.queueDeliverySuspended = suspended;
+	}
+
+	/** Remove queued messages explicitly marked for removal when a host aborts. */
+	removeQueuedMessagesForHostAbort(): AgentMessage[] {
+		return [...this.steeringQueue.removeForHostAbort(), ...this.followUpQueue.removeForHostAbort()];
 	}
 
 	/** Returns true when either queue still contains pending messages. */
@@ -521,14 +563,19 @@ export class Agent {
 			convertToLlm: this.convertToLlm,
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
+			onProviderDispatch: this.onProviderDispatch,
 			getSteeringMessages: async () => {
+				if (this.queueDeliverySuspended) return [];
 				if (skipInitialSteeringPoll) {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
 				return this.steeringQueue.drain();
 			},
-			getFollowUpMessages: async () => this.followUpQueue.drain(),
+			getFollowUpMessages: async () => {
+				if (this.queueDeliverySuspended) return [];
+				return this.followUpQueue.drain();
+			},
 		};
 	}
 
