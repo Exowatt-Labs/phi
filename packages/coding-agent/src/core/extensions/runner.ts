@@ -48,6 +48,7 @@ import type {
 	EntryRenderer,
 	ExecuteToolOptions,
 	Extension,
+	ExtensionAbortOptions,
 	ExtensionActions,
 	ExtensionCommandContext,
 	ExtensionCommandContextActions,
@@ -393,7 +394,7 @@ export class ExtensionRunner {
 	private isProjectTrustedFn: () => boolean = () => true;
 	private getSignalFn: () => AbortSignal | undefined = () => undefined;
 	private waitForIdleFn: () => Promise<void> = async () => {};
-	private abortFn: () => void = () => {};
+	private abortFn: (options?: ExtensionAbortOptions) => void = () => {};
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private getQueuedMessagesFn: ExtensionContextActions["getQueuedMessages"];
 	private clearQueueFn: ExtensionContextActions["clearQueue"];
@@ -992,9 +993,9 @@ export class ExtensionRunner {
 				runner.assertActive();
 				return runner.getSignalFn();
 			},
-			abort: () => {
+			abort: (options?: ExtensionAbortOptions) => {
 				runner.assertActive();
-				runner.abortFn();
+				runner.abortFn(options);
 			},
 			hasPendingMessages: () => {
 				runner.assertActive();

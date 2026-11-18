@@ -1149,7 +1149,8 @@ export class SessionBridge {
 			case "abort":
 				// Idle: a no-op. Working: the aborted message_end / tool results (and agent_settled for
 				// anything cut off) mark the streaming item `error: "aborted"` and running tools `error`.
-				if (this.status === "working" || !this.ctx.isIdle()) this.ctx.abort();
+				// The user's cancel from the phone: a host abort, exactly like Escape.
+				if (this.status === "working" || !this.ctx.isIdle()) this.ctx.abort({ host: true });
 				return {};
 			case "models":
 				return this.models();
@@ -1327,7 +1328,7 @@ export class SessionBridge {
 		const combined = texts.join("\n\n");
 		this.queue.sendingAs(combined);
 		try {
-			this.ctx.abort();
+			this.ctx.abort({ host: true });
 			await this.waitForIdle(15_000);
 			const content: string | (TextContent | ImageContent)[] =
 				taken.images.length > 0
@@ -1487,7 +1488,7 @@ export class SessionBridge {
 	private closeSoon(): void {
 		const timer = setTimeout(() => {
 			this.guard(() => {
-				if (!this.ctx.isIdle()) this.ctx.abort();
+				if (!this.ctx.isIdle()) this.ctx.abort({ host: true });
 			});
 			this.guard(() => this.shutdownProcess());
 		}, 50);

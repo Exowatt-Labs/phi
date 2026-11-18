@@ -113,6 +113,7 @@ import {
 	type ContextBreakdown,
 	type ContextUsage,
 	type ExecuteToolOptions,
+	type ExtensionAbortOptions,
 	type ExtensionCommandContextActions,
 	type ExtensionErrorListener,
 	type ExtensionMode,
@@ -448,7 +449,8 @@ export interface ExtensionBindings {
 	uiContext?: ExtensionUIContext;
 	mode?: ExtensionMode;
 	commandContextActions?: ExtensionCommandContextActions;
-	abortHandler?: () => void;
+	/** Handles an extension's `ctx.abort()`; `host` is set when it relays a user's cancel. */
+	abortHandler?: (options?: ExtensionAbortOptions) => void;
 	shutdownHandler?: ShutdownHandler;
 	onError?: ExtensionErrorListener;
 }
@@ -701,7 +703,7 @@ export class AgentSession {
 	private _extensionUIContext?: ExtensionUIContext;
 	private _extensionMode: ExtensionMode = "print";
 	private _extensionCommandContextActions?: ExtensionCommandContextActions;
-	private _extensionAbortHandler?: () => void;
+	private _extensionAbortHandler?: (options?: ExtensionAbortOptions) => void;
 	private _extensionShutdownHandler?: ShutdownHandler;
 	private _extensionErrorListener?: ExtensionErrorListener;
 	private _extensionErrorUnsubscriber?: () => void;
@@ -3510,7 +3512,8 @@ export class AgentSession {
 	 * `discardOnHostAbort`; those are dropped, including messages queued while the abort settles.
 	 * A run an extension starts from agent_settled continues normally, although this still waits
 	 * for it. `allowContinuation: true` aborts only the current call and lets the run continue
-	 * with what is queued; an extension's own `ctx.abort()` uses it so it can queue a re-issue.
+	 * with what is queued; an extension's own `ctx.abort()` uses it so it can queue a re-issue
+	 * (`ctx.abort({ host: true })` is a host abort instead).
 	 */
 	async abort(options?: { allowContinuation?: boolean }): Promise<void> {
 		if (options?.allowContinuation) {
@@ -5152,12 +5155,13 @@ export class AgentSession {
 				isIdle: () => this.isIdle,
 				isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 				getSignal: () => this.agent.signal,
-				abort: () => {
+				abort: (options) => {
 					if (this._extensionAbortHandler) {
-						this._extensionAbortHandler();
+						this._extensionAbortHandler(options);
 						return;
 					}
-					void this.abort({ allowContinuation: true });
+					// `host: true` relays a user's cancel (the remote bridge): same as Esc / RPC abort.
+					void this.abort(options?.host ? undefined : { allowContinuation: true });
 				},
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				getQueuedMessages: () => ({ steering: this._steeringMessages, followUp: this._followUpMessages }),

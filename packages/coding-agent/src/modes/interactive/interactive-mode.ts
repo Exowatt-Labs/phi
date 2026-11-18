@@ -2118,8 +2118,10 @@ export class InteractiveMode {
 		await this.session.bindExtensions({
 			uiContext,
 			mode: "tui",
-			abortHandler: () => {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+			abortHandler: (options) => {
+				// `ctx.abort({ host: true })` relays a user's cancel (the remote bridge): same as Esc.
+				if (options?.host) this.abortFromEscape();
+				else this.restoreQueuedMessagesToEditor({ abort: true });
 			},
 			commandContextActions: {
 				waitForIdle: () => this.session.waitForIdle(),
@@ -2441,8 +2443,9 @@ export class InteractiveMode {
 			isIdle: () => this.session.isIdle,
 			isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 			signal: this.session.agent.signal,
-			abort: () => {
-				this.restoreQueuedMessagesToEditor({ abort: true });
+			abort: (options) => {
+				if (options?.host) this.abortFromEscape();
+				else this.restoreQueuedMessagesToEditor({ abort: true });
 			},
 			hasPendingMessages: () => this.session.pendingMessageCount > 0,
 			shutdown: () => {
@@ -5533,6 +5536,7 @@ export class InteractiveMode {
 	/**
 	 * Esc is a host abort: unlike an extension's ctx.abort(), nothing may resume the run
 	 * (retry, fallback, or queued continuation). Queued input goes back to the editor first.
+	 * An extension's `ctx.abort({ host: true })` (the remote bridge's cancel) lands here too.
 	 */
 	private abortFromEscape(): void {
 		this.restoreQueuedMessagesToEditor();

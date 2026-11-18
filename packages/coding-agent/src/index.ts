@@ -96,6 +96,7 @@ export type {
 	ExecResult,
 	ExecuteToolOptions,
 	Extension,
+	ExtensionAbortOptions,
 	ExtensionActions,
 	ExtensionAPI,
 	ExtensionCommandContext,
