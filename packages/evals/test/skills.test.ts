@@ -3,8 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { CaseRecord } from "../src/skills/kit.ts";
-import { renderMarkdown, summarize } from "../src/skills/run.ts";
-import { confinedReadTool, stubBashTool, stubFeadsTools, stubHubTools } from "../src/skills/stubs.ts";
+import { parseVerdict } from "../src/skills/kit.ts";
+import { renderMarkdown, summarize, ungradedCases } from "../src/skills/run.ts";
+import {
+	confinedReadTool,
+	readOnlyInWorkspace,
+	stubBashTool,
+	stubFeadsTools,
+	stubHubTools,
+} from "../src/skills/stubs.ts";
 
 const ctx = (cwd: string) => ({ cwd }) as any;
 const textOf = (r: { content: Array<{ type: string; text?: string }> }) => r.content.map((p) => p.text ?? "").join("");
@@ -69,6 +76,40 @@ describe("skill eval stubs", () => {
 	});
 });
 
+describe("read-only shell confinement", () => {
+	const workspace = mkdtempSync(join(tmpdir(), "skill-shell-"));
+	writeFileSync(join(workspace, "a.txt"), "alpha\n");
+	it("runs readers on workspace files, including absolute paths inside it", () => {
+		expect(readOnlyInWorkspace("cat a.txt | wc -l", workspace)).toContain("1");
+		expect(readOnlyInWorkspace(`cat "${join(workspace, "a.txt")}"`, workspace)).toContain("alpha");
+	});
+	it.each([
+		'cat "/etc/passwd"',
+		"cat '/etc/hostname'",
+		"find . -delete",
+		"find . -exec rm {} ;",
+		"cat ../x",
+		"ls ~",
+		"cat a.txt > b",
+		"cat $(echo /etc/passwd)",
+		"grep -r root /etc",
+		"cat *",
+		"bash -c ls",
+		"sh -c 'cat /etc/passwd'",
+	])("refuses %s", (command) => {
+		expect(readOnlyInWorkspace(command, workspace)).toBeUndefined();
+	});
+});
+
+describe("ablation verdicts", () => {
+	it("accepts only well-formed verdicts", () => {
+		expect(parseVerdict('ok {"winner":"A","scoreA":7,"scoreB":3,"reason":"r"}')).toMatchObject({ winner: "A" });
+		expect(parseVerdict('{"winner":"A","scoreA":7')).toBeUndefined();
+		expect(parseVerdict('{"winner":"C","scoreA":7,"scoreB":3}')).toBeUndefined();
+		expect(parseVerdict('{"winner":"tie","scoreA":"7","scoreB":3}')).toBeUndefined();
+	});
+});
+
 describe("skill eval summary", () => {
 	const base = { model: "exowatt/luna" };
 	const records: CaseRecord[] = [
@@ -93,5 +134,35 @@ describe("skill eval summary", () => {
 		const md = renderMarkdown(summary);
 		expect(md).toContain("| deploy-app | exowatt/luna | 50% (1/2) ⚠ below band | 100% (1/1) | 75% (1W 1T 0L) |");
 		expect(md).toContain("no push");
+	});
+
+	it("reports cases that errored before grading", () => {
+		const report = {
+			testResults: [
+				{
+					assertionResults: [
+						{ ancestorTitles: ["skill: x"], title: "graded", status: "failed" },
+						{
+							ancestorTitles: ["skill: x"],
+							title: "timed out",
+							status: "failed",
+							failureMessages: ["Error: Test timed out in 600000ms\nstack"],
+						},
+					],
+				},
+			],
+		};
+		const errors = ungradedCases(
+			report,
+			[{ ...base, skill: "x", kind: "trajectory", case: "g", pass: false, test: "skill: x > graded" }],
+			"exowatt/luna",
+		);
+		expect(errors).toEqual([
+			{ model: "exowatt/luna", test: "skill: x > timed out", message: "Error: Test timed out in 600000ms" },
+		]);
+		const md = renderMarkdown(
+			summarize([], { date: "d", models: ["exowatt/luna"], thinking: "low", exitCodes: {} }, errors),
+		);
+		expect(md).toContain("Errored cases");
 	});
 });

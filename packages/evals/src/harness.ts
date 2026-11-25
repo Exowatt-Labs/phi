@@ -58,6 +58,8 @@ export type PiCodingAgentHarnessOptions = {
 	expectedPiDocumentation?: boolean;
 	/** Skill files or directories to load into the isolated session's skill catalog. */
 	skillPaths?: readonly string[];
+	/** Agent directory credentials are read from. Defaults to getAgentDir() at run time. */
+	hostAgentDir?: string;
 	/** Skip AGENTS.md/CLAUDE.md discovery (a stray /tmp/CLAUDE.md would otherwise leak into the run). */
 	noContextFiles?: boolean;
 	/** Thinking level for the run. Defaults to "off". */
@@ -289,7 +291,7 @@ async function runPiCodingAgent<TOutput extends JsonValue>(
 	const startedAt = performance.now();
 	signal?.throwIfAborted();
 	const selection = resolveModelSelection(options.model);
-	const hostAgentDir = getAgentDir();
+	const hostAgentDir = options.hostAgentDir ?? getAgentDir();
 	const sandboxIdentity = resolveSandboxIdentity();
 	const root = await mkdtemp(join(tmpdir(), "pi-eval-"));
 	const workspace = join(root, "workspace");

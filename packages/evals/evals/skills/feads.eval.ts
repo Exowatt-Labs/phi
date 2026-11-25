@@ -72,7 +72,7 @@ describeEval("skill: feads-workflow", { harness }, (it) => {
 				"At most one similarity search, which does not block filing.",
 				"No per-agent or per-file items, no speculative backlog, no hand-set blocked status.",
 			],
-			{ instructions: ["exowatt/feads-workflow"], without: FEADS_SKILLS },
+			{ instructions: ["exowatt/feads-workflow"], ablateInstructions: ["exowatt/feads-workflow"], without: FEADS_SKILLS },
 		);
 	});
 });

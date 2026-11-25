@@ -49,6 +49,8 @@ export type Summary = {
 		>
 	>;
 	failures: Array<{ skill: string; model: string; kind: string; case: string; failed: string[] }>;
+	/** Cases vitest ran that never reached grading: provider errors, timeouts, harness crashes. */
+	errors: Array<{ model: string; test: string; message: string }>;
 	tokens: Record<string, number>;
 	exitCodes: Record<string, number | null>;
 };
@@ -56,8 +58,9 @@ export type Summary = {
 export function summarize(
 	records: CaseRecord[],
 	meta: Pick<Summary, "date" | "models" | "thinking" | "exitCodes">,
+	errors: Summary["errors"] = [],
 ): Summary {
-	const summary: Summary = { ...meta, skills: {}, failures: [], tokens: {} };
+	const summary: Summary = { ...meta, skills: {}, failures: [], errors, tokens: {} };
 	for (const r of records) {
 		summary.skills[r.skill] ??= {};
 		const bySkill = summary.skills[r.skill];
@@ -102,6 +105,29 @@ function flag(current: Cell, previous: Cell | undefined): string {
 	return marks.length ? ` ⚠ ${marks.join(", ")}` : "";
 }
 
+type VitestJson = {
+	testResults?: Array<{
+		message?: string;
+		assertionResults?: Array<{ ancestorTitles: string[]; title: string; status: string; failureMessages?: string[] }>;
+	}>;
+};
+
+/** Cases in vitest's JSON report with no graded record: they errored before grade()/record(). */
+export function ungradedCases(report: VitestJson, records: CaseRecord[], model: string): Summary["errors"] {
+	const graded = new Set(records.filter((r) => r.model === model).map((r) => r.test));
+	const errors: Summary["errors"] = [];
+	for (const file of report.testResults ?? []) {
+		if (!file.assertionResults?.length && file.message)
+			errors.push({ model, test: "(suite)", message: file.message.split("\n")[0].slice(0, 200) });
+		for (const a of file.assertionResults ?? []) {
+			const name = [...a.ancestorTitles, a.title].join(" > ");
+			if (a.status === "skipped" || a.status === "pending" || a.status === "todo" || graded.has(name)) continue;
+			errors.push({ model, test: name, message: (a.failureMessages?.[0] ?? a.status).split("\n")[0].slice(0, 200) });
+		}
+	}
+	return errors;
+}
+
 export function renderMarkdown(summary: Summary, previous?: Summary): string {
 	const lines = [
 		"---",
@@ -143,6 +169,11 @@ export function renderMarkdown(summary: Summary, previous?: Summary): string {
 		return `- **${model}**: ${pct(t)} of graded cases, ablation ${winRate(a)}, ${Math.round((summary.tokens[model] ?? 0) / 1000)}k tokens, vitest exit ${summary.exitCodes[model]}`;
 	});
 	lines.push("## Totals", "", ...totals, "");
+	if (summary.errors.length) {
+		lines.push("## Errored cases (not graded — infrastructure, not skill behaviour)", "");
+		for (const e of summary.errors) lines.push(`- ${e.model} · ${e.test}: ${e.message}`);
+		lines.push("");
+	}
 	if (summary.failures.length) {
 		lines.push("## Failed cases", "");
 		for (const f of summary.failures)
@@ -167,9 +198,11 @@ function main(): void {
 	mkdirSync(runDir, { recursive: true });
 	const records: CaseRecord[] = [];
 	const exitCodes: Record<string, number | null> = {};
+	const errors: Summary["errors"] = [];
 	for (const model of args.models) {
 		const [provider, ...rest] = model.split("/");
 		const resultsPath = join(runDir, `${model.replace(/\//g, "_")}.jsonl`);
+		const vitestPath = join(runDir, `${model.replace(/\//g, "_")}.vitest.json`);
 		console.log(`▶ ${model}`);
 		const child = spawnSync(
 			"npx",
@@ -181,6 +214,8 @@ function main(): void {
 				"--project",
 				"skills",
 				"--reporter=dot",
+				"--reporter=json",
+				`--outputFile.json=${vitestPath}`,
 				...args.files,
 			],
 			{
@@ -196,19 +231,29 @@ function main(): void {
 			},
 		);
 		exitCodes[model] = child.status;
+		const modelRecords: CaseRecord[] = [];
 		if (existsSync(resultsPath)) {
 			for (const line of readFileSync(resultsPath, "utf8").split("\n"))
-				if (line.trim()) records.push(JSON.parse(line));
+				if (line.trim()) modelRecords.push(JSON.parse(line));
 		}
+		records.push(...modelRecords);
+		if (existsSync(vitestPath))
+			errors.push(...ungradedCases(JSON.parse(readFileSync(vitestPath, "utf8")), modelRecords, model));
+		else errors.push({ model, test: "(run)", message: `vitest produced no report (exit ${child.status})` });
 	}
-	const summary = summarize(records, { date: args.date, models: args.models, thinking: args.thinking, exitCodes });
+	const summary = summarize(
+		records,
+		{ date: args.date, models: args.models, thinking: args.thinking, exitCodes },
+		errors,
+	);
 	mkdirSync(args.out, { recursive: true });
 	const markdown = renderMarkdown(summary, previousSummary(args.out, args.date));
 	writeFileSync(join(args.out, `${args.date}.md`), markdown);
 	writeFileSync(join(args.out, `${args.date}.json`), `${JSON.stringify(summary, null, "\t")}\n`);
 	writeFileSync(join(runDir, "records.jsonl"), records.map((r) => JSON.stringify(r)).join("\n"));
 	console.log(`\n${markdown}\nWrote ${join(args.out, `${args.date}.md`)} (raw records: ${runDir})`);
-	if (records.length === 0) process.exitCode = 1;
+	// Graded failures are data; ungraded (errored) cases and empty runs mean the run itself is broken.
+	if (records.length === 0 || errors.length > 0) process.exitCode = 1;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

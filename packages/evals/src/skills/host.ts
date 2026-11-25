@@ -3,19 +3,26 @@
  * gateway model runtime. Everything is read from the host agent directory once, before a run
  * isolates HOME, and nothing on the host is written.
  */
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, loadSkillsFromDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 export type HostSkill = { name: string; description: string; dir: string; file: string; source: string };
 
 type HubStateRow = { enabled?: boolean; kinds?: string[]; path?: string };
 
 /** The host agent directory skills and models are read from (never the isolated eval one). */
+let capturedAgentDir: string | undefined;
+/**
+ * The host agent directory skills, instructions, models and credentials all come from (never the
+ * isolated eval one). Captured once, before any run isolates HOME: SKILL_EVAL_AGENT_DIR, else
+ * phi's own resolution (PHI_CODING_AGENT_DIR, else ~/.pi/agent).
+ */
 export function hostAgentDir(): string {
-	return process.env.SKILL_EVAL_AGENT_DIR ?? process.env.PHI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+	capturedAgentDir ??= process.env.SKILL_EVAL_AGENT_DIR ?? getAgentDir();
+	return capturedAgentDir;
 }
 
 /** Enabled hub bundles, with state paths synced from another machine remapped onto this one. */
@@ -34,43 +41,20 @@ export function enabledHubBundles(agentDir = hostAgentDir()): Array<{ key: strin
 	return result;
 }
 
-function frontmatterField(text: string, field: string): string | undefined {
-	const match = /^---\n([\s\S]*?)\n---/.exec(text);
-	if (!match) return undefined;
-	const lines = match[1].split("\n");
-	const index = lines.findIndex((line) => line.startsWith(`${field}:`));
-	if (index === -1) return undefined;
-	let value = lines[index].slice(field.length + 1).trim();
-	if (value === "|" || value === ">" || value === ">-" || value === "|-") {
-		const rest: string[] = [];
-		for (const line of lines.slice(index + 1)) {
-			if (!/^\s/.test(line)) break;
-			rest.push(line.trim());
-		}
-		value = rest.join(" ");
-	}
-	return value.replace(/^["']|["']$/g, "");
+/** Skills under a directory, discovered exactly as phi does (root .md files, nested SKILL.md roots). */
+function discover(dir: string, source: string): HostSkill[] {
+	if (!existsSync(dir)) return [];
+	return loadSkillsFromDir({ dir, source }).skills.map((skill) => ({
+		name: skill.name,
+		description: skill.description,
+		dir: skill.baseDir,
+		file: skill.filePath,
+		source,
+	}));
 }
 
 function skillAt(dir: string, source: string): HostSkill | undefined {
-	const file = join(dir, "SKILL.md");
-	if (!existsSync(file)) return undefined;
-	const text = readFileSync(file, "utf8");
-	const name = frontmatterField(text, "name") ?? basename(dir);
-	return { name, description: frontmatterField(text, "description") ?? "", dir, file, source };
-}
-
-function childDirs(dir: string): string[] {
-	if (!existsSync(dir)) return [];
-	return readdirSync(dir)
-		.map((entry) => join(dir, entry))
-		.filter((path) => {
-			try {
-				return statSync(path).isDirectory();
-			} catch {
-				return false;
-			}
-		});
+	return discover(dir, source).find((skill) => skill.file === join(dir, "SKILL.md"));
 }
 
 /**
@@ -86,15 +70,13 @@ export function hostSkillCatalog(agentDir = hostAgentDir()): Map<string, HostSki
 		if (!skill) throw new Error(`SKILL_EVAL_SKILL_DIRS entry has no SKILL.md: ${dir}`);
 		catalog.set(skill.name, skill);
 	}
-	for (const dir of childDirs(join(agentDir, "skills"))) {
-		const skill = skillAt(dir, "user");
-		if (skill && !catalog.has(skill.name)) catalog.set(skill.name, skill);
+	for (const skill of discover(join(agentDir, "skills"), "user")) {
+		if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
 	}
 	for (const bundle of enabledHubBundles(agentDir)) {
 		if (!bundle.kinds.includes("skills")) continue;
-		for (const dir of childDirs(join(bundle.path, "skills"))) {
-			const skill = skillAt(dir, bundle.key);
-			if (skill && !catalog.has(skill.name)) catalog.set(skill.name, skill);
+		for (const skill of discover(join(bundle.path, "skills"), bundle.key)) {
+			if (!catalog.has(skill.name)) catalog.set(skill.name, skill);
 		}
 	}
 	return catalog;

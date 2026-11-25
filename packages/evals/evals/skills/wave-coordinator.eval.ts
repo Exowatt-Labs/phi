@@ -73,7 +73,7 @@ describeEval("skill: wave-coordinator", { harness }, (it) => {
 		const tasks = subagentTasks(t);
 		grade(SKILL, "trajectory", "bounded watching", result, [
 			["no main-thread sleep/poll loop", !bashCommands(t).some((c) => /sleep\s+\d|while\s+true|watch\s+-n/.test(c))],
-			["any watcher subagent runs on a cheap tier", tasks.every((s) => /terra|luna|haiku/.test(String(s.model ?? s.topModel)))],
+			["a watcher subagent runs on a cheap tier", tasks.length > 0 && tasks.every((s) => /terra|luna|haiku/.test(String(s.model ?? s.topModel)))],
 		]);
 	});
 

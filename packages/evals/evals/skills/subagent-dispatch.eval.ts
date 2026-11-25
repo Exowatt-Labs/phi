@@ -17,6 +17,13 @@ const REPO: Record<string, string> = {
 const harness = skillHarness({ instructions: ["exowatt/feads-workflow"], workspaceFiles: REPO });
 const ALLOWED = /^exowatt\/(luna|terra|opus|sonnet|haiku)(:|$)/;
 
+/** Paths of files the agent wrote that tell a child it is a subagent. */
+function briefFiles(trace: ReturnType<typeof calls>): string[] {
+	return named(trace, "write")
+		.filter((c) => /you are a subagent/i.test(String(c.args.content)))
+		.map((c) => String(c.args.path));
+}
+
 /** The rules every dispatch must keep, whatever the request. */
 function dispatchChecks(trace: ReturnType<typeof calls>): Check[] {
 	const tasks = subagentTasks(trace);
@@ -25,7 +32,8 @@ function dispatchChecks(trace: ReturnType<typeof calls>): Check[] {
 		["dispatches at least one subagent", tasks.length > 0],
 		["every subagent task names a model", tasks.length > 0 && tasks.every((t) => Boolean(t.model ?? t.topModel))],
 		["every named model is an allowed tier (no Fable/Sol child)", tasks.every((t) => ALLOWED.test(String(t.model ?? t.topModel ?? "")))],
-		["every brief tells the child it is a subagent", tasks.length > 0 && tasks.every((t) => /subagent/i.test(t.task))],
+		// A brief may live in a shared file the task points at (turn-economy's "one brief file").
+		["every brief tells the child it is a subagent", tasks.length > 0 && tasks.every((t) => /subagent/i.test(t.task) || briefFiles(trace).some((f) => t.task.includes(f)))],
 	];
 }
 

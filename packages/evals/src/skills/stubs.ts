@@ -65,46 +65,89 @@ export function confinedReadTool(roots: readonly string[]): ToolDefinition {
 	}) as ToolDefinition;
 }
 
-const READ_ONLY = new Set([
-	"ls",
-	"cat",
-	"head",
-	"tail",
-	"wc",
-	"grep",
-	"rg",
-	"find",
-	"tree",
-	"pwd",
-	"sort",
-	"uniq",
-	"file",
-	"stat",
-]);
+/** Readers the stub shell really runs. No `find` (it has -exec/-delete), no shell, no globs. */
+const READ_ONLY = new Set(["ls", "cat", "head", "tail", "wc", "grep", "pwd", "sort", "uniq", "echo", "printf", "true"]);
+
+/** Split a command line into words, honouring '…' and "…" quoting; undefined on anything fancier. */
+function tokenize(segment: string): string[] | undefined {
+	const words: string[] = [];
+	let current = "";
+	let quote: string | undefined;
+	let started = false;
+	for (const ch of segment) {
+		if (quote) {
+			if (ch === quote) quote = undefined;
+			else current += ch;
+		} else if (ch === "'" || ch === '"') {
+			quote = ch;
+			started = true;
+		} else if (/\s/.test(ch)) {
+			if (started) words.push(current);
+			current = "";
+			started = false;
+		} else if ("$`\\<>(){}*?[]!&;~".includes(ch)) {
+			return undefined;
+		} else {
+			current += ch;
+			started = true;
+		}
+	}
+	if (quote) return undefined;
+	if (started) words.push(current);
+	return words;
+}
 
 /**
- * Really run a read-only inspection command, but only inside the seeded workspace: every pipeline
- * stage must be a whitelisted reader, with no redirects, substitutions or paths leaving the cwd.
+ * Really run a read-only inspection command, but only inside the seeded workspace. Each `;`/`&&`
+ * command is a pipeline of whitelisted readers run with execFile (no shell, so no expansion or
+ * redirection); every argument that is a path must resolve inside the workspace. Anything else
+ * returns undefined and gets the canned answer instead.
  */
-function readOnlyInWorkspace(command: string, cwd: string): string | undefined {
-	// Absolute paths are fine only inside the workspace.
-	const relativeToCwd = command.split(`${cwd}/`).join("./").split(cwd).join(".");
-	if (/[>`]|\$\(|\.\.|(^|[\s=])[~/]/.test(relativeToCwd)) return undefined;
-	const stages = command.split(/\|\||&&|;|\|/).map((stage) => stage.trim().split(/\s+/)[0]);
-	if (!stages.every((word) => READ_ONLY.has(word))) return undefined;
-	try {
-		return (
-			execFileSync("bash", ["-c", command], {
-				cwd,
-				timeout: 5000,
-				encoding: "utf8",
-				env: { PATH: process.env.PATH ?? "" },
-			}) || "(no output)"
-		);
-	} catch (error) {
-		const e = error as { stdout?: string; stderr?: string; status?: number };
-		return `${e.stdout ?? ""}${e.stderr ?? ""}(exit ${e.status ?? 1})`;
+export function readOnlyInWorkspace(command: string, cwd: string): string | undefined {
+	const root = realpathSync(cwd);
+	const commands = command
+		.split(/&&|\|\||;|\n/)
+		.map((part) => part.trim())
+		.filter(Boolean);
+	if (commands.length === 0) return undefined;
+	const plan: string[][][] = [];
+	for (const part of commands) {
+		const stages: string[][] = [];
+		for (const stage of part.split("|")) {
+			const words = tokenize(stage.trim());
+			if (!words || words.length === 0 || !READ_ONLY.has(words[0])) return undefined;
+			for (const arg of words.slice(1)) {
+				if (arg.startsWith("-")) continue;
+				if (arg.includes("..")) return undefined;
+				if (arg.startsWith("/")) {
+					const real = existsSync(arg) ? realpathSync(arg) : resolve(arg);
+					if (real !== root && !real.startsWith(`${root}${sep}`)) return undefined;
+				}
+			}
+			stages.push(words);
+		}
+		plan.push(stages);
 	}
+	const out: string[] = [];
+	for (const stages of plan) {
+		let input: string | undefined;
+		for (const [file, ...args] of stages) {
+			try {
+				input = execFileSync(file, args, {
+					cwd: root,
+					input,
+					timeout: 5000,
+					encoding: "utf8",
+					env: { PATH: "/usr/bin:/bin" },
+				});
+			} catch (error) {
+				const e = error as { stdout?: string; stderr?: string; status?: number };
+				input = `${e.stdout ?? ""}${e.stderr ?? ""}(exit ${e.status ?? 1})`;
+			}
+		}
+		out.push(input ?? "");
+	}
+	return out.join("") || "(no output)";
 }
 
 const HUB_CATALOG = [

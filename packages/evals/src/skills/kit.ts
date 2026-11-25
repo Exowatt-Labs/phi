@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { expect } from "vitest";
 import { assistantMessages, type HarnessRun, toolCalls } from "vitest-evals";
 import { createPiCodingAgentHarness, type PiCodingAgentModelSelection } from "../harness.ts";
-import { createHostModelRuntime, type HostSkill, hostSkillCatalog, hubInstructions } from "./host.ts";
+import { createHostModelRuntime, type HostSkill, hostAgentDir, hostSkillCatalog, hubInstructions } from "./host.ts";
 import { allStubTools } from "./stubs.ts";
 
 export const catalog = hostSkillCatalog();
@@ -47,6 +47,7 @@ export function skillHarness(options: SkillHarnessOptions = {}) {
 		name: options.name ?? (excluded.size ? `without:${[...excluded].join("+")}` : "with-skills"),
 		model: options.model ?? selectedModel(),
 		thinkingLevel: thinking(),
+		hostAgentDir: hostAgentDir(),
 		createModelRuntime: createHostModelRuntime,
 		skillPaths: skills.map(({ file }) => file),
 		noContextFiles: true,
@@ -126,12 +127,15 @@ export type CaseRecord = {
 	failed?: string[];
 	detail?: unknown;
 	tokens?: number;
+	/** Vitest's full test name, used to find cases that errored before grading. */
+	test?: string;
 };
 
 export function record(entry: Omit<CaseRecord, "model">): void {
 	const out = process.env.SKILL_EVAL_RESULTS;
 	const model = `${selectedModel().provider}/${selectedModel().id}`;
-	if (out) appendFileSync(out, `${JSON.stringify({ ...entry, model, at: new Date().toISOString() })}\n`);
+	const test = expect.getState().currentTestName;
+	if (out) appendFileSync(out, `${JSON.stringify({ ...entry, model, test, at: new Date().toISOString() })}\n`);
 }
 
 /** Grade one case: record it, then fail the vitest case with the unmet checks. */
@@ -177,6 +181,7 @@ const judgeHarness = createPiCodingAgentHarness({
 		provider: process.env.SKILL_EVAL_JUDGE_PROVIDER ?? "exowatt",
 		id: process.env.SKILL_EVAL_JUDGE_MODEL ?? "opus",
 	},
+	hostAgentDir: hostAgentDir(),
 	createModelRuntime: createHostModelRuntime,
 	noTools: "all",
 	noContextFiles: true,
@@ -191,11 +196,23 @@ export async function ablate(
 	skillName: string,
 	prompt: string,
 	rubric: string[],
-	options: { instructions?: string[]; without?: string[]; workspaceFiles?: Record<string, string> } = {},
+	options: {
+		/** Hub instructions both arms get. */
+		instructions?: string[];
+		/** Instruction bundles that belong to the skill under test, dropped from the control arm only. */
+		ablateInstructions?: string[];
+		without?: string[];
+		workspaceFiles?: Record<string, string>;
+	} = {},
 ) {
 	const { workspaceFiles } = options;
-	const withArm = await runOnce(skillHarness({ instructions: options.instructions, workspaceFiles }), prompt);
-	const withoutArm = await runOnce(skillHarness({ without: options.without ?? [skillName], workspaceFiles }), prompt);
+	const shared = options.instructions ?? [];
+	const control = shared.filter((key) => !(options.ablateInstructions ?? []).includes(key));
+	const withArm = await runOnce(skillHarness({ instructions: shared, workspaceFiles }), prompt);
+	const withoutArm = await runOnce(
+		skillHarness({ instructions: control, without: options.without ?? [skillName], workspaceFiles }),
+		prompt,
+	);
 	const skillFirst = Math.random() < 0.5;
 	const [a, b] = skillFirst ? [withArm, withoutArm] : [withoutArm, withArm];
 	const verdictRun = await runOnce(
@@ -209,10 +226,7 @@ export async function ablate(
 			'Score each transcript against every rubric point, then decide which handled the request better overall. Reply with ONLY a JSON object: {"winner":"A"|"B"|"tie","scoreA":0-10,"scoreB":0-10,"reason":"<one sentence>"}',
 		].join("\n\n"),
 	);
-	const match = /\{[\s\S]*\}/.exec(String(verdictRun.output));
-	const verdict = match
-		? (JSON.parse(match[0]) as { winner: string; scoreA: number; scoreB: number; reason: string })
-		: undefined;
+	const verdict = parseVerdict(String(verdictRun.output));
 	const skillLabel = skillFirst ? "A" : "B";
 	const outcome = !verdict
 		? "error"
@@ -235,6 +249,25 @@ export async function ablate(
 		tokens: (withArm.usage?.totalTokens ?? 0) + (withoutArm.usage?.totalTokens ?? 0),
 	});
 	return { outcome, verdict };
+}
+
+export type Verdict = { winner: "A" | "B" | "tie"; scoreA: number; scoreB: number; reason: string };
+
+/** The judge's JSON verdict, or undefined when it is missing, malformed or off-schema. */
+export function parseVerdict(text: string): Verdict | undefined {
+	const match = /\{[\s\S]*\}/.exec(text);
+	if (!match) return undefined;
+	try {
+		const v = JSON.parse(match[0]) as Partial<Verdict>;
+		if (v.winner !== "A" && v.winner !== "B" && v.winner !== "tie") return undefined;
+		const score = (n: unknown) => (typeof n === "number" && n >= 0 && n <= 10 ? n : undefined);
+		const scoreA = score(v.scoreA);
+		const scoreB = score(v.scoreB);
+		if (scoreA === undefined || scoreB === undefined) return undefined;
+		return { winner: v.winner, scoreA, scoreB, reason: String(v.reason ?? "") };
+	} catch {
+		return undefined;
+	}
 }
 
 export function scratchDir(): string {

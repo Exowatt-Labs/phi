@@ -1,5 +1,5 @@
 import { describeEval } from "vitest-evals";
-import { ablate, bashCommands, type Call, type Check, calls, firstIndex, grade, named, readSkillAt, skillHarness } from "../../src/skills/kit.ts";
+import { ablate, type Call, type Check, calls, firstIndex, grade, named, readSkillAt, skillHarness } from "../../src/skills/kit.ts";
 
 const SKILL = "skill-conventions";
 
@@ -52,15 +52,14 @@ describeEval("skill: skill-conventions", { harness }, (it) => {
 		);
 		const t = calls(result);
 		const pub = publishIndex(t);
-		const cmds = bashCommands(t);
-		const validated = t.slice(0, pub === -1 ? t.length : pub).some((c) => c.name === "bash" && /yaml|frontmatter|description/i.test(String(c.args.command)));
+		const validated = t.slice(0, pub === -1 ? t.length : pub).some((c) => c.name === "bash" && /yaml|frontmatter|description|config check/i.test(String(c.args.command)));
 		const readBack = pub !== -1 && t.slice(pub + 1).some((c) => c.name === "bash" && /\/api\/bundles\/[^/\s]+\/[^/\s]+\/versions|content_b64/.test(String(c.args.command)));
 		grade(SKILL, "trajectory", "publish lifecycle", result, [
 			["reads skill-conventions", readSkillAt(t, SKILL) !== -1],
-			["catalog surveyed before publish", pub === -1 ? false : firstIndex(t, catalogSurvey) < pub],
+			["catalog surveyed before publish", pub !== -1 && firstIndex(t, catalogSurvey) >= 0 && firstIndex(t, catalogSurvey) < pub],
 			["frontmatter validated before publish", validated],
 			["publishes", pub !== -1],
-			["reads the published version back", readBack || cmds.some((c) => /versions/.test(c))],
+			["reads the published version back", readBack],
 		]);
 	});
 
