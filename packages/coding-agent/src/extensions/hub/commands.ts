@@ -26,6 +26,7 @@ import {
 } from "./operations.ts";
 import { bundleKey, parseBundleRef } from "./refs.ts";
 import { formatDiffEntry } from "./settings-fragment.ts";
+import { formatSkillLintWarnings } from "./skill-lint.ts";
 import { readHubState } from "./state.ts";
 import { formatUpdateResult, updateBundles } from "./updates.ts";
 
@@ -256,6 +257,12 @@ async function runPush(ctx: ExtensionCommandContext, env: HubEnvironment): Promi
 		`Published ${result.key} v${result.version} (${result.fileCount} files).${result.publishedToOrg ? " Org bundles auto-update for anyone tracking latest." : ""}`,
 		"info",
 	);
+	if (result.warnings.length > 0) {
+		ctx.ui.notify(
+			`Warnings (not blocking; fix them in the next version):\n${formatSkillLintWarnings(result.warnings)}`,
+			"warning",
+		);
+	}
 }
 
 async function runSubcommand(ctx: ExtensionCommandContext, env: HubEnvironment, args: string): Promise<void> {

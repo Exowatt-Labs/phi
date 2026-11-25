@@ -117,7 +117,7 @@ With `--json`, the same result is printed as one object:
 phi also runs the check for you at the points where broken config gets in:
 
 - **After a tool touches config.** When a `write` or `edit` tool call, or a `bash` command, touches a phi config file, phi runs the same check on that file and appends the result to the tool result: `✓ phi config check: skill ok`, or the findings. The model sees the problem in the same turn and can fix it. Set `PHI_CONFIG_GUARD=0` to turn this off.
-- **Before publishing to the hub.** `hub_publish` and `/hub push` refuse to publish a bundle whose skills, prompt templates, themes or `models.json` have errors. Set `PHI_SKIP_CONFIG_CHECK=1` to publish anyway.
+- **Before publishing to the hub.** `hub_publish` and `/hub push` refuse to publish a bundle whose skills, prompt templates, themes or `models.json` have errors. Set `PHI_SKIP_CONFIG_CHECK=1` to publish anyway. When the bundle is clean enough to publish, its warnings are shown after the upload, together with a skill authoring lint that only runs here (never in `phi config check` or the write/edit guard, where it would be noise): a `SKILL.md` body over 500 lines, no error-recovery section (a Troubleshooting / Errors / Gotchas heading listing failures and their fixes), and relative links to files that do not exist. These never block a publish; fix them in the next version.
 - **After installing from the hub.** `/hub import`, `/hub install` and `/hub update` report the findings for the version they installed.
 
 All of these use the same code as the command, `src/core/config-check.ts`: `checkConfig()` for a full scan, `checkConfigPaths()` for specific paths, `classifyConfigPath()` to tell whether a path is phi config, and `formatConfigCheck()` for the text report.

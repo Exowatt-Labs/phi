@@ -1135,6 +1135,28 @@ describe("phi config check: publish gate", () => {
 		expect(hub.published).toHaveLength(0);
 	});
 
+	it("with the real checker, returns skill authoring smells as non-blocking warnings", async () => {
+		const real = await vi.importActual<typeof ConfigCheckModule>("../src/core/config-check.ts");
+		configCheck.checkConfigPaths.mockImplementation(real.checkConfigPaths);
+		const candidate = skillCandidate("smelly");
+		writeFileSync(
+			join(candidate.sourcePath, "SKILL.md"),
+			"---\nname: smelly\ndescription: A skill with smells.\n---\n# Smelly\n1. See [ref](missing.md).\n",
+		);
+
+		const result = await publishBundle(env, {
+			slug: "smelly",
+			title: "t",
+			description: "d",
+			candidates: [candidate],
+		});
+
+		expect(hub.published).toHaveLength(1);
+		const messages = result.warnings.map((warning) => warning.message).join("\n");
+		expect(messages).toMatch(/no error-recovery section/);
+		expect(messages).toMatch(/relative link "missing\.md"/);
+	});
+
 	it("publishes anyway with PHI_SKIP_CONFIG_CHECK=1", async () => {
 		vi.stubEnv("PHI_SKIP_CONFIG_CHECK", "1");
 		const candidate = skillCandidate();
@@ -1154,8 +1176,9 @@ describe("phi config check: publish gate", () => {
 				{ severity: "warning", kind: "skill", path: candidate.sourcePath, message: "name mismatch" },
 			]),
 		);
-		await publishBundle(env, { slug: "mine", title: "t", description: "d", candidates: [candidate] });
+		const first = await publishBundle(env, { slug: "mine", title: "t", description: "d", candidates: [candidate] });
 		expect(hub.published).toHaveLength(1);
+		expect(first.warnings).toContainEqual({ path: candidate.sourcePath, message: "name mismatch" });
 
 		configCheck.checkConfigPaths.mockRejectedValueOnce(new Error("checker crashed"));
 		await publishBundle(env, { slug: "mine", title: "t", description: "d", candidates: [candidate] });
