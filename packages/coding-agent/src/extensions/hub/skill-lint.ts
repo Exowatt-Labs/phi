@@ -24,7 +24,7 @@ export interface SkillLintWarning {
 const ERROR_RECOVERY_HEADING =
 	/^#{1,6}\s.*\b(troubleshoot\w*|errors?|recover\w*|fail\w*|gotchas?|pitfalls?|(if|when) (it|something|this) (breaks|fails|goes wrong))\b/im;
 /** Markdown links that are not URLs, anchors, absolute or home paths. */
-const RELATIVE_LINK = /\]\((?!https?:|mailto:|#|\/|~)([^)\s#]+)(#[^)]*)?\)/g;
+const RELATIVE_LINK = /\]\((?!https?:|mailto:|#|\/|~)([^)\s#]+)(#[^)\s]*)?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\)/g;
 
 /** Lint one skill file (a SKILL.md or a single-file skill). Unreadable or unparseable files yield nothing: the config check owns those. */
 export function lintSkillFile(path: string): SkillLintWarning[] {

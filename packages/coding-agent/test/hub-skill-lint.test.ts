@@ -45,9 +45,15 @@ describe("hub skill authoring lint", () => {
 	});
 
 	it("flags relative links to files that do not exist, ignoring placeholders and directories that do", () => {
-		const path = skill("links", "# L\n## Errors\n[x](gone.md) [x](gone.md) [p](<slug>.md) [u](url) [d](sub/)\n");
+		const path = skill(
+			"links",
+			'# L\n## Errors\n[x](gone.md) [x](gone.md) [t](titled.md "Reference") [p](<slug>.md) [u](url) [d](sub/)\n',
+		);
 		mkdirSync(join(root, "links", "sub"));
-		expect(messages(path)).toEqual([expect.stringMatching(/relative link "gone\.md"/)]);
+		expect(messages(path)).toEqual([
+			expect.stringMatching(/relative link "gone\.md"/),
+			expect.stringMatching(/relative link "titled\.md"/),
+		]);
 	});
 
 	it("says nothing about a file it cannot parse (the config check reports that)", () => {

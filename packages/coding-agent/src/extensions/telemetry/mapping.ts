@@ -3,7 +3,7 @@ import { getAttributionContext, isExowattGatewayUrl } from "../../core/attributi
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { buildGatewayAttributes, buildModelAttributes, buildUsageAttributes } from "./attributes.ts";
 import { countsFromUsageAttrs, createPricingTable, type PricingTable, priceTokens } from "./pricing.ts";
-import { SkillRunTracker, skillFromCommand, skillFromReadPath } from "./skills.ts";
+import { type SkillRef, SkillRunTracker, skillFromReadPath, skillsFromUserMessage } from "./skills.ts";
 import type { Attributes, Redactor, SpanHandle, TelemetrySink } from "./types.ts";
 
 const MAX_ARG_CHARS = 8192;
@@ -163,6 +163,15 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 	const turnSpans = new Map<number, { span: SpanHandle; start: number; model: Attributes }>();
 	const toolSpans = new Map<string, { span: SpanHandle; start: number }>();
 	const skills = new SkillRunTracker();
+	/** Loaded skills' file paths → canonical names, refreshed from each run's system prompt options. */
+	let skillCatalogue = new Map<string, string>();
+	/** Skill reads in flight, activated only when the read succeeds. */
+	const pendingSkillReads = new Map<string, SkillRef>();
+	const invokeSkill = (skill: SkillRef, trigger: "model" | "user", ctx: ExtensionContext): Attributes | undefined => {
+		const attrs = skills.invoke(skill, trigger);
+		if (attrs) sink.counter("phi.skill.invocations", 1, { ...attrs, ...sessionAttrs(ctx), ...modelAttrs(ctx) });
+		return attrs;
+	};
 
 	const guard = (fn: () => void): void => {
 		try {
@@ -181,17 +190,10 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 
 	pi.on("session_start", (_e, ctx) => guard(() => sink.counter("phi.sessions", 1, sessionAttrs(ctx))));
 
-	// `/skill:<name>` arrives as input before the run starts; the model reading a SKILL.md is a tool call.
-	pi.on("input", (e, ctx) =>
-		guard(() => {
-			const skill = skillFromCommand(e.text);
-			const attrs = skill ? skills.invoke(skill, "user") : undefined;
-			if (attrs) sink.counter("phi.skill.invocations", 1, { ...attrs, ...sessionAttrs(ctx), ...modelAttrs(ctx) });
-		}),
-	);
-
 	pi.on("before_agent_start", (e) =>
 		guard(() => {
+			const loaded = e.systemPromptOptions?.skills;
+			if (Array.isArray(loaded)) skillCatalogue = new Map(loaded.map((skill) => [skill.filePath, skill.name]));
 			pendingPrompt = e.messageType === "user" ? redactor.maybePrompt(e.prompt) : undefined;
 		}),
 	);
@@ -268,6 +270,8 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 
 	pi.on("message_end", (e, ctx) =>
 		guard(() => {
+			// A `/skill:<name>` block counts when its user message is delivered (queued steers included).
+			for (const skill of skillsFromUserMessage(e.message)) invokeSkill(skill, "user", ctx);
 			const model = servedModel(ctx, e.message);
 			const usageCost = buildUsageAttributes((e.message as { usage?: unknown })?.usage)["phi.ai.cost_usd"];
 			if (typeof usageCost === "number") skills.addCost(usageCost);
@@ -307,12 +311,9 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 			const attrs: Attributes = { "tool.name": e.toolName, ...sessionAttrs(ctx), ...modelAttrs(ctx) };
 			const args = redactor.maybeToolArgs(e.args);
 			if (args !== undefined) attrs["phi.tool.args"] = safeJson(args);
-			const skill = e.toolName === "read" ? skillFromReadPath(pick(e.args, "path")) : undefined;
-			const skillAttrs = skill ? skills.invoke(skill, "model") : undefined;
-			if (skillAttrs) {
-				sink.counter("phi.skill.invocations", 1, { ...skillAttrs, ...sessionAttrs(ctx), ...modelAttrs(ctx) });
-				Object.assign(attrs, skillAttrs);
-			}
+			const skill =
+				e.toolName === "read" ? skillFromReadPath(pick(e.args, "path"), ctx.cwd, skillCatalogue) : undefined;
+			if (skill) pendingSkillReads.set(e.toolCallId, skill);
 			const span = sink.startSpan("phi.agent.tool_call", attrs, { parent: currentTurnSpan ?? agentSpan });
 			toolSpans.set(e.toolCallId, { span, start: Date.now() });
 		}),
@@ -326,7 +327,11 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 				sink.counter("phi.agent.tool_errors", 1, attrs);
 				skills.addToolError();
 			}
+			const skill = pendingSkillReads.get(e.toolCallId);
+			pendingSkillReads.delete(e.toolCallId);
+			const skillAttrs = skill && !e.isError ? invokeSkill(skill, "model", ctx) : undefined;
 			const rec = toolSpans.get(e.toolCallId);
+			if (rec && skillAttrs) rec.span.setAttributes(skillAttrs);
 			if (rec) {
 				rec.span.setAttributes({ "phi.tool.is_error": e.isError });
 				if (e.isError) rec.span.recordError({ name: "ToolError", message: `tool ${e.toolName} failed` });

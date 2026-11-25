@@ -105,8 +105,8 @@ catalogue cost (long-context tiers, one-hour cache writes, service tiers);
 the gateway's `/model/info` base rates are only the fallback for a model the catalogue prices at
 0 (`phi.cost.source` says which).
 
-Skill usage. A skill counts as invoked when the model `read`s its `SKILL.md` (`phi.skill.trigger="model"`)
-or the user types `/skill:<name>` (`"user"`), once per agent run however often the file is re-read.
+Skill usage. A skill counts as invoked when the model successfully `read`s its `SKILL.md` (`phi.skill.trigger="model"`)
+or a user message carrying an expanded `/skill:<name>` is delivered (`"user"`), once per agent run per skill file. Names are the loaded skills' canonical (frontmatter) names.
 `phi.skill.invocations` counts them; at the end of the run, `phi.skill.cost_usd` adds the run's
 catalogue cost from the moment each skill loaded, and `phi.skill.tool_errors` the tool errors that
 followed. Labels: `phi.skill.name`, `phi.skill.trigger`, and for a hub bundle `phi.skill.bundle`

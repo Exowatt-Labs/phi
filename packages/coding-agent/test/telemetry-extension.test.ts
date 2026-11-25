@@ -508,20 +508,40 @@ describe("skill usage telemetry", () => {
 			);
 	}
 
-	const usage = (cost: number) => ({ message: { usage: { input: 1, output: 1, cost: { total: cost } } } });
+	const usage = (cost: number) => ({
+		message: { role: "assistant", usage: { input: 1, output: 1, cost: { total: cost } } },
+	});
 	const hubSkill = "/home/u/.pi/agent/hub/bundles/exowatt/feads-workflow/v14/skills/feads-tasks/SKILL.md";
+	const renamed = "/home/u/.pi/agent/skills/name-mismatch/SKILL.md";
+	const catalogue = {
+		systemPromptOptions: {
+			skills: [
+				{ name: "feads-tasks", filePath: hubSkill },
+				{ name: "different-name", filePath: renamed },
+			],
+		},
+	};
+	const userSkill = (name: string, location: string) => ({
+		message: {
+			role: "user",
+			content: [{ type: "text", text: `<skill name="${name}" location="${location}">\nbody\n</skill>\n\ndo it` }],
+		},
+	});
+	const read = (id: string, path: string, isError = false): Array<[string, Record<string, unknown>]> => [
+		["tool_execution_start", { toolCallId: id, toolName: "read", args: { path } }],
+		["tool_execution_end", { toolCallId: id, toolName: "read", isError }],
+	];
 
-	it("counts model- and user-triggered skills once per run, with cost and tool errors since they loaded", async () => {
+	it("counts delivered user skills and successful reads once per run, with cost and tool errors since they loaded", async () => {
 		const points = await metricPoints([
-			["input", { text: "/skill:weekly-update draft it", source: "interactive" }],
+			["before_agent_start", { messageType: "user", prompt: "x", ...catalogue }],
 			["agent_start", {}],
+			["message_end", userSkill("feads-tasks", hubSkill)],
 			["message_end", usage(0.5)],
-			["tool_execution_start", { toolCallId: "r1", toolName: "read", args: { path: hubSkill } }],
-			["tool_execution_end", { toolCallId: "r1", toolName: "read", isError: false }],
-			["tool_execution_start", { toolCallId: "r2", toolName: "read", args: { path: hubSkill, offset: 40 } }],
-			["tool_execution_end", { toolCallId: "r2", toolName: "read", isError: false }],
-			["tool_execution_start", { toolCallId: "r3", toolName: "read", args: { path: "src/README.md" } }],
-			["tool_execution_end", { toolCallId: "r3", toolName: "read", isError: false }],
+			...read("r1", hubSkill),
+			...read("r2", renamed),
+			...read("r3", renamed),
+			...read("r4", "src/README.md"),
 			["message_end", usage(0.25)],
 			["tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "false" } }],
 			["tool_execution_end", { toolCallId: "b1", toolName: "bash", isError: true }],
@@ -529,29 +549,38 @@ describe("skill usage telemetry", () => {
 		]);
 
 		const invocations = points.filter((p) => p.name === "phi.skill.invocations");
-		expect(invocations).toHaveLength(2);
-		expect(invocations.find((p) => p.attrs["phi.skill.name"] === "weekly-update")).toMatchObject({
-			value: 1,
-			attrs: { "phi.skill.trigger": "user" },
-		});
-		expect(invocations.find((p) => p.attrs["phi.skill.name"] === "feads-tasks")).toMatchObject({
-			value: 1,
-			attrs: {
-				"phi.skill.trigger": "model",
-				"phi.skill.bundle": "exowatt/feads-workflow",
-				"phi.skill.version": "14",
-				"phi.session.id": "session-1",
-			},
+		expect(invocations.map((p) => [p.attrs["phi.skill.name"], p.attrs["phi.skill.trigger"], p.value]).sort()).toEqual(
+			[
+				["different-name", "model", 1],
+				["feads-tasks", "user", 1],
+			],
+		);
+		expect(invocations.find((p) => p.attrs["phi.skill.name"] === "feads-tasks")?.attrs).toMatchObject({
+			"phi.skill.bundle": "exowatt/feads-workflow",
+			"phi.skill.version": "14",
+			"phi.session.id": "session-1",
 		});
 		const cost = (name: string) =>
 			points.find((p) => p.name === "phi.skill.cost_usd" && p.attrs["phi.skill.name"] === name)?.value;
-		expect(cost("weekly-update")).toBeCloseTo(0.75);
-		expect(cost("feads-tasks")).toBeCloseTo(0.25);
+		expect(cost("feads-tasks")).toBeCloseTo(0.75);
+		expect(cost("different-name")).toBeCloseTo(0.25);
 		const errors = points.filter((p) => p.name === "phi.skill.tool_errors");
 		expect(errors.map((p) => [p.attrs["phi.skill.name"], p.value]).sort()).toEqual([
+			["different-name", 1],
 			["feads-tasks", 1],
-			["weekly-update", 1],
 		]);
 		expect(JSON.stringify(points)).not.toContain("/home/u");
+	});
+
+	it("does not count an unexpanded /skill:typo or a failed read", async () => {
+		const points = await metricPoints([
+			["before_agent_start", { messageType: "user", prompt: "x", ...catalogue }],
+			["agent_start", {}],
+			["message_end", { message: { role: "user", content: [{ type: "text", text: "/skill:typo go" }] } }],
+			...read("r1", hubSkill, true),
+			["message_end", usage(0.5)],
+			["agent_end", { messages: [{ stopReason: "stop" }] }],
+		]);
+		expect(points).toEqual([]);
 	});
 });
