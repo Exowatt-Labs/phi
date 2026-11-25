@@ -722,12 +722,13 @@ async function assertPublishableConfig(
 	merged.errorCount = merged.findings.filter((finding) => finding.severity === "error").length;
 	merged.warningCount = merged.findings.length - merged.errorCount;
 	if (merged.errorCount === 0) {
+		const bundleRoots = candidates.flatMap((candidate) => (candidate.sourcePath ? [candidate.sourcePath] : []));
 		const warnings: SkillLintWarning[] = merged.findings.map((finding) => ({
 			path: finding.path,
 			message: finding.message,
 		}));
 		for (const item of merged.checked) {
-			if (item.kind === "skill") warnings.push(...lintSkillFile(item.path));
+			if (item.kind === "skill") warnings.push(...lintSkillFile(item.path, bundleRoots));
 		}
 		return warnings;
 	}

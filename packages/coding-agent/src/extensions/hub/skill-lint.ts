@@ -1,6 +1,6 @@
-import { existsSync, readFileSync } from "fs";
+import { lstatSync, readFileSync } from "fs";
 import { homedir } from "os";
-import { dirname, join, normalize } from "path";
+import { dirname, join, normalize, relative, sep } from "path";
 import { parseFrontmatter } from "../../utils/frontmatter.ts";
 
 /**
@@ -26,8 +26,28 @@ const ERROR_RECOVERY_HEADING =
 /** Markdown links that are not URLs, anchors, absolute or home paths. */
 const RELATIVE_LINK = /\]\((?!https?:|mailto:|#|\/|~)([^)\s#]+)(#[^)\s]*)?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\)/g;
 
-/** Lint one skill file (a SKILL.md or a single-file skill). Unreadable or unparseable files yield nothing: the config check owns those. */
-export function lintSkillFile(path: string): SkillLintWarning[] {
+function isInside(path: string, root: string): boolean {
+	const rel = relative(root, path);
+	return rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !rel.startsWith(sep));
+}
+
+/** Whether a link target will be in the uploaded bundle: a real file or directory (publish skips symlinks) inside a published root. */
+function shipsInBundle(target: string, bundleRoots: readonly string[]): boolean {
+	if (!bundleRoots.some((root) => isInside(target, root))) return false;
+	try {
+		const stats = lstatSync(target);
+		return stats.isFile() || stats.isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Lint one skill file (a SKILL.md or a single-file skill). `bundleRoots` are the source paths
+ * being published; a link is only good if its target ships with them. Unreadable or unparseable
+ * files yield nothing: the config check owns those.
+ */
+export function lintSkillFile(path: string, bundleRoots: readonly string[] = [dirname(path)]): SkillLintWarning[] {
 	let body: string;
 	try {
 		body = parseFrontmatter(readFileSync(path, "utf-8")).body;
@@ -55,8 +75,8 @@ export function lintSkillFile(path: string): SkillLintWarning[] {
 		try {
 			linked = decodeURI(linked);
 		} catch {}
-		if (!existsSync(normalize(join(base, linked)))) {
-			warn(`relative link "${match[1]}" points at a file that does not exist (not in the bundle)`);
+		if (!shipsInBundle(normalize(join(base, linked)), bundleRoots)) {
+			warn(`relative link "${match[1]}" points at a file that is not in the published bundle`);
 		}
 	}
 	return warnings;

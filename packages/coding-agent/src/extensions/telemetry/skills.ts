@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from "path";
+import { resolveToCwd } from "../../core/tools/path-utils.ts";
 import type { Attributes } from "./types.ts";
 
 /**
@@ -56,7 +56,8 @@ export function skillFromReadPath(
 	catalogue: ReadonlyMap<string, string>,
 ): SkillRef | undefined {
 	if (typeof rawPath !== "string" || rawPath === "") return undefined;
-	const path = isAbsolute(rawPath) || !cwd ? rawPath : resolve(cwd, rawPath);
+	// Resolve exactly as the read tool does (`~`, `@`, relative), so a read and the catalogue agree.
+	const path = resolveToCwd(rawPath, cwd ?? process.cwd());
 	const name = catalogue.get(path) ?? nameFromPath(path);
 	return name ? withProvenance(name, path) : undefined;
 }

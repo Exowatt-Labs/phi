@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -54,6 +54,18 @@ describe("hub skill authoring lint", () => {
 			expect.stringMatching(/relative link "gone\.md"/),
 			expect.stringMatching(/relative link "titled\.md"/),
 		]);
+	});
+
+	it("flags links that resolve outside the published roots or through a symlink", () => {
+		mkdirSync(join(root, "shared"));
+		writeFileSync(join(root, "shared", "ref.md"), "ref");
+		const path = skill("outside", "# O\n## Errors\n[s](../shared/ref.md) [l](link.md)\n");
+		symlinkSync(join(root, "shared", "ref.md"), join(root, "outside", "link.md"));
+		expect(messages(path)).toEqual([
+			expect.stringMatching(/"\.\.\/shared\/ref\.md" points at a file that is not in the published bundle/),
+			expect.stringMatching(/"link\.md" points at a file that is not in the published bundle/),
+		]);
+		expect(lintSkillFile(path, [root]).map((w) => w.message)).toEqual([expect.stringMatching(/"link\.md"/)]);
 	});
 
 	it("says nothing about a file it cannot parse (the config check reports that)", () => {

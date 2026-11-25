@@ -1,5 +1,5 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { StaticAttribution } from "../src/core/attribution.ts";
@@ -512,7 +512,7 @@ describe("skill usage telemetry", () => {
 		message: { role: "assistant", usage: { input: 1, output: 1, cost: { total: cost } } },
 	});
 	const hubSkill = "/home/u/.pi/agent/hub/bundles/exowatt/feads-workflow/v14/skills/feads-tasks/SKILL.md";
-	const renamed = "/home/u/.pi/agent/skills/name-mismatch/SKILL.md";
+	const renamed = join(homedir(), ".pi/agent/skills/name-mismatch/SKILL.md");
 	const catalogue = {
 		systemPromptOptions: {
 			skills: [
@@ -540,6 +540,7 @@ describe("skill usage telemetry", () => {
 			["message_end", usage(0.5)],
 			...read("r1", hubSkill),
 			...read("r2", renamed),
+			...read("r2b", "~/.pi/agent/skills/name-mismatch/SKILL.md"),
 			...read("r3", renamed),
 			...read("r4", "src/README.md"),
 			["message_end", usage(0.25)],
@@ -570,6 +571,7 @@ describe("skill usage telemetry", () => {
 			["feads-tasks", 1],
 		]);
 		expect(JSON.stringify(points)).not.toContain("/home/u");
+		expect(JSON.stringify(points)).not.toContain(homedir());
 	});
 
 	it("does not count an unexpanded /skill:typo or a failed read", async () => {
