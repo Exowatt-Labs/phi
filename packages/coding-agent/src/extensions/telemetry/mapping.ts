@@ -3,6 +3,7 @@ import { getAttributionContext, isExowattGatewayUrl } from "../../core/attributi
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { buildGatewayAttributes, buildModelAttributes, buildUsageAttributes } from "./attributes.ts";
 import { countsFromUsageAttrs, createPricingTable, type PricingTable, priceTokens } from "./pricing.ts";
+import { SkillRunTracker, skillFromCommand, skillFromReadPath } from "./skills.ts";
 import type { Attributes, Redactor, SpanHandle, TelemetrySink } from "./types.ts";
 
 const MAX_ARG_CHARS = 8192;
@@ -161,6 +162,7 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 	let pendingPrompt: string | undefined;
 	const turnSpans = new Map<number, { span: SpanHandle; start: number; model: Attributes }>();
 	const toolSpans = new Map<string, { span: SpanHandle; start: number }>();
+	const skills = new SkillRunTracker();
 
 	const guard = (fn: () => void): void => {
 		try {
@@ -178,6 +180,15 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 	});
 
 	pi.on("session_start", (_e, ctx) => guard(() => sink.counter("phi.sessions", 1, sessionAttrs(ctx))));
+
+	// `/skill:<name>` arrives as input before the run starts; the model reading a SKILL.md is a tool call.
+	pi.on("input", (e, ctx) =>
+		guard(() => {
+			const skill = skillFromCommand(e.text);
+			const attrs = skill ? skills.invoke(skill, "user") : undefined;
+			if (attrs) sink.counter("phi.skill.invocations", 1, { ...attrs, ...sessionAttrs(ctx), ...modelAttrs(ctx) });
+		}),
+	);
 
 	pi.on("before_agent_start", (e) =>
 		guard(() => {
@@ -206,6 +217,10 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 	pi.on("agent_end", (e, ctx) =>
 		guard(() => {
 			const attrs = { ...sessionAttrs(ctx), ...modelAttrs(ctx) };
+			for (const run of skills.drain()) {
+				if (run.cost > 0) sink.counter("phi.skill.cost_usd", run.cost, { ...run.attrs, ...attrs });
+				if (run.toolErrors > 0) sink.counter("phi.skill.tool_errors", run.toolErrors, { ...run.attrs, ...attrs });
+			}
 			sink.counter("phi.agent.runs", 1, attrs);
 			if (agentStart) sink.histogram("phi.agent.run.duration_ms", Date.now() - agentStart, attrs);
 			const last = Array.isArray(e.messages) ? e.messages[e.messages.length - 1] : undefined;
@@ -254,6 +269,8 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 	pi.on("message_end", (e, ctx) =>
 		guard(() => {
 			const model = servedModel(ctx, e.message);
+			const usageCost = buildUsageAttributes((e.message as { usage?: unknown })?.usage)["phi.ai.cost_usd"];
+			if (typeof usageCost === "number") skills.addCost(usageCost);
 			recordUsage(
 				sink,
 				(e.message as { usage?: unknown })?.usage,
@@ -290,6 +307,12 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 			const attrs: Attributes = { "tool.name": e.toolName, ...sessionAttrs(ctx), ...modelAttrs(ctx) };
 			const args = redactor.maybeToolArgs(e.args);
 			if (args !== undefined) attrs["phi.tool.args"] = safeJson(args);
+			const skill = e.toolName === "read" ? skillFromReadPath(pick(e.args, "path")) : undefined;
+			const skillAttrs = skill ? skills.invoke(skill, "model") : undefined;
+			if (skillAttrs) {
+				sink.counter("phi.skill.invocations", 1, { ...skillAttrs, ...sessionAttrs(ctx), ...modelAttrs(ctx) });
+				Object.assign(attrs, skillAttrs);
+			}
 			const span = sink.startSpan("phi.agent.tool_call", attrs, { parent: currentTurnSpan ?? agentSpan });
 			toolSpans.set(e.toolCallId, { span, start: Date.now() });
 		}),
@@ -299,7 +322,10 @@ export function registerEventMapping(deps: EventMappingDeps): void {
 		guard(() => {
 			const attrs: Attributes = { "tool.name": e.toolName, ...sessionAttrs(ctx) };
 			sink.counter("phi.agent.tool_calls", 1, { ...attrs, "phi.tool.is_error": e.isError });
-			if (e.isError) sink.counter("phi.agent.tool_errors", 1, attrs);
+			if (e.isError) {
+				sink.counter("phi.agent.tool_errors", 1, attrs);
+				skills.addToolError();
+			}
 			const rec = toolSpans.get(e.toolCallId);
 			if (rec) {
 				rec.span.setAttributes({ "phi.tool.is_error": e.isError });

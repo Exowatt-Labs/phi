@@ -459,3 +459,99 @@ describe("gateway fallback pricing", () => {
 		}
 	});
 });
+
+describe("skill usage telemetry", () => {
+	async function metricPoints(
+		events: Array<[string, Record<string, unknown>]>,
+	): Promise<Array<{ name: string; value: number; attrs: Record<string, unknown> }>> {
+		const { calls, fetchImpl } = captureFetch();
+		const sink = createOtlpSink({
+			endpoint: "http://c",
+			headers: {},
+			resource: {},
+			scopeName: "s",
+			scopeVersion: "v",
+			metricIntervalMs: 60_000,
+			fetchImpl,
+		});
+		const handlers = new Map<string, Handler[]>();
+		const ctx = {
+			sessionManager: { getSessionId: () => "session-1" },
+			modelRegistry: { getApiKeyForProvider: async () => undefined, find: () => undefined },
+			model: { provider: "exowatt", id: "opus", baseUrl: "" },
+			cwd: process.cwd(),
+		};
+		registerEventMapping({
+			pi: { on: (name: string, h: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), h]) } as never,
+			sink,
+			redactor: createRedactor(parseOtelConfig({})),
+		});
+		for (const [name, event] of events) for (const h of handlers.get(name) ?? []) h({ type: name, ...event }, ctx);
+		await sink.shutdown();
+		return calls
+			.filter((call) => call.url.endsWith("metrics"))
+			.flatMap(
+				(call) =>
+					(
+						call.body as {
+							resourceMetrics: Array<{ scopeMetrics: Array<{ metrics: Array<Record<string, any>> }> }>;
+						}
+					).resourceMetrics[0].scopeMetrics[0].metrics,
+			)
+			.filter((metric) => String(metric.name).startsWith("phi.skill."))
+			.flatMap((metric) =>
+				metric.sum.dataPoints.map((p: { asDouble?: number; asInt?: string; attributes: Kv[] }) => ({
+					name: metric.name as string,
+					value: p.asDouble ?? Number(p.asInt),
+					attrs: kvs(p.attributes),
+				})),
+			);
+	}
+
+	const usage = (cost: number) => ({ message: { usage: { input: 1, output: 1, cost: { total: cost } } } });
+	const hubSkill = "/home/u/.pi/agent/hub/bundles/exowatt/feads-workflow/v14/skills/feads-tasks/SKILL.md";
+
+	it("counts model- and user-triggered skills once per run, with cost and tool errors since they loaded", async () => {
+		const points = await metricPoints([
+			["input", { text: "/skill:weekly-update draft it", source: "interactive" }],
+			["agent_start", {}],
+			["message_end", usage(0.5)],
+			["tool_execution_start", { toolCallId: "r1", toolName: "read", args: { path: hubSkill } }],
+			["tool_execution_end", { toolCallId: "r1", toolName: "read", isError: false }],
+			["tool_execution_start", { toolCallId: "r2", toolName: "read", args: { path: hubSkill, offset: 40 } }],
+			["tool_execution_end", { toolCallId: "r2", toolName: "read", isError: false }],
+			["tool_execution_start", { toolCallId: "r3", toolName: "read", args: { path: "src/README.md" } }],
+			["tool_execution_end", { toolCallId: "r3", toolName: "read", isError: false }],
+			["message_end", usage(0.25)],
+			["tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "false" } }],
+			["tool_execution_end", { toolCallId: "b1", toolName: "bash", isError: true }],
+			["agent_end", { messages: [{ stopReason: "stop" }] }],
+		]);
+
+		const invocations = points.filter((p) => p.name === "phi.skill.invocations");
+		expect(invocations).toHaveLength(2);
+		expect(invocations.find((p) => p.attrs["phi.skill.name"] === "weekly-update")).toMatchObject({
+			value: 1,
+			attrs: { "phi.skill.trigger": "user" },
+		});
+		expect(invocations.find((p) => p.attrs["phi.skill.name"] === "feads-tasks")).toMatchObject({
+			value: 1,
+			attrs: {
+				"phi.skill.trigger": "model",
+				"phi.skill.bundle": "exowatt/feads-workflow",
+				"phi.skill.version": "14",
+				"phi.session.id": "session-1",
+			},
+		});
+		const cost = (name: string) =>
+			points.find((p) => p.name === "phi.skill.cost_usd" && p.attrs["phi.skill.name"] === name)?.value;
+		expect(cost("weekly-update")).toBeCloseTo(0.75);
+		expect(cost("feads-tasks")).toBeCloseTo(0.25);
+		const errors = points.filter((p) => p.name === "phi.skill.tool_errors");
+		expect(errors.map((p) => [p.attrs["phi.skill.name"], p.value]).sort()).toEqual([
+			["feads-tasks", 1],
+			["weekly-update", 1],
+		]);
+		expect(JSON.stringify(points)).not.toContain("/home/u");
+	});
+});
