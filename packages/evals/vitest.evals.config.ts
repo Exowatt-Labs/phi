@@ -24,9 +24,19 @@ const evalConfig = defineConfig({
 					test: {
 						name: "host",
 						include: ["evals/**/*.eval.ts"],
-						exclude: ["evals/**/*.docs.eval.ts"],
+						exclude: ["evals/**/*.docs.eval.ts", "evals/skills/**"],
 						sequence: { concurrent: false },
 						testTimeout: 300_000,
+						hookTimeout: 300_000,
+					},
+				},
+				{
+					extends: true,
+					test: {
+						name: "skills",
+						include: ["evals/skills/**/*.eval.ts"],
+						sequence: { concurrent: false },
+						testTimeout: 600_000,
 						hookTimeout: 300_000,
 					},
 				},

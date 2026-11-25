@@ -1,0 +1,11 @@
+[Unit]
+Description=phi core-skill evals (nightly)
+Documentation=https://github.com/Exowatt-Labs/phi/blob/main/packages/evals/README.md#core-skill-evals
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/github/workspaces/dev-tools/phi-skill-evals-nightly/packages/evals/scripts/nightly-skill-evals.sh
+Nice=10
+TimeoutStartSec=5h
