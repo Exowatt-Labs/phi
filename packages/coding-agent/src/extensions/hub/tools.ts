@@ -17,6 +17,7 @@ import {
 	setBundleEnabled,
 } from "./operations.ts";
 import { bundleKey, parseBundleRef } from "./refs.ts";
+import { formatSkillLintWarnings } from "./skill-lint.ts";
 import { formatUpdateResult, updateBundles } from "./updates.ts";
 
 const RELOAD_HINT = "The change applies after the user restarts phi or runs /reload.";
@@ -217,7 +218,7 @@ export function registerHubTools(pi: ExtensionAPI, getEnvironment: (cwd: string)
 				signal,
 			);
 			return textResult(
-				`Published ${result.key} v${result.version} (${result.fileCount} files, kind ${result.kind}). Others install it with: /hub install ${result.key}${result.publishedToOrg ? ". As an org bundle it auto-updates for anyone tracking latest." : ""}`,
+				`Published ${result.key} v${result.version} (${result.fileCount} files, kind ${result.kind}). Others install it with: /hub install ${result.key}${result.publishedToOrg ? ". As an org bundle it auto-updates for anyone tracking latest." : ""}${result.warnings.length > 0 ? `\nWarnings (not blocking; fix them in the next version):\n${formatSkillLintWarnings(result.warnings)}` : ""}`,
 				result,
 			);
 		},

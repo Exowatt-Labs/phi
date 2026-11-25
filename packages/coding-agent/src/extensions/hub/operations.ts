@@ -28,6 +28,7 @@ import {
 	revertLatestBackup,
 	type SettingsFragment,
 } from "./settings-fragment.ts";
+import { lintSkillFile, type SkillLintWarning } from "./skill-lint.ts";
 import {
 	type HubState,
 	type HubTrack,
@@ -686,15 +687,16 @@ function plainFindings(findings: ConfigFinding[]): string {
 
 /**
  * The publish gate: a bundle that phi would complain about at startup never reaches the hub.
- * Errors refuse the publish; warnings do not. A checker crash fails open (it says nothing about
+ * Errors refuse the publish; warnings do not, and are returned (config-check warnings plus the
+ * skill authoring lint) for the caller to show. A checker crash fails open (it says nothing about
  * the bundle). `PHI_SKIP_CONFIG_CHECK=1` skips the gate.
  */
 async function assertPublishableConfig(
 	env: HubEnvironment,
 	candidates: ExportCandidate[],
 	label: string,
-): Promise<void> {
-	if (isConfigCheckSkipped()) return;
+): Promise<SkillLintWarning[]> {
+	if (isConfigCheckSkipped()) return [];
 	const pathsByKind = new Map<ConfigKind, string[]>();
 	for (const candidate of candidates) {
 		const kindHint = CHECKED_EXPORT_KINDS[candidate.kind];
@@ -719,7 +721,17 @@ async function assertPublishableConfig(
 	}
 	merged.errorCount = merged.findings.filter((finding) => finding.severity === "error").length;
 	merged.warningCount = merged.findings.length - merged.errorCount;
-	if (merged.errorCount === 0) return;
+	if (merged.errorCount === 0) {
+		const bundleRoots = candidates.flatMap((candidate) => (candidate.sourcePath ? [candidate.sourcePath] : []));
+		const warnings: SkillLintWarning[] = merged.findings.map((finding) => ({
+			path: finding.path,
+			message: finding.message,
+		}));
+		for (const item of merged.checked) {
+			if (item.kind === "skill") warnings.push(...lintSkillFile(item.path, bundleRoots));
+		}
+		return warnings;
+	}
 
 	let report: string;
 	try {
@@ -739,6 +751,8 @@ export interface PublishResult {
 	kind: string;
 	/** True when the bundle was published under an org handle rather than the user's. */
 	publishedToOrg: boolean;
+	/** Non-blocking findings: config-check warnings and skill authoring smells. */
+	warnings: SkillLintWarning[];
 }
 
 export async function publishBundle(
@@ -760,7 +774,7 @@ export async function publishBundle(
 	if (!isSafeRefSegment(owner)) {
 		throw new HubError(`"${owner}" is not a valid owner handle.`);
 	}
-	await assertPublishableConfig(env, input.candidates, `${owner}/${input.slug}`);
+	const warnings = await assertPublishableConfig(env, input.candidates, `${owner}/${input.slug}`);
 
 	const files = await buildBundleFiles(input.candidates);
 	const kind = input.kind ?? inferBundleKind(input.candidates);
@@ -778,5 +792,12 @@ export async function publishBundle(
 
 	const ref: BundleRef = { owner, slug: input.slug };
 	const version = await client.publishVersion(ref, { changelog: input.changelog, files }, signal);
-	return { key: bundleKey(ref), version, fileCount: files.length, kind, publishedToOrg: owner !== config.handle };
+	return {
+		key: bundleKey(ref),
+		version,
+		fileCount: files.length,
+		kind,
+		publishedToOrg: owner !== config.handle,
+		warnings,
+	};
 }

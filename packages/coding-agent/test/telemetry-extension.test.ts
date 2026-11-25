@@ -1,5 +1,5 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { StaticAttribution } from "../src/core/attribution.ts";
@@ -457,5 +457,132 @@ describe("gateway fallback pricing", () => {
 		} finally {
 			globalThis.fetch = originalFetch;
 		}
+	});
+});
+
+describe("skill usage telemetry", () => {
+	async function metricPoints(
+		events: Array<[string, Record<string, unknown>]>,
+	): Promise<Array<{ name: string; value: number; attrs: Record<string, unknown> }>> {
+		const { calls, fetchImpl } = captureFetch();
+		const sink = createOtlpSink({
+			endpoint: "http://c",
+			headers: {},
+			resource: {},
+			scopeName: "s",
+			scopeVersion: "v",
+			metricIntervalMs: 60_000,
+			fetchImpl,
+		});
+		const handlers = new Map<string, Handler[]>();
+		const ctx = {
+			sessionManager: { getSessionId: () => "session-1" },
+			modelRegistry: { getApiKeyForProvider: async () => undefined, find: () => undefined },
+			model: { provider: "exowatt", id: "opus", baseUrl: "" },
+			cwd: process.cwd(),
+		};
+		registerEventMapping({
+			pi: { on: (name: string, h: Handler) => handlers.set(name, [...(handlers.get(name) ?? []), h]) } as never,
+			sink,
+			redactor: createRedactor(parseOtelConfig({})),
+		});
+		for (const [name, event] of events) for (const h of handlers.get(name) ?? []) h({ type: name, ...event }, ctx);
+		await sink.shutdown();
+		return calls
+			.filter((call) => call.url.endsWith("metrics"))
+			.flatMap(
+				(call) =>
+					(
+						call.body as {
+							resourceMetrics: Array<{ scopeMetrics: Array<{ metrics: Array<Record<string, any>> }> }>;
+						}
+					).resourceMetrics[0].scopeMetrics[0].metrics,
+			)
+			.filter((metric) => String(metric.name).startsWith("phi.skill."))
+			.flatMap((metric) =>
+				metric.sum.dataPoints.map((p: { asDouble?: number; asInt?: string; attributes: Kv[] }) => ({
+					name: metric.name as string,
+					value: p.asDouble ?? Number(p.asInt),
+					attrs: kvs(p.attributes),
+				})),
+			);
+	}
+
+	const usage = (cost: number) => ({
+		message: { role: "assistant", usage: { input: 1, output: 1, cost: { total: cost } } },
+	});
+	const hubSkill = "/home/u/.pi/agent/hub/bundles/exowatt/feads-workflow/v14/skills/feads-tasks/SKILL.md";
+	const renamed = join(homedir(), ".pi/agent/skills/name-mismatch/SKILL.md");
+	const catalogue = {
+		systemPromptOptions: {
+			skills: [
+				{ name: "feads-tasks", filePath: hubSkill },
+				{ name: "different-name", filePath: renamed },
+			],
+		},
+	};
+	const userSkill = (name: string, location: string) => ({
+		message: {
+			role: "user",
+			content: [{ type: "text", text: `<skill name="${name}" location="${location}">\nbody\n</skill>\n\ndo it` }],
+		},
+	});
+	const read = (id: string, path: string, isError = false): Array<[string, Record<string, unknown>]> => [
+		["tool_execution_start", { toolCallId: id, toolName: "read", args: { path } }],
+		["tool_execution_end", { toolCallId: id, toolName: "read", isError }],
+	];
+
+	it("counts delivered user skills and successful reads once per run, with cost and tool errors since they loaded", async () => {
+		const points = await metricPoints([
+			["before_agent_start", { messageType: "user", prompt: "x", ...catalogue }],
+			["agent_start", {}],
+			["message_end", userSkill("feads-tasks", hubSkill)],
+			["message_end", usage(0.5)],
+			...read("r1", hubSkill),
+			...read("r2", renamed),
+			...read("r2b", "~/.pi/agent/skills/name-mismatch/SKILL.md"),
+			...read("r3", renamed),
+			...read("r4", "src/README.md"),
+			["message_end", usage(0.25)],
+			["tool_execution_start", { toolCallId: "b1", toolName: "bash", args: { command: "false" } }],
+			["tool_execution_end", { toolCallId: "b1", toolName: "bash", isError: true }],
+			["agent_end", { messages: [{ stopReason: "stop" }] }],
+		]);
+
+		const invocations = points.filter((p) => p.name === "phi.skill.invocations");
+		expect(invocations.map((p) => [p.attrs["phi.skill.name"], p.attrs["phi.skill.trigger"], p.value]).sort()).toEqual(
+			[
+				["different-name", "model", 1],
+				["feads-tasks", "user", 1],
+			],
+		);
+		expect(invocations.find((p) => p.attrs["phi.skill.name"] === "feads-tasks")?.attrs).toMatchObject({
+			"phi.skill.bundle": "exowatt/feads-workflow",
+			"phi.skill.version": "14",
+			"phi.session.id": "session-1",
+		});
+		const cost = (name: string) =>
+			points.find((p) => p.name === "phi.skill.cost_usd" && p.attrs["phi.skill.name"] === name)?.value;
+		expect(cost("feads-tasks")).toBeCloseTo(0.75);
+		expect(cost("different-name")).toBeCloseTo(0.25);
+		const errors = points.filter((p) => p.name === "phi.skill.tool_errors");
+		expect(errors.map((p) => [p.attrs["phi.skill.name"], p.value]).sort()).toEqual([
+			["different-name", 1],
+			["feads-tasks", 1],
+		]);
+		expect(JSON.stringify(points)).not.toContain("/home/u");
+		expect(JSON.stringify(points)).not.toContain(homedir());
+	});
+
+	it("does not count an unexpanded /skill:typo or a failed read", async () => {
+		const points = await metricPoints([
+			["before_agent_start", { messageType: "user", prompt: "x", ...catalogue }],
+			["agent_start", {}],
+			["message_end", { message: { role: "user", content: [{ type: "text", text: "/skill:typo go" }] } }],
+			...read("r1", hubSkill, true),
+			["message_end", usage(0.5)],
+			["agent_end", { messages: [{ stopReason: "stop" }] }],
+		]);
+		expect(points).toEqual([]);
 	});
 });
