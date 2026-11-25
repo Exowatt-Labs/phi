@@ -1,6 +1,6 @@
 {
 	"name": "@earendil-works/pi-coding-agent",
-	"version": "1.4.0-exo.39",
+	"version": "1.4.0-exo.40",
 	"description": "Coding agent CLI with read, bash, edit, write tools and session management",
 	"type": "module",
 	"piConfig": {
@@ -44,11 +44,11 @@
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"dependencies": {
-		"@earendil-works/pi-agent-core": "1.4.0-exo.39",
-		"@earendil-works/pi-ai": "1.4.0-exo.39",
-		"@earendil-works/pi-codemode": "1.4.0-exo.39",
-		"@earendil-works/pi-mcp": "1.4.0-exo.39",
-		"@earendil-works/pi-tui": "1.4.0-exo.39",
+		"@earendil-works/pi-agent-core": "1.4.0-exo.40",
+		"@earendil-works/pi-ai": "1.4.0-exo.40",
+		"@earendil-works/pi-codemode": "1.4.0-exo.40",
+		"@earendil-works/pi-mcp": "1.4.0-exo.40",
+		"@earendil-works/pi-tui": "1.4.0-exo.40",
 		"@noble/ciphers": "2.4.0",
 		"@noble/curves": "2.4.0",
 		"@noble/hashes": "2.4.0",
