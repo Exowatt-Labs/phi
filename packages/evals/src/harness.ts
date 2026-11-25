@@ -56,6 +56,19 @@ export type PiCodingAgentHarnessOptions = {
 	workspaceFiles?: Readonly<Record<string, string>>;
 	transformSystemPrompt?: (defaultPrompt: string) => string;
 	expectedPiDocumentation?: boolean;
+	/** Skill files or directories to load into the isolated session's skill catalog. */
+	skillPaths?: readonly string[];
+	/** Agent directory credentials are read from. Defaults to getAgentDir() at run time. */
+	hostAgentDir?: string;
+	/** Skip AGENTS.md/CLAUDE.md discovery (a stray /tmp/CLAUDE.md would otherwise leak into the run). */
+	noContextFiles?: boolean;
+	/** Thinking level for the run. Defaults to "off". */
+	thinkingLevel?: CreateAgentSessionOptions["thinkingLevel"];
+	/**
+	 * Build the model runtime instead of the isolated default (which only sees built-in providers).
+	 * Host evals use this to reach gateway models defined in the host's models.json and model bundles.
+	 */
+	createModelRuntime?: (args: { credentials: InMemoryCredentialStore; hostAgentDir: string }) => Promise<ModelRuntime>;
 };
 
 export type PiCodingAgentHarnessWithOutput<TOutput extends JsonValue> = PiCodingAgentHarnessOptions & {
@@ -278,7 +291,7 @@ async function runPiCodingAgent<TOutput extends JsonValue>(
 	const startedAt = performance.now();
 	signal?.throwIfAborted();
 	const selection = resolveModelSelection(options.model);
-	const hostAgentDir = getAgentDir();
+	const hostAgentDir = options.hostAgentDir ?? getAgentDir();
 	const sandboxIdentity = resolveSandboxIdentity();
 	const root = await mkdtemp(join(tmpdir(), "pi-eval-"));
 	const workspace = join(root, "workspace");
@@ -313,7 +326,9 @@ async function runPiCodingAgent<TOutput extends JsonValue>(
 		const credentials = new InMemoryCredentialStore();
 		const storedCredential = readStoredCredential(selection.provider, authPath);
 		if (storedCredential) await credentials.modify(selection.provider, async () => storedCredential);
-		const modelRuntime = await ModelRuntime.create({ credentials });
+		const modelRuntime = options.createModelRuntime
+			? await options.createModelRuntime({ credentials, hostAgentDir })
+			: await ModelRuntime.create({ credentials });
 		await Promise.all([mkdir(workspace), mkdir(agentDir, { recursive: true })]);
 		await seedWorkspace(workspace, options.workspaceFiles);
 		const model = modelRuntime.getModel(selection.provider, selection.id);
@@ -337,7 +352,11 @@ async function runPiCodingAgent<TOutput extends JsonValue>(
 		const services = await createAgentSessionServices({
 			cwd: workspace,
 			modelRuntime,
-			resourceLoaderOptions: { extensionFactories },
+			resourceLoaderOptions: {
+				extensionFactories,
+				...(options.skillPaths ? { additionalSkillPaths: [...options.skillPaths] } : {}),
+				...(options.noContextFiles ? { noContextFiles: true } : {}),
+			},
 		});
 		signal?.throwIfAborted();
 		sessionManager = SessionManager.create(workspace, join(root, "sessions"));
@@ -347,7 +366,7 @@ async function runPiCodingAgent<TOutput extends JsonValue>(
 				services,
 				sessionManager,
 				model,
-				thinkingLevel: "off",
+				thinkingLevel: options.thinkingLevel ?? "off",
 				tools: options.tools,
 				noTools: options.noTools,
 				customTools: options.customTools,

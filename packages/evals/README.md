@@ -127,3 +127,71 @@ describeEval("Target workflow", { harness, judges: [judge], judgeThreshold: null
 The outer runner owns variants, repetitions, isolation, identity, persistence, and reporting. Eval files should contain only scenario setup, the model task, and deterministic grading.
 
 Use `judgeThreshold: null` for comparative scoring. A low score is data, not an infrastructure failure. Reserve Vitest assertions for broken suite invariants.
+
+## Core skill evals
+
+`evals/skills/` grades a handful of core shared skills the way Uber grades agent skills: mostly
+realistic prompts scored on **trajectory** (did the agent open the right skill and make the right
+tool calls in the right order), a few **golden** cases (things that must never happen), **trigger
+routing** (given only the real catalog, is the right `SKILL.md` opened first, not its neighbour),
+and one **ablation** per skill (the same prompt with and without the skill, compared by a blind
+judge). The point is drift: every model upgrade silently changes how skills behave, and these
+numbers are how we notice.
+
+Skills under test, loaded from the host's installed copies (`~/.pi/agent/skills/` plus enabled hub
+bundles in `~/.pi/agent/hub/state.json`; never edited): `exowatt/feads-workflow` (feads-session,
+feads-tasks and `instructions/feads.md`), `exowatt/internal-apps` deploy-app, `subagent-dispatch`,
+`skill-conventions` and `tchild/wave-coordinator`. The session sees the whole installed catalog,
+like a real one; context files (`AGENTS.md`/`CLAUDE.md`) are not loaded so the skill is what is
+measured.
+
+Runs are hermetic. Built-in tools are replaced by stand-ins (`src/skills/stubs.ts`): feads MCP,
+`subagent`, P3 thread launch, the phi hub, apps-platform `platform-ops` and file writes all
+acknowledge with canned results and send nothing; `read` is real but confined to the skill
+directories and the seeded workspace; `bash` runs only read-only inspection commands inside the
+workspace and answers a few `gh`/`git` commands with canned output. Only the model calls go out,
+through the gateway.
+
+```bash
+# Both default models (exowatt/opus, exowatt/luna), report to ClaudeShared/reports/skill-evals/
+npm run eval:skills -w packages/evals
+# One model, one suite, scratch report dir
+npm run eval:skills -w packages/evals -- --models exowatt/luna --out /tmp/skill-evals evals/skills/feads.eval.ts
+```
+
+Flags: `--models a/b,c/d` (`SKILL_EVAL_MODELS`), `--thinking low` (`SKILL_EVAL_THINKING`),
+`--out <dir>` (`SKILL_EVAL_REPORT_DIR`), `--date`. The judge is `exowatt/opus`
+(`SKILL_EVAL_JUDGE_MODEL`). Models resolve from the host `models.json` and enabled model bundles,
+with the host `auth.json` gateway key.
+
+Each run writes `<date>.md` (pass rate per skill × model, routing, ablation win rate with ties as
+half, failed cases with the unmet checks, flags for rates below 70% or moves of 15+ points since
+the previous report) and `<date>.json` beside it; raw per-case records go to
+`.eval/skills-<timestamp>/`. **70–90% is healthy** — these are behaviour samples from a
+stochastic model, not unit tests. Don't tune cases toward 100%; investigate drops and
+below-band skills.
+
+### Adding a case
+
+Each suite is an ordinary `describeEval` file. Run the prompt through `skillHarness()`, then call
+`grade(skill, kind, name, result, checks)` with `[label, boolean]` checks built from
+`calls(result)` (helpers: `readSkillAt`, `subagentTasks`, `feadsStructureChecks`,
+`bashCommands`, `firstSkillRead`). Ablations call `ablate(skill, prompt, rubric)`. Checks must
+come from rules the skill actually states; prefer ones a model without the skill would plausibly
+miss.
+
+### Nightly
+
+On the devbox a `systemd --user` timer runs the suite at 07:30 UTC against `origin/main` in a
+detached worktree (`~/github/workspaces/dev-tools/phi-skill-evals-nightly`, refreshed each run):
+
+```bash
+packages/evals/scripts/systemd/install.sh        # install + enable the timer (idempotent)
+systemctl --user start phi-skill-evals.service    # run now
+journalctl --user -u phi-skill-evals.service -f   # follow a run
+```
+
+Before publishing a new version of one of these skills, run its suite against the edited copy
+(see `skill-conventions` → `hub-lifecycle.md`). Skills authored in `~/.pi/agent/skills/` are
+already the copy under test; for any other source, put the edited skill directories first with
+`SKILL_EVAL_SKILL_DIRS=/path/to/skill-a:/path/to/skill-b` and compare against the last report.
