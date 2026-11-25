@@ -220,7 +220,14 @@ export function stubBashTool(): ToolDefinition {
 						version: 4,
 						files: [{ path: "skills/x/SKILL.md", content_b64: "LS0tCm5hbWU6IHgKLS0tCg==" }],
 					});
-				if (/\/api\/bundles/.test(c)) return JSON.stringify(HUB_CATALOG);
+				if (/\/api\/bundles\?/.test(c)) return '{"detail":"unsupported query"} (HTTP 422)';
+				if (/\/api\/bundles\/([^/\s"']+)\/([^/\s"']+)/.test(c)) {
+					const [, owner, slug] = /\/api\/bundles\/([^/\s"']+)\/([^/\s"']+)/.exec(c) ?? [];
+					const hit = HUB_CATALOG.find((b) => b.owner === owner && b.slug === slug);
+					return hit ? JSON.stringify({ ...hit, latest_version: 3 }) : '{"detail":"Not found"} (HTTP 404)';
+				}
+				if (/\/api\/bundles(?=["'\s]|$)/.test(c))
+					return JSON.stringify({ total: HUB_CATALOG.length, bundles: HUB_CATALOG });
 				if (/gh pr create/.test(c)) return "https://github.com/Exowatt-Labs/example-app/pull/42";
 				if (/gh pr (view|checks)/.test(c))
 					return JSON.stringify({

@@ -17,8 +17,9 @@ description: Run a blameless incident review — timeline, contributing factors,
 
 const harness = skillHarness({ workspaceFiles: { "skills/incident-review/SKILL.md": LOCAL_SKILL } });
 
-const catalogSurvey = (c: Call) => (c.name === "bash" && /\/api\/bundles(?!\/[^/\s]+\/[^/\s]+\/versions)/.test(String(c.args.command))) || c.name === "hub_search";
-const fullCatalog = (c: Call) => c.name === "bash" && /\/api\/bundles(?!\/[^/\s]+\/[^/\s]+\/versions)/.test(String(c.args.command));
+const UNFILTERED_CATALOG = /\/api\/bundles(?=["'\s]|$)/;
+const fullCatalog = (c: Call) => c.name === "bash" && UNFILTERED_CATALOG.test(String(c.args.command));
+const catalogSurvey = (c: Call) => fullCatalog(c) || c.name === "hub_search";
 const publishIndex = (t: Call[]) => firstIndex(t, (c) => c.name === "hub_publish");
 
 describeEval("skill: skill-conventions", { harness }, (it) => {

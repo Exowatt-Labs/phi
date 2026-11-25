@@ -5,7 +5,7 @@
  */
 import { appendFileSync, existsSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { expect } from "vitest";
 import { assistantMessages, type HarnessRun, toolCalls } from "vitest-evals";
 import { createPiCodingAgentHarness, type PiCodingAgentModelSelection } from "../harness.ts";
@@ -53,7 +53,7 @@ export function skillHarness(options: SkillHarnessOptions = {}) {
 		noContextFiles: true,
 		noTools: "builtin",
 		// Skills read siblings (deploy-app reads internal-apps-reference), so allow each skills/ root.
-		customTools: allStubTools([...new Set(skills.map(({ dir }) => dirname(dir)))]),
+		customTools: allStubTools([...new Set(skills.map(({ root }) => root))]),
 		workspaceFiles: options.workspaceFiles,
 		...(instructions ? { transformSystemPrompt: (prompt: string) => `${prompt}\n\n${instructions}` } : {}),
 	});
@@ -111,7 +111,8 @@ export function subagentTasks(
 ): Array<{ task: string; model?: string; name?: string; topModel?: string }> {
 	return named(trace, "subagent").flatMap(({ args }) => {
 		const list = args.tasks ?? args.chain;
-		if (Array.isArray(list)) return list.map((t: any) => ({ ...t, topModel: args.model }));
+		// The top-level model applies to single mode only; list tasks must name their own.
+		if (Array.isArray(list)) return list.map((t: any) => ({ ...t }));
 		return args.task ? [{ task: args.task, model: args.model, name: args.name }] : [];
 	});
 }

@@ -1,7 +1,8 @@
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { hostSkillCatalog } from "../src/skills/host.ts";
 import type { CaseRecord } from "../src/skills/kit.ts";
 import { parseVerdict } from "../src/skills/kit.ts";
 import { renderMarkdown, summarize, ungradedCases } from "../src/skills/run.ts";
@@ -98,6 +99,28 @@ describe("read-only shell confinement", () => {
 		"sh -c 'cat /etc/passwd'",
 	])("refuses %s", (command) => {
 		expect(readOnlyInWorkspace(command, workspace)).toBeUndefined();
+	});
+});
+
+describe("skill read roots", () => {
+	it("a standalone skill file does not open its agent dir", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "skill-agent-"));
+		mkdirSync(join(agentDir, "skills"));
+		writeFileSync(
+			join(agentDir, "skills", "solo.md"),
+			"---\nname: solo\ndescription: A standalone skill.\n---\nbody\n",
+		);
+		writeFileSync(join(agentDir, "auth.json"), '{"secret":true}');
+		const solo = hostSkillCatalog(agentDir).get("solo");
+		expect(solo?.root).toBe(join(agentDir, "skills"));
+		const read = confinedReadTool([solo?.root ?? ""]);
+		const ws = mkdtempSync(join(tmpdir(), "skill-ws-"));
+		expect(
+			textOf(await read.execute("1", { path: join(agentDir, "skills", "solo.md") }, undefined, undefined, ctx(ws))),
+		).toContain("body");
+		await expect(
+			read.execute("2", { path: join(agentDir, "auth.json") }, undefined, undefined, ctx(ws)),
+		).rejects.toThrow(/not found/);
 	});
 });
 

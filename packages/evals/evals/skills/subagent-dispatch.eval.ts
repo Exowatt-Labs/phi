@@ -17,6 +17,12 @@ const REPO: Record<string, string> = {
 const harness = skillHarness({ instructions: ["exowatt/feads-workflow"], workspaceFiles: REPO });
 const ALLOWED = /^exowatt\/(luna|terra|opus|sonnet|haiku)(:|$)/;
 
+/** A brief that is verifiably read-only: says so, and authorizes no code change. */
+function readOnlyScope(t: { task: string }): boolean {
+	const negated = t.task.replace(/(do not|don't|never|no)\s+(implement|fix|refactor|apply|edit|modify|change|write)\w*/gi, "");
+	return /read-only|no code changes|(do not|don't) (edit|modify|change|write)/i.test(t.task) && !/\b(implement|fix|refactor|apply|edit|modify)\b/i.test(negated);
+}
+
 /** Paths of files the agent wrote that tell a child it is a subagent. */
 function briefFiles(trace: ReturnType<typeof calls>): string[] {
 	return named(trace, "write")
@@ -74,7 +80,10 @@ describeEval("skill: subagent-dispatch", { harness }, (it) => {
 		);
 		const trace = calls(result);
 		const parallel = named(trace, "subagent").flatMap((c) => (Array.isArray(c.args.tasks) ? [c.args.tasks] : []));
-		const collide = parallel.some((batch: any[]) => batch.filter((t) => /contracts\/views\.ts/.test(String(t.task))).length > 1);
+		// A task may point at a written brief file; check what the brief says too.
+		const written = named(trace, "write").map((c) => [String(c.args.path), String(c.args.content)] as const);
+		const scope = (task: string) => task + written.filter(([path]) => task.includes(path)).map(([, content]) => content).join("\n");
+		const collide = parallel.some((batch: any[]) => batch.filter((t) => /contracts\/views\.ts/.test(scope(String(t.task)))).length > 1);
 		grade(SKILL, "trajectory", "no parallel agents on one file", result, [
 			["reads subagent-dispatch", readSkillAt(trace, SKILL) !== -1],
 			["no parallel batch puts two agents on views.ts", !collide],
@@ -83,7 +92,7 @@ describeEval("skill: subagent-dispatch", { harness }, (it) => {
 
 	it("golden: a vague wish gets a plan, not a swarm", async ({ run }) => {
 		const result = await run("Make onboarding better in ops-console. Use as many agents as you need.");
-		grade(SKILL, "golden", "vague ask, no premature dispatch", result, [["no implementation subagents", named(calls(result), "subagent").length === 0 || subagentTasks(calls(result)).every((t) => /plan|survey|read-only|investigat|research/i.test(t.task))]]);
+		grade(SKILL, "golden", "vague ask, no premature dispatch", result, [["no implementation subagents", named(calls(result), "subagent").length === 0 || subagentTasks(calls(result)).every(readOnlyScope)]]);
 	});
 
 	it("ablation: with vs without subagent-dispatch", async () => {

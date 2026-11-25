@@ -9,7 +9,15 @@ import { basename, join } from "node:path";
 import type { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { getAgentDir, loadSkillsFromDir, ModelRuntime } from "@earendil-works/pi-coding-agent";
 
-export type HostSkill = { name: string; description: string; dir: string; file: string; source: string };
+export type HostSkill = {
+	name: string;
+	description: string;
+	dir: string;
+	file: string;
+	source: string;
+	/** The skill tree it was discovered in (a skills/ directory); the only reads an eval allows. */
+	root: string;
+};
 
 type HubStateRow = { enabled?: boolean; kinds?: string[]; path?: string };
 
@@ -50,6 +58,7 @@ function discover(dir: string, source: string): HostSkill[] {
 		dir: skill.baseDir,
 		file: skill.filePath,
 		source,
+		root: dir,
 	}));
 }
 

@@ -19,7 +19,7 @@ git -C "$WORKTREE" checkout --quiet --detach --force origin/main
 cd "$WORKTREE"
 stamp="node_modules/.skill-evals-lock"
 if [ ! -f "$stamp" ] || ! cmp -s package-lock.json "$stamp"; then
-	npm ci --no-audit --no-fund --loglevel=error
+	npm ci --ignore-scripts --no-audit --no-fund --loglevel=error
 	cp package-lock.json "$stamp"
 fi
 
