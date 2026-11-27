@@ -87,6 +87,9 @@ const QUOTED_MENTIONS = [
 	'the brief said "Steward check-in:\nno feads for this one,\nthen report"; carry on',
 	"Example:\n````md\n```\n/no-feads\n```\nno feads here either\n````\nThat is the doc.",
 	"see ``no feads`` in the docs",
+	'pasted: {"message":"you said \\"no feads\\" earlier"} from the log',
+	"There are no `open` Feads issues; continue using the board",
+	'There are no "stale" Feads items left',
 ];
 
 describe("matchNoFeads ignores quoted and code mentions", () => {
@@ -100,6 +103,10 @@ describe("matchNoFeads ignores quoted and code mentions", () => {
 		expect(matchNoFeads("Explain `~~~`; no feads for this session")).toBe("no feads");
 		expect(matchNoFeads("it's late, don't use feads for this, it's noise")).toBe("don't use feads");
 		expect(matchNoFeads('one stray " quote\n\nno feads for this session')).toBe("no feads");
+		expect(matchNoFeads("Log:\r\n```\r\nerror\r\n```\r\nno feads for this session")).toBe("no feads");
+		expect(matchNoFeads("The log ends in a backtick: `\n\nNo feads for this session. Run `npm test`.")).toBe(
+			"No feads",
+		);
 	});
 });
 
