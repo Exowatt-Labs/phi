@@ -37,26 +37,66 @@ export interface MatchNoFeadsOptions {
 	author?: InputAuthor;
 }
 
-// Each region becomes one space so neighbouring words cannot fuse into a phrase.
-const QUOTED_REGIONS: readonly RegExp[] = [
-	/```[\s\S]*?(?:```|$)/g, // fenced code, closed or running to the end
-	/~~~[\s\S]*?(?:~~~|$)/g,
-	/`[^`\n]*`/g, // inline code
-	/^[ \t]*>.*$/gm, // Markdown blockquote lines
-	/"[^"\n]*"/g,
-	/“[^”\n]*”/g,
-	/‘[^’\n]*’/g,
-	// ASCII single quotes only when they open after a boundary and close before one,
-	// so the apostrophe in "don't" is never mistaken for a quote.
-	/(^|[\s([{:,=])'[^'\n]*'(?=$|[\s.,;:!?)\]}])/gm,
+// A quoted span may wrap lines but never crosses a blank line (a paragraph break), so one
+// stray quote mark cannot hide the rest of the message.
+const SPAN = String.raw`(?:[^\n]|\n(?![ \t]*\n))`;
+// Closing marks that also serve as apostrophes (' and ’) are word-internal when a letter or
+// digit follows them ("don't", "don’t"), so they do not end the quote.
+const QUOTE_SPANS: readonly RegExp[] = [
+	new RegExp(String.raw`"(?:(?!")${SPAN})*"`, "g"),
+	new RegExp(String.raw`“(?:(?!”)${SPAN})*”`, "g"),
+	new RegExp(String.raw`‘(?:(?!’(?![\p{L}\p{N}]))${SPAN})*’(?![\p{L}\p{N}])`, "gu"),
+	// An ASCII single quote opens only after a non-word character ("it's" never opens one).
+	new RegExp(String.raw`(?<![\p{L}\p{N}])'(?=\S)(?:(?!'(?![\p{L}\p{N}]))${SPAN})*?'(?![\p{L}\p{N}])`, "gu"),
 ];
+
+const FENCE_OPEN = /^[ \t]{0,3}(`{3,}|~{3,})/;
+
+/** Blank fenced blocks (CommonMark: a fence opens at a line start and closes on a line of at
+ * least as many of the same character; an unclosed fence runs to the end) and `>` lines. */
+function stripBlocks(text: string): string {
+	const out: string[] = [];
+	let fence: { char: string; length: number } | undefined;
+	for (const line of text.split("\n")) {
+		if (fence) {
+			const close = new RegExp(`^[ \\t]{0,3}[${fence.char}]{${fence.length},}[ \\t]*$`);
+			if (close.test(line)) fence = undefined;
+			out.push("");
+			continue;
+		}
+		const open = FENCE_OPEN.exec(line);
+		// A backtick fence's info string may not contain a backtick.
+		if (open && !(open[1][0] === "`" && line.slice(open[0].length).includes("`"))) {
+			fence = { char: open[1][0], length: open[1].length };
+			out.push("");
+			continue;
+		}
+		out.push(/^[ \t]*>/.test(line) ? "" : line);
+	}
+	return out.join("\n");
+}
+
+/** Blank inline code: a run of N backticks up to the next run of exactly N (CommonMark). */
+function stripInlineCode(text: string): string {
+	let result = "";
+	let index = 0;
+	const runs = /`+/g;
+	for (let run = runs.exec(text); run; run = runs.exec(text)) {
+		const closer = new RegExp(String.raw`(?<!\`)\`{${run[0].length}}(?!\`)`, "g");
+		closer.lastIndex = run.index + run[0].length;
+		const close = closer.exec(text);
+		if (!close) continue; // an unmatched run is literal text
+		result += `${text.slice(index, run.index)} `;
+		index = close.index + close[0].length;
+		runs.lastIndex = index;
+	}
+	return result + text.slice(index);
+}
 
 /** `text` with code, quoted strings and blockquotes blanked out. */
 export function stripQuotedRegions(text: string): string {
-	let result = text;
-	for (const pattern of QUOTED_REGIONS) {
-		result = result.replace(pattern, (_match: string, lead?: unknown) => `${typeof lead === "string" ? lead : ""} `);
-	}
+	let result = stripInlineCode(stripBlocks(text));
+	for (const pattern of QUOTE_SPANS) result = result.replace(pattern, " ");
 	return result;
 }
 

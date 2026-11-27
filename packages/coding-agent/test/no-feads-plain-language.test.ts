@@ -83,6 +83,10 @@ const QUOTED_MENTIONS = [
 	"the brief says 'never put tokens in feads' so be careful",
 	"Error output:\n```\nFeads is disabled for this session by /no-feads.\n```\nWhat happened?",
 	"> no feads for this session\nthat is what the old brief said; ignore it",
+	"the brief says 'don't post secrets to feads' so be careful",
+	'the brief said "Steward check-in:\nno feads for this one,\nthen report"; carry on',
+	"Example:\n````md\n```\n/no-feads\n```\nno feads here either\n````\nThat is the doc.",
+	"see ``no feads`` in the docs",
 ];
 
 describe("matchNoFeads ignores quoted and code mentions", () => {
@@ -93,6 +97,9 @@ describe("matchNoFeads ignores quoted and code mentions", () => {
 	it("still matches a human phrase outside the quotes", () => {
 		expect(matchNoFeads('the error said "disabled"; anyway, no feads for this one')).toBe("no feads");
 		expect(matchNoFeads("don't use feads, and run `npm test`")).toBe("don't use feads");
+		expect(matchNoFeads("Explain `~~~`; no feads for this session")).toBe("no feads");
+		expect(matchNoFeads("it's late, don't use feads for this, it's noise")).toBe("don't use feads");
+		expect(matchNoFeads('one stray " quote\n\nno feads for this session')).toBe("no feads");
 	});
 });
 
@@ -228,8 +235,8 @@ describe("feads-agent plain-language guard", () => {
 			undefined,
 		]);
 
-		// No delegation for a subagent spawned afterwards.
-		expect(await runtime.subagentSpawnHooks[0](spawnEvent, {} as never)).toEqual({});
+		// No delegation for a subagent spawned afterwards, and the child starts with Feads off.
+		expect(await runtime.subagentSpawnHooks[0](spawnEvent, {} as never)).toEqual({ PI_NO_FEADS: "1" });
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
