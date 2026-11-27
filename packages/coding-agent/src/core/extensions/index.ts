@@ -108,6 +108,7 @@ export type {
 	GrepToolCallEvent,
 	GrepToolResultEvent,
 	InlineExtension,
+	InputAuthor,
 	// Events - Input
 	InputEvent,
 	InputEventResult,

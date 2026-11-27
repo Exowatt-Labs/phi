@@ -3,7 +3,15 @@
  * feads-agent guard and the MCP bridge. The trigger is the Feads GA contract's
  * section C matcher, the same one the Claude Code hook uses: case-insensitive,
  * applied only to text the human sent. A false positive only ever turns Feads
- * off for the session, which is the privacy-safe direction.
+ * off for the session, which is the privacy-safe direction, but it is still a
+ * bug: one quoted mention used to switch Feads off for the rest of a steward's
+ * session. So:
+ *
+ * - The slash command at the start of the message always counts.
+ * - Anything inside code (fenced or inline), quotes ("…", '…', “…”, ‘…’) or a
+ *   Markdown blockquote is a mention, not a request, and never counts.
+ * - Input another agent wrote (`author: "agent"`: a forwarded brief, a check-in,
+ *   a scheduled-task prompt) only counts through the leading slash command.
  */
 
 // Apostrophes: ASCII and the typographic one phones and macOS smart quotes insert.
@@ -18,10 +26,48 @@ const NO_FEADS_PATTERNS: readonly RegExp[] = [
 	/\b(?:keep|leave)\s+(?:this|it|everything|that)\s+(?:out\s+of|off)\s+feads\b/i,
 ];
 
+/** The slash command at the very start of a message: always a request, whoever sent it. */
+const LEADING_SLASH = /^\s*\/(?:(?:feads|skill):)?no-feads(?![\w-])/i;
+
+/** Who wrote a user-role input: a person, or another agent relaying text through the harness. */
+export type InputAuthor = "human" | "agent";
+
+export interface MatchNoFeadsOptions {
+	/** Who wrote the input. Undefined (older clients) is treated as human. */
+	author?: InputAuthor;
+}
+
+// Each region becomes one space so neighbouring words cannot fuse into a phrase.
+const QUOTED_REGIONS: readonly RegExp[] = [
+	/```[\s\S]*?(?:```|$)/g, // fenced code, closed or running to the end
+	/~~~[\s\S]*?(?:~~~|$)/g,
+	/`[^`\n]*`/g, // inline code
+	/^[ \t]*>.*$/gm, // Markdown blockquote lines
+	/"[^"\n]*"/g,
+	/“[^”\n]*”/g,
+	/‘[^’\n]*’/g,
+	// ASCII single quotes only when they open after a boundary and close before one,
+	// so the apostrophe in "don't" is never mistaken for a quote.
+	/(^|[\s([{:,=])'[^'\n]*'(?=$|[\s.,;:!?)\]}])/gm,
+];
+
+/** `text` with code, quoted strings and blockquotes blanked out. */
+export function stripQuotedRegions(text: string): string {
+	let result = text;
+	for (const pattern of QUOTED_REGIONS) {
+		result = result.replace(pattern, (_match: string, lead?: unknown) => `${typeof lead === "string" ? lead : ""} `);
+	}
+	return result;
+}
+
 /** The phrase in `text` that asks for no Feads this session, or undefined. */
-export function matchNoFeads(text: string): string | undefined {
+export function matchNoFeads(text: string, options: MatchNoFeadsOptions = {}): string | undefined {
+	const leading = LEADING_SLASH.exec(text);
+	if (leading) return leading[0].trim();
+	if (options.author === "agent") return undefined;
+	const unquoted = stripQuotedRegions(text);
 	for (const pattern of NO_FEADS_PATTERNS) {
-		const match = pattern.exec(text);
+		const match = pattern.exec(unquoted);
 		if (match) return match[0].replace(/\s+/g, " ").trim();
 	}
 	return undefined;

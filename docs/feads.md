@@ -78,6 +78,18 @@ this" do not trigger. A question that names the command ("what does no-feads do?
 a false positive only ever turns Feads off for the session, the privacy-safe direction.
 The matcher is `packages/coding-agent/src/extensions/feads-agent/no-feads.ts`.
 
+Mentions are not requests. These never trigger (only the slash command at the very start
+of the message still does):
+
+- anything inside inline code or a fenced block, inside quotes (`"…"`, `'…'`, `“…”`,
+  `‘…’`), or on a Markdown blockquote line (`> …`) — so quoting the guard's own error
+  string or a rule such as “don't put secrets in feads” leaves Feads on;
+- a message another agent wrote: an RPC `prompt`/`steer`/`follow_up` with
+  `author: "agent"`, which P3 Code sends for forwarded briefs, steward check-ins and
+  scheduled-task prompts (a client that sends no `author` is treated as the human);
+- a subagent's task text (`PI_SUBAGENT_ID` set) — a subagent inherits its parent's state
+  through `PI_NO_FEADS` instead.
+
 `/no-feads` takes no arguments, so trailing text is not swallowed: `/no-feads fix the
 tests` activates the guard and then sends "fix the tests" to the model as a normal
 prompt. The same rule applies to every built-in command that takes no arguments
