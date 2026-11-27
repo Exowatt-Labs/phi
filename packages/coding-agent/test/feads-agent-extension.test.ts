@@ -78,7 +78,13 @@ describe("feads-agent extension", () => {
 		const fetchMock = vi.spyOn(globalThis, "fetch");
 		const shared = createExtensionRuntime();
 		await loadExtensionFromFactory(feadsAgentExtension, process.cwd(), createEventBus(), shared, "<inline>");
-		expect(shared.subagentSpawnHooks).toHaveLength(0);
+		// The hook exists only to hand PI_NO_FEADS to children; enabled and tokenless it adds nothing.
+		expect(
+			await shared.subagentSpawnHooks[0](
+				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
+				{} as never,
+			),
+		).toEqual({});
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
@@ -86,7 +92,14 @@ describe("feads-agent extension", () => {
 		process.env.FEADS_TOKEN = "legacy-token";
 		const shared = createExtensionRuntime();
 		await loadExtensionFromFactory(feadsAgentExtension, process.cwd(), createEventBus(), shared, "<inline>");
-		expect(shared.subagentSpawnHooks).toHaveLength(0);
+		const fetchMock = vi.spyOn(globalThis, "fetch");
+		expect(
+			await shared.subagentSpawnHooks[0](
+				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
+				{} as never,
+			),
+		).toEqual({});
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it("delegation failure stays fail-open", async () => {
@@ -204,7 +217,7 @@ describe("feads-agent extension", () => {
 				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
 				context,
 			),
-		).toEqual({});
+		).toEqual({ PI_NO_FEADS: "1" });
 		await invokeHandlers(extension, "tool_execution_start", {
 			toolName: "mcp_feads_artifact_add",
 			args: { issue_id: "forca-4qs" },
@@ -237,7 +250,7 @@ describe("feads-agent extension", () => {
 				{ type: "subagent_spawn", runId: "r", handle: "h", name: "n", toolCallId: "t", env: {} },
 				context,
 			),
-		).toEqual({});
+		).toEqual({ PI_NO_FEADS: "1" });
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 

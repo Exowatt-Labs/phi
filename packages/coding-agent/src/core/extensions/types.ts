@@ -1319,6 +1319,13 @@ export interface UserBashEvent {
 /** Source of user input */
 export type InputSource = "interactive" | "rpc" | "extension";
 
+/**
+ * Who wrote a user-role input. `"agent"` marks text another agent relayed as a user message
+ * (an ADE forwarding a brief, a steward check-in, a scheduled-task prompt); `"human"` a person.
+ * Undefined when the client did not say, which extensions should treat as human.
+ */
+export type InputAuthor = "human" | "agent";
+
 /** Fired when user input is received, before agent processing */
 export interface InputEvent {
 	type: "input";
@@ -1328,6 +1335,8 @@ export interface InputEvent {
 	images?: ImageContent[];
 	/** Where the input came from */
 	source: InputSource;
+	/** Who wrote it, when the client said (RPC `author`); undefined means unknown, treat as human */
+	author?: InputAuthor;
 	/** How the input will be delivered during streaming, or undefined when idle */
 	streamingBehavior?: "steer" | "followUp";
 }

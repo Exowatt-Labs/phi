@@ -107,6 +107,18 @@ describe("Input Event", () => {
 		expect((globalThis as any).testVar).toBeUndefined();
 	});
 
+	it("passes author only when the client gave one", async () => {
+		const r = await createRunner(
+			`export default p => p.on("input", async e => { globalThis.testVar = "author" in e ? e.author : "absent"; return { action: "continue" }; });`,
+		);
+		await r.emitInput("x", undefined, "rpc", undefined, "agent");
+		expect((globalThis as any).testVar).toBe("agent");
+		await r.emitInput("x", undefined, "rpc", "steer", "human");
+		expect((globalThis as any).testVar).toBe("human");
+		await r.emitInput("x", undefined, "rpc");
+		expect((globalThis as any).testVar).toBe("absent");
+	});
+
 	it("catches handler errors and continues", async () => {
 		const r = await createRunner(`export default p => p.on("input", async () => { throw new Error("boom"); });`);
 		const errs: string[] = [];

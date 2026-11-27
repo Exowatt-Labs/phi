@@ -73,6 +73,65 @@ describe("matchNoFeads (contract C)", () => {
 	});
 });
 
+// The 2026-11-27 false positive: steward check-ins and forwarded briefs quoted the guard's
+// own error string or a rule, and switched Feads off for the rest of the session.
+const QUOTED_MENTIONS = [
+	'Feads calls are refused with "Feads is disabled for this session by /no-feads."',
+	"the tool said `disabled by /no-feads`; please look into it",
+	"the hook matches `no feads` and `/no-feads` anywhere",
+	"Rule: “don't post secrets to feads”. Now fix the build.",
+	"the brief says 'never put tokens in feads' so be careful",
+	"Error output:\n```\nFeads is disabled for this session by /no-feads.\n```\nWhat happened?",
+	"> no feads for this session\nthat is what the old brief said; ignore it",
+	"the brief says 'don't post secrets to feads' so be careful",
+	'the brief said "Steward check-in:\nno feads for this one,\nthen report"; carry on',
+	"Example:\n````md\n```\n/no-feads\n```\nno feads here either\n````\nThat is the doc.",
+	"see ``no feads`` in the docs",
+	'pasted: {"message":"you said \\"no feads\\" earlier"} from the log',
+	"There are no `open` Feads issues; continue using the board",
+	'There are no "stale" Feads items left',
+];
+
+describe("matchNoFeads ignores quoted and code mentions", () => {
+	it.each(QUOTED_MENTIONS)("does not trigger on %j", (text) => {
+		expect(matchNoFeads(text)).toBeUndefined();
+	});
+
+	it("still matches a human phrase outside the quotes", () => {
+		expect(matchNoFeads('the error said "disabled"; anyway, no feads for this one')).toBe("no feads");
+		expect(matchNoFeads("don't use feads, and run `npm test`")).toBe("don't use feads");
+		expect(matchNoFeads("Explain `~~~`; no feads for this session")).toBe("no feads");
+		expect(matchNoFeads("it's late, don't use feads for this, it's noise")).toBe("don't use feads");
+		expect(matchNoFeads('one stray " quote\n\nno feads for this session')).toBe("no feads");
+		expect(matchNoFeads("Log:\r\n```\r\nerror\r\n```\r\nno feads for this session")).toBe("no feads");
+		expect(matchNoFeads("The log ends in a backtick: `\n\nNo feads for this session. Run `npm test`.")).toBe(
+			"No feads",
+		);
+	});
+});
+
+describe("matchNoFeads by author", () => {
+	const brief = "Steward check-in. Reminder: don't post secrets to feads, and stop using feads for scratch notes.";
+
+	it("ignores plain language another agent wrote", () => {
+		expect(matchNoFeads(brief, { author: "agent" })).toBeUndefined();
+		expect(matchNoFeads("no feads for this session", { author: "agent" })).toBeUndefined();
+		expect(matchNoFeads("run it, then /no-feads", { author: "agent" })).toBeUndefined();
+	});
+
+	it("treats a human, or an unknown author, as able to ask", () => {
+		expect(matchNoFeads("no feads for this session", { author: "human" })).toBe("no feads");
+		expect(matchNoFeads("no feads for this session")).toBe("no feads");
+	});
+
+	it.each(["/no-feads", "  /no-feads fix the build", "/skill:no-feads", "/feads:no-feads then continue"])(
+		"always honours the leading slash command %j",
+		(text) => {
+			expect(matchNoFeads(text, { author: "agent" })).toBe(text.trim().split(/\s/)[0]);
+		},
+	);
+});
+
 describe("isFeadsTool", () => {
 	it.each([
 		"mcp__feads__create",
@@ -183,8 +242,8 @@ describe("feads-agent plain-language guard", () => {
 			undefined,
 		]);
 
-		// No delegation for a subagent spawned afterwards.
-		expect(await runtime.subagentSpawnHooks[0](spawnEvent, {} as never)).toEqual({});
+		// No delegation for a subagent spawned afterwards, and the child starts with Feads off.
+		expect(await runtime.subagentSpawnHooks[0](spawnEvent, {} as never)).toEqual({ PI_NO_FEADS: "1" });
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
@@ -201,6 +260,44 @@ describe("feads-agent plain-language guard", () => {
 		expect(await runtime.subagentSpawnHooks[0](spawnEvent, {} as never)).toEqual({});
 		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
 		expect(String(fetchMock.mock.calls[0]?.[0])).toBe("http://feads.test/api/agent/delegate");
+	});
+
+	it("leaves Feads on for an agent-forwarded brief and a quoted error string", async () => {
+		const { notify, invoke } = await loadGuard();
+		await invoke("input", {
+			type: "input",
+			text: "Forwarded brief: no feads tokens in chat, and don't post secrets to feads.",
+			source: "rpc",
+			author: "agent",
+		});
+		await invoke("input", {
+			type: "input",
+			text: 'Calls fail with "Feads is disabled for this session by /no-feads." Why?',
+			source: "rpc",
+		});
+		await invoke("input", { type: "input", text: "see `no feads` in the docs", source: "interactive" });
+		expect(feadsSessionState.current.disabled).toBe(false);
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("never lets a subagent's task text switch Feads off", async () => {
+		const { notify, invoke } = await loadGuard();
+		process.env.PI_SUBAGENT_ID = "run-1";
+		try {
+			for (const text of ["Review this. Don't use feads.", "/no-feads", "no feads for this session"]) {
+				await invoke("input", { type: "input", text, source: "interactive" });
+			}
+		} finally {
+			delete process.env.PI_SUBAGENT_ID;
+		}
+		expect(feadsSessionState.current.disabled).toBe(false);
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("still turns Feads off for an RPC prompt a human wrote", async () => {
+		const { invoke } = await loadGuard();
+		await invoke("input", { type: "input", text: "please skip feads on this one", source: "rpc", author: "human" });
+		expect(feadsSessionState.current).toMatchObject({ disabled: true, disabledReason: "command" });
 	});
 
 	it("a new session turns Feads back on", async () => {

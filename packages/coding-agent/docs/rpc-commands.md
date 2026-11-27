@@ -43,6 +43,12 @@ Response:
 
 The `images` field is optional. Each image uses `ImageContent` format: `{"type": "image", "data": "base64-encoded-data", "mimeType": "image/png"}`.
 
+**Author**: the optional `author` field (`"human"` or `"agent"`, also accepted on `steer` and `follow_up`) says who wrote the message. Send `"agent"` for text another agent relayed as a user message (a forwarded brief, a check-in, a scheduled-task prompt); it reaches input handlers as `event.author`, and phi's Feads-off guard ignores plain-language matches in it. Omitted (or any other value) means unknown, which handlers treat as the human.
+
+```json
+{"type": "prompt", "message": "Brief from the steward: ...", "author": "agent"}
+```
+
 ### steer
 
 Queue a steering message while the agent is running. It is delivered after the current assistant turn finishes executing its tool calls, before the next LLM call. Skill commands and prompt templates are expanded. Extension commands are not allowed (use `prompt` instead).

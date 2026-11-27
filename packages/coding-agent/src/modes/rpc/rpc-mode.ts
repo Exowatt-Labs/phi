@@ -35,11 +35,17 @@ import type {
 	RpcCommand,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
+	RpcInputAuthor,
 	RpcResponse,
 	RpcSessionState,
 	RpcSlashCommand,
 } from "./rpc-types.ts";
 import { toRpcModelInfo } from "./rpc-types.ts";
+
+/** The wire `author` field, or undefined for anything other than the two known values. */
+function rpcInputAuthor(value: unknown): RpcInputAuthor | undefined {
+	return value === "agent" || value === "human" ? value : undefined;
+}
 
 // Re-export types for consumers
 export type {
@@ -408,6 +414,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						images: command.images,
 						streamingBehavior: command.streamingBehavior,
 						source: "rpc",
+						author: rpcInputAuthor(command.author),
 						preflightResult: (disposition) => {
 							preflightSucceeded = true;
 							output(success(id, "prompt", { disposition }));
@@ -432,12 +439,18 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 
 			case "steer": {
-				const disposition = await session.steer(command.message, command.images, { source: "rpc" });
+				const disposition = await session.steer(command.message, command.images, {
+					source: "rpc",
+					author: rpcInputAuthor(command.author),
+				});
 				return success(id, "steer", { disposition });
 			}
 
 			case "follow_up": {
-				const disposition = await session.followUp(command.message, command.images, { source: "rpc" });
+				const disposition = await session.followUp(command.message, command.images, {
+					source: "rpc",
+					author: rpcInputAuthor(command.author),
+				});
 				return success(id, "follow_up", { disposition });
 			}
 

@@ -175,8 +175,13 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	// relaying the human such as phi remote), never tool results. The message still
 	// reaches the model unchanged; this hook only owns deterministic runtime state.
 	// The built-in /no-feads command is handled before input handlers run.
+	// Not every user-role input is the human: P3 Code delivers forwarded briefs, steward
+	// check-ins and scheduled-task prompts as RPC prompts marked `author: "agent"`, and a
+	// subagent's only input is the task its parent wrote. Neither may switch Feads off
+	// (a subagent inherits the parent's state through PI_NO_FEADS instead); see matchNoFeads.
 	pi.on("input", (event, ctx) => {
-		const phrase = matchNoFeads(event.text);
+		if (process.env.PI_SUBAGENT_ID) return { action: "continue" };
+		const phrase = matchNoFeads(event.text, { author: event.author });
 		if (!phrase) return { action: "continue" };
 		const wasDisabled = feadsSessionState.current.disabled;
 		disable();
@@ -200,16 +205,16 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 		return { block: true, reason: "Feads is disabled for this session by /no-feads." };
 	});
 
-	if (parentToken) {
-		pi.onSubagentSpawn((event) => {
-			if (feadsSessionState.current.disabled) return {};
-			// Fire the request and return before its first network settlement. A lease
-			// cannot be injected without making process launch wait, so the child keeps
-			// inherited identity if it uses Feads at all.
-			delegate(event, parentToken);
-			return {};
-		});
-	}
+	// A no-Feads parent hands its state to every child through PI_NO_FEADS (the child's
+	// session start consumes it), since a child never matches its own task text.
+	pi.onSubagentSpawn((event) => {
+		if (feadsSessionState.current.disabled) return { [sessionStateTesting.NO_FEADS_ENV]: "1" };
+		// Fire the request and return before its first network settlement. A lease
+		// cannot be injected without making process launch wait, so the child keeps
+		// inherited identity if it uses Feads at all.
+		if (parentToken) delegate(event, parentToken);
+		return {};
+	});
 
 	pi.on("session_start", (event, ctx) => {
 		feadsSessionState.startSession(ctx.sessionManager.getSessionId(), event);

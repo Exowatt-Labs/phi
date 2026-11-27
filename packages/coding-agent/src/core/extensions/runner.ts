@@ -62,6 +62,7 @@ import type {
 	ExtensionShortcut,
 	ExtensionToolContext,
 	ExtensionUIContext,
+	InputAuthor,
 	InputEvent,
 	InputEventResult,
 	InputSource,
@@ -1613,6 +1614,7 @@ export class ExtensionRunner {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		author?: InputAuthor,
 	): Promise<InputEventResult> {
 		const ctx = this.createContext();
 		let currentText = text;
@@ -1626,6 +1628,7 @@ export class ExtensionRunner {
 						text: currentText,
 						images: currentImages,
 						source,
+						...(author ? { author } : {}),
 						streamingBehavior,
 					};
 					const result = (await handler(event, ctx)) as InputEventResult | undefined;

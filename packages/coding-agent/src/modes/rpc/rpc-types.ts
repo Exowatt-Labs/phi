@@ -25,6 +25,9 @@ import type { SourceInfo } from "../../core/source-info.ts";
  * reimplement. Hosts that did not reimplement them offered every level in their
  * picker, including ones the provider rejects.
  */
+/** Who wrote an RPC prompt: a person, or another agent relaying text (forwarded brief, scheduled task). */
+export type RpcInputAuthor = "human" | "agent";
+
 export type RpcModelInfo = Model<any> & { thinkingLevels: ThinkingLevel[]; serviceTiers: readonly ServiceTier[] };
 
 /** Decorate a catalog model for the wire. See {@link RpcModelInfo}. */
@@ -42,9 +45,17 @@ export function toRpcModelInfo(model: Model<any>): RpcModelInfo {
 
 export type RpcCommand =
 	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			streamingBehavior?: "steer" | "followUp";
+			/** Who wrote the message; "agent" for text another agent relayed. Omitted means human. */
+			author?: RpcInputAuthor;
+	  }
+	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; author?: RpcInputAuthor }
+	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; author?: RpcInputAuthor }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
 	| { id?: string; type: "new_session"; parentSession?: string }

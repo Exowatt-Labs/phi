@@ -118,6 +118,7 @@ export type {
 	FindToolCallEvent,
 	GrepToolCallEvent,
 	InlineExtension,
+	InputAuthor,
 	InputEvent,
 	InputEventResult,
 	InputSource,

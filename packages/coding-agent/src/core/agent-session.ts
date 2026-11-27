@@ -119,6 +119,7 @@ import {
 	type ExtensionMode,
 	ExtensionRunner,
 	type ExtensionUIContext,
+	type InputAuthor,
 	type InputSource,
 	type MessageEndEvent,
 	type MessageStartEvent,
@@ -468,6 +469,8 @@ export interface PromptOptions {
 	streamingBehavior?: "steer" | "followUp";
 	/** Source of input for extension input event handlers. Defaults to "interactive". */
 	source?: InputSource;
+	/** Who wrote the input, when the client knows (RPC `author`). Passed to input handlers. */
+	author?: InputAuthor;
 	/** Internal hook used by RPC mode to observe how an accepted prompt was dispatched. Not called if the prompt is rejected. */
 	preflightResult?: (disposition: PromptDisposition) => void;
 }
@@ -2911,12 +2914,13 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		source: InputSource,
 		streamingBehavior?: "steer" | "followUp",
+		author?: InputAuthor,
 	): Promise<{ text: string; images: ImageContent[] | undefined } | undefined> {
 		if (!this._extensionRunner.hasHandlers("input")) {
 			return { text, images };
 		}
 
-		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior);
+		const inputResult = await this._extensionRunner.emitInput(text, images, source, streamingBehavior, author);
 		if (inputResult.action === "handled") {
 			return undefined;
 		}
@@ -2974,6 +2978,7 @@ export class AgentSession {
 				options?.images,
 				options?.source ?? "interactive",
 				this.isStreaming ? options?.streamingBehavior : undefined,
+				options?.author,
 			);
 			if (!processedInput) {
 				preflightResult?.("handled");
@@ -3173,6 +3178,7 @@ export class AgentSession {
 		images: ImageContent[] | undefined,
 		behavior: "steer" | "followUp",
 		source: InputSource,
+		author?: InputAuthor,
 	): Promise<QueuedInputDisposition> {
 		if (text.startsWith("/")) {
 			this._throwIfExtensionCommand(text);
@@ -3183,6 +3189,7 @@ export class AgentSession {
 			images,
 			source,
 			this.isStreaming ? behavior : undefined,
+			author,
 		);
 		if (!processedInput) return "handled";
 
@@ -3216,9 +3223,9 @@ export class AgentSession {
 	async steer(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: { source?: InputSource; author?: InputAuthor },
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive");
+		return this._queueUserInput(text, images, "steer", options?.source ?? "interactive", options?.author);
 	}
 
 	/**
@@ -3232,9 +3239,9 @@ export class AgentSession {
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: { source?: InputSource },
+		options?: { source?: InputSource; author?: InputAuthor },
 	): Promise<QueuedInputDisposition> {
-		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive");
+		return this._queueUserInput(text, images, "followUp", options?.source ?? "interactive", options?.author);
 	}
 
 	/**

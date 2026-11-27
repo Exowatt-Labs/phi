@@ -372,6 +372,34 @@ describe("RPC contract with P3 Code", () => {
 		}
 	});
 
+	it("a prompt's author reaches input handlers; anything but human/agent is dropped", async () => {
+		const seen: Array<{ source: string; author: string | undefined }> = [];
+		const host = await startHost({
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					pi.on("input", (event) => {
+						seen.push({ source: event.source, author: event.author });
+						return { action: "handled" };
+					});
+				},
+			]),
+		});
+		try {
+			await host.request({ type: "prompt", message: "forwarded brief", author: "agent" });
+			await host.request({ type: "prompt", message: "typed", author: "human" });
+			await host.request({ type: "prompt", message: "old client" });
+			await host.request({ type: "prompt", message: "bogus", author: "robot" });
+			expect(seen).toEqual([
+				{ source: "rpc", author: "agent" },
+				{ source: "rpc", author: "human" },
+				{ source: "rpc", author: undefined },
+				{ source: "rpc", author: undefined },
+			]);
+		} finally {
+			await host.cleanup();
+		}
+	});
+
 	it("abort during a turn settles with aborted:true", async () => {
 		const host = await startHost({ responseDelayMs: 5_000 });
 		try {
