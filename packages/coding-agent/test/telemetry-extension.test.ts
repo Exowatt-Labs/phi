@@ -70,6 +70,7 @@ describe("resourceAttributes", () => {
 			"service.instance.id": "i-1",
 			"enduser.id": "tchild@exowatt.com",
 			"user.name": "tchild@exowatt.com",
+			"user.email": "tchild@exowatt.com",
 			"phi.surface": "p3",
 			"phi.client": "p3",
 			"phi.repo": "Exowatt-Labs/phi",
@@ -80,6 +81,15 @@ describe("resourceAttributes", () => {
 			"phi.telemetry.source": "builtin",
 			"feads.board": "phi",
 		});
+	});
+
+	it("omits user.email when the attributed user is not an email (the $USER fallback)", () => {
+		const attrs = resourceAttributes(
+			{ ...attribution, user: "tchild" },
+			{ serviceName: "phi", instanceId: "i-1", env: {} },
+		);
+		expect(attrs["user.name"]).toBe("tchild");
+		expect(attrs).not.toHaveProperty("user.email");
 	});
 });
 

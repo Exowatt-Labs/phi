@@ -67,7 +67,9 @@ export function stackAttributes(env: Readonly<Record<string, string | undefined>
  * `service.instance.id` is already unique per process, so they add no series.
  *
  * `enduser.id` / `user.name` are the canonical email from the shared attribution context, so one
- * person no longer splits across a work and a personal git email. `phi.surface` keeps its name
+ * person no longer splits across a work and a personal git email. `user.email` repeats it (when it
+ * is an email) under Claude Code's attribute name, so a `user_email` label joins phi and Claude
+ * Code telemetry with the Anthropic Analytics API without a `label_replace`. `phi.surface` keeps its name
  * for existing dashboards and now reports `p3` / `rpc` / `forca` / `tui` / `print` correctly.
  */
 export function resourceAttributes(
@@ -82,6 +84,7 @@ export function resourceAttributes(
 		"host.name": attribution.host,
 		"enduser.id": attribution.user,
 		"user.name": attribution.user,
+		"user.email": attribution.user?.includes("@") ? attribution.user : undefined,
 		"phi.version": attribution.phiVersion,
 		"phi.surface": attribution.client,
 		"phi.client": attribution.client,
