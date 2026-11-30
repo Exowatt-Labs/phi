@@ -83,13 +83,13 @@ describe("resourceAttributes", () => {
 		});
 	});
 
-	it("omits user.email when the attributed user is not an email (the $USER fallback)", () => {
-		const attrs = resourceAttributes(
-			{ ...attribution, user: "tchild" },
-			{ serviceName: "phi", instanceId: "i-1", env: {} },
-		);
-		expect(attrs["user.name"]).toBe("tchild");
-		expect(attrs).not.toHaveProperty("user.email");
+	it("sets user.email only for a bare email address", () => {
+		for (const user of ["tchild", "@tchild", "Tim Child <tchild@exowatt.com>"]) {
+			const attrs = resourceAttributes({ ...attribution, user }, { serviceName: "phi", instanceId: "i-1", env: {} });
+			expect(attrs["user.name"]).toBe(user);
+			// Flat dotted key: toHaveProperty would treat "user.email" as a nested path.
+			expect(Object.hasOwn(attrs, "user.email")).toBe(false);
+		}
 	});
 });
 

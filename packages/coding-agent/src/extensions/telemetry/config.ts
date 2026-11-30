@@ -72,6 +72,9 @@ export function stackAttributes(env: Readonly<Record<string, string | undefined>
  * Code telemetry with the Anthropic Analytics API without a `label_replace`. `phi.surface` keeps its name
  * for existing dashboards and now reports `p3` / `rpc` / `forca` / `tui` / `print` correctly.
  */
+/** A bare `local@domain.tld`: not a `@handle`, not `Name <a@b.c>`, which would never match a billed email. */
+const BARE_EMAIL = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+
 export function resourceAttributes(
 	attribution: StaticAttribution,
 	options: { serviceName: string; instanceId: string; env: Readonly<Record<string, string | undefined>> },
@@ -84,7 +87,7 @@ export function resourceAttributes(
 		"host.name": attribution.host,
 		"enduser.id": attribution.user,
 		"user.name": attribution.user,
-		"user.email": attribution.user?.includes("@") ? attribution.user : undefined,
+		"user.email": attribution.user && BARE_EMAIL.test(attribution.user) ? attribution.user : undefined,
 		"phi.version": attribution.phiVersion,
 		"phi.surface": attribution.client,
 		"phi.client": attribution.client,
