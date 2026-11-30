@@ -93,6 +93,8 @@ dashboards keep working.
 Resource attributes (Prometheus labels through the collector's
 `resource_to_telemetry_conversion`; fixed per process, and `service_instance_id` is already
 unique per process, so they add no series): `enduser.id`, `user.name` (canonical email),
+`user.email` (the same email under Claude Code's attribute name, so `user_email` joins phi with
+Claude Code telemetry and the Anthropic Analytics API; omitted when the user is not an email),
 `phi.surface` and `phi.client` (`p3`, `rpc`, `forca`, `tui`, `print`), `phi.repo`, `phi.branch`,
 `phi.project.id`, `phi.p3.thread_id`, `phi.agent`, `phi.subagent.name`, `phi.version`,
 `host.name`, `phi.telemetry.source="builtin"`, plus `forca.*` and `feads.*` from the env.
