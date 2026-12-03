@@ -99,6 +99,7 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 | `push.register` | `id`, `apnsToken`, `env: "sandbox" \| "production"`, `bundleId` | `ack` |
 | `push.unregister` | `id` | `ack` |
 | `focus` | `sessionId \| null` (what the app has on screen in the foreground; suppresses pushes for it) | — |
+| `session.inline.input` | `id`, `sessionId`, `toolCallId`, `data?`, `cols?` + `rows?`, `refresh?` (see [Inline displays](#inline-displays-v1-addition)) | `ack` |
 
 `mode: "auto"` (default): idle session → new prompt; working session → steer (delivered after the
 current tool call, like pressing Enter while phi works). `followUp` queues it until the agent is done.
@@ -935,6 +936,97 @@ one `failed` frame in the phase it happened.
 - After finish, `sessions.past` rows for it carry `transferredTo: { device, host?, at }` while it is
   not live here (persisted in `~/.pi/agent/remote/transfers.json`; cleared when the session
   registers here again).
+
+## Inline displays (v1 addition)
+
+Additive to protocol v1. phi's `inline_display` tool paints a terminal frame in the transcript (charts,
+tables, dashboards: exact/Contract apps or colored CLI output, see
+[inline-display.md](inline-display.md)); with `interactive: true` the app takes over the terminal until the
+user quits it. This section gets both to the phone: the stored frame on the tool item, and the live screen
+of a running display, which the phone can type into.
+
+### Capability
+
+- `welcome.host.features` includes `"inline"` on hubs that implement this section.
+- The app opts in with `"inline"` in `hello.features`. Only such apps get `inline.*` live events; every
+  app gets `TranscriptItem.inline` (an old app ignores the unknown field and shows `output` as before).
+- Hub → session: `registered` gains `features?: string[]`; `["inline"]` tells the session to send live
+  frames. A session never sends them to a hub that did not say so.
+- A headless session the hub starts or resumes for an app with `"inline"` gets `PHI_REMOTE_INLINE=1`: it
+  offers `inline_display` although it has no terminal, lays frames out for a phone (56 columns by
+  default, at most 100 shown), and runs `interactive: true` apps for the phone only.
+
+### The stored frame: `TranscriptItem.inline`
+
+```ts
+// On { kind: "tool"; name: "inline_display"; status: "ok" } items, live and in snapshots alike.
+inline?: {
+  ansi: string;        // rows joined by "\n"; text plus SGR (16/256/truecolor, bold, dim, italic,
+                       // underline, inverse, strikethrough) and OSC 8 links only; ≤ 64 KB, whole rows
+  rows: number;        // rows in ansi
+  cols: number;        // visible width of the widest row (wide characters count 2)
+  title?: string;
+  truncated?: true;    // rows were dropped to stay within the cap
+  interactive?: true;  // the user ran the app interactively before this frame was kept
+  frames?: string[];   // an animated Contract (2..24 frames, ≤ 128 KB together), each in the format
+  frameMs?: number;    //   of `ansi`, played in a loop every frameMs (50..1000); ansi is the first state
+}
+```
+
+`output` still carries the plain-text frame the model saw. The app renders `ansi` as a monospace terminal
+block scaled to fit the transcript width (no horizontal scrolling), with a full-screen zoom on tap.
+
+### Live screen: `inline.frame` / `inline.end` (`LiveEvent`)
+
+```ts
+| { type: "inline.frame";
+    toolCallId: string;         // the tool item's toolCallId
+    seq: number;                // per display, +1 per frame sent to apps
+    cols: number; rows: number; // screen size (1..240 x 1..120)
+    lines: [row: number, ansi: string][]; // rows that changed (0-based), each a whole SGR-only row
+    full?: true;                // lines holds every row: replace the screen (first frame, resize, keyframe)
+    title?: string;
+    interactive?: true;         // it takes keys (session.inline.input)
+    sizing: "terminal" | "phone"; // "phone": sized by session.inline.input cols/rows; "terminal": the
+                                  // user's terminal owns the size, the phone only scales it to fit
+    cursor?: [row: number, col: number] } // where to draw a cursor, when the app shows one
+| { type: "inline.end"; toolCallId: string }
+```
+
+- Frames are the whole screen of a full-screen app, at most 10 per second per display, each at most
+  128 KB of JSON: over that the hub strips the colors; still over, it skips the frame and sends the next
+  one `full`.
+- On `session.subscribe` the hub follows `session.snapshot` with one `full` frame per running display,
+  so diffs always apply to a screen the app has. A `seq` gap (or a diff for a display the app does not
+  know) → `session.inline.input` with `refresh: true`.
+- `inline.end` comes before the tool item turns `ok`; the app then shows `TranscriptItem.inline`.
+
+### Input: `session.inline.input`
+
+```ts
+{ t: "session.inline.input", id, sessionId, toolCallId,
+  data?: string,                // keys as a terminal sends them, 1..256 chars: "q", "\r" (Enter),
+                                // "\x1b" (Esc), "\t", "\x1b[A".."\x1b[D" (arrows), "\x03" (Ctrl+C quits)
+  cols?: number, rows?: number, // both or neither: 20..240 x 6..120; resizes a "phone" display
+                                // (ignored for "terminal")
+  refresh?: true }              // also send this app a full frame now
+{ t: "ack", re, ok: true }
+// errors: bad_request (nothing to do, bad data or size), not_found (no such running display:
+// it ended), session errors as for any forwarded op
+```
+
+The hub forwards `data` and the size to the session (session op `inline`, args
+`{ toolCallId, data?, cols?, rows? }`, reply `{}`) and answers a `refresh` from its own copy of the screen.
+
+### How phi implements it
+
+- The session runs an interactive app on a pseudo-terminal (the system `script` utility) when a hub with
+  `"inline"` is connected, emulates the screen (`extensions/inline-display/vt.ts`), and sends the whole
+  screen at most every 100 ms; the hub diffs. In a terminal session the user's terminal still shows the
+  app and takes its keys; phone keys go into the same pty. Without a hub, the terminal is handed over
+  directly as before.
+- An animated Contract (one with `every(ms, action)`) is run on a pty for up to 3 s to capture its
+  frames when a phone may see them.
 
 ## Heliograph relay and mailbox (addition)
 

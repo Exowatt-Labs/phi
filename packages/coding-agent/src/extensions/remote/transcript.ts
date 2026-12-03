@@ -22,7 +22,7 @@
 
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "../../core/session-manager.ts";
-import type { TranscriptItem, WaitView } from "../../remote/protocol.ts";
+import type { InlineDisplayFrame, TranscriptItem, WaitView } from "../../remote/protocol.ts";
 import { OVERSEER_BOARD_ENTRY } from "../overseer/types.ts";
 import { MAX_UNANSWERED_HEARTBEATS, WAITING_HEARTBEAT_MESSAGE, type Wait } from "../waiting/state.ts";
 
@@ -276,6 +276,61 @@ export interface ToolState {
 	status: ToolItem["status"];
 	/** Result (or partial result) content: `(TextContent | ImageContent)[]`. */
 	content?: unknown;
+	/** The result's `details` (only `inline_display`'s are read). */
+	details?: unknown;
+}
+
+/** The inline-display extension's tool (its name, not an import: the hub process reads transcripts too). */
+export const INLINE_DISPLAY_TOOL_NAME = "inline_display";
+/** Caps of `ToolItem.inline` (the tool keeps its frame within the first already). */
+export const INLINE_ANSI_MAX_BYTES = 64 * 1024;
+export const INLINE_FRAMES_MAX = 24;
+export const INLINE_FRAMES_MAX_BYTES = 128 * 1024;
+
+/** Keep whole rows of `text` up to `maxBytes`. */
+function capRows(text: string, maxBytes: number): { text: string; truncated: boolean } {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return { text, truncated: false };
+	const rows = text.split("\n");
+	const kept: string[] = [];
+	let bytes = 0;
+	for (const row of rows) {
+		const size = Buffer.byteLength(row, "utf8") + 1;
+		if (bytes + size > maxBytes) break;
+		kept.push(row);
+		bytes += size;
+	}
+	return { text: kept.join("\n"), truncated: true };
+}
+
+/** `ToolItem.inline` from an `inline_display` result's details; undefined for anything else. */
+export function inlineFrameOf(details: unknown): InlineDisplayFrame | undefined {
+	if (!isPlainObject(details) || typeof details.ansi !== "string" || !details.ansi) return undefined;
+	const ansi = capRows(details.ansi, INLINE_ANSI_MAX_BYTES);
+	const rows = ansi.text.split("\n").length;
+	const cols =
+		typeof details.cols === "number" && Number.isFinite(details.cols) && details.cols > 0
+			? Math.min(10_000, Math.floor(details.cols))
+			: 0;
+	const frame: InlineDisplayFrame = { ansi: ansi.text, rows, cols };
+	if (typeof details.title === "string" && details.title.trim()) frame.title = oneLine(details.title, 200);
+	if (details.truncated === true || ansi.truncated) frame.truncated = true;
+	if (details.interactive === true) frame.interactive = true;
+	if (Array.isArray(details.frames)) {
+		const frames: string[] = [];
+		let bytes = 0;
+		for (const value of details.frames.slice(0, INLINE_FRAMES_MAX)) {
+			if (typeof value !== "string") continue;
+			bytes += Buffer.byteLength(value, "utf8");
+			if (bytes > INLINE_FRAMES_MAX_BYTES) break;
+			frames.push(value);
+		}
+		if (frames.length > 1) {
+			frame.frames = frames;
+			const ms = typeof details.frameMs === "number" && Number.isFinite(details.frameMs) ? details.frameMs : 100;
+			frame.frameMs = Math.min(1000, Math.max(50, Math.round(ms)));
+		}
+	}
+	return frame;
 }
 
 /**
@@ -295,7 +350,14 @@ export function toolItem(call: ToolCallInfo, assistantTs: number, state: ToolSta
 		...(args !== undefined ? { args } : {}),
 		status: state.status,
 		...toolOutput(state.content),
+		...inlineField(call.name, state),
 	};
+}
+
+function inlineField(name: string, state: ToolState): { inline?: InlineDisplayFrame } {
+	if (name !== INLINE_DISPLAY_TOOL_NAME || state.status !== "ok") return {};
+	const inline = inlineFrameOf(state.details);
+	return inline ? { inline } : {};
 }
 
 export function toolCallsOf(message: AssistantMessage): ToolCallInfo[] {
@@ -537,6 +599,7 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 							const state = {
 								status: result.isError ? ("error" as const) : ("ok" as const),
 								content: result.content,
+								details: result.details,
 							};
 							items.push(toolItem(call, ts, state, startedAt));
 							continue;

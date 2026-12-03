@@ -16,6 +16,13 @@ import { hostname } from "node:os";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
 import { hubLogPath, hubSocketPath } from "../../remote/paths.ts";
 import type { DeviceInfo, PairInfo } from "../../remote/protocol.ts";
+import {
+	INLINE_INPUT_CHANNEL,
+	INLINE_LIVE_CHANNEL,
+	INLINE_REMOTE_CHANNEL,
+	type InlineRemoteEvent,
+	isInlineLiveEvent,
+} from "../inline-display/live-channel.ts";
 import { isSubagentFeedEvent, SUBAGENT_FEED_CHANNEL } from "../subagents/feed.ts";
 import { isNestedSubagent } from "../subagents/index.ts";
 import { isWaitsChangedEvent, WAITING_CHANNEL, type Wait } from "../waiting/state.ts";
@@ -156,6 +163,9 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 			previousSessionId: adopted ? parked?.sessionId : undefined,
 			shutdown: () => shutdownGracefully(ctx),
 			withCommandContext,
+			onInlineWatching: (watching) =>
+				guard(() => pi.events.emit(INLINE_REMOTE_CHANNEL, { watching } satisfies InlineRemoteEvent)),
+			onInlineInput: (input) => guard(() => pi.events.emit(INLINE_INPUT_CHANNEL, input)),
 		});
 		link = current;
 		bridge = created;
@@ -222,6 +232,13 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 	pi.events.on(SUBAGENT_FEED_CHANNEL, (data) =>
 		guard(() => {
 			if (isSubagentFeedEvent(data)) bridge?.onSubagentFeed(data);
+		}),
+	);
+
+	// Running inline displays (extensions/inline-display), streamed to phones that show them live.
+	pi.events.on(INLINE_LIVE_CHANNEL, (data) =>
+		guard(() => {
+			if (isInlineLiveEvent(data)) bridge?.onInlineLive(data);
 		}),
 	);
 

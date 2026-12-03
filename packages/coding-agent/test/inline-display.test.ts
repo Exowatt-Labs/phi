@@ -32,14 +32,24 @@ import inlineDisplayExtension, {
 	INLINE_DISPLAY_ENV,
 	INLINE_DISPLAY_TOOL,
 	type InlineDisplayDetails,
+	isAnimatedContract,
 	isInlineDisplayEnabled,
+	isPhoneInlineMode,
+	MAX_ANIMATION_FRAMES,
 	pickInput,
 	resolveColumns,
 } from "../src/extensions/inline-display/index.ts";
+import {
+	INLINE_INPUT_CHANNEL,
+	INLINE_LIVE_CHANNEL,
+	INLINE_REMOTE_CHANNEL,
+} from "../src/extensions/inline-display/live-channel.ts";
+import { ptyAvailable } from "../src/extensions/inline-display/pty.ts";
 import { COLLAPSED_MAX_ROWS, inlineDisplayRenderers } from "../src/extensions/inline-display/render.ts";
 import { plainText, repairMissingEscapes, sanitizeAnsi } from "../src/extensions/inline-display/sanitize.ts";
 import { ToolExecutionComponent } from "../src/modes/interactive/components/tool-execution.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
+import { REMOTE_INLINE_ENV } from "../src/remote/protocol.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 import { toolContext } from "./tool-context.ts";
 
@@ -639,4 +649,170 @@ describe("inline_display execute", () => {
 		await expect(failure).rejects.toThrow(/^source:6:\d+ \[syntax-refused-idiom\].*xs\.at\(i\)/s);
 		expect(readdirSync(join(tmpdir(), "phi-inline-display")).includes("real-2")).toBe(false);
 	});
+});
+
+describe("phi remote", () => {
+	beforeEach(() => {
+		vi.stubEnv("PI_SUBAGENT_ID", undefined);
+		vi.stubEnv(TUI_MODE_ENV, undefined);
+		vi.stubEnv(INLINE_DISPLAY_ENV, undefined);
+		vi.stubEnv(REMOTE_INLINE_ENV, undefined);
+		vi.spyOn(SettingsManager, "create").mockImplementation(
+			() => ({ getShellPath: () => undefined, getShellCommandPrefix: () => undefined }) as never,
+		);
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	async function loadWithBus() {
+		const bus = createEventBus();
+		const extension = await loadExtensionFromFactory(
+			inlineDisplayExtension,
+			process.cwd(),
+			bus,
+			createExtensionRuntime(),
+			"<inline:inline-display>",
+		);
+		return { bus, tool: extension.tools.get(INLINE_DISPLAY_TOOL)?.definition as ToolDefinition | undefined };
+	}
+
+	it("offers the tool in a headless session started for an inline-capable phone, sized for the phone", async () => {
+		expect(isPhoneInlineMode({ [REMOTE_INLINE_ENV]: "1" })).toBe(true);
+		expect(isPhoneInlineMode({ [REMOTE_INLINE_ENV]: "1", [TUI_MODE_ENV]: "1" })).toBe(false);
+		expect(isInlineDisplayEnabled({ [REMOTE_INLINE_ENV]: "1" })).toBe(true);
+		expect(isInlineDisplayEnabled({ [REMOTE_INLINE_ENV]: "1", PI_SUBAGENT_ID: "x" })).toBe(false);
+		expect(isInlineDisplayEnabled({ [REMOTE_INLINE_ENV]: "1", [INLINE_DISPLAY_ENV]: "0" })).toBe(false);
+
+		vi.stubEnv(REMOTE_INLINE_ENV, "1");
+		const { tool } = await loadWithBus();
+		expect(tool?.description).toContain("phone");
+		expect(tool?.promptGuidelines?.join("\n")).toContain("56 columns");
+		const result = await tool!.execute(
+			"c1",
+			{ command: 'printf "%s\\n" "$COLUMNS"; printf "%090d\\n" 0' },
+			undefined,
+			undefined,
+			toolCtx(),
+		);
+		// Laid out at the phone's 56 columns; the phone shows frames up to 100 columns, whatever the host terminal.
+		expect(plainText((result.details as InlineDisplayDetails).ansi).split("\n")[0]).toBe("56");
+		await expect(tool!.execute("c2", { ansi: "x".repeat(101) }, undefined, undefined, toolCtx())).rejects.toThrow(
+			/fits 100/,
+		);
+	});
+
+	it("knows an animated Contract", () => {
+		expect(isAnimatedContract("task tick every(110, step)")).toBe(true);
+		expect(isAnimatedContract('text "everyone"')).toBe(false);
+	});
+
+	it.skipIf(!ptyAvailable())(
+		"runs an interactive app on a pty for the phone, streaming its screen and taking its keys",
+		async () => {
+			vi.stubEnv(REMOTE_INLINE_ENV, "1");
+			const dir = mkdtempSync(join(tmpdir(), "inline-display-phone-"));
+			const fake = join(dir, "exact-terminal");
+			// --print: the static frame. Otherwise a full-screen app: shows its size, quits on "q".
+			writeFileSync(
+				fake,
+				[
+					"#!/bin/sh",
+					'case "$*" in *--print*) printf "\\033[1mstatic\\033[0m\\n"; exit 0;; esac',
+					"printf '\\033[?1049h\\033[?2026h\\033[2J\\033[1;1H\\033[32mlive %s\\033[0m\\033[?2026l' \"$(stty size)\"",
+					"stty raw -echo",
+					'while :; do c=$(dd bs=1 count=1 2>/dev/null); [ "$c" = q ] && break; done',
+					"printf '\\033[?1049l'",
+				].join("\n"),
+			);
+			chmodSync(fake, 0o755);
+			vi.stubEnv(EXACT_TERMINAL_ENV, fake);
+			try {
+				const { bus, tool } = await loadWithBus();
+				// No phone watching: a static frame and a note.
+				const offline = await tool!.execute(
+					"c0",
+					{ source: "x", interactive: true },
+					undefined,
+					undefined,
+					toolCtx(),
+				);
+				expect(offline.content[0]).toMatchObject({ text: expect.stringContaining("no phone is connected") });
+
+				bus.emit(INLINE_REMOTE_CHANNEL, { watching: true });
+				const frames: any[] = [];
+				bus.on(INLINE_LIVE_CHANNEL, (event) => {
+					frames.push(event);
+					const frame = event as { type: string; lines?: string[] };
+					if (frame.type === "frame" && frame.lines?.[0].includes("live")) {
+						bus.emit(INLINE_INPUT_CHANNEL, { toolCallId: "c1", data: "q" });
+					}
+				});
+				const result = await tool!.execute(
+					"c1",
+					{ source: "x", interactive: true, title: "Demo" },
+					undefined,
+					undefined,
+					toolCtx(),
+				);
+				expect(frames[0]).toMatchObject({
+					type: "frame",
+					toolCallId: "c1",
+					cols: 56,
+					rows: 28,
+					title: "Demo",
+					interactive: true,
+					sizing: "phone",
+				});
+				expect(frames[0].lines[0]).toBe(`${ESC}[32mlive 28 56${ESC}[0m`);
+				expect(frames.at(-1)).toEqual({ type: "end", toolCallId: "c1" });
+				expect(result.details).toMatchObject({ interactive: true, ansi: `${ESC}[1mstatic${ESC}[0m` });
+				expect(result.content[0]).toMatchObject({ text: expect.stringContaining("on their phone") });
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		20_000,
+	);
+
+	it.skipIf(!ptyAvailable())(
+		"captures the frames of an animated Contract for the phone",
+		async () => {
+			vi.stubEnv(REMOTE_INLINE_ENV, "1");
+			const dir = mkdtempSync(join(tmpdir(), "inline-display-anim-"));
+			const fake = join(dir, "exact-terminal");
+			writeFileSync(
+				fake,
+				[
+					"#!/bin/sh",
+					'case "$*" in *--print*) printf "tick 0\\nsecond\\n"; exit 0;; esac',
+					"printf '\\033[?1049h'",
+					"i=0; while [ $i -lt 40 ]; do printf '\\033[?2026h\\033[1;1Htick %s\\033[2;1Hsecond\\033[?2026l' $i; i=$((i+1)); sleep 0.06; done",
+				].join("\n"),
+			);
+			chmodSync(fake, 0o755);
+			vi.stubEnv(EXACT_TERMINAL_ENV, fake);
+			try {
+				const { tool } = await loadWithBus();
+				const result = await tool!.execute(
+					"c1",
+					{ source: "task t every(60, step)" },
+					undefined,
+					undefined,
+					toolCtx(),
+				);
+				const details = result.details as InlineDisplayDetails;
+				expect(details.ansi).toBe("tick 0\nsecond");
+				expect(details.frames?.length).toBeGreaterThan(5);
+				expect(details.frames?.length).toBeLessThanOrEqual(MAX_ANIMATION_FRAMES);
+				expect(details.frames?.[0].split("\n").slice(0, 2)).toEqual(["tick 0", "second"]);
+				expect(details.frames?.[1].split("\n")[0]).toBe("tick 1");
+				expect(details.frameMs).toBeGreaterThanOrEqual(50);
+				expect(details.frameMs).toBeLessThan(400);
+				// The model's text does not carry the animation.
+				expect(JSON.stringify(result.content)).not.toContain("tick 1");
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
+		},
+		20_000,
+	);
 });

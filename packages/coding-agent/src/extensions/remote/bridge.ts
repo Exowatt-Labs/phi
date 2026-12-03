@@ -20,22 +20,29 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "..
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import type { SlashCommandInfo } from "../../core/slash-commands.ts";
-import type {
-	CommandInfo,
-	HubToSession,
-	LiveState,
-	ModelsPayload,
-	OverseerLink,
-	PromptImage,
-	RemoteError,
-	SessionOpReplyData,
-	SessionStatus,
-	SessionSummary,
-	SessionToHub,
-	ToolActivity,
-	TranscriptItem,
-	WaitView,
+import {
+	type CommandInfo,
+	type HubToSession,
+	INLINE_MAX_COLUMNS,
+	INLINE_MAX_INPUT,
+	INLINE_MAX_ROWS,
+	INLINE_MIN_COLUMNS,
+	INLINE_MIN_ROWS,
+	type LiveState,
+	type ModelsPayload,
+	type OverseerLink,
+	type PromptImage,
+	REMOTE_FEATURE_INLINE,
+	type RemoteError,
+	type SessionOpReplyData,
+	type SessionStatus,
+	type SessionSummary,
+	type SessionToHub,
+	type ToolActivity,
+	type TranscriptItem,
+	type WaitView,
 } from "../../remote/protocol.ts";
+import type { InlineInputEvent, InlineLiveEvent, InlineLiveFrameEvent } from "../inline-display/live-channel.ts";
 import type { SubagentFeedEvent } from "../subagents/feed.ts";
 import type { Wait } from "../waiting/state.ts";
 import {
@@ -84,6 +91,8 @@ const DEFAULT_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high"];
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 /** `/compact` from the phone: how long the reply waits for a quick failure ("Nothing to compact"). */
 export const COMPACT_ERROR_WINDOW_MS = 1000;
+/** Live inline display frames: at most 10 per second per display. */
+export const INLINE_INTERVAL_MS = 100;
 
 type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
@@ -95,6 +104,8 @@ interface LiveTool {
 	startedAt: number;
 	status: ToolItem["status"];
 	content?: unknown;
+	/** The result's `details` (inline_display frames). */
+	details?: unknown;
 }
 
 type LiveRecord =
@@ -166,7 +177,7 @@ function renderRecord(record: LiveRecord): TranscriptItem {
 			return toolItem(
 				record.tool.call,
 				record.tool.assistantTs,
-				{ status: record.tool.status, content: record.tool.content },
+				{ status: record.tool.status, content: record.tool.content, details: record.tool.details },
 				record.tool.startedAt,
 			);
 	}
@@ -206,6 +217,10 @@ export interface BridgeOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Runs `tmux` (tests); defaults to `execFile`. */
 	execRunner?: ExecRunner;
+	/** Phones may now (or no longer) watch live inline displays: a hub with the `inline` feature is connected. */
+	onInlineWatching?: (watching: boolean) => void;
+	/** Keys or a new size for a running inline display, from a phone (`session.inline.input`). */
+	onInlineInput?: (input: InlineInputEvent) => void;
 }
 
 export class SessionBridge {
@@ -258,6 +273,12 @@ export class SessionBridge {
 	private deliveryTimer: ReturnType<typeof setTimeout> | undefined;
 	/** User item id -> the queued entries it delivered, so re-renders from the tree keep them. */
 	private readonly deliveries = new Map<string, Delivery>();
+	/** Running inline displays (by tool call id) and their latest screen. */
+	private readonly inlineLive = new Map<string, InlineLiveFrameEvent>();
+	private inlineSeq = 0;
+	private inlineWatching = false;
+	private readonly onInlineWatching: BridgeOptions["onInlineWatching"];
+	private readonly onInlineInput: BridgeOptions["onInlineInput"];
 
 	constructor(options: BridgeOptions) {
 		this.pi = options.pi;
@@ -268,6 +289,8 @@ export class SessionBridge {
 		this.registeredId = options.previousSessionId;
 		this.shutdownProcess = options.shutdown ?? (() => this.ctx.shutdown());
 		this.withCommandContext = options.withCommandContext;
+		this.onInlineWatching = options.onInlineWatching;
+		this.onInlineInput = options.onInlineInput;
 		this.overseer = overseerFromEnv(options.env ?? process.env);
 		this.now = options.now ?? Date.now;
 		this.queue = new QueueMirror({ now: this.now, interactive: !this.spawnId });
@@ -344,6 +367,9 @@ export class SessionBridge {
 			this.poll = setInterval(() => this.guard(() => this.tickPoll()), RECONCILE_INTERVAL_MS);
 			this.poll.unref?.();
 		}
+		// A connection taken over from a predecessor already knows the hub's features.
+		this.updateInlineWatching();
+		this.resendInline();
 	}
 
 	onDisconnected(): void {
@@ -351,12 +377,120 @@ export class SessionBridge {
 		this.cancelSlots();
 		this.children.onDisconnected();
 		this.hubId = undefined;
+		this.updateInlineWatching();
 	}
 
 	/** Droppable frames were lost under backpressure; subscribed apps must resubscribe. */
 	onDropped(): void {
 		this.sendReset();
 		this.children.resetAll();
+		this.resendInline();
+	}
+
+	/**
+	 * A running inline display drew a frame or ended (inline-display extension). Frames go to the hub at most every
+	 * INLINE_INTERVAL_MS, always whole (the hub diffs them for the phones), and only to a hub with `inline`.
+	 */
+	onInlineLive(event: InlineLiveEvent): void {
+		if (this.disposed) return;
+		const key = `inline:${event.toolCallId}`;
+		if (event.type === "end") {
+			if (!this.inlineLive.has(event.toolCallId)) return;
+			// The last screen first, then the end.
+			const slot = this.slots.get(key);
+			if (slot) this.guard(() => this.flushSlot(key, slot));
+			this.slots.delete(key);
+			this.inlineLive.delete(event.toolCallId);
+			const sessionId = this.currentSessionId();
+			if (sessionId && this.link.connected && this.hubInline()) {
+				this.link.send({ t: "event", sessionId, event: { type: "inline.end", toolCallId: event.toolCallId } });
+			}
+			return;
+		}
+		this.inlineLive.set(event.toolCallId, event);
+		this.schedule(key, INLINE_INTERVAL_MS, () => this.inlineFrame(event.toolCallId), false);
+	}
+
+	/** The hub streams live inline displays (`registered.features`). */
+	private hubInline(): boolean {
+		return this.link.hubFeatures?.has(REMOTE_FEATURE_INLINE) === true;
+	}
+
+	private updateInlineWatching(): void {
+		const watching = !this.disposed && this.link.connected && this.hubInline();
+		if (watching === this.inlineWatching) return;
+		this.inlineWatching = watching;
+		this.onInlineWatching?.(watching);
+	}
+
+	/** Send every running display whole again (a new hub connection, or frames dropped under backpressure). */
+	private resendInline(): void {
+		for (const toolCallId of this.inlineLive.keys()) {
+			this.schedule(`inline:${toolCallId}`, INLINE_INTERVAL_MS, () => this.inlineFrame(toolCallId), true);
+		}
+	}
+
+	private inlineFrame(toolCallId: string): SessionToHub | undefined {
+		const sessionId = this.currentSessionId();
+		const frame = this.inlineLive.get(toolCallId);
+		if (!sessionId || !frame || !this.hubInline()) return undefined;
+		return {
+			t: "event",
+			sessionId,
+			event: {
+				type: "inline.frame",
+				toolCallId,
+				seq: ++this.inlineSeq,
+				cols: frame.cols,
+				rows: frame.rows,
+				lines: frame.lines.map((line, index): [number, string] => [index, line]),
+				full: true,
+				...(frame.title ? { title: frame.title } : {}),
+				...(frame.interactive ? { interactive: true as const } : {}),
+				sizing: frame.sizing,
+				...(frame.cursor ? { cursor: frame.cursor } : {}),
+			},
+		};
+	}
+
+	/** `inline` op: keys, a new size or a keyframe for a running display. */
+	private inlineInput(args: Record<string, unknown>): Record<string, never> {
+		const toolCallId = args.toolCallId;
+		if (typeof toolCallId !== "string" || !this.inlineLive.has(toolCallId)) {
+			throw new OpError("not_found", "no running inline display with that toolCallId");
+		}
+		const input: InlineInputEvent = { toolCallId };
+		if (args.data !== undefined) {
+			if (typeof args.data !== "string" || args.data.length > INLINE_MAX_INPUT) {
+				throw new OpError("bad_request", `data must be a string of at most ${INLINE_MAX_INPUT} characters`);
+			}
+			input.data = args.data;
+		}
+		if (args.cols !== undefined || args.rows !== undefined) {
+			const { cols, rows } = args;
+			if (
+				typeof cols !== "number" ||
+				typeof rows !== "number" ||
+				!Number.isInteger(cols) ||
+				!Number.isInteger(rows) ||
+				cols < INLINE_MIN_COLUMNS ||
+				cols > INLINE_MAX_COLUMNS ||
+				rows < INLINE_MIN_ROWS ||
+				rows > INLINE_MAX_ROWS
+			) {
+				throw new OpError(
+					"bad_request",
+					`cols and rows must be integers in ${INLINE_MIN_COLUMNS}..${INLINE_MAX_COLUMNS} and ${INLINE_MIN_ROWS}..${INLINE_MAX_ROWS}`,
+				);
+			}
+			input.cols = cols;
+			input.rows = rows;
+		}
+		if (input.data !== undefined || input.cols !== undefined) this.onInlineInput?.(input);
+		if (args.refresh === true) {
+			this.schedule(`inline:${toolCallId}`, INLINE_INTERVAL_MS, () => this.inlineFrame(toolCallId), true);
+		}
+		return {};
 	}
 
 	/** A subagent run of this session started, streamed an event, or ended (subagents/feed.ts). */
@@ -369,6 +503,8 @@ export class SessionBridge {
 		if (this.disposed) return;
 		if (frame.t === "registered") {
 			if (typeof frame.hubId === "string") this.hubId = frame.hubId;
+			this.updateInlineWatching();
+			this.resendInline();
 			return;
 		}
 		if (frame.t === "req") void this.handleRequest(frame);
@@ -386,6 +522,8 @@ export class SessionBridge {
 		this.cancelSlots();
 		this.records.clear();
 		this.tools.clear();
+		this.inlineLive.clear();
+		this.updateInlineWatching();
 	}
 
 	/** The session id this bridge registered under (handed to its successor on replacement). */
@@ -503,6 +641,7 @@ export class SessionBridge {
 			if (!tool) return;
 			tool.status = result.isError ? "error" : "ok";
 			tool.content = result.content;
+			tool.details = result.details;
 			this.pushTool(tool, true);
 			return;
 		}
@@ -549,7 +688,10 @@ export class SessionBridge {
 		const tool = this.tools.get(toolCallId);
 		if (tool) {
 			tool.status = isError ? "error" : "ok";
-			if (isRecord(result)) tool.content = result.content;
+			if (isRecord(result)) {
+				tool.content = result.content;
+				tool.details = result.details;
+			}
 			this.pushTool(tool, true);
 		}
 		this.touch();
@@ -752,7 +894,12 @@ export class SessionBridge {
 		const render = (): TranscriptItem =>
 			record
 				? renderRecord(record)
-				: toolItem(tool.call, tool.assistantTs, { status: tool.status, content: tool.content }, tool.startedAt);
+				: toolItem(
+						tool.call,
+						tool.assistantTs,
+						{ status: tool.status, content: tool.content, details: tool.details },
+						tool.startedAt,
+					);
 		this.pushItem(tool.id, render, final);
 	}
 
@@ -915,7 +1062,11 @@ export class SessionBridge {
 
 	/** The tool item a persisted result belongs to, when its assistant message was synced earlier. */
 	private toolItemForResult(entry: SessionEntry, result: ToolResultMessage): ToolItem | undefined {
-		const state = { status: result.isError ? ("error" as const) : ("ok" as const), content: result.content };
+		const state = {
+			status: result.isError ? ("error" as const) : ("ok" as const),
+			content: result.content,
+			details: result.details,
+		};
 		const live = this.tools.get(result.toolCallId);
 		if (live) return toolItem(live.call, live.assistantTs, state, live.startedAt);
 		let cursor = entry.parentId;
@@ -1160,6 +1311,8 @@ export class SessionBridge {
 				return this.sendNow();
 			case "unqueue":
 				return this.unqueue(args);
+			case "inline":
+				return this.inlineInput(args);
 			case "setModel":
 				return this.setModel(args);
 			case "setThinking": {

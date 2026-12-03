@@ -51,6 +51,108 @@ export const REMOTE_HOST_FEATURE_QUEUE = "queue";
 export const REMOTE_HOST_FEATURE_RELAY = "relay";
 export const REMOTE_HOST_FEATURE_MAIL = "mail";
 
+// ---------------------------------------------------------------------------------------------
+// Inline displays (v1 addition, feature `inline`; docs/remote-protocol.md, "Inline displays")
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * `hello.features` (client) and `welcome.host.features` (hub), plus `registered.features` on the
+ * internal wire. Hub: forwards `inline.frame` / `inline.end` live events to clients that list it,
+ * sends them a keyframe of every running display when they subscribe, and answers
+ * `session.inline.input`. Client: renders `ToolItem.inline` and the live events. A headless session
+ * the hub spawns or resumes for a client that lists it gets `REMOTE_INLINE_ENV=1` and offers the
+ * `inline_display` tool, rendering for the phone only. Older apps ignore the item field and never
+ * receive the live events; older hubs never advertise it, and the app then shows the frames stored on
+ * tool items without live view or keys.
+ */
+export const REMOTE_FEATURE_INLINE = "inline";
+/** Set to "1" on a headless session spawned for an app with `inline`: offer `inline_display`, phone only. */
+export const REMOTE_INLINE_ENV = "PHI_REMOTE_INLINE";
+/** Phone terminal size a phone-only display starts at, before the app asks for another (columns x rows). */
+export const INLINE_PHONE_COLUMNS = 56;
+export const INLINE_PHONE_ROWS = 28;
+/** Bounds of `session.inline.input` `cols` / `rows` (and of every live frame's size). */
+export const INLINE_MIN_COLUMNS = 20;
+export const INLINE_MAX_COLUMNS = 240;
+export const INLINE_MIN_ROWS = 6;
+export const INLINE_MAX_ROWS = 120;
+/** Longest `session.inline.input.data` (UTF-16 code units). */
+export const INLINE_MAX_INPUT = 256;
+/** A live frame above this many bytes of JSON is sent with its colors stripped; the hub drops larger ones. */
+export const INLINE_MAX_FRAME_BYTES = 128 * 1024;
+
+/**
+ * `ToolItem.inline` on items of the `inline_display` tool: the frame phi's terminal paints inline.
+ * Rows are joined by "\n"; the only escapes are SGR (`ESC [ … m`: 16, 256 and 24-bit colors, bold, dim,
+ * italic, underline, inverse, strikethrough) and OSC 8 hyperlinks. `cols` counts terminal cells
+ * (wide characters take 2). Absent when the call failed.
+ */
+export interface InlineDisplayFrame {
+	ansi: string;
+	rows: number;
+	cols: number;
+	title?: string;
+	/** Rows past the cap (300 rows / 64 KB) were dropped. */
+	truncated?: true;
+	/** The app ran interactively before this frame was kept. */
+	interactive?: true;
+	/**
+	 * An animated Contract: frames in order, each in the format of `ansi`, played in a loop every
+	 * `frameMs`. At most 24 frames and 128 KB together. `ansi` stays the settled first frame.
+	 */
+	frames?: string[];
+	frameMs?: number;
+}
+
+/**
+ * Live event (`session.event.event`): the current screen of a running `inline_display`, at most
+ * 10 per second per display. `lines` holds the rows that changed since the previous frame of this
+ * display, as `[row index, ANSI row]` in the format of `InlineDisplayFrame.ansi`; with `full` it holds
+ * every row 0..rows-1 (a keyframe: replace the screen). A frame without `full` applies on top of the
+ * previous one; a client with no screen for `toolCallId` yet ignores it until a keyframe (or asks
+ * for one with `session.inline.input { refresh: true }`).
+ */
+export interface InlineLiveFrame {
+	type: "inline.frame";
+	toolCallId: string;
+	/** Increases by 1 per frame of this display. */
+	seq: number;
+	cols: number;
+	rows: number;
+	lines: Array<[number, string]>;
+	full?: true;
+	title?: string;
+	/** It takes keys (`interactive: true`); otherwise it only plays until the tool returns. */
+	interactive?: true;
+	/**
+	 * `terminal`: a phi terminal shows the same app and owns its size (resize requests are ignored);
+	 * `phone`: only phones see it, and `session.inline.input` `cols`/`rows` resize it.
+	 */
+	sizing: "terminal" | "phone";
+	/** `[row, col]` of a visible cursor; absent while it is hidden. */
+	cursor?: [number, number];
+}
+
+/** Live event: the display ended (the tool result with the kept frame follows as an item upsert). */
+export interface InlineLiveEnd {
+	type: "inline.end";
+	toolCallId: string;
+}
+
+/**
+ * `session.inline.input` (app -> hub) and the `inline` session op: keys for, or a resize or keyframe
+ * request of, a running display. `data` is what a terminal would send (UTF-8 text; Enter `\r`, Tab
+ * `\t`, Backspace `\x7f`, Escape `\x1b`, arrows `\x1b[A`..`\x1b[D`, Ctrl+C `\x03`). `cols` and `rows`
+ * come together. `refresh` asks for a keyframe.
+ */
+export interface InlineInputArgs {
+	toolCallId: string;
+	data?: string;
+	cols?: number;
+	rows?: number;
+	refresh?: true;
+}
+
 /** `welcome.relay`: what the app needs to use the relay path to this hub (all b64u keys). */
 export interface RelayWelcomeInfo {
 	/** The hub's static X25519 public key (the Noise NK responder key; pairing link `pk`). */
@@ -452,6 +554,8 @@ export type TranscriptItem =
 			/** Text, truncated to ~8 KB (head + tail). */
 			output?: string;
 			outputTruncated?: boolean;
+			/** `inline_display` results: the frame (Inline displays). */
+			inline?: InlineDisplayFrame;
 	  }
 	| { id: string; ts: number; kind: "note"; label?: string; text: string };
 
@@ -462,7 +566,10 @@ export type LiveEvent =
 	 * Resubscribe. `replacedBy` (hub-generated): this session was replaced by that one on the same
 	 * phi process (/new, /resume, /fork); subscribe to it instead.
 	 */
-	| { type: "reset"; replacedBy?: string };
+	| { type: "reset"; replacedBy?: string }
+	/** Inline displays (feature `inline`): only to clients that list it. */
+	| InlineLiveFrame
+	| InlineLiveEnd;
 
 export interface ModelInfo {
 	provider: string;
@@ -514,6 +621,8 @@ export type SessionOp =
 	| { op: "setModel"; args: { provider: string; modelId: string } }
 	| { op: "setThinking"; args: { level: string } }
 	| { op: "commands"; args: Record<string, never> }
+	/** Inline displays: keys, resize or keyframe request for a running display (`not_found` once it ended). */
+	| { op: "inline"; args: InlineInputArgs }
 	/** `overseer`: set by a control-wire close; an interactive session closes only for its own overseer. */
 	/** `transfer`: the hub ends a session it moved to another computer (any kind; exits as /quit does). */
 	| { op: "close"; args: { overseer?: string; transfer?: true } };
@@ -550,7 +659,8 @@ export type SessionToHub =
 
 /** Hub -> session. */
 export type HubToSession =
-	| { t: "registered"; hubId: string }
+	/** `features`: optional additions this hub implements on the internal wire (`inline`). */
+	| { t: "registered"; hubId: string; features?: string[] }
 	| ({ t: "req"; id: string; sessionId?: string } & SessionOp)
 	| { t: "bye"; reason: string };
 

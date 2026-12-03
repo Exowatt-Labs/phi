@@ -21,6 +21,8 @@ The tool is offered only when all of these hold:
 
 When the tool is not offered, frames already stored in a session still render: a session resumed without `PI_TUI_MODE` paints them the same way.
 
+One exception to the terminal-mode rule: a headless session that phi remote started or resumed for a phone that shows inline displays (`PHI_REMOTE_INLINE=1`, set by the hub) offers the tool too. Its frames are for the phone: laid out 56 columns wide by default, at most 100 wide, and `interactive: true` runs the app for the phone only (see [phi remote](#phi-remote)).
+
 ## Installing `exact-terminal`
 
 The `ansi`, `command` and plain-file modes need nothing else. Contract apps need `exact-terminal`, which phi looks for in this order:
@@ -98,7 +100,15 @@ The Contract host has no data module, so a Contract cannot read files or the net
 - Rows are painted as they are and never word-wrapped, because wrapping would tear box drawings apart. A frame that is too wide is refused when the tool runs (see above); if the terminal is narrowed later, rows are cut at the right edge and a dim caption says so.
 - The frame is the result, so it shows in every [tool display](tool-display.md) mode, `minimal` included. While collapsed, frames longer than 60 rows show the first 60 and an expand hint; `ctrl+o` shows the rest.
 - The tool draws its own block (`renderShell: "self"`): the one-line header keeps the tool block background, the frame keeps its own colors.
-- Up to 300 rows and 64 KB of the sanitized frame are stored in the tool result's `details` (`ansi`, `rows`, `cols`, `title`, `mode`, `interactive`, `truncated`), so resumed sessions paint it again.
+- Up to 300 rows and 64 KB of the sanitized frame are stored in the tool result's `details` (`ansi`, `rows`, `cols`, `title`, `mode`, `interactive`, `truncated`, and for phi remote `frames` and `frameMs`), so resumed sessions paint it again.
+
+## phi remote
+
+The phi iPhone app shows stored frames as terminal blocks (`TranscriptItem.inline`, see [remote protocol](remote-protocol.md#inline-displays-v1-addition)). While a hub that streams live displays is connected:
+
+- `interactive: true` runs the app on a pseudo-terminal (the system `script` utility, macOS and Linux) instead of attaching it to your terminal directly. Your terminal still shows the app and takes its keys; the phone gets the same screen, up to 10 frames a second, and can type into it. Without a hub, or without `script`, the handoff works as described under Safety.
+- In a phone-only session, `interactive: true` runs the app at the phone's size (56×28 to start; the phone may resize it) until the user quits it from the phone, for at most 30 minutes. With no phone connected it shows the static frame and says so.
+- An animated Contract (one with `every(ms, action)`) is run on a pseudo-terminal for up to 3 s after the static frame to capture up to 24 frames (`details.frames`, `details.frameMs`), which the phone plays in a loop. Your terminal keeps painting the first frame.
 
 ## Safety
 
