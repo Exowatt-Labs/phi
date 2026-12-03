@@ -45,6 +45,14 @@ import {
 	type DeviceInfo,
 	type HubToControl,
 	type HubToSession,
+	INLINE_MAX_COLUMNS,
+	INLINE_MAX_FRAME_BYTES,
+	INLINE_MAX_INPUT,
+	INLINE_MAX_ROWS,
+	INLINE_MIN_COLUMNS,
+	INLINE_MIN_ROWS,
+	type InlineInputArgs,
+	type InlineLiveFrame,
 	type LiveEvent,
 	type OverseerBoardData,
 	type PairInfo,
@@ -56,6 +64,7 @@ import {
 	type QuestionAnswer,
 	type QueuedMessage,
 	REMOTE_DEFAULT_PORT,
+	REMOTE_FEATURE_INLINE,
 	REMOTE_FEATURE_SUBAGENTS,
 	REMOTE_FEATURE_TRANSFER,
 	REMOTE_HOST_FEATURE_COMMANDS_USAGE,
@@ -291,6 +300,23 @@ interface SessionEntry {
 	questionTimer?: NodeJS.Timeout;
 	/** `threadCounts` of the last `session.upsert` broadcast ("" when it was not an overseer). */
 	overseerKey?: string;
+	/** Running inline displays by tool call id: the screen as the apps last saw it (keyframes, diffs). */
+	inline?: Map<string, InlineScreen>;
+}
+
+/** A running inline display as the hub keeps it (see `onInlineFrame`). */
+interface InlineScreen {
+	cols: number;
+	rows: number;
+	lines: string[];
+	title?: string;
+	interactive?: true;
+	sizing: "terminal" | "phone";
+	cursor?: [number, number];
+	/** Sequence number of the last frame sent to apps for this display. */
+	seq: number;
+	/** A frame was not sent (over the size cap): apps hold a stale screen, so the next one is full. */
+	stale?: boolean;
 }
 
 /** Where an app connection comes from, as hub.log tells it. */
@@ -388,6 +414,7 @@ const ACK_FRAMES = new Set([
 	"session.sendNow",
 	"session.unqueue",
 	"session.answer",
+	"session.inline.input",
 	"session.transfer",
 	"session.transfer.finish",
 	"session.transfer.cancel",
@@ -403,6 +430,11 @@ const ACK_FRAMES = new Set([
 
 /** Subagent sessions one session connection may serve (the session side keeps 50). */
 const MAX_CHILDREN_PER_SESSION = 64;
+/** Running inline displays the hub keeps per session; a frame for another one is dropped. */
+const MAX_INLINE_PER_SESSION = 8;
+/** Longest inline display row the hub forwards (a 240-column row of truecolor cells fits). */
+const MAX_INLINE_ROW_CHARS = 16 * 1024;
+const SGR_PATTERN = /\x1b\[[0-9;:]*m/g;
 const MAX_FEATURES = 32;
 const SPAWN_GRACE_PER_PENDING_MS = 1000;
 /** Requests a subagent session does not take. */
@@ -1475,6 +1507,7 @@ export class Hub {
 					REMOTE_FEATURE_TRANSFER,
 					REMOTE_HOST_FEATURE_QUEUE,
 					REMOTE_HOST_FEATURE_QUESTIONS,
+					REMOTE_FEATURE_INLINE,
 					...(relay ? [REMOTE_HOST_FEATURE_RELAY, REMOTE_HOST_FEATURE_MAIL] : []),
 				],
 			},
@@ -1662,6 +1695,9 @@ export class Hub {
 				this.forward(client, t, id, sid, { op: "answer", args }, () => this.sendAck(client, id));
 				return;
 			}
+			case "session.inline.input":
+				this.inlineInput(client, t, id, f);
+				return;
 			case "commands.usage":
 				this.commandUsage.get().then(
 					(result) => this.send(client, { t: "commands.usage", re: id, ...result }),
@@ -1912,6 +1948,10 @@ export class Hub {
 						},
 			});
 			client.subs.set(sid, "active");
+			// Running inline displays: a whole screen each, so the diffs that follow apply.
+			if (entry?.inline && client.features.has(REMOTE_FEATURE_INLINE)) {
+				for (const [toolCallId, screen] of entry.inline) this.sendInlineKeyframe(client, sid, toolCallId, screen);
+			}
 		});
 	}
 
@@ -2027,7 +2067,7 @@ export class Hub {
 	}
 
 	private spawnSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
-		return this.startSpawn(f, this.appWaiter(client, re), false);
+		return this.startSpawn(f, this.appWaiter(client, re), false, client.features.has(REMOTE_FEATURE_INLINE));
 	}
 
 	/**
@@ -2036,7 +2076,7 @@ export class Hub {
 	 * this user's alone) need only an existing directory, and may set `--name`,
 	 * `--append-system-prompt` and thread environment variables.
 	 */
-	private async startSpawn(f: Record<string, unknown>, waiter: Waiter, ctl: boolean): Promise<void> {
+	private async startSpawn(f: Record<string, unknown>, waiter: Waiter, ctl: boolean, inline = false): Promise<void> {
 		const timeoutMs = this.opts.cwdCheckTimeoutMs;
 		const checked = ctl
 			? await resolveSpawnCwd(f.cwd, this.home, timeoutMs)
@@ -2062,7 +2102,7 @@ export class Hub {
 		if (this.stopping) return waiter({ code: "internal", message: "hub is shutting down" });
 		let child: HeadlessChild;
 		try {
-			child = this.headless.spawn({ cwd: checked.cwd, ...model.args, ...extra });
+			child = this.headless.spawn({ cwd: checked.cwd, ...model.args, ...extra, ...(inline ? { inline } : {}) });
 		} catch (error) {
 			return waiter({ code: "internal", message: `spawn failed: ${(error as Error).message}` });
 		}
@@ -2328,14 +2368,14 @@ export class Hub {
 	 * second resume of a session whose resume is in progress joins it.
 	 */
 	private resumeSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
-		return this.resume(f, this.appWaiter(client, re), false);
+		return this.resume(f, this.appWaiter(client, re), false, client.features.has(REMOTE_FEATURE_INLINE));
 	}
 
 	/**
 	 * `session.resume` for an app (`ctl` false) or the control wire (`ctl` true, which may also pass
 	 * thread environment variables to a process it starts). `waiter` is answered once.
 	 */
-	private async resume(f: Record<string, unknown>, waiter: Waiter, ctl: boolean): Promise<void> {
+	private async resume(f: Record<string, unknown>, waiter: Waiter, ctl: boolean, inline = false): Promise<void> {
 		const sid = str(f.sessionId);
 		if (!sid) return waiter({ code: "bad_request", message: "sessionId is required" });
 		let env: Record<string, string> | undefined;
@@ -2369,7 +2409,7 @@ export class Hub {
 		// Whoever takes `pending` out of `resumes` (registration, exit, shutdown, this) acks its waiters.
 		let error: RemoteError | undefined;
 		try {
-			error = await this.startResume(pending, model.args, env);
+			error = await this.startResume(pending, model.args, env, inline);
 		} catch (thrown) {
 			error = { code: "internal", message: thrown instanceof Error ? thrown.message : String(thrown) };
 		}
@@ -2384,6 +2424,7 @@ export class Hub {
 		pending: PendingResume,
 		model: Omit<SpawnModelOptions, "sessionFile">,
 		env?: Record<string, string>,
+		inline = false,
 	): Promise<RemoteError | undefined> {
 		const sid = pending.sessionId;
 		const settledLive = (): boolean => {
@@ -2422,6 +2463,7 @@ export class Hub {
 				sessionFile: session.path,
 				sessionCwd: cwd,
 				...(env ? { env } : {}),
+				...(inline ? { inline } : {}),
 			});
 		} catch (error) {
 			return { code: "internal", message: `spawn failed: ${(error as Error).message}` };
@@ -3052,7 +3094,7 @@ export class Hub {
 			}
 		}
 		this.adoptSession(conn, summary);
-		this.writeSession(conn, { t: "registered", hubId: this.hubId });
+		this.writeSession(conn, { t: "registered", hubId: this.hubId, features: [REMOTE_FEATURE_INLINE] });
 		if (summary.kind !== "subagent") this.clearTransferred(summary.sessionId);
 
 		if (spawnId) {
@@ -3373,12 +3415,163 @@ export class Hub {
 		} else if (event.type === "item.upsert" && isObject(event.item) && event.item.kind === "assistant") {
 			const item = event.item as Record<string, unknown>;
 			entry.lastAssistant = { text: str(item.text) ?? "", error: str(item.error) };
+		} else if (event.type === "inline.frame" || event.type === "inline.end") {
+			this.onInlineEvent(entry, event);
+			return;
 		}
 		const sid = entry.summary.sessionId;
 		const frame = JSON.stringify({ t: "session.event", sessionId: sid, event } satisfies HubFrame);
 		for (const client of this.clients) {
 			if (client.deviceId && client.subs.get(sid) === "active") client.ws.send(frame);
 		}
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Inline displays (docs/remote-protocol.md, "Inline displays")
+	// ----------------------------------------------------------------------------------------
+
+	/**
+	 * A session's running inline display drew (`inline.frame`, usually its whole screen) or ended. The hub keeps
+	 * the screen, sends apps with `inline` only the rows that changed (a whole screen when the size changed),
+	 * numbers the frames per display (`seq`), and never sends a frame over INLINE_MAX_FRAME_BYTES: colors are
+	 * stripped first, then the frame is skipped and the next one is whole.
+	 */
+	private onInlineEvent(entry: SessionEntry, event: LiveEvent): void {
+		const sid = entry.summary.sessionId;
+		const toolCallId = isObject(event) ? str((event as Record<string, unknown>).toolCallId) : undefined;
+		if (!toolCallId || toolCallId.length > 256) return;
+		if (event.type === "inline.end") {
+			if (!entry.inline?.delete(toolCallId)) return;
+			if (entry.inline.size === 0) entry.inline = undefined;
+			this.sendInline(sid, { type: "inline.end", toolCallId });
+			return;
+		}
+		if (event.type !== "inline.frame") return;
+		const next = parseInlineFrame(event);
+		if (!next) return;
+		const screens = entry.inline ?? new Map<string, InlineScreen>();
+		const previous = screens.get(toolCallId);
+		if (!previous && screens.size >= MAX_INLINE_PER_SESSION) return;
+		const resized = !previous || previous.cols !== next.cols || previous.rows !== next.rows;
+		const base = resized || next.full ? new Array<string>(next.rows).fill("") : [...(previous?.lines ?? [])];
+		for (const [row, text] of next.lines) base[row] = text;
+		const screen: InlineScreen = {
+			cols: next.cols,
+			rows: next.rows,
+			lines: base,
+			...(next.title ? { title: next.title } : {}),
+			...(next.interactive ? { interactive: true } : {}),
+			sizing: next.sizing,
+			...(next.cursor ? { cursor: next.cursor } : {}),
+			seq: previous?.seq ?? 0,
+		};
+		screens.set(toolCallId, screen);
+		entry.inline = screens;
+		const whole = resized || previous?.stale === true;
+		const changed: [number, string][] = [];
+		for (let row = 0; row < screen.rows; row++) {
+			if (whole || previous?.lines[row] !== screen.lines[row]) changed.push([row, screen.lines[row]]);
+		}
+		const sameMeta =
+			!whole &&
+			previous?.title === screen.title &&
+			previous?.interactive === screen.interactive &&
+			previous?.sizing === screen.sizing &&
+			JSON.stringify(previous?.cursor ?? null) === JSON.stringify(screen.cursor ?? null);
+		if (changed.length === 0 && sameMeta) return;
+		screen.seq += 1;
+		const frame = inlineFrameOf(toolCallId, screen, changed, whole);
+		if (!frame) {
+			screen.stale = true;
+			return;
+		}
+		this.sendInline(sid, frame);
+	}
+
+	/** An inline event to every app subscribed to `sid` that understands `inline`. */
+	private sendInline(sid: string, event: LiveEvent): void {
+		const frame = JSON.stringify({ t: "session.event", sessionId: sid, event } satisfies HubFrame);
+		for (const client of this.clients) {
+			if (client.deviceId && client.subs.get(sid) === "active" && client.features.has(REMOTE_FEATURE_INLINE)) {
+				client.ws.send(frame);
+			}
+		}
+	}
+
+	private sendInlineKeyframe(client: AppClient, sid: string, toolCallId: string, screen: InlineScreen): void {
+		const rows = screen.lines.map((line, row): [number, string] => [row, line]);
+		const event = inlineFrameOf(toolCallId, screen, rows, true);
+		if (event) this.send(client, { t: "session.event", sessionId: sid, event });
+	}
+
+	/**
+	 * `session.inline.input`: keys (`data`), a new size (`cols` + `rows`, phone-sized displays only) or a whole
+	 * screen again (`refresh`) for a running inline display.
+	 */
+	private inlineInput(client: AppClient, t: string, re: string, f: Record<string, unknown>): void {
+		const sid = this.requireSession(client, t, re, f);
+		if (!sid) return;
+		const toolCallId = str(f.toolCallId);
+		if (!toolCallId || toolCallId.length > 256) {
+			this.fail(client, t, re, { code: "bad_request", message: "toolCallId is required" });
+			return;
+		}
+		const args: InlineInputArgs = { toolCallId };
+		if (f.data !== undefined) {
+			if (typeof f.data !== "string" || f.data.length === 0 || f.data.length > INLINE_MAX_INPUT) {
+				this.fail(client, t, re, {
+					code: "bad_request",
+					message: `data must be a non-empty string of at most ${INLINE_MAX_INPUT} characters`,
+				});
+				return;
+			}
+			args.data = f.data;
+		}
+		if (f.cols !== undefined || f.rows !== undefined) {
+			const cols = f.cols;
+			const rows = f.rows;
+			if (
+				!Number.isInteger(cols) ||
+				!Number.isInteger(rows) ||
+				(cols as number) < INLINE_MIN_COLUMNS ||
+				(cols as number) > INLINE_MAX_COLUMNS ||
+				(rows as number) < INLINE_MIN_ROWS ||
+				(rows as number) > INLINE_MAX_ROWS
+			) {
+				this.fail(client, t, re, {
+					code: "bad_request",
+					message: `cols and rows must be integers in ${INLINE_MIN_COLUMNS}..${INLINE_MAX_COLUMNS} and ${INLINE_MIN_ROWS}..${INLINE_MAX_ROWS}`,
+				});
+				return;
+			}
+			args.cols = cols as number;
+			args.rows = rows as number;
+		}
+		const refresh = f.refresh === true;
+		if (args.data === undefined && args.cols === undefined && !refresh) {
+			this.fail(client, t, re, { code: "bad_request", message: "data, cols and rows, or refresh is required" });
+			return;
+		}
+		const screen = this.sessions.get(sid)?.inline?.get(toolCallId);
+		if (!screen) {
+			this.fail(client, t, re, { code: "not_found", message: `no running inline display ${toolCallId}` });
+			return;
+		}
+		const keyframe = () => {
+			const current = this.sessions.get(sid)?.inline?.get(toolCallId);
+			if (refresh && current && client.subs.get(sid) === "active" && client.features.has(REMOTE_FEATURE_INLINE)) {
+				this.sendInlineKeyframe(client, sid, toolCallId, current);
+			}
+		};
+		if (args.data === undefined && args.cols === undefined) {
+			this.sendAck(client, re);
+			keyframe();
+			return;
+		}
+		this.forward(client, t, re, sid, { op: "inline", args }, () => {
+			this.sendAck(client, re);
+			keyframe();
+		});
 	}
 
 	// ----------------------------------------------------------------------------------------
@@ -4145,4 +4338,73 @@ function parseImages(value: unknown): PromptImage[] | undefined | null {
 		images.push({ mimeType: item.mimeType, data: item.data });
 	}
 	return images;
+}
+
+/** An `inline.frame` from a session, checked: sizes in range, rows in the screen, nothing oversized. */
+export function parseInlineFrame(value: unknown): Omit<InlineLiveFrame, "seq" | "toolCallId"> | undefined {
+	if (!isObject(value)) return undefined;
+	const { cols, rows, lines } = value;
+	if (!Number.isInteger(cols) || !Number.isInteger(rows) || !Array.isArray(lines)) return undefined;
+	const c = cols as number;
+	const r = rows as number;
+	if (c < 1 || c > INLINE_MAX_COLUMNS || r < 1 || r > INLINE_MAX_ROWS) return undefined;
+	const parsed: [number, string][] = [];
+	for (const line of lines) {
+		if (!Array.isArray(line) || line.length !== 2) return undefined;
+		const [row, text] = line as unknown[];
+		if (!Number.isInteger(row) || (row as number) < 0 || (row as number) >= r) return undefined;
+		if (typeof text !== "string" || text.length > MAX_INLINE_ROW_CHARS) return undefined;
+		parsed.push([row as number, text]);
+	}
+	const title = typeof value.title === "string" ? value.title.replace(/[\r\n\t]+/g, " ").slice(0, 200) : undefined;
+	const cursor = value.cursor;
+	const validCursor =
+		Array.isArray(cursor) &&
+		cursor.length === 2 &&
+		Number.isInteger(cursor[0]) &&
+		Number.isInteger(cursor[1]) &&
+		cursor[0] >= 0 &&
+		cursor[0] < r &&
+		cursor[1] >= 0 &&
+		cursor[1] <= c;
+	return {
+		type: "inline.frame",
+		cols: c,
+		rows: r,
+		lines: parsed,
+		...(value.full === true ? { full: true } : {}),
+		...(title?.trim() ? { title } : {}),
+		...(value.interactive === true ? { interactive: true } : {}),
+		sizing: value.sizing === "phone" ? "phone" : "terminal",
+		...(validCursor ? { cursor: [cursor[0], cursor[1]] as [number, number] } : {}),
+	};
+}
+
+/**
+ * The `inline.frame` apps get for `screen` with `rows` changed (`full`: all of them). Over INLINE_MAX_FRAME_BYTES
+ * its colors are stripped; still over, undefined (the caller skips it).
+ */
+export function inlineFrameOf(
+	toolCallId: string,
+	screen: Pick<InlineLiveFrame, "cols" | "rows" | "title" | "interactive" | "sizing" | "cursor" | "seq">,
+	rows: [number, string][],
+	full: boolean,
+): InlineLiveFrame | undefined {
+	const build = (lines: [number, string][]): InlineLiveFrame => ({
+		type: "inline.frame",
+		toolCallId,
+		seq: screen.seq,
+		cols: screen.cols,
+		rows: screen.rows,
+		lines,
+		...(full ? { full: true } : {}),
+		...(screen.title ? { title: screen.title } : {}),
+		...(screen.interactive ? { interactive: true } : {}),
+		sizing: screen.sizing,
+		...(screen.cursor ? { cursor: screen.cursor } : {}),
+	});
+	const frame = build(rows);
+	if (Buffer.byteLength(JSON.stringify(frame), "utf8") <= INLINE_MAX_FRAME_BYTES) return frame;
+	const plain = build(rows.map(([row, text]): [number, string] => [row, text.replace(SGR_PATTERN, "")]));
+	return Buffer.byteLength(JSON.stringify(plain), "utf8") <= INLINE_MAX_FRAME_BYTES ? plain : undefined;
 }

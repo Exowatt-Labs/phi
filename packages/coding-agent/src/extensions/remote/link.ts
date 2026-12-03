@@ -24,6 +24,8 @@ export interface LinkLike {
 	readonly connected: boolean;
 	/** Whether a `register` already went out on the current connection (the hub expects it first). */
 	readonly registered?: boolean;
+	/** `registered.features` of the hub on the current connection (empty before it answers, or for older hubs). */
+	readonly hubFeatures?: ReadonlySet<string>;
 	send(frame: SessionToHub, options?: SendOptions): void;
 }
 
@@ -82,6 +84,7 @@ export class HubLink implements LinkLike {
 	private queueBytes = 0;
 	private waitingDrain = false;
 	private dropped = false;
+	private features: ReadonlySet<string> = new Set();
 
 	constructor(options: HubLinkOptions) {
 		this.socketPath = options.socketPath;
@@ -99,6 +102,10 @@ export class HubLink implements LinkLike {
 
 	get registered(): boolean {
 		return this.isConnected && this.registeredHere;
+	}
+
+	get hubFeatures(): ReadonlySet<string> {
+		return this.isConnected ? this.features : new Set();
 	}
 
 	get started(): boolean {
@@ -304,6 +311,7 @@ export class HubLink implements LinkLike {
 			if (this.socket === socket) {
 				this.socket = undefined;
 				this.isConnected = false;
+				this.features = new Set();
 				this.resetQueue();
 			}
 			this.connecting = false;
@@ -330,6 +338,10 @@ export class HubLink implements LinkLike {
 		}
 		if (!frame || typeof frame !== "object" || typeof (frame as { t?: unknown }).t !== "string") return;
 		const typed = frame as HubToSession;
+		if (typed.t === "registered") {
+			const features = Array.isArray(typed.features) ? typed.features : [];
+			this.features = new Set(features.filter((feature): feature is string => typeof feature === "string"));
+		}
 		if (typed.t === "bye") {
 			this.blockedByBye = true;
 			try {

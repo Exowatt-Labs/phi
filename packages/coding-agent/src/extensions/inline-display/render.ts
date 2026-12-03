@@ -29,6 +29,12 @@ export interface InlineDisplayDetails {
 	interactive?: boolean;
 	/** Rows were dropped to stay within the cap. */
 	truncated?: boolean;
+	/**
+	 * An animated Contract, captured for phi remote (the terminal paints `ansi` only): frames in order, each in the
+	 * format of `ansi`, played in a loop every `frameMs`.
+	 */
+	frames?: string[];
+	frameMs?: number;
 }
 
 /** Rows painted while the tool block is collapsed; the rest is behind the expand key. */

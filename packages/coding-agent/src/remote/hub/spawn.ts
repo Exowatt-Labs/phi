@@ -12,7 +12,7 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isValidThinkingLevel } from "../../cli/args.ts";
-import { type RemoteError, THREAD_ENV_KEYS, THREAD_ENV_PREFIXES } from "../protocol.ts";
+import { REMOTE_INLINE_ENV, type RemoteError, THREAD_ENV_KEYS, THREAD_ENV_PREFIXES } from "../protocol.ts";
 import type { RotatingLog } from "./files.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
 
@@ -67,6 +67,8 @@ const INHERITED_SESSION_ENV = [
 	"PHI_REMOTE",
 	"PHI_REMOTE_SPAWN_ID",
 	"PHI_REMOTE_SERVICE",
+	// Set per child, for a phone that shows inline displays (`spawn({ inline })`).
+	REMOTE_INLINE_ENV,
 	// /no-optmem belongs to one session: a hub started from a read-only session must not make every
 	// session it starts read-only. The control wire sets it per thread (`filterThreadEnv`).
 	"PHI_NO_OPTMEM",
@@ -406,14 +408,19 @@ export class HeadlessManager {
 	/**
 	 * Start a headless child in `options.cwd`. `options.env` (control wire) passes through
 	 * `filterThreadEnv` and is merged after `cleanChildEnv`, so it can set thread variables but never
-	 * the spawn id or anything outside the thread allowlist.
+	 * the spawn id or anything outside the thread allowlist. `options.inline`: started for an app that shows
+	 * inline displays, so the session offers `inline_display` for the phone (`PHI_REMOTE_INLINE=1`).
 	 */
-	spawn(options: SpawnArgsOptions & { cwd: string; env?: Record<string, string> }): HeadlessChild {
+	spawn(options: SpawnArgsOptions & { cwd: string; env?: Record<string, string>; inline?: boolean }): HeadlessChild {
 		const spawnId = randomUUID();
 		const args = buildSpawnArgs(this.invocation, options);
 		const proc = spawn(this.invocation.command, args, {
 			cwd: options.cwd,
-			env: { ...cleanChildEnv(this.env, spawnId), ...filterThreadEnv(options.env) },
+			env: {
+				...cleanChildEnv(this.env, spawnId),
+				...filterThreadEnv(options.env),
+				...(options.inline ? { [REMOTE_INLINE_ENV]: "1" } : {}),
+			},
 			stdio: ["pipe", "pipe", "pipe"],
 			// Own process group: a Ctrl-C at the hub's terminal must not kill sessions mid-write; the
 			// hub ends them itself. Their stdin is our pipe, so they still exit if the hub dies.

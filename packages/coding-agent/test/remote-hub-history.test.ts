@@ -219,7 +219,7 @@ describe("capability", () => {
 			hubId: hub!.hubId,
 			hubVersion: "9.9.9",
 			protocol: 1,
-			features: ["history", "overseer", "waits", "commandsUsage", "transfer", "queue", "questions"],
+			features: ["history", "overseer", "waits", "commandsUsage", "transfer", "queue", "questions", "inline"],
 		});
 		// Everything an old app does still works the same.
 		const session = await connectSession();
@@ -236,6 +236,7 @@ describe("capability", () => {
 			"transfer",
 			"queue",
 			"questions",
+			"inline",
 		]);
 	});
 });
