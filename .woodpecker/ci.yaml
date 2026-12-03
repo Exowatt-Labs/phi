@@ -4,6 +4,10 @@
 # `$$` escapes `$` for Woodpecker. Docs: https://cicd.docs.exowatt.com/roadrunner/
 labels:
   tier: "0"
+  # Lab engine VMs only (2026-12-03): this suite asserts native process semantics (spawn ENOENT,
+  # /proc/<pid>/exe) that the office Mac mini's amd64-under-Rosetta engine VM cannot give. The mini's
+  # agents carry no engine-<vmid> key, so this label keeps it on VM 153, else 154.
+  engine-153: prefer
 when:
   - event: pull_request
   - event: [push, manual]
