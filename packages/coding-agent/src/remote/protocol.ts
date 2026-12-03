@@ -37,6 +37,12 @@ export const REMOTE_FEATURE_TRANSFER = "transfer";
 /** Hub capability: answers `commands.usage` (docs/remote-protocol.md, "Command usage"). */
 export const REMOTE_HOST_FEATURE_COMMANDS_USAGE = "commandsUsage";
 /**
+ * Hub capability: `models` replies (with and without a session) carry `ModelInfo.usage` for every
+ * model used on this machine in the last 60 days, and `ModelInfo.hidden` on duplicate entries
+ * (docs/remote-protocol.md, "Model usage"). Without it the app cannot tell "unused" from "unknown".
+ */
+export const REMOTE_HOST_FEATURE_MODELS_USAGE = "modelsUsage";
+/**
  * Hub capability: forwards `session.prompt.clientId`, the prompt ack's `queued` / `queueId`,
  * `session.sendNow` and `session.unqueue` (docs/remote-protocol.md, "Queued messages"). A session
  * supports them when its summary carries `queue`.
@@ -650,11 +656,32 @@ export type LiveEvent =
 	| InlineLiveFrame
 	| InlineLiveEnd;
 
+/**
+ * `ModelInfo.usage` (feature `modelsUsage`): this model's responses in the stored sessions on this
+ * machine over the last 60 days (subagent transcripts excluded), counted by `provider/id`.
+ */
+export interface ModelUsage {
+	/** Assistant responses. */
+	uses: number;
+	/** Sessions with at least one response. */
+	sessions: number;
+	/** Epoch ms of the newest response. */
+	lastUsedAt: number;
+}
+
 export interface ModelInfo {
 	provider: string;
 	id: string;
 	name: string;
 	reasoning: boolean;
+	/** Feature `modelsUsage`: absent = not used in the last 60 days. */
+	usage?: ModelUsage;
+	/**
+	 * Feature `modelsUsage`: a duplicate of another listed entry of the same provider (a regional
+	 * inference-profile copy such as `eu.anthropic.claude-…`, or a dated snapshot of a listed alias).
+	 * Still a valid model; pickers list it only in search.
+	 */
+	hidden?: true;
 }
 
 export interface ModelsPayload {

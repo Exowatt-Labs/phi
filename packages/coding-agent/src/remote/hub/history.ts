@@ -222,6 +222,22 @@ export interface IndexedSession {
 
 /** Command invocations kept per session file (a session rarely has more than a few dozen). */
 const MAX_INVOCATIONS_PER_FILE = 2000;
+/** Distinct `provider/model` keys counted per session file (a session rarely uses more than a few). */
+const MAX_MODELS_PER_FILE = 64;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Responses of one model in one session file: per UTC day (epoch days), and the newest. */
+interface ModelUseRecord {
+	days: Map<number, number>;
+	lastAt: number;
+}
+
+/** `history.modelUsage` entry: responses, sessions and newest response of one `provider/model`. */
+export interface ModelUseCount {
+	uses: number;
+	sessions: number;
+	lastUsedAt: number;
+}
 const SLASH_RE = /^\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,99})(?=\s|$)/;
 const SKILL_BLOCK_RE = /^<skill name="([^"\\]{1,100})"/;
 
@@ -260,6 +276,8 @@ class SessionScan implements LineSink {
 	text = "";
 	/** Slash commands / skills the user invoked: name and epoch ms. */
 	invocations: { name: string; at: number }[] = [];
+	/** Assistant responses by `provider/model`. */
+	modelUses = new Map<string, ModelUseRecord>();
 
 	want(prefix: Buffer): boolean {
 		if (!this.header) return !this.notSession;
@@ -323,6 +341,12 @@ class SessionScan implements LineSink {
 					if (line) this.preview = line;
 					if (typeof assistant.provider === "string" && typeof assistant.model === "string") {
 						this.model = { provider: assistant.provider, id: assistant.model };
+						const ts = (entry as { timestamp?: unknown }).timestamp;
+						const at = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
+						this.countModel(
+							`${assistant.provider}/${assistant.model}`,
+							Number.isFinite(at) ? at : this.lastEntryAt,
+						);
 					}
 					this.addText(contentParts(assistant.content).text);
 				}
@@ -331,6 +355,19 @@ class SessionScan implements LineSink {
 			default:
 				return;
 		}
+	}
+
+	private countModel(key: string, at: number): void {
+		if (!at) return;
+		let record = this.modelUses.get(key);
+		if (!record) {
+			if (this.modelUses.size >= MAX_MODELS_PER_FILE) return;
+			record = { days: new Map(), lastAt: 0 };
+			this.modelUses.set(key, record);
+		}
+		const day = Math.floor(at / DAY_MS);
+		record.days.set(day, (record.days.get(day) ?? 0) + 1);
+		if (at > record.lastAt) record.lastAt = at;
 	}
 
 	private touch(timestamp: unknown): void {
@@ -479,6 +516,34 @@ export class SessionHistoryIndex {
 					current.uses++;
 					if (at > current.lastUsedAt) current.lastUsedAt = at;
 				} else usage.set(name, { uses: 1, lastUsedAt: at });
+			}
+		}
+		return usage;
+	}
+
+	/**
+	 * Assistant responses since `since` (epoch ms, counted by UTC day) across every indexed session
+	 * file except subagent runs, by `provider/model`: responses, sessions and the newest response. No
+	 * refresh; call `fresh` first.
+	 */
+	modelUsage(since: number): Map<string, ModelUseCount> {
+		const sinceDay = Math.floor(since / DAY_MS);
+		const usage = new Map<string, ModelUseCount>();
+		for (const record of this.files.values()) {
+			const scan = record.scan;
+			if (!scan.header || scan.notSession || scan.modelUses.size === 0) continue;
+			const marker = (scan.header as { subagent?: unknown }).subagent;
+			if (marker !== undefined && marker !== null && marker !== false) continue;
+			for (const [key, use] of scan.modelUses) {
+				let uses = 0;
+				for (const [day, count] of use.days) if (day >= sinceDay) uses += count;
+				if (uses === 0) continue;
+				const current = usage.get(key);
+				if (current) {
+					current.uses += uses;
+					current.sessions++;
+					if (use.lastAt > current.lastUsedAt) current.lastUsedAt = use.lastAt;
+				} else usage.set(key, { uses, sessions: 1, lastUsedAt: use.lastAt });
 			}
 		}
 		return usage;

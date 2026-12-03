@@ -118,7 +118,7 @@ current tool call, like pressing Enter while phi works). `followUp` queues it un
 | `session.snapshot` | `re`, `sessionId`, `items: TranscriptItem[]` (oldest → newest), `hasMore`, `state: LiveState` |
 | `session.history` | `re`, `sessionId`, `items`, `hasMore` |
 | `session.event` | `sessionId`, `event: LiveEvent` |
-| `models` | `re`, `models: { provider, id, name, reasoning: boolean }[]`, `current?: { provider, id }`, `thinkingLevel?`, `thinkingLevels: string[]` |
+| `models` | `re`, `models: { provider, id, name, reasoning: boolean, usage?, hidden? }[]`, `current?: { provider, id }`, `thinkingLevel?`, `thinkingLevels: string[]` (`usage`, `hidden`: see [Model usage](#model-usage-v1-addition)) |
 | `cwds` | `re`, `cwds: string[]` (most recent first, from live + recent sessions, existing dirs only) |
 | `commands` | `re`, `sessionId`, `commands: CommandInfo[]` (see [Slash commands](#slash-commands-v1-addition)) |
 | `sessions.past` | `re`, `sessions: PastSession[]`, `nextCursor?`, `indexing?` (see [Session history](#session-history-v1-addition)) |
@@ -950,6 +950,42 @@ order its quick actions by real use.
 - Sorted by `uses` descending, then `lastUsedAt`; at most 300 items. Cached for 10 minutes.
 - `indexing: true`: the session history index was still building and the counts are partial; ask
   again later.
+
+## Model usage (v1 addition)
+
+Additive to protocol v1 (`welcome.host.features` includes `"modelsUsage"`). Every `models` reply,
+with or without a `sessionId`, carries two optional fields per model so the app can order its model
+picker by real use and leave duplicates out of it. No new request; older apps ignore the fields.
+
+```ts
+interface ModelInfo {
+  provider: string; id: string; name: string; reasoning: boolean;
+  /** Absent: not used on this machine in the last 60 days. */
+  usage?: { uses: number; sessions: number; lastUsedAt: number };
+  /** A duplicate of another listed entry of the same provider; still valid everywhere. */
+  hidden?: true;
+}
+```
+
+- `usage`: assistant responses (`uses`) and sessions with at least one response (`sessions`) by that
+  exact `provider/id` in every stored session on this machine (subagent transcripts excluded) over
+  the last 60 days, counted by UTC day; `lastUsedAt` is the newest response, epoch ms. Folded from
+  the session history index (no extra file reads), cached for 10 minutes. A reply waits at most
+  1.5 s for the index; while the first build is still running the counts are partial (and not
+  cached).
+- `hidden`: entries a picker should list only when searching:
+  - regional inference-profile copies (`us.` / `eu.` / `apac.` / `au.` / `jp.` / `ca.` / `in.` /
+    `us-gov.` / `global.` + `vendor.model`, e.g. Bedrock's `eu.anthropic.claude-opus-5-5`): of one
+    provider's copies of a model one stays listed, the most used, else the one for the hub's
+    `AWS_REGION` (`us-*` → `us.`, `eu-*` → `eu.`, ...; `us.` when unset), else `global.`, else the
+    unprefixed id;
+  - dated snapshots (`claude-haiku-4-5-20251001`, `gpt-4o-2024-08-06`) when the same provider lists
+    the undated alias (or `<alias>-latest`).
+
+  A model with `usage`, and the reply's `current` model, is never hidden. `session.setModel` and
+  `session.spawn` accept hidden models like any other.
+- Without the feature (older hubs) the app cannot tell "unused" from "unknown" and ranks by its own
+  pick history only.
 
 ## Transfer (v1 addition)
 

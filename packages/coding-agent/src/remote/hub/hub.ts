@@ -54,6 +54,7 @@ import {
 	type InlineInputArgs,
 	type InlineLiveFrame,
 	type LiveEvent,
+	type ModelsPayload,
 	type OverseerBoardData,
 	type PairInfo,
 	type PastSession,
@@ -70,6 +71,7 @@ import {
 	REMOTE_HOST_FEATURE_COMMANDS_USAGE,
 	REMOTE_HOST_FEATURE_HISTORY,
 	REMOTE_HOST_FEATURE_MAIL,
+	REMOTE_HOST_FEATURE_MODELS_USAGE,
 	REMOTE_HOST_FEATURE_OVERSEER,
 	REMOTE_HOST_FEATURE_QUESTIONS,
 	REMOTE_HOST_FEATURE_QUEUE,
@@ -123,6 +125,7 @@ import {
 	UnknownItemError,
 } from "./history.ts";
 import { createHttpLiteServer, type HttpHead, type HttpReply, type HttpRequest } from "./http.ts";
+import { decorateModels, ModelUsageCache } from "./model-usage.ts";
 import { type ModelCatalog, PhiModelCatalog } from "./models.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
 import { displayHostname, isTailscaleIPv4, lookupMagicDnsName, pairingUrls, tailscaleIPv4s } from "./network.ts";
@@ -676,6 +679,7 @@ export class Hub {
 	private readonly history: SessionHistoryIndex;
 	private readonly overseers: OverseerIndex;
 	private readonly commandUsage: CommandUsageCache;
+	private readonly modelUsage: ModelUsageCache;
 	/** `session.transfer`s by session id. */
 	private readonly transfers = new Map<string, TransferState>();
 	private transferSeq = 0;
@@ -719,6 +723,7 @@ export class Hub {
 			log: (line) => this.log(line),
 		});
 		this.commandUsage = new CommandUsageCache(this.history);
+		this.modelUsage = new ModelUsageCache(this.history);
 		this.overseers = new OverseerIndex({
 			// Next to the sessions folder (both live in the agent dir; tests point sessionsDir at a temp dir).
 			dir:
@@ -1504,6 +1509,7 @@ export class Hub {
 					REMOTE_HOST_FEATURE_OVERSEER,
 					REMOTE_HOST_FEATURE_WAITS,
 					REMOTE_HOST_FEATURE_COMMANDS_USAGE,
+					REMOTE_HOST_FEATURE_MODELS_USAGE,
 					REMOTE_FEATURE_TRANSFER,
 					REMOTE_HOST_FEATURE_QUEUE,
 					REMOTE_HOST_FEATURE_QUESTIONS,
@@ -1741,7 +1747,7 @@ export class Hub {
 				if (f.sessionId === undefined || f.sessionId === null) {
 					// New-thread screen: the machine's models and the user's defaults.
 					this.models.list().then(
-						(payload) => this.send(client, { t: "models", re: id, ...payload }),
+						(payload) => this.sendModels(client, id, payload),
 						(error: unknown) =>
 							this.sendError(
 								client,
@@ -1756,9 +1762,7 @@ export class Hub {
 				if (!sid) return;
 				this.forward(client, t, id, sid, { op: "models", args: {} }, (data) => {
 					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
-					this.send(client, {
-						t: "models",
-						re: id,
+					this.sendModels(client, id, {
 						models: Array.isArray(d.models) ? (d.models as never[]) : [],
 						...(isObject(d.current) ? { current: d.current as { provider: string; id: string } } : {}),
 						...(typeof d.thinkingLevel === "string" ? { thinkingLevel: d.thinkingLevel } : {}),
@@ -1893,6 +1897,30 @@ export class Hub {
 			return undefined;
 		}
 		return sid;
+	}
+
+	/**
+	 * A `models` reply with feature `modelsUsage` (`usage`, `hidden`; model-usage.ts). Usage never
+	 * fails the reply: without it the models go out undecorated.
+	 */
+	private sendModels(client: AppClient, re: string, payload: ModelsPayload): void {
+		void this.modelUsage
+			.get()
+			.catch(() => undefined)
+			.then((usage) => {
+				let reply = payload;
+				if (usage) {
+					try {
+						const models = payload.models.filter(
+							(m) => isObject(m) && typeof m.provider === "string" && typeof m.id === "string",
+						);
+						reply = decorateModels({ ...payload, models }, usage);
+					} catch {
+						// undecorated
+					}
+				}
+				this.send(client, { t: "models", re, ...reply });
+			});
 	}
 
 	/** Forward `op` to the session; on failure reply in the frame's shape, on success call `onOk`. */
