@@ -188,6 +188,76 @@ export interface WaitView {
 	result?: string;
 }
 
+/**
+ * `questions`: sessions report the questions they wait on (`SessionSummary.questions`,
+ * `LiveState.questions`), the hub forwards `session.answer`, and `questionnaire` tool items carry
+ * their answers (docs/remote-protocol.md, "Questions").
+ */
+export const REMOTE_HOST_FEATURE_QUESTIONS = "questions";
+
+export interface PendingQuestionOption {
+	label: string;
+	/** One line under the label: what picking it means. */
+	description?: string;
+}
+
+/** One question of a `PendingQuestion`. */
+export interface PendingQuestionItem {
+	/** The question; may span lines. */
+	question: string;
+	/** Short label, ≤ 24 chars ("Scope"; "Q2" when the agent gave none). */
+	header: string;
+	/** The choices, in order. Empty: a free-text question. */
+	options: PendingQuestionOption[];
+	/** Several options may be checked. */
+	multiSelect: boolean;
+	/** The user may type their own answer ("Other…"). Always true for a free-text question. */
+	allowOther: boolean;
+	/** Hint for the text field (`input` dialogs). */
+	placeholder?: string;
+}
+
+/**
+ * Something a session waits on the user to answer: the `questionnaire` tool's form, or an extension's
+ * `select` / `confirm` / `input` dialog. Shown in the terminal and on the phone at once; the first
+ * answer wins and the question leaves the list. A headless session spawned by the hub has no
+ * terminal, so only the phone can answer it.
+ */
+export interface PendingQuestion {
+	/** Process-local, e.g. "k3"; stable while pending, never reused by that process. */
+	id: string;
+	kind: "questionnaire" | "select" | "confirm" | "input";
+	/** Heading: the questionnaire's `title`, a confirm dialog's title. */
+	title?: string;
+	/** At least one; exactly one for `select`, `confirm` (options "Yes", "No") and `input` (free text). */
+	questions: PendingQuestionItem[];
+	/** Epoch ms (session host clock). */
+	askedAt: number;
+	/** `questionnaire`: the tool call that asked (the transcript tool item's `toolCallId`). */
+	toolCallId?: string;
+	/** The dialog closes on its own, unanswered, at this time (epoch ms, session host clock). */
+	expiresAt?: number;
+}
+
+/**
+ * One answer of `session.answer` and of a questionnaire result: the checked option labels (option
+ * order) and the typed text. `null` (or a missing entry) = unanswered.
+ */
+export interface QuestionAnswer {
+	selected: string[];
+	other?: string;
+}
+
+/** `TranscriptItem.questionnaire`: a finished `questionnaire` call as its tool result stored it. */
+export interface QuestionnaireResultView {
+	/** `cancelled`: the form was closed early (answers then hold what was answered). */
+	status: "finished" | "cancelled";
+	title?: string;
+	questions: Array<{ header: string; question: string; multiSelect?: true }>;
+	/** Index-aligned with `questions`. */
+	answers: Array<QuestionAnswer | null>;
+}
+
 /** One stored phi session in `sessions.past` (newest `modifiedAt` first). */
 export interface PastSession {
 	/** phi session id (the session file header id). */
@@ -367,6 +437,11 @@ export interface SessionSummary {
 	 * only when the board does (clients tick clocks locally). Additive.
 	 */
 	waits?: WaitView[];
+	/**
+	 * Questions the session waits on the user to answer, oldest first. Always present (`[]` when none)
+	 * on sessions that support answering from the phone; absent on older ones. Additive.
+	 */
+	questions?: PendingQuestion[];
 }
 
 /** `SessionSummary.overseer`: the overseer that owns this session (a "thread"). */
@@ -414,6 +489,8 @@ export interface LiveState {
 	waits?: WaitView[];
 	/** Same as `SessionSummary.queue`. Additive. */
 	queue?: QueuedMessage[];
+	/** Same as `SessionSummary.questions`. Additive. */
+	questions?: PendingQuestion[];
 }
 
 export type TranscriptItem =
@@ -452,6 +529,8 @@ export type TranscriptItem =
 			/** Text, truncated to ~8 KB (head + tail). */
 			output?: string;
 			outputTruncated?: boolean;
+			/** `questionnaire` calls with a result: the questions and answers it stored. Additive. */
+			questionnaire?: QuestionnaireResultView;
 	  }
 	| { id: string; ts: number; kind: "note"; label?: string; text: string };
 
@@ -509,6 +588,8 @@ export type SessionOp =
 	/** Ctrl+Enter: take the queue, abort the turn, send the queued messages as one prompt. */
 	| { op: "sendNow"; args: Record<string, never> }
 	| { op: "unqueue"; args: { queueId: string } }
+	/** Answer (or cancel) a `PendingQuestion`; `answers` index-aligned with its questions. */
+	| { op: "answer"; args: { questionId: string; answers?: Array<QuestionAnswer | null>; cancel?: true } }
 	| { op: "abort"; args: Record<string, never> }
 	| { op: "models"; args: Record<string, never> }
 	| { op: "setModel"; args: { provider: string; modelId: string } }

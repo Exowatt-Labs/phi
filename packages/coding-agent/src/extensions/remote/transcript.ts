@@ -22,7 +22,7 @@
 
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "../../core/session-manager.ts";
-import type { TranscriptItem, WaitView } from "../../remote/protocol.ts";
+import type { QuestionAnswer, QuestionnaireResultView, TranscriptItem, WaitView } from "../../remote/protocol.ts";
 import { OVERSEER_BOARD_ENTRY } from "../overseer/types.ts";
 import { MAX_UNANSWERED_HEARTBEATS, WAITING_HEARTBEAT_MESSAGE, type Wait } from "../waiting/state.ts";
 
@@ -276,6 +276,53 @@ export interface ToolState {
 	status: ToolItem["status"];
 	/** Result (or partial result) content: `(TextContent | ImageContent)[]`. */
 	content?: unknown;
+	/** The result's `details` (read for `questionnaire` calls). */
+	details?: unknown;
+}
+
+const QUESTIONNAIRE_MAX_QUESTIONS = 30;
+const QUESTIONNAIRE_MAX_SELECTED = 30;
+const QUESTIONNAIRE_TEXT_MAX = 2000;
+
+function cappedText(value: unknown, max: number): string | undefined {
+	if (typeof value !== "string") return undefined;
+	return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function questionnaireAnswer(value: unknown): QuestionAnswer | null {
+	if (!isPlainObject(value)) return null;
+	const selected = Array.isArray(value.selected)
+		? value.selected
+				.filter((label): label is string => typeof label === "string")
+				.slice(0, QUESTIONNAIRE_MAX_SELECTED)
+				.map((label) => cappedText(label, QUESTIONNAIRE_TEXT_MAX) ?? "")
+		: [];
+	const other = cappedText(value.other, QUESTIONNAIRE_TEXT_MAX);
+	if (selected.length === 0 && other === undefined) return null;
+	return other === undefined ? { selected } : { selected, other };
+}
+
+/** `TranscriptItem.questionnaire` from a questionnaire result's details; undefined when malformed. */
+export function questionnaireView(details: unknown): QuestionnaireResultView | undefined {
+	if (!isPlainObject(details)) return undefined;
+	const { status, questions: rawQuestions, answers } = details;
+	if (!Array.isArray(rawQuestions) || !Array.isArray(answers)) return undefined;
+	if (status !== "finished" && status !== "cancelled") return undefined;
+	const questions: QuestionnaireResultView["questions"] = [];
+	for (const raw of rawQuestions.slice(0, QUESTIONNAIRE_MAX_QUESTIONS)) {
+		if (!isPlainObject(raw)) return undefined;
+		const header = cappedText(raw.header, 100);
+		const question = cappedText(raw.question, QUESTIONNAIRE_TEXT_MAX);
+		if (header === undefined || question === undefined) return undefined;
+		questions.push({ header, question, ...(raw.multiSelect === true ? { multiSelect: true as const } : {}) });
+	}
+	const title = cappedText(details.title, 200);
+	return {
+		status,
+		...(title ? { title } : {}),
+		questions,
+		answers: questions.map((_, index) => questionnaireAnswer(answers[index])),
+	};
 }
 
 /**
@@ -295,7 +342,14 @@ export function toolItem(call: ToolCallInfo, assistantTs: number, state: ToolSta
 		...(args !== undefined ? { args } : {}),
 		status: state.status,
 		...toolOutput(state.content),
+		...questionnaireField(call.name, state),
 	};
+}
+
+function questionnaireField(name: string, state: ToolState): { questionnaire?: QuestionnaireResultView } {
+	if (name !== "questionnaire" || state.status !== "ok") return {};
+	const view = questionnaireView(state.details);
+	return view ? { questionnaire: view } : {};
 }
 
 export function toolCallsOf(message: AssistantMessage): ToolCallInfo[] {
@@ -537,6 +591,7 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 							const state = {
 								status: result.isError ? ("error" as const) : ("ok" as const),
 								content: result.content,
+								details: result.details,
 							};
 							items.push(toolItem(call, ts, state, startedAt));
 							continue;

@@ -53,7 +53,15 @@ Like [`inline_display`](inline-display.md), the tool and the `/questionnaire` co
 | The session is not a nested subagent (`PI_SUBAGENT_ID` unset) | Nobody answers a subagent's form. |
 | `PHI_QUESTIONNAIRE` is not `0`, `false`, `off` or `no` | Opt-out for terminal users who do not want it. |
 
-If the session runs without the terminal UI anyway (print or RPC mode), the call fails with a message telling the agent to ask in its reply instead. Answers already stored in a session render in the transcript either way.
+One more case: a headless session started from the [phi remote](remote.md) iPhone app (`PHI_REMOTE_SPAWN_ID` set, not an overseer's thread) offers the tool too, and its form opens on the phone only.
+
+If the session runs without the terminal UI anyway (print or RPC mode, not started from the phone), the call fails with a message telling the agent to ask in its reply instead. Answers already stored in a session render in the transcript either way.
+
+## On your phone (phi remote)
+
+With [phi remote](remote.md) connected, an open form is on the phone as well: a "needs your answer" push, then the same questions as a native sheet in the app (radio buttons, check boxes, "Other…" and free-text fields, a review step). Answer in either place; the first answer wins and closes the form on the other side. Cancel on the phone works like `esc` in the form, keeping the answers given so far. The agent receives exactly the result it would get from the terminal.
+
+Extension dialogs (`ctx.ui.select`, `confirm`, `input`) reach the phone the same way. The wire format is in [the phi remote protocol](remote-protocol.md#questions-v1-addition).
 
 ## `/questionnaire`
 

@@ -49,8 +49,11 @@ import {
 	type OverseerBoardData,
 	type PairInfo,
 	type PastSession,
+	type PendingQuestion,
+	type PendingQuestionItem,
 	type PromptImage,
 	type PromptMode,
+	type QuestionAnswer,
 	type QueuedMessage,
 	REMOTE_DEFAULT_PORT,
 	REMOTE_FEATURE_SUBAGENTS,
@@ -59,6 +62,7 @@ import {
 	REMOTE_HOST_FEATURE_HISTORY,
 	REMOTE_HOST_FEATURE_MAIL,
 	REMOTE_HOST_FEATURE_OVERSEER,
+	REMOTE_HOST_FEATURE_QUESTIONS,
 	REMOTE_HOST_FEATURE_QUEUE,
 	REMOTE_HOST_FEATURE_RELAY,
 	REMOTE_HOST_FEATURE_WAITS,
@@ -282,6 +286,9 @@ interface SessionEntry {
 	pushTimer?: NodeJS.Timeout;
 	/** An app aborted the current run; the coming working → idle must not push. */
 	abortRequested?: boolean;
+	/** Question ids this session has asked (pushed once each; see `notifyQuestions`). */
+	askedIds?: Set<string>;
+	questionTimer?: NodeJS.Timeout;
 	/** `threadCounts` of the last `session.upsert` broadcast ("" when it was not an overseer). */
 	overseerKey?: string;
 }
@@ -380,6 +387,7 @@ const ACK_FRAMES = new Set([
 	"session.prompt",
 	"session.sendNow",
 	"session.unqueue",
+	"session.answer",
 	"session.transfer",
 	"session.transfer.finish",
 	"session.transfer.cancel",
@@ -403,6 +411,7 @@ const SUBAGENT_UNSUPPORTED = new Set([
 	"session.transfer",
 	"session.sendNow",
 	"session.unqueue",
+	"session.answer",
 	"models.list",
 	"session.setModel",
 	"session.setThinking",
@@ -1465,6 +1474,7 @@ export class Hub {
 					REMOTE_HOST_FEATURE_COMMANDS_USAGE,
 					REMOTE_FEATURE_TRANSFER,
 					REMOTE_HOST_FEATURE_QUEUE,
+					REMOTE_HOST_FEATURE_QUESTIONS,
 					...(relay ? [REMOTE_HOST_FEATURE_RELAY, REMOTE_HOST_FEATURE_MAIL] : []),
 				],
 			},
@@ -1626,6 +1636,30 @@ export class Hub {
 					return;
 				}
 				this.forward(client, t, id, sid, { op: "unqueue", args: { queueId } }, () => this.sendAck(client, id));
+				return;
+			}
+			case "session.answer": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				const questionId = str(f.questionId);
+				const answers = f.answers;
+				if (
+					!questionId ||
+					(answers !== undefined && answers !== null && !Array.isArray(answers)) ||
+					(f.cancel !== undefined && typeof f.cancel !== "boolean")
+				) {
+					this.fail(client, t, id, { code: "bad_request", message: "invalid answer" });
+					return;
+				}
+				// The session checks the answers against the question (option labels, one vs. several).
+				const args = {
+					questionId,
+					...(Array.isArray(answers)
+						? { answers: answers.slice(0, MAX_QUESTIONS) as Array<QuestionAnswer | null> }
+						: {}),
+					...(f.cancel === true ? { cancel: true as const } : {}),
+				};
+				this.forward(client, t, id, sid, { op: "answer", args }, () => this.sendAck(client, id));
 				return;
 			}
 			case "commands.usage":
@@ -3060,10 +3094,18 @@ export class Hub {
 			// close). The newest registration wins; the old connection no longer owns it.
 			if (existing.upsertTimer) clearTimeout(existing.upsertTimer);
 			if (existing.pushTimer) clearTimeout(existing.pushTimer);
+			if (existing.questionTimer) clearTimeout(existing.questionTimer);
 			if (existing.conn.sessionId === id) existing.conn.sessionId = undefined;
 		}
 		conn.sessionId = id;
-		const entry: SessionEntry = { conn, summary, status: summary.status, lastUpsertAt: Date.now() };
+		const entry: SessionEntry = {
+			conn,
+			summary,
+			status: summary.status,
+			lastUpsertAt: Date.now(),
+			// Already asked when it (re)registered (a hub restart): pushed before, not again.
+			askedIds: new Set(summary.questions?.map((question) => question.id)),
+		};
 		this.sessions.set(id, entry);
 		if (!existing) this.log(`session ${id} registered (${summary.kind}, ${summary.cwd})`);
 		this.publish(entry);
@@ -3104,6 +3146,7 @@ export class Hub {
 		}
 		if (entry.upsertTimer) clearTimeout(entry.upsertTimer);
 		if (entry.pushTimer) clearTimeout(entry.pushTimer);
+		if (entry.questionTimer) clearTimeout(entry.questionTimer);
 		this.sessions.delete(sessionId);
 		for (const client of this.clients) client.subs.delete(sessionId);
 		if (!isChild) this.log(`session ${sessionId} removed${replacedBy ? ` (replaced by ${replacedBy})` : ""}`);
@@ -3264,6 +3307,10 @@ export class Hub {
 		const waits = sanitizeWaits(value.waits);
 		if (waits) summary.waits = waits;
 		else delete summary.waits;
+		// Pending questions (feature `questions`): well-formed entries only, else absent.
+		const questions = sanitizeQuestions(value.questions);
+		if (questions) summary.questions = questions;
+		else delete summary.questions;
 		return summary;
 	}
 
@@ -3271,6 +3318,7 @@ export class Hub {
 		const before = entry.summary.overseer?.sessionId;
 		entry.summary = summary;
 		this.setStatus(entry, summary.status);
+		this.noteQuestions(entry);
 		this.queueUpsert(entry);
 		if (before && before !== summary.overseer?.sessionId) this.syncOverseer(before);
 		if (summary.overseer) this.syncOverseer(summary.overseer.sessionId);
@@ -3314,6 +3362,12 @@ export class Hub {
 			if (queue && JSON.stringify(queue) !== JSON.stringify(entry.summary.queue ?? null)) {
 				entry.summary = { ...entry.summary, queue };
 				this.queueUpsert(entry);
+			}
+			const questions = sanitizeQuestions(event.state.questions);
+			if (questions && JSON.stringify(questions) !== JSON.stringify(entry.summary.questions ?? null)) {
+				entry.summary = { ...entry.summary, questions };
+				this.queueUpsert(entry);
+				this.noteQuestions(entry);
 			}
 			this.setStatus(entry, status);
 		} else if (event.type === "item.upsert" && isObject(event.item) && event.item.kind === "assistant") {
@@ -3359,6 +3413,60 @@ export class Hub {
 				);
 			}
 		}, this.opts.pushDebounceMs ?? 1000);
+	}
+
+	/**
+	 * A question the session had not asked before buzzes the phone ("needs your answer"), once per
+	 * question id, after the push debounce if it is still waiting (answered in the terminal at once:
+	 * no push). Subagent threads never push.
+	 */
+	private noteQuestions(entry: SessionEntry): void {
+		const questions = entry.summary.questions;
+		if (!questions || entry.summary.kind === "subagent") return;
+		const asked = entry.askedIds ?? new Set<string>();
+		entry.askedIds = asked;
+		const fresh = questions.filter((question) => !asked.has(question.id));
+		if (fresh.length === 0) return;
+		for (const question of fresh) asked.add(question.id);
+		// Bounded: ids are never reused by a process, so forget the answered ones.
+		const live = new Set(questions.map((question) => question.id));
+		if (asked.size > 200) for (const id of asked) if (!live.has(id)) asked.delete(id);
+		if (entry.questionTimer) clearTimeout(entry.questionTimer);
+		entry.questionTimer = setTimeout(() => {
+			entry.questionTimer = undefined;
+			if (this.sessions.get(entry.summary.sessionId) !== entry) return;
+			const waiting = (entry.summary.questions ?? []).filter((question) => fresh.some((f) => f.id === question.id));
+			if (waiting.length === 0) return;
+			this.notifyQuestion(entry, waiting[0]).catch((error: unknown) =>
+				this.log(`push failed: ${error instanceof Error ? error.message : String(error)}`),
+			);
+		}, this.opts.pushDebounceMs ?? 1000);
+	}
+
+	private async notifyQuestion(entry: SessionEntry, question: PendingQuestion): Promise<void> {
+		if (!this.pushEnabled()) return;
+		const sessionId = entry.summary.sessionId;
+		const first = question.questions[0];
+		// What the phone's card leads with: a questionnaire's or confirm's title, else the question; a
+		// confirm adds its message ("Delete feat/x? It has 3 unmerged commits.").
+		const text =
+			question.kind === "questionnaire" && question.questions.length > 1
+				? `${question.title || first?.question || "Questions"} (${question.questions.length} questions)`
+				: question.kind === "confirm" && question.title
+					? [question.title, first?.question].filter(Boolean).join(" ")
+					: question.title || first?.question || "A question";
+		const name = oneLine(entry.summary.name, 80) || "phi";
+		const alert: PushAlert = { title: `${name} needs your answer`, body: oneLine(text, 140) };
+		const payload = { hubId: this.hubId, sessionId };
+		for (const device of this.devices.list()) {
+			const registration = device.push;
+			if (!registration) continue;
+			const focused = [...this.clients].some((c) => c.deviceId === device.id && c.focus === sessionId);
+			if (focused) continue;
+			const result = await this.pushSender(registration, alert, payload);
+			if (result.drop) this.dropPush(device.id, registration.apnsToken, result.reason ?? String(result.status));
+			else if (!result.ok) this.log(`push to ${device.id} failed: ${result.status ?? ""} ${result.reason ?? ""}`);
+		}
 	}
 
 	private async notifyIdle(entry: SessionEntry): Promise<void> {
@@ -3918,6 +4026,69 @@ export function sanitizeWaits(value: unknown): WaitView[] | undefined {
 
 const QUEUE_MAX = 50;
 const QUEUE_TEXT_MAX = 4000;
+
+/** Pending questions forwarded per session, questions per entry, options per question. */
+const MAX_PENDING_QUESTIONS = 20;
+const MAX_QUESTIONS = 30;
+const MAX_QUESTION_OPTIONS = 100;
+const QUESTION_TEXT_MAX = 4000;
+const QUESTION_KINDS = new Set<PendingQuestion["kind"]>(["questionnaire", "select", "confirm", "input"]);
+
+function capped(value: string, max: number): string {
+	return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function sanitizeQuestionItem(raw: unknown): PendingQuestionItem | undefined {
+	if (!isObject(raw) || typeof raw.question !== "string" || !Array.isArray(raw.options)) return undefined;
+	if (raw.options.length > MAX_QUESTION_OPTIONS) return undefined;
+	const options: PendingQuestionItem["options"] = [];
+	for (const option of raw.options) {
+		// Labels are what an answer names: never altered, only checked.
+		if (!isObject(option) || typeof option.label !== "string" || option.label.length > QUESTION_TEXT_MAX) {
+			return undefined;
+		}
+		const description = typeof option.description === "string" ? capped(option.description, 1000) : undefined;
+		options.push(description ? { label: option.label, description } : { label: option.label });
+	}
+	const placeholder = typeof raw.placeholder === "string" ? oneLine(raw.placeholder, 200) : undefined;
+	return {
+		question: capped(raw.question, QUESTION_TEXT_MAX),
+		header: oneLine(raw.header, 40) || "Question",
+		options,
+		multiSelect: raw.multiSelect === true,
+		allowOther: options.length === 0 || raw.allowOther === true,
+		...(placeholder ? { placeholder } : {}),
+	};
+}
+
+/** `SessionSummary.questions` / `LiveState.questions`: well-formed entries only; undefined when not an array. */
+export function sanitizeQuestions(value: unknown): PendingQuestion[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const out: PendingQuestion[] = [];
+	for (const raw of value) {
+		if (out.length >= MAX_PENDING_QUESTIONS) break;
+		if (!isObject(raw)) continue;
+		const id = str(raw.id);
+		const kind = typeof raw.kind === "string" ? (raw.kind as PendingQuestion["kind"]) : undefined;
+		if (!id || id.length > 200 || !kind || !QUESTION_KINDS.has(kind) || !Array.isArray(raw.questions)) continue;
+		if (raw.questions.length === 0 || raw.questions.length > MAX_QUESTIONS) continue;
+		const questions = raw.questions.map(sanitizeQuestionItem);
+		if (questions.some((question) => question === undefined)) continue;
+		const title = typeof raw.title === "string" ? oneLine(raw.title, 200) : undefined;
+		const toolCallId =
+			typeof raw.toolCallId === "string" && raw.toolCallId.length <= 200 ? raw.toolCallId : undefined;
+		out.push({
+			id,
+			kind,
+			...(title ? { title } : {}),
+			questions: questions as PendingQuestionItem[],
+			askedAt: typeof raw.askedAt === "number" ? raw.askedAt : 0,
+			...(toolCallId ? { toolCallId } : {}),
+			...(typeof raw.expiresAt === "number" ? { expiresAt: raw.expiresAt } : {}),
+		});
+	}
+	return out;
+}
 
 /** `SessionSummary.queue` from a session: well-formed entries only, text capped; undefined when not an array. */
 export function sanitizeQueue(value: unknown): QueuedMessage[] | undefined {

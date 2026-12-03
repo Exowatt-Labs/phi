@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
+import type { QuestionAnswer } from "../../remote/protocol.ts";
 import type { CacheWarmingAction } from "../cache-warmer.ts";
 import type { CompactionSettings, CompactionSettingsWithLines } from "../compaction/index.ts";
 import { compactionLines } from "../compaction/index.ts";
@@ -19,6 +20,14 @@ import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import type { ScopedModel } from "../model-resolver.ts";
+import {
+	confirmAsk,
+	inputAsk,
+	type RemoteQuestionAsk,
+	raceDialog,
+	remoteQuestions,
+	selectAsk,
+} from "../remote-questions.ts";
 import type { SessionManager } from "../session-manager.ts";
 import {
 	type BuildSystemPromptOptions,
@@ -62,6 +71,7 @@ import type {
 	ExtensionShortcut,
 	ExtensionToolContext,
 	ExtensionUIContext,
+	ExtensionUIDialogOptions,
 	InputAuthor,
 	InputEvent,
 	InputEventResult,
@@ -628,13 +638,52 @@ export class ExtensionRunner {
 			get theme() {
 				return ui.theme;
 			},
-			select: (title, options, opts) => this.withUIPrompt("select", title, () => ui.select(title, options, opts)),
-			confirm: (title, message, opts) => this.withUIPrompt("confirm", title, () => ui.confirm(title, message, opts)),
+			// Interactive and RPC sessions also put these dialogs on the phi remote phone (first answer wins).
+			select: (title, options, opts) =>
+				this.withUIPrompt("select", title, () =>
+					this.remoteDialog(
+						selectAsk(title, options),
+						opts,
+						(o) => ui.select(title, options, o),
+						(answers) => answers[0]?.selected[0],
+						undefined,
+					),
+				),
+			confirm: (title, message, opts) =>
+				this.withUIPrompt("confirm", title, () =>
+					this.remoteDialog(
+						confirmAsk(title, message),
+						opts,
+						(o) => ui.confirm(title, message, o),
+						(answers) => answers[0]?.selected[0] === "Yes",
+						false,
+					),
+				),
 			input: (title, placeholder, opts) =>
-				this.withUIPrompt("input", title, () => ui.input(title, placeholder, opts)),
+				this.withUIPrompt("input", title, () =>
+					this.remoteDialog(
+						inputAsk(title, placeholder),
+						opts,
+						(o) => ui.input(title, placeholder, o),
+						(answers) => answers[0]?.other ?? "",
+						undefined,
+					),
+				),
 			editor: (title, prefill) => this.withUIPrompt("editor", title, () => ui.editor(title, prefill)),
 			custom: (factory, options) => this.withUIPrompt("custom", undefined, () => ui.custom(factory, options)),
 		};
+	}
+
+	/** A dialog the phi remote phone can answer too (docs/remote-protocol.md, "Questions"); local-only outside tui/rpc. */
+	private remoteDialog<T>(
+		ask: RemoteQuestionAsk,
+		opts: ExtensionUIDialogOptions | undefined,
+		local: (opts: ExtensionUIDialogOptions | undefined) => Promise<T>,
+		fromPhone: (answers: Array<QuestionAnswer | undefined>) => T,
+		fallback: T,
+	): Promise<T> {
+		if (this.mode !== "tui" && this.mode !== "rpc") return local(opts);
+		return raceDialog(remoteQuestions, ask, opts, local, fromPhone, fallback);
 	}
 
 	private withUIPrompt<T>(kind: UIPromptKind, title: string | undefined, run: () => Promise<T>): Promise<T> {

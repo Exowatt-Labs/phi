@@ -16,6 +16,7 @@ import type {
 	PastSession,
 	PromptImage,
 	PromptMode,
+	QuestionAnswer,
 	RelayWelcomeInfo,
 	RemoteError,
 	RemoteErrorCode,
@@ -58,6 +59,15 @@ export type ClientFrame =
 	| { t: "session.abort"; id: string; sessionId: string }
 	| { t: "session.sendNow"; id: string; sessionId: string }
 	| { t: "session.unqueue"; id: string; sessionId: string; queueId: string }
+	/** Answer or cancel a pending question (feature `questions`). */
+	| {
+			t: "session.answer";
+			id: string;
+			sessionId: string;
+			questionId: string;
+			answers?: Array<QuestionAnswer | null>;
+			cancel?: boolean;
+	  }
 	| { t: "commands.usage"; id: string; sessionId?: string }
 	| { t: "transfer.devices"; id: string }
 	| { t: "session.transfer"; id: string; sessionId: string; device: string }

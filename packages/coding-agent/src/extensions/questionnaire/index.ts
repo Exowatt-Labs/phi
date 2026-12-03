@@ -3,13 +3,17 @@
  * editor's place. The user checks answers (radio dots for pick-one, boxes for pick-several, or types their own),
  * moves between questions with Tab, reviews, and finishes; the tool returns every answer in one result.
  *
- * Terminal mode only, like `inline_display`: the tool and the `/questionnaire` command are registered when
+ * Terminal mode, like `inline_display`: the tool and the `/questionnaire` command are registered when
  * `PI_TUI_MODE` is on, the session is not a nested subagent, and `PHI_QUESTIONNAIRE` is not off. The renderer is
  * registered regardless, so a resumed session still shows stored answers. See docs/questionnaire.md.
+ *
+ * phi remote: the form is on the phone too (core/remote-questions.ts), and the first answer wins. A headless
+ * session the hub spawned from the phone has no terminal; it offers the tool as well, answered on the phone only.
  */
 
 import { Type } from "typebox";
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
+import { type RemoteQuestionReply, remoteQuestions } from "../../core/remote-questions.ts";
 import { isTuiMode } from "../../core/tui-mode.ts";
 import { isNestedSubagent } from "../subagents/index.ts";
 import { QuestionnaireForm } from "./form.ts";
@@ -34,9 +38,20 @@ export const MAX_QUESTIONS = 30;
 export const MAX_OPTIONS = 30;
 const MAX_HEADER_CHARS = 24;
 
-/** Whether the tool is offered: terminal mode, not a nested subagent, and not opted out with PHI_QUESTIONNAIRE. */
+/**
+ * A headless session the phi remote hub started for the phone (`PHI_REMOTE_SPAWN_ID`; not an overseer's thread,
+ * remote not off): nobody sees its terminal, so its questionnaire is answered on the phone.
+ */
+export function isRemoteHeadless(env: NodeJS.ProcessEnv = process.env): boolean {
+	return !!env.PHI_REMOTE_SPAWN_ID && env.PHI_REMOTE !== "0" && !env.PHI_OVERSEER_SESSION_ID;
+}
+
+/**
+ * Whether the tool is offered: terminal mode (or a headless session started from the phone), not a nested
+ * subagent, and not opted out with PHI_QUESTIONNAIRE.
+ */
 export function isQuestionnaireEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-	if (!isTuiMode(env) || isNestedSubagent(env)) return false;
+	if ((!isTuiMode(env) && !isRemoteHeadless(env)) || isNestedSubagent(env)) return false;
 	const raw = env[QUESTIONNAIRE_ENV];
 	return raw === undefined || !OFF_VALUES.has(raw.trim().toLowerCase());
 }
@@ -47,6 +62,12 @@ export const QUESTIONNAIRE_DESCRIPTION =
 	"in the 'Other…' row; a question without `options` is free text. The user moves between questions, reviews, and " +
 	"finishes; the call blocks until then and returns every answer. If they close the form early you get whatever they " +
 	"answered.";
+
+/** The same tool in a headless session started from the phone: the form opens in the phi remote app. */
+const REMOTE_DESCRIPTION = QUESTIONNAIRE_DESCRIPTION.replace(
+	"in an interactive form in their terminal",
+	"in an interactive form in the phi remote app on their phone",
+);
 
 const PROMPT_GUIDELINES = [
 	"Use questionnaire when you need the user's decisions or preferences before you can go on and the answers are a few clear choices: put every open question in one call (usually 1-8) instead of asking in prose or one question per turn.",
@@ -225,6 +246,12 @@ export function buildResult(
 	return { content: [{ type: "text", text: `${lead}\n\n${body.join("\n")}` }], details };
 }
 
+/** A phone reply as the form's outcome: a phone cancel keeps what it had answered, like Esc in the form. */
+function phoneOutcome(reply: RemoteQuestionReply, count: number): QuestionnaireOutcome {
+	if (reply.by !== "phone") return { status: "cancelled", answers: new Array(count).fill(undefined) };
+	return { status: reply.cancelled ? "cancelled" : "finished", answers: reply.answers };
+}
+
 export default function questionnaireExtension(pi: ExtensionAPI): void {
 	if (isNestedSubagent()) return;
 
@@ -234,27 +261,45 @@ export default function questionnaireExtension(pi: ExtensionAPI): void {
 	);
 
 	if (!isQuestionnaireEnabled()) return;
+	const onPhone = !isTuiMode() && isRemoteHeadless();
 
 	pi.registerTool({
 		name: QUESTIONNAIRE_TOOL,
 		label: "Questionnaire",
-		description: QUESTIONNAIRE_DESCRIPTION,
-		promptSnippet:
-			"Ask the user several questions at once in an interactive terminal form (your answer options per question); returns all answers",
+		description: onPhone ? REMOTE_DESCRIPTION : QUESTIONNAIRE_DESCRIPTION,
+		promptSnippet: onPhone
+			? "Ask the user several questions at once in a form on their phone (your answer options per question); returns all answers"
+			: "Ask the user several questions at once in an interactive terminal form (your answer options per question); returns all answers",
 		promptGuidelines: PROMPT_GUIDELINES,
 		parameters: Params,
 		prepareArguments: prepareQuestionnaireArguments,
 		// One form at a time, and never under another tool's output.
 		executionMode: "sequential",
 		...questionnaireRenderers,
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		async execute(toolCallId, params, signal, _onUpdate, ctx) {
 			const questions = normalizeQuestions(params);
-			if (!ctx.hasUI || ctx.mode !== "tui") {
+			const terminal = ctx.hasUI && ctx.mode === "tui";
+			if (!terminal && !remoteQuestions.attached) {
 				throw new Error(
 					`questionnaire needs phi's terminal UI, and this session runs in ${ctx.mode} mode. Ask the questions in your reply instead.`,
 				);
 			}
 			if (signal?.aborted) throw new Error("questionnaire: the call was aborted before the form opened.");
+			// On the phone too (phi remote); whichever side answers first closes the other.
+			const title = params.title?.trim();
+			const ticket = remoteQuestions.ask(
+				{ kind: "questionnaire", ...(title ? { title } : {}), questions, toolCallId },
+				{ signal },
+			);
+			if (!terminal) {
+				if (!ticket?.exclusive) {
+					ticket?.withdraw();
+					throw new Error(
+						`questionnaire needs phi's terminal UI, and this session runs in ${ctx.mode} mode. Ask the questions in your reply instead.`,
+					);
+				}
+				return buildResult(questions, phoneOutcome(await ticket.reply, questions.length), params.title);
+			}
 			const outcome = await ctx.ui.custom<QuestionnaireOutcome>((tui, theme, _keybindings, done) => {
 				const form = new QuestionnaireForm(questions, theme, {
 					title: params.title,
@@ -264,8 +309,12 @@ export default function questionnaireExtension(pi: ExtensionAPI): void {
 				});
 				const onAbort = () => form.abort();
 				signal?.addEventListener("abort", onAbort, { once: true });
+				void ticket?.reply.then((reply) => {
+					if (reply.by === "phone") form.finishWith(phoneOutcome(reply, questions.length));
+				});
 				return Object.assign(form, { dispose: () => signal?.removeEventListener("abort", onAbort) });
 			});
+			ticket?.withdraw();
 			return buildResult(questions, outcome, params.title);
 		},
 	});

@@ -18,6 +18,7 @@ import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } f
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
+import { type RemoteQuestions, remoteQuestions } from "../../core/remote-questions.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import type { SlashCommandInfo } from "../../core/slash-commands.ts";
 import type {
@@ -95,6 +96,8 @@ interface LiveTool {
 	startedAt: number;
 	status: ToolItem["status"];
 	content?: unknown;
+	/** The result's `details` (a questionnaire's answers). */
+	details?: unknown;
 }
 
 type LiveRecord =
@@ -166,7 +169,7 @@ function renderRecord(record: LiveRecord): TranscriptItem {
 			return toolItem(
 				record.tool.call,
 				record.tool.assistantTs,
-				{ status: record.tool.status, content: record.tool.content },
+				{ status: record.tool.status, content: record.tool.content, details: record.tool.details },
 				record.tool.startedAt,
 			);
 	}
@@ -206,6 +209,8 @@ export interface BridgeOptions {
 	env?: NodeJS.ProcessEnv;
 	/** Runs `tmux` (tests); defaults to `execFile`. */
 	execRunner?: ExecRunner;
+	/** Questions the phone can answer (tests); defaults to the process's `remoteQuestions`. */
+	questions?: RemoteQuestions;
 }
 
 export class SessionBridge {
@@ -258,6 +263,9 @@ export class SessionBridge {
 	private deliveryTimer: ReturnType<typeof setTimeout> | undefined;
 	/** User item id -> the queued entries it delivered, so re-renders from the tree keep them. */
 	private readonly deliveries = new Map<string, Delivery>();
+	/** Questions the session waits on (`summary.questions`), answerable from the phone. */
+	private readonly questions: RemoteQuestions;
+	private readonly detachQuestions: () => void;
 
 	constructor(options: BridgeOptions) {
 		this.pi = options.pi;
@@ -296,6 +304,17 @@ export class SessionBridge {
 			onChange: () => this.guard(() => this.pushSummary()),
 		});
 		this.tmux.refresh(true);
+		this.questions = options.questions ?? remoteQuestions;
+		// Without a terminal (headless, spawned by the hub) the phone is the only way to answer. An
+		// overseer's thread keeps its dialogs as they were (the hub cancels them): nobody waits on its phone.
+		const headless = !!this.spawnId && this.ctx.mode !== "tui";
+		this.detachQuestions =
+			headless && this.overseer
+				? () => {}
+				: this.questions.attach({
+						exclusive: headless,
+						onChange: () => this.guard(() => this.pushQueue()),
+					});
 	}
 
 	get kind(): SessionSummary["kind"] {
@@ -380,6 +399,7 @@ export class SessionBridge {
 		this.guard(() => this.children.dispose());
 		this.flushSlots();
 		this.disposed = true;
+		this.guard(() => this.detachQuestions());
 		if (this.deliveryTimer) clearTimeout(this.deliveryTimer);
 		this.deliveryTimer = undefined;
 		this.stopPoll();
@@ -549,7 +569,10 @@ export class SessionBridge {
 		const tool = this.tools.get(toolCallId);
 		if (tool) {
 			tool.status = isError ? "error" : "ok";
-			if (isRecord(result)) tool.content = result.content;
+			if (isRecord(result)) {
+				tool.content = result.content;
+				tool.details = result.details;
+			}
 			this.pushTool(tool, true);
 		}
 		this.touch();
@@ -665,6 +688,7 @@ export class SessionBridge {
 			...(activity ? { activity } : {}),
 			...(this.waits ? { waits: this.waits } : {}),
 			...(this.queueSupported() ? { queue: this.queue.list() } : {}),
+			questions: this.questions.list(),
 		};
 	}
 
@@ -673,7 +697,7 @@ export class SessionBridge {
 		return typeof this.ctx.getQueuedMessages === "function" && typeof this.ctx.clearQueue === "function";
 	}
 
-	/** The queue changed: state now (not throttled), summary as usual. */
+	/** The queue (or the pending questions) changed: state now (not throttled), summary as usual. */
 	private pushQueue(): void {
 		this.schedule(
 			"state",
@@ -752,7 +776,12 @@ export class SessionBridge {
 		const render = (): TranscriptItem =>
 			record
 				? renderRecord(record)
-				: toolItem(tool.call, tool.assistantTs, { status: tool.status, content: tool.content }, tool.startedAt);
+				: toolItem(
+						tool.call,
+						tool.assistantTs,
+						{ status: tool.status, content: tool.content, details: tool.details },
+						tool.startedAt,
+					);
 		this.pushItem(tool.id, render, final);
 	}
 
@@ -915,7 +944,11 @@ export class SessionBridge {
 
 	/** The tool item a persisted result belongs to, when its assistant message was synced earlier. */
 	private toolItemForResult(entry: SessionEntry, result: ToolResultMessage): ToolItem | undefined {
-		const state = { status: result.isError ? ("error" as const) : ("ok" as const), content: result.content };
+		const state = {
+			status: result.isError ? ("error" as const) : ("ok" as const),
+			content: result.content,
+			details: result.details,
+		};
 		const live = this.tools.get(result.toolCallId);
 		if (live) return toolItem(live.call, live.assistantTs, state, live.startedAt);
 		let cursor = entry.parentId;
@@ -1068,6 +1101,7 @@ export class SessionBridge {
 				: {}),
 			...(this.overseer ? { overseer: this.overseer } : {}),
 			...(this.waits ? { waits: this.waits } : {}),
+			questions: this.questions.list(),
 		};
 	}
 
@@ -1160,6 +1194,13 @@ export class SessionBridge {
 				return this.sendNow();
 			case "unqueue":
 				return this.unqueue(args);
+			case "answer": {
+				// A phone answer to a pending question; the first answer wins (`not_found` after that).
+				const questionId = typeof args.questionId === "string" ? args.questionId : "";
+				const result = this.questions.answer(questionId, { answers: args.answers, cancel: args.cancel === true });
+				if (!result.ok) throw new OpError(result.code, result.message);
+				return {};
+			}
 			case "setModel":
 				return this.setModel(args);
 			case "setThinking": {

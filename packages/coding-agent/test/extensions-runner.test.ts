@@ -27,6 +27,7 @@ import type {
 import { KeybindingsManager, type KeyId } from "../src/core/keybindings.ts";
 import type { ModelRegistry } from "../src/core/model-registry.ts";
 import type { ScopedModel } from "../src/core/model-resolver.ts";
+import { remoteQuestions } from "../src/core/remote-questions.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 
@@ -700,6 +701,94 @@ describe("ExtensionRunner", () => {
 				"ui_prompt_start:select:Outer",
 				"ui_prompt_end:select:Outer",
 			]);
+		});
+
+		describe("phi remote", () => {
+			/** A terminal dialog that stays open until its abort signal fires (resolving `closed`). */
+			const waitForAbort =
+				<T>(closed: T) =>
+				(...args: unknown[]) =>
+					new Promise<T>((resolve) => {
+						const opts = args.at(-1) as { signal?: AbortSignal } | undefined;
+						opts?.signal?.addEventListener("abort", () => resolve(closed));
+					});
+
+			it("puts select / confirm / input on the phone too; the phone answer closes the terminal dialog", async () => {
+				const detach = remoteQuestions.attach({ exclusive: false, onChange: () => {} });
+				try {
+					const runner = await createRunner();
+					runner.setUIContext(
+						createUI({
+							select: waitForAbort(undefined),
+							confirm: waitForAbort(false),
+							input: waitForAbort(undefined),
+						}),
+						"tui",
+					);
+					const ui = runner.createContext().ui;
+					const answer = (answers: unknown) => {
+						const [pending] = remoteQuestions.list();
+						expect(remoteQuestions.answer(pending.id, { answers })).toEqual({ ok: true });
+					};
+
+					const picked = ui.select("Branch", ["main", "dev"]);
+					expect(remoteQuestions.list()[0]).toMatchObject({ kind: "select", questions: [{ question: "Branch" }] });
+					answer([{ selected: ["dev"] }]);
+					expect(await picked).toBe("dev");
+
+					const confirmed = ui.confirm("Delete?", "3 files");
+					expect(remoteQuestions.list()[0]).toMatchObject({ kind: "confirm", title: "Delete?" });
+					answer([{ selected: ["Yes"] }]);
+					expect(await confirmed).toBe(true);
+
+					const typed = ui.input("Name", "feat/x");
+					answer([{ selected: [], other: "feat/remote" }]);
+					expect(await typed).toBe("feat/remote");
+					expect(remoteQuestions.list()).toEqual([]);
+				} finally {
+					detach();
+				}
+			});
+
+			it("a terminal answer takes the dialog off the phone", async () => {
+				const detach = remoteQuestions.attach({ exclusive: false, onChange: () => {} });
+				try {
+					const runner = await createRunner();
+					runner.setUIContext(createUI(), "tui");
+					expect(await runner.createContext().ui.select("Pick", ["a", "b"])).toBe("a");
+					expect(remoteQuestions.list()).toEqual([]);
+				} finally {
+					detach();
+				}
+			});
+
+			it("headless: the phone alone answers; the host dialog never opens", async () => {
+				const detach = remoteQuestions.attach({ exclusive: true, onChange: () => {} });
+				try {
+					const runner = await createRunner();
+					const confirm = vi.fn(async () => true);
+					runner.setUIContext(createUI({ confirm }), "rpc");
+					const asked = runner.createContext().ui.confirm("Proceed?", "");
+					const [pending] = remoteQuestions.list();
+					remoteQuestions.answer(pending.id, { cancel: true });
+					expect(await asked).toBe(false);
+					expect(confirm).not.toHaveBeenCalled();
+				} finally {
+					detach();
+				}
+			});
+
+			it("print and json runs keep their dialogs local", async () => {
+				const detach = remoteQuestions.attach({ exclusive: true, onChange: () => {} });
+				try {
+					const runner = await createRunner();
+					runner.setUIContext(createUI(), "print");
+					expect(await runner.createContext().ui.input("Name")).toBe("typed");
+					expect(remoteQuestions.list()).toEqual([]);
+				} finally {
+					detach();
+				}
+			});
 		});
 
 		it("does not wait for handlers before showing or closing the prompt", async () => {

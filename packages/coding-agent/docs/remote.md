@@ -374,6 +374,11 @@ is the start of the final reply, or the error. A push is not sent:
 - when the run was aborted;
 - when push is not configured.
 
+A session that asks you something and waits (the [`questionnaire`](questionnaire.md) form, or an
+extension's select / confirm / input dialog) sends one push titled "<session name> needs your
+answer", unless it was answered in the terminal within a second. The app answers it in place; the
+first answer, terminal or phone, wins.
+
 If APNs reports that a device token is no longer valid, the hub drops that device's push
 registration. The app registers again the next time it opens.
 

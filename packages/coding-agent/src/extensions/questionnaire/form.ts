@@ -97,6 +97,15 @@ export class QuestionnaireForm implements Component, Focusable {
 		this.close("cancelled");
 	}
 
+	/** Close the form with answers given elsewhere (the phi remote phone answered first). */
+	finishWith(outcome: QuestionnaireOutcome): void {
+		if (this.closed) return;
+		this.closed = true;
+		this.editing = false;
+		this.syncInputFocus();
+		this.options.onDone(outcome);
+	}
+
 	invalidate(): void {
 		this.cache = undefined;
 	}

@@ -3,11 +3,13 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createEventBus } from "../src/core/event-bus.ts";
 import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
 import type { ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
+import { remoteQuestions } from "../src/core/remote-questions.ts";
 import { TUI_MODE_ENV } from "../src/core/tui-mode.ts";
 import { QuestionnaireForm, visibleWindow } from "../src/extensions/questionnaire/form.ts";
 import questionnaireExtension, {
 	buildResult,
 	isQuestionnaireEnabled,
+	isRemoteHeadless,
 	normalizeQuestions,
 	prepareQuestionnaireArguments,
 	QUESTIONNAIRE_ENV,
@@ -74,6 +76,16 @@ describe("gate", () => {
 			expect(isQuestionnaireEnabled({ [TUI_MODE_ENV]: "1", [QUESTIONNAIRE_ENV]: off })).toBe(false);
 		}
 	});
+
+	it("is on in a headless session the phi remote hub started for the phone", () => {
+		expect(isRemoteHeadless({ PHI_REMOTE_SPAWN_ID: "s1" })).toBe(true);
+		expect(isQuestionnaireEnabled({ PHI_REMOTE_SPAWN_ID: "s1" })).toBe(true);
+		// An overseer's thread, remote off, a nested subagent, the opt-out: off.
+		expect(isQuestionnaireEnabled({ PHI_REMOTE_SPAWN_ID: "s1", PHI_OVERSEER_SESSION_ID: "o" })).toBe(false);
+		expect(isQuestionnaireEnabled({ PHI_REMOTE_SPAWN_ID: "s1", PHI_REMOTE: "0" })).toBe(false);
+		expect(isQuestionnaireEnabled({ PHI_REMOTE_SPAWN_ID: "s1", PI_SUBAGENT_ID: "x" })).toBe(false);
+		expect(isQuestionnaireEnabled({ PHI_REMOTE_SPAWN_ID: "s1", [QUESTIONNAIRE_ENV]: "0" })).toBe(false);
+	});
 });
 
 async function loadExtension() {
@@ -90,6 +102,7 @@ describe("registration", () => {
 	beforeEach(() => {
 		vi.stubEnv("PI_SUBAGENT_ID", undefined);
 		vi.stubEnv(QUESTIONNAIRE_ENV, undefined);
+		vi.stubEnv("PHI_REMOTE_SPAWN_ID", undefined);
 	});
 
 	it("registers the tool and command only in terminal mode, the renderer always", async () => {
@@ -104,6 +117,17 @@ describe("registration", () => {
 		extension = await loadExtension();
 		expect(extension.tools.has(QUESTIONNAIRE_TOOL)).toBe(true);
 		expect(extension.commands.has("questionnaire")).toBe(true);
+	});
+
+	it("offers the tool on the phone in a headless session started from it", async () => {
+		vi.stubEnv(TUI_MODE_ENV, undefined);
+		vi.stubEnv("PHI_OVERSEER_SESSION_ID", undefined);
+		vi.stubEnv("PHI_REMOTE", undefined);
+		vi.stubEnv("PHI_REMOTE_SPAWN_ID", "spawn-1");
+		const extension = await loadExtension();
+		const tool = extension.tools.get(QUESTIONNAIRE_TOOL)?.definition as ToolDefinition;
+		expect(tool.description).toContain("phi remote app on their phone");
+		vi.unstubAllEnvs();
 	});
 });
 
@@ -384,6 +408,7 @@ describe("execute", () => {
 	async function loadTool(): Promise<ToolDefinition> {
 		vi.stubEnv("PI_SUBAGENT_ID", undefined);
 		vi.stubEnv(QUESTIONNAIRE_ENV, undefined);
+		vi.stubEnv("PHI_REMOTE_SPAWN_ID", undefined);
 		vi.stubEnv(TUI_MODE_ENV, "1");
 		const tool = (await loadExtension()).tools.get(QUESTIONNAIRE_TOOL)?.definition as ToolDefinition;
 		expect(tool).toBeDefined();
@@ -439,5 +464,87 @@ describe("execute", () => {
 		const ctx = toolContext({ cwd: process.cwd(), mode: "tui", hasUI: true, ui } as unknown as ExtensionContext);
 		const result = await tool.execute("call-3", params, controller.signal, undefined, ctx);
 		expect((result.content[0] as { text: string }).text).toMatch(/without answering/);
+	});
+
+	it("puts the form on the phone too; a phone answer closes the terminal form", async () => {
+		const tool = await loadTool();
+		const onChange = vi.fn();
+		const detach = remoteQuestions.attach({ exclusive: false, onChange });
+		try {
+			let closedBy: unknown;
+			const ui = {
+				custom: async (factory: (...args: unknown[]) => unknown) =>
+					new Promise((resolve) => {
+						factory({ terminal: { rows: 30 }, requestRender: () => {} }, theme, {}, (outcome: unknown) => {
+							closedBy = outcome;
+							resolve(outcome);
+						});
+					}),
+			};
+			const ctx = toolContext({ cwd: process.cwd(), mode: "tui", hasUI: true, ui } as unknown as ExtensionContext);
+			const running = tool.execute("call-4", { ...params, title: "Plan" }, undefined, undefined, ctx);
+			await vi.waitFor(() => expect(remoteQuestions.list()).toHaveLength(1));
+			const [pending] = remoteQuestions.list();
+			expect(pending).toMatchObject({
+				kind: "questionnaire",
+				title: "Plan",
+				toolCallId: "call-4",
+				questions: [{ question: "Scope?", header: "Scope", options: [{ label: "API" }, { label: "UI" }] }],
+			});
+			expect(remoteQuestions.answer(pending.id, { answers: [{ selected: ["UI"] }] })).toEqual({ ok: true });
+			const result = await running;
+			expect(closedBy).toEqual({ status: "finished", answers: [{ selected: ["UI"] }] });
+			expect((result.content[0] as { text: string }).text).toContain("1. Scope: Scope?\n   → UI");
+			expect(result.details).toMatchObject({ status: "finished", title: "Plan", answers: [{ selected: ["UI"] }] });
+			expect(remoteQuestions.list()).toEqual([]);
+		} finally {
+			detach();
+		}
+	});
+
+	it("a terminal answer takes the form off the phone", async () => {
+		const tool = await loadTool();
+		const detach = remoteQuestions.attach({ exclusive: false, onChange: () => {} });
+		try {
+			const ui = {
+				custom: async (factory: (...args: unknown[]) => unknown) =>
+					new Promise((resolve) => {
+						const form = factory({ terminal: { rows: 30 }, requestRender: () => {} }, theme, {}, resolve);
+						expect(remoteQuestions.list()).toHaveLength(1);
+						(form as QuestionnaireForm).handleInput("\r");
+					}),
+			};
+			const ctx = toolContext({ cwd: process.cwd(), mode: "tui", hasUI: true, ui } as unknown as ExtensionContext);
+			const result = await tool.execute("call-5", params, undefined, undefined, ctx);
+			expect((result.content[0] as { text: string }).text).toContain("→ API");
+			expect(remoteQuestions.list()).toEqual([]);
+		} finally {
+			detach();
+		}
+	});
+
+	it("headless: the phone alone answers, and a phone cancel keeps what was answered", async () => {
+		const tool = await loadTool();
+		const detach = remoteQuestions.attach({ exclusive: true, onChange: () => {} });
+		try {
+			const ctx = toolContext({
+				cwd: process.cwd(),
+				mode: "rpc",
+				hasUI: true,
+				ui: {},
+			} as unknown as ExtensionContext);
+			const two = {
+				questions: [...params.questions, { question: "Why?", header: "Why" }],
+			};
+			const running = tool.execute("call-6", two, undefined, undefined, ctx);
+			await vi.waitFor(() => expect(remoteQuestions.list()).toHaveLength(1));
+			const [pending] = remoteQuestions.list();
+			remoteQuestions.answer(pending.id, { answers: [{ selected: ["API"] }], cancel: true });
+			const result = await running;
+			expect(result.details).toMatchObject({ status: "cancelled", answers: [{ selected: ["API"] }, null] });
+			expect((result.content[0] as { text: string }).text).toMatch(/closed the questionnaire before finishing/);
+		} finally {
+			detach();
+		}
 	});
 });

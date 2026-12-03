@@ -196,7 +196,7 @@ describe("session bridge", () => {
 			expect(states[index].at - states[index - 1].at).toBeGreaterThanOrEqual(STATE_INTERVAL_MS);
 		}
 		expect(states.length).toBeLessThanOrEqual(3);
-		expect(states.at(-1)!.frame.event.state).toEqual({ status: "idle" });
+		expect(states.at(-1)!.frame.event.state).toEqual({ status: "idle", questions: [] });
 		const summaries = link.sent.filter((s) => s.frame.t === "upsert");
 		expect(summaries.at(-1)!.frame.session.status).toBe("idle");
 	});
@@ -333,7 +333,7 @@ describe("waits (waiting_on board)", () => {
 		bridge.onWaitsChanged([]);
 		vi.advanceTimersByTime(SUMMARY_INTERVAL_MS + STATE_INTERVAL_MS);
 		expect(link.sent.filter((s) => s.frame.t === "upsert").at(-1)!.frame.session.waits).toEqual([]);
-		expect(stateEvents(link).at(-1)!.frame.event.state).toEqual({ status: "idle", waits: [] });
+		expect(stateEvents(link).at(-1)!.frame.event.state).toEqual({ status: "idle", waits: [], questions: [] });
 
 		bridge.onWaitsChanged([wait({ heartbeatMinutes: 2, nextBeatAt: 4_120_000 })]);
 		vi.advanceTimersByTime(SUMMARY_INTERVAL_MS + STATE_INTERVAL_MS);
@@ -363,6 +363,7 @@ describe("waits (waiting_on board)", () => {
 		expect(reply.data.state).toEqual({
 			status: "idle",
 			waits: [{ id: "w1", what: "CI on main", status: "waiting", startedAt: 1000 }],
+			questions: [],
 		});
 	});
 

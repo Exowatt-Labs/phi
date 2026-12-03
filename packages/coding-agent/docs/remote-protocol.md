@@ -841,6 +841,96 @@ and keeps the summary in step with `state` events.
   the queue went back into the editor) disappears after at most 1 s.
 - `session.prompt` while the session is being transferred fails with `busy` (see "Transfer").
 
+## Questions (v1 addition)
+
+Additive to protocol v1. Sessions and hubs after phi 1.4.0-exo.42 implement it. When the agent
+asks the user something and waits (the `questionnaire` tool's form, or an extension's `select` /
+`confirm` / `input` dialog), the phone shows the same question and can answer it. The terminal and
+the phone ask at once; the first answer wins and closes the other side. A headless session spawned
+from the phone has no terminal: there only the phone can answer, and it offers the `questionnaire`
+tool (other headless sessions cancel dialogs as before).
+
+### Capability
+
+`welcome.host.features` includes `"questions"` on hubs that forward the fields and the op below.
+Sessions that support it always report `questions` (`[]` when nothing is pending); an older session
+leaves it absent. Without the feature, the app shows no question UI and sends no `session.answer`.
+
+### Fields
+
+```ts
+type PendingQuestionOption = { label: string; description?: string };
+type PendingQuestionItem = {
+  question: string;           // may span lines
+  header: string;             // short label, ≤ 24 chars from phi ("Scope"; "Q2" when the agent gave none)
+  options: PendingQuestionOption[]; // in order; [] = free-text question
+  multiSelect: boolean;       // several options may be checked
+  allowOther: boolean;        // the user may type their own answer; always true for free text
+  placeholder?: string;       // hint for the text field (input dialogs)
+};
+type PendingQuestion = {
+  id: string;                 // process-local, "k3"; stable while pending, never reused by that process
+  kind: "questionnaire" | "select" | "confirm" | "input";
+  title?: string;             // questionnaire title / confirm dialog title
+  questions: PendingQuestionItem[]; // ≥ 1; exactly 1 for select, confirm (options Yes, No) and input (free text)
+  askedAt: number;            // epoch ms (session host clock)
+  toolCallId?: string;        // questionnaire: the tool item's toolCallId
+  expiresAt?: number;         // the dialog closes on its own, unanswered, at this time
+};
+type QuestionAnswer = { selected: string[]; other?: string }; // checked labels (option order) + typed text
+
+type SessionSummary = { /* existing fields, plus: */ questions?: PendingQuestion[] };
+type LiveState = { /* existing fields, plus: */ questions?: PendingQuestion[] };
+
+// A finished questionnaire call carries its stored questions and answers (index-aligned):
+type ToolItem = { /* existing fields, plus: */ questionnaire?: {
+  status: "finished" | "cancelled";   // cancelled: closed early; answers hold what was answered
+  title?: string;
+  questions: { header: string; question: string; multiSelect?: true }[];
+  answers: (QuestionAnswer | null)[]; // null = unanswered
+} };
+```
+
+`questions` rides on `sessions.list` / `session.upsert` summaries, on `state` live events and on
+the `snapshot` reply's `state`, oldest first. The hub keeps well-formed entries (known `kind`, 1-30
+questions, at most 100 options each, at most 20 pending per session; labels are never altered) and
+keeps the summary in step with `state` events. `questionnaire` is set on `questionnaire` tool items
+with status `ok`, live and stored alike.
+
+### Requests
+
+```ts
+// Answer: one entry per question (index-aligned; null or missing = unanswered).
+{ t: "session.answer", id, sessionId, questionId: "k3", answers: [{ selected: ["API"] }, { selected: [], other: "be brief" }] }
+// Cancel (the terminal's Esc): answers, when given, are the partial answers to keep.
+{ t: "session.answer", id, sessionId, questionId: "k3", cancel: true, answers?: [...] }
+{ t: "ack", re, ok: true }
+// error not_found: no longer pending (answered in the terminal, cancelled, timed out)
+// error bad_request: an answer the terminal could not produce (below)
+```
+
+### Semantics
+
+- An answer must be one the terminal could give: `selected` labels must be options of that
+  question (sent back in option order); more than one only when `multiSelect`; `other` only when
+  `allowOther`; a pick-one question takes a label OR typed text, not both. `select` and `confirm`
+  need exactly one label unless cancelled. Questionnaire text is trimmed; `input` text is kept as
+  typed (empty allowed).
+- What the session does with it, exactly as with the terminal's answer:
+  - `questionnaire`: the tool result. `finished` with every unanswered question listed as such,
+    `cancelled` keeping the answers given so far.
+  - `select`: the label. `confirm`: `Yes` → true, `No` → false. `input`: the text.
+  - Cancel: undefined / false, as Esc in the terminal.
+- The question leaves `questions` the moment it is answered (either side), cancelled, aborted (the
+  run was stopped) or timed out (`expiresAt`). An answer that lost the race gets `not_found`.
+- Push: when a session asks a new question, the hub sends one push
+  (`"<session name> needs your answer"`; body: the title, else the question, plus a confirm's
+  message, or "Release plan (3 questions)") after the usual debounce, unless
+  it was already answered or a device has that session in focus. Subagent sessions never carry
+  `questions`; `session.answer` on them is `bad_request`.
+- Questions with more than 100 options, duplicate option labels or more than 30 questions stay
+  terminal-only (never listed).
+
 ## Command usage (v1 addition)
 
 Additive to protocol v1; hubs since phi 1.4.0-exo.21 (`welcome.host.features` includes
