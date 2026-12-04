@@ -22,6 +22,7 @@ import telemetryExtension from "./telemetry/index.ts";
 import toolSearchExtension from "./tool-search/index.ts";
 import updaterExtension from "./updater/index.ts";
 import waitingExtension from "./waiting/index.ts";
+import webSearchExtension from "./web-search/index.ts";
 import workspaceStateExtension from "./workspace-state/index.ts";
 
 export const builtInExtensions: InlineExtension[] = [
@@ -37,6 +38,8 @@ export const builtInExtensions: InlineExtension[] = [
 	// Not replaceable: a user extension that aliases `/mcp` (e.g. the hub's agent-cli-compat bundle)
 	// must not silently unload phi's MCP servers and tools, as upstream's replaceable rule would.
 	{ name: "mcp", factory: mcpExtension, hidden: true, builtin: true },
+	// `search_web` through the company LiteLLM gateway (Brave), Exa keyless fallback. `-builtin:web-search` disables it.
+	{ name: "web-search", factory: webSearchExtension, hidden: true, builtin: true },
 	{ name: "hub", factory: hubExtension, hidden: true },
 	{ name: "subagents", factory: subagentsExtension, hidden: true },
 	{ name: "agent-mail", factory: agentMailExtension, hidden: true },
