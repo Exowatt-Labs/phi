@@ -4,10 +4,12 @@ import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/ex
 import webSearchExtension, {
 	cleanText,
 	DEFAULT_GATEWAY_ORIGIN,
+	decodeSseFrame,
 	EXA_MCP_URL,
 	formatResults,
 	normalizeGatewayOrigin,
 	resolveGatewayTarget,
+	resolveGatewayTargetWithin,
 	runWebSearch,
 	WEB_SEARCH_TOOL,
 } from "../src/extensions/web-search/index.ts";
@@ -44,6 +46,28 @@ function exaResponse(text = EXA_TEXT): Response {
 		status: 200,
 		headers: { "content-type": "text/event-stream" },
 	});
+}
+
+/** An event stream that sends `chunks` and then stays open until the request signal aborts. */
+function openSseResponse(chunks: string[], signal?: AbortSignal | null): Response {
+	const encoder = new TextEncoder();
+	const stream = new ReadableStream<Uint8Array>({
+		start(controller) {
+			for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+			signal?.addEventListener("abort", () => controller.error(signal.reason));
+		},
+	});
+	return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+function registryWith(overrides: Record<string, unknown> = {}) {
+	return {
+		getProviderAuth: vi.fn(async (_provider: string, _options?: { signal?: AbortSignal }) => undefined as unknown),
+		getProvider: vi.fn((_provider: string) => undefined as unknown),
+		getAll: vi.fn(() => []),
+		getStoredApiKey: vi.fn(async (_provider: string, _options?: { signal?: AbortSignal }) => undefined as unknown),
+		...overrides,
+	};
 }
 
 function mockFetch(handler: (url: string, init: RequestInit) => Response | Promise<Response>) {
@@ -98,6 +122,7 @@ describe("search_web", () => {
 		expect(details.results[0].title).toBe("Node.js 22 release");
 		expect(details.results[0].snippet).toBe('Node.js 22 is out & ready — it\'s "fast" — yes…');
 		expect(cleanText("a <b>b</b>&nbsp;&lt;c&gt; &bogus;")).toBe("a b <c> &bogus;");
+		expect(cleanText("x<<b>script>alert(1)</script>y")).toBe("xscript>alert(1)y");
 	});
 
 	it("passes the site filter to the gateway as search_domain_filter", async () => {
@@ -162,6 +187,92 @@ describe("search_web", () => {
 		expect(details.results.map((result) => result.url)).toEqual(["https://docs.python.org/3/two"]);
 	});
 
+	it("sends configured provider headers to the gateway only, honouring override and deletion", async () => {
+		const mock = mockFetch((url) => (url === EXA_MCP_URL ? exaResponse() : jsonResponse(500, "down")));
+		await runWebSearch(
+			{ query: "q" },
+			{ ...GATEWAY, headers: { "X-Access": "secret-header", "Content-Type": null, "x-team": "sw" } },
+			undefined,
+			{ fetch: mock.fetch },
+		);
+		const gatewayHeaders = mock.calls[0].init.headers as Record<string, string>;
+		expect(gatewayHeaders).toEqual({ authorization: `Bearer ${KEY}`, "X-Access": "secret-header", "x-team": "sw" });
+		const exaHeaders = JSON.stringify(mock.calls[1].init.headers);
+		expect(exaHeaders).not.toContain("secret-header");
+		expect(exaHeaders).not.toContain("x-team");
+		expect(exaHeaders).not.toContain(KEY);
+	});
+
+	it("reads the Exa reply from a stream that stays open, skipping notifications", async () => {
+		const reply = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: EXA_TEXT }] } };
+		const json = JSON.stringify(reply);
+		// Split between JSON tokens: data lines rejoin with a newline, which is whitespace there.
+		const half = json.indexOf('"result"');
+		let streamSignal: AbortSignal | null | undefined;
+		const mock = mockFetch((_url, init) => {
+			streamSignal = init.signal;
+			return openSseResponse(
+				[
+					'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{}}\n\n',
+					'data: {"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"Title: Wrong\\nURL: https://wrong.example"}]}}\r\n\r\n',
+					`event: message\ndata: ${json.slice(0, half)}`,
+					`\ndata: ${json.slice(half)}\n\n`,
+				],
+				init.signal,
+			);
+		});
+		const started = Date.now();
+		const details = await runWebSearch({ query: "q" }, { origin: DEFAULT_GATEWAY_ORIGIN }, undefined, {
+			fetch: mock.fetch,
+			exaTimeoutMs: 5_000,
+		});
+		expect(Date.now() - started).toBeLessThan(2_000);
+		expect(details.results.map((result) => result.url)).toEqual([
+			"https://example.com/one",
+			"https://docs.python.org/3/two",
+		]);
+		expect(streamSignal?.aborted).toBe(false);
+	});
+
+	it("joins multiline data fields", () => {
+		expect(decodeSseFrame('event: message\ndata: {"a":\ndata: 1}')).toEqual({ a: 1 });
+		expect(decodeSseFrame("event: ping")).toBeUndefined();
+	});
+
+	it("reports a body stall as a timeout, not an unreadable response", async () => {
+		const mock = mockFetch((url, init) =>
+			url === EXA_MCP_URL
+				? openSseResponse([], init.signal)
+				: new Response(
+						new ReadableStream<Uint8Array>({
+							start(controller) {
+								controller.enqueue(new TextEncoder().encode('{"results":'));
+							},
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					),
+		);
+		const error = await runWebSearch({ query: "q" }, GATEWAY, undefined, {
+			fetch: mock.fetch,
+			gatewayTimeoutMs: 20,
+			exaTimeoutMs: 20,
+		}).catch((caught: Error) => caught);
+		expect((error as Error).message).toBe(
+			"search_web failed. Gateway: timed out after 0.02s. Exa: timed out after 0.02s.",
+		);
+	});
+
+	it("caps snippets in details the same as the displayed text", async () => {
+		const long = "word ".repeat(300);
+		const mock = mockFetch(() =>
+			jsonResponse(200, { results: [{ title: "Long", url: "https://example.com/long", snippet: long }] }),
+		);
+		const details = await runWebSearch({ query: "q" }, GATEWAY, undefined, { fetch: mock.fetch });
+		expect(details.results[0].snippet.length).toBeLessThanOrEqual(400);
+		expect(details.results[0].snippet.endsWith("…")).toBe(true);
+		expect(formatResults(details)).toContain(details.results[0].snippet);
+	});
+
 	it("names both causes when the gateway and Exa both fail", async () => {
 		const mock = mockFetch((url) =>
 			url === EXA_MCP_URL ? new Response("busy", { status: 503 }) : jsonResponse(401, `bad key ${KEY}`),
@@ -210,23 +321,60 @@ describe("search_web", () => {
 		expect(normalizeGatewayOrigin("not a url")).toBe(DEFAULT_GATEWAY_ORIGIN);
 	});
 
-	it("resolves the exowatt key and base URL override from the model registry", async () => {
-		const registry = {
+	it("resolves the exowatt key, headers and base URL override from the model registry", async () => {
+		const registry = registryWith({
 			getProviderAuth: vi.fn(async (provider: string) =>
-				provider === "exowatt-1m" ? { auth: { apiKey: KEY } } : undefined,
+				provider === "exowatt-1m" ? { auth: { apiKey: KEY, headers: { "X-Access": "a" } } } : undefined,
 			),
 			getProvider: vi.fn((provider: string) =>
 				provider === "exowatt-1m" ? { baseUrl: "https://proxy.example.com/v1" } : undefined,
 			),
-			getAll: vi.fn(() => []),
-		};
+		});
 		const target = await resolveGatewayTarget({ modelRegistry: registry as never });
-		expect(target).toEqual({ origin: "https://proxy.example.com", apiKey: KEY });
+		expect(target).toEqual({ origin: "https://proxy.example.com", apiKey: KEY, headers: { "X-Access": "a" } });
 
 		registry.getProviderAuth.mockResolvedValue(undefined);
 		expect(await resolveGatewayTarget({ modelRegistry: registry as never })).toEqual({
 			origin: DEFAULT_GATEWAY_ORIGIN,
 		});
+		// exowatt-1m is registered, so its stored key was already considered by getProviderAuth.
+		expect(registry.getStoredApiKey.mock.calls.map((call) => call[0])).toEqual(["exowatt"]);
+	});
+
+	it("falls back to the saved key when no gateway provider is registered", async () => {
+		const registry = registryWith({
+			getStoredApiKey: vi.fn(async (provider: string) => (provider === "exowatt" ? KEY : undefined)),
+		});
+		expect(await resolveGatewayTarget({ modelRegistry: registry as never })).toEqual({
+			origin: DEFAULT_GATEWAY_ORIGIN,
+			apiKey: KEY,
+		});
+	});
+
+	it("does not resolve credentials once the caller has aborted", async () => {
+		const registry = registryWith();
+		const controller = new AbortController();
+		controller.abort();
+		await expect(resolveGatewayTargetWithin({ modelRegistry: registry as never }, controller.signal)).rejects.toThrow(
+			"aborted",
+		);
+		expect(registry.getProviderAuth).not.toHaveBeenCalled();
+	});
+
+	it("bounds a slow key lookup: cancel wins, and a timeout falls back to Exa", async () => {
+		const hang = () => new Promise<never>(() => {});
+		const registry = registryWith({ getProviderAuth: vi.fn(hang) });
+		const controller = new AbortController();
+		const pending = resolveGatewayTargetWithin({ modelRegistry: registry as never }, controller.signal, 5_000);
+		setTimeout(() => controller.abort(), 10);
+		await expect(pending).rejects.toThrow("aborted");
+		expect(registry.getProviderAuth.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+
+		const target = await resolveGatewayTargetWithin({ modelRegistry: registry as never }, undefined, 20);
+		expect(target).toEqual({ origin: DEFAULT_GATEWAY_ORIGIN, keyError: "gateway key lookup timed out after 0.02s" });
+		const mock = mockFetch(() => exaResponse());
+		const details = await runWebSearch({ query: "q" }, target, undefined, { fetch: mock.fetch });
+		expect(details.fallbackReason).toBe("gateway key lookup timed out after 0.02s");
 	});
 
 	it("registers the search_web tool", async () => {
@@ -238,6 +386,7 @@ describe("search_web", () => {
 			"builtin:web-search",
 		);
 		const tool = extension.tools.get(WEB_SEARCH_TOOL)?.definition;
+		expect(tool?.name).toBe("search_web");
 		expect(tool?.description).toContain("fetch tool");
 	});
 });

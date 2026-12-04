@@ -9,6 +9,7 @@
  * Disable with `-builtin:web-search` in the `extensions` setting. See docs/mcp.md ("Web access").
  */
 
+import type { ProviderHeaders } from "@earendil-works/pi-ai";
 import { type Static, Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 
@@ -22,6 +23,8 @@ export const GATEWAY_SEARCH_TOOL = "brave-search";
 export const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
 export const GATEWAY_TIMEOUT_MS = 15_000;
 export const EXA_TIMEOUT_MS = 20_000;
+/** Budget for resolving the gateway key (a command-backed key runs a helper); past it, search goes to Exa. */
+export const AUTH_TIMEOUT_MS = 5_000;
 export const DEFAULT_COUNT = 8;
 export const MAX_COUNT = 20;
 const SNIPPET_CHARS = 400;
@@ -58,6 +61,10 @@ export interface SearchResult {
 export interface GatewayTarget {
 	origin: string;
 	apiKey?: string;
+	/** Headers configured for the gateway provider (models.json / extension). Sent to the gateway only, never to Exa. */
+	headers?: ProviderHeaders;
+	/** Why no key is available, when it is not simply unconfigured (e.g. the lookup timed out). */
+	keyError?: string;
 }
 
 export type WebSearchBackend = "gateway" | "exa";
@@ -72,6 +79,7 @@ export interface WebSearchDeps {
 	fetch?: typeof fetch;
 	gatewayTimeoutMs?: number;
 	exaTimeoutMs?: number;
+	authTimeoutMs?: number;
 }
 
 const ENTITIES: Record<string, string> = {
@@ -93,8 +101,14 @@ const ENTITIES: Record<string, string> = {
 /** Strip HTML tags and decode entities, collapsing whitespace. */
 export function cleanText(input: string | undefined | null): string {
 	if (!input) return "";
-	return input
-		.replace(/<[^>]*>/g, "")
+	// Strip until stable, so no tag fragment can survive one pass.
+	let text = input;
+	let previous: string;
+	do {
+		previous = text;
+		text = text.replace(/<[^>]*>/g, "");
+	} while (text !== previous);
+	return text
 		.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, code: string) => {
 			if (code[0] === "#") {
 				const value =
@@ -128,13 +142,18 @@ export function normalizeGatewayOrigin(baseUrl: string | undefined): string {
  * The gateway key and origin, from the model registry: the `exowatt` provider's resolved auth (stored key,
  * environment, or models.json), and its base URL so a configured override wins over the default gateway.
  */
-export async function resolveGatewayTarget(ctx: Pick<ExtensionContext, "modelRegistry">): Promise<GatewayTarget> {
+export async function resolveGatewayTarget(
+	ctx: Pick<ExtensionContext, "modelRegistry">,
+	signal?: AbortSignal,
+): Promise<GatewayTarget> {
 	const registry = ctx.modelRegistry;
 	for (const provider of GATEWAY_PROVIDERS) {
+		signal?.throwIfAborted();
 		let auth: Awaited<ReturnType<typeof registry.getProviderAuth>>;
 		try {
-			auth = await registry.getProviderAuth(provider);
-		} catch {
+			auth = await registry.getProviderAuth(provider, { signal });
+		} catch (error) {
+			if (signal?.aborted) throw error;
 			auth = undefined;
 		}
 		const apiKey = auth?.auth.apiKey?.trim();
@@ -143,14 +162,89 @@ export async function resolveGatewayTarget(ctx: Pick<ExtensionContext, "modelReg
 			auth?.auth.baseUrl ??
 			registry.getProvider(provider)?.baseUrl ??
 			registry.getAll().find((model) => model.provider === provider)?.baseUrl;
-		return { origin: normalizeGatewayOrigin(baseUrl), apiKey };
+		return {
+			origin: normalizeGatewayOrigin(baseUrl),
+			apiKey,
+			...(auth?.auth.headers ? { headers: auth.auth.headers } : {}),
+		};
+	}
+	// No gateway provider registered (e.g. its model bundle is disabled): the key saved with `/login` still works
+	// against the default gateway.
+	for (const provider of GATEWAY_PROVIDERS) {
+		if (registry.getProvider(provider)) continue;
+		signal?.throwIfAborted();
+		let apiKey: string | undefined;
+		try {
+			apiKey = await registry.getStoredApiKey(provider, { signal });
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			apiKey = undefined;
+		}
+		if (apiKey) return { origin: DEFAULT_GATEWAY_ORIGIN, apiKey };
 	}
 	return { origin: DEFAULT_GATEWAY_ORIGIN };
+}
+
+/** Stop waiting when `signal` aborts; a late rejection of the abandoned promise stays handled. */
+function raceAbort<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+	void operation.catch(() => {});
+	if (signal.aborted) return Promise.reject(signal.reason);
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		operation.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error: unknown) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
+/**
+ * `resolveGatewayTarget` within a time budget. A caller abort rejects; a slow lookup yields a keyless target with
+ * `keyError` set so the search still runs on Exa. (A command-backed key runs its helper synchronously, so the budget
+ * bounds the wait for asynchronous steps only; resolved command values are cached.)
+ */
+export async function resolveGatewayTargetWithin(
+	ctx: Pick<ExtensionContext, "modelRegistry">,
+	signal: AbortSignal | undefined,
+	ms: number = AUTH_TIMEOUT_MS,
+): Promise<GatewayTarget> {
+	const combined = timeoutSignal(signal, ms);
+	try {
+		return await raceAbort(resolveGatewayTarget(ctx, combined), combined);
+	} catch (error) {
+		if (signal?.aborted) throw new Error("search_web: aborted.");
+		if (combined.aborted)
+			return { origin: DEFAULT_GATEWAY_ORIGIN, keyError: `gateway key lookup timed out after ${ms / 1000}s` };
+		throw error;
+	}
 }
 
 function timeoutSignal(signal: AbortSignal | undefined, ms: number): AbortSignal {
 	const timeout = AbortSignal.timeout(ms);
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+/** Header names are case-insensitive: `extra` overrides `base` regardless of case, and `null` deletes. */
+function mergeRequestHeaders(base: Record<string, string>, extra: ProviderHeaders | undefined): Record<string, string> {
+	const merged = new Map<string, [string, string]>();
+	for (const [name, value] of Object.entries(base)) merged.set(name.toLowerCase(), [name, value]);
+	for (const [name, value] of Object.entries(extra ?? {})) {
+		if (value === null) merged.delete(name.toLowerCase());
+		else merged.set(name.toLowerCase(), [name, value]);
+	}
+	return Object.fromEntries(merged.values());
+}
+
+/** A failed body read: the timeout or abort when that is what stopped it, otherwise a format problem. */
+function bodyReadError(signal: AbortSignal, ms: number, secret?: string): SearchError {
+	return new SearchError(signal.aborted ? redact(describeError(signal.reason, ms), secret) : "unreadable response");
 }
 
 function describeError(error: unknown, ms: number): string {
@@ -193,13 +287,17 @@ export async function searchGateway(
 	const ms = deps.gatewayTimeoutMs ?? GATEWAY_TIMEOUT_MS;
 	const body: Record<string, unknown> = { query: params.query, max_results: params.count };
 	if (params.site) body.search_domain_filter = [params.site];
+	const requestSignal = timeoutSignal(signal, ms);
 	let response: Response;
 	try {
 		response = await doFetch(`${target.origin}/v1/search/${GATEWAY_SEARCH_TOOL}`, {
 			method: "POST",
-			headers: { "content-type": "application/json", authorization: `Bearer ${target.apiKey}` },
+			headers: mergeRequestHeaders(
+				{ "content-type": "application/json", authorization: `Bearer ${target.apiKey}` },
+				target.headers,
+			),
 			body: JSON.stringify(body),
-			signal: timeoutSignal(signal, ms),
+			signal: requestSignal,
 		});
 	} catch (error) {
 		throw new SearchError(redact(describeError(error, ms), target.apiKey));
@@ -207,9 +305,9 @@ export async function searchGateway(
 	if (!response.ok) throw new SearchError(`HTTP ${response.status}${await errorBody(response, target.apiKey)}`);
 	let json: GatewayResponse;
 	try {
-		json = (await response.json()) as GatewayResponse;
+		json = (await raceAbort(response.json(), requestSignal)) as GatewayResponse;
 	} catch {
-		throw new SearchError("unreadable response");
+		throw bodyReadError(requestSignal, ms, target.apiKey);
 	}
 	return (json.results ?? [])
 		.filter((result) => result?.url)
@@ -254,25 +352,78 @@ export function parseExaText(text: string): SearchResult[] {
 }
 
 interface JsonRpcReply {
+	id?: unknown;
 	result?: { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
 	error?: { message?: string };
 }
 
-function parseRpcPayload(raw: string): JsonRpcReply | undefined {
-	const trimmed = raw.trim();
-	if (trimmed.startsWith("{")) return JSON.parse(trimmed) as JsonRpcReply;
-	let last: JsonRpcReply | undefined;
-	for (const line of trimmed.split(/\r?\n/)) {
-		if (!line.startsWith("data:")) continue;
-		const data = line.slice(5).trim();
-		if (!data) continue;
-		try {
-			last = JSON.parse(data) as JsonRpcReply;
-		} catch {
-			// Not a JSON event; keep scanning.
+const EXA_REQUEST_ID = 1;
+
+function asReplyTo(payload: unknown, id: number): JsonRpcReply | undefined {
+	if (Array.isArray(payload)) return payload.map((entry) => asReplyTo(entry, id)).find(Boolean);
+	if (!payload || typeof payload !== "object") return undefined;
+	const reply = payload as JsonRpcReply;
+	return reply.id === id && ("result" in reply || "error" in reply) ? reply : undefined;
+}
+
+/** One SSE event's data: its `data:` lines joined with newlines, per the event-stream format. */
+export function decodeSseFrame(frame: string): unknown {
+	const data: string[] = [];
+	for (const line of frame.split("\n")) {
+		if (line === "data" || line.startsWith("data:")) {
+			const value = line.slice(5);
+			data.push(value.startsWith(" ") ? value.slice(1) : value);
 		}
 	}
-	return last;
+	if (data.length === 0) return undefined;
+	try {
+		return JSON.parse(data.join("\n"));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Read event-stream frames until the reply to `id` arrives, then stop and cancel the reader: the server may keep
+ * the stream open after answering. Notifications and other messages are skipped.
+ */
+async function readSseReply(
+	body: ReadableStream<Uint8Array>,
+	id: number,
+	signal: AbortSignal,
+): Promise<JsonRpcReply | undefined> {
+	const reader = body.getReader();
+	const onAbort = () => void reader.cancel(signal.reason).catch(() => {});
+	signal.addEventListener("abort", onAbort, { once: true });
+	const decoder = new TextDecoder();
+	let buffer = "";
+	try {
+		for (;;) {
+			const { done, value } = await reader.read();
+			signal.throwIfAborted();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
+			let boundary = buffer.indexOf("\n\n");
+			while (boundary !== -1) {
+				const reply = asReplyTo(decodeSseFrame(buffer.slice(0, boundary)), id);
+				if (reply) return reply;
+				buffer = buffer.slice(boundary + 2);
+				boundary = buffer.indexOf("\n\n");
+			}
+		}
+		// A stream that ends without a blank-line terminator still has a usable last frame.
+		return asReplyTo(decodeSseFrame(buffer + decoder.decode()), id);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+		await reader.cancel().catch(() => {});
+	}
+}
+
+async function readRpcReply(response: Response, id: number, signal: AbortSignal): Promise<JsonRpcReply | undefined> {
+	const type = response.headers.get("content-type") ?? "";
+	if (type.includes("text/event-stream") && response.body) return readSseReply(response.body, id, signal);
+	const text = await raceAbort(response.text(), signal);
+	return asReplyTo(JSON.parse(text), id);
 }
 
 export async function searchExa(
@@ -283,6 +434,7 @@ export async function searchExa(
 	const doFetch = deps.fetch ?? fetch;
 	const ms = deps.exaTimeoutMs ?? EXA_TIMEOUT_MS;
 	const query = params.site ? `${params.query} site:${params.site}` : params.query;
+	const requestSignal = timeoutSignal(signal, ms);
 	let response: Response;
 	try {
 		response = await doFetch(EXA_MCP_URL, {
@@ -290,11 +442,11 @@ export async function searchExa(
 			headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
 			body: JSON.stringify({
 				jsonrpc: "2.0",
-				id: 1,
+				id: EXA_REQUEST_ID,
 				method: "tools/call",
 				params: { name: "web_search_exa", arguments: { query, numResults: params.count } },
 			}),
-			signal: timeoutSignal(signal, ms),
+			signal: requestSignal,
 		});
 	} catch (error) {
 		throw new SearchError(describeError(error, ms));
@@ -302,9 +454,9 @@ export async function searchExa(
 	if (!response.ok) throw new SearchError(`HTTP ${response.status}${await errorBody(response)}`);
 	let reply: JsonRpcReply | undefined;
 	try {
-		reply = parseRpcPayload(await response.text());
+		reply = await readRpcReply(response, EXA_REQUEST_ID, requestSignal);
 	} catch {
-		throw new SearchError("unreadable response");
+		throw bodyReadError(requestSignal, ms);
 	}
 	if (!reply) throw new SearchError("empty response");
 	if (reply.error) throw new SearchError(truncate(reply.error.message ?? "JSON-RPC error", 200));
@@ -351,6 +503,11 @@ function normalizeSite(site: string | undefined): string | undefined {
 	}
 }
 
+/** The structured results carry the same snippet excerpt the text shows. */
+function capSnippets(results: SearchResult[]): SearchResult[] {
+	return results.map((result) => ({ ...result, snippet: truncate(result.snippet, SNIPPET_CHARS) }));
+}
+
 /** Run one search: the gateway first when a key is available, then Exa. Throws when both fail. */
 export async function runWebSearch(
 	params: WebSearchParams,
@@ -368,8 +525,13 @@ export async function runWebSearch(
 	let fallbackReason: string;
 	if (target.apiKey) {
 		try {
-			const results = await searchGateway({ origin: target.origin, apiKey: target.apiKey }, request, signal, deps);
-			if (results.length > 0) return { backend: "gateway", results: results.slice(0, count) };
+			const results = await searchGateway(
+				{ origin: target.origin, apiKey: target.apiKey, ...(target.headers ? { headers: target.headers } : {}) },
+				request,
+				signal,
+				deps,
+			);
+			if (results.length > 0) return { backend: "gateway", results: capSnippets(results.slice(0, count)) };
 			gatewayCause = "no results";
 			fallbackReason = "gateway returned no results";
 		} catch (error) {
@@ -377,14 +539,14 @@ export async function runWebSearch(
 			fallbackReason = `gateway failed: ${gatewayCause}`;
 		}
 	} else {
-		gatewayCause = "no Exowatt gateway key configured";
+		gatewayCause = target.keyError ?? "no Exowatt gateway key configured";
 		fallbackReason = gatewayCause;
 	}
 	if (signal?.aborted) throw new Error("search_web: aborted.");
 
 	try {
 		const results = await searchExa(request, signal, deps);
-		return { backend: "exa", results, fallbackReason };
+		return { backend: "exa", results: capSnippets(results), fallbackReason };
 	} catch (error) {
 		const exaReason = error instanceof Error ? error.message : String(error);
 		throw new Error(`search_web failed. Gateway: ${gatewayCause}. Exa: ${exaReason}.`);
@@ -399,7 +561,8 @@ export default function webSearchExtension(pi: ExtensionAPI): void {
 		promptSnippet: "Search the web for current information or to find URLs; read pages with a fetch tool",
 		parameters: Params,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const target = await resolveGatewayTarget(ctx);
+			if (signal?.aborted) throw new Error("search_web: aborted.");
+			const target = await resolveGatewayTargetWithin(ctx, signal);
 			const details = await runWebSearch(params, target, signal);
 			return { content: [{ type: "text", text: formatResults(details) }], details };
 		},

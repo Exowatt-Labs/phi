@@ -682,6 +682,12 @@ export class ModelRuntime implements Models {
 		});
 	}
 
+	/** The stored API key for a provider, registered or not; OAuth credentials are not returned. */
+	async getStoredApiKey(providerId: string, options?: AuthOperationOptions): Promise<string | undefined> {
+		const credential = await this.credentials.read(providerId, options);
+		return credential?.type === "api_key" ? credential.key?.trim() || undefined : undefined;
+	}
+
 	listCredentials(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
 		return this.credentials.list(options);
 	}

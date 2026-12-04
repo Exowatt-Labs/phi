@@ -2107,6 +2107,16 @@ describe("ModelRegistry", () => {
 				expect(readFileSync(counterFile, "utf-8").trim()).toBe("0");
 			});
 
+			test("getStoredApiKey reads a saved key for a provider that is not registered", async () => {
+				await authStorage.modify("unregistered-gateway", async () => ({ type: "api_key", key: " saved-key " }));
+				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+
+				expect(registry.getProvider("unregistered-gateway")).toBeUndefined();
+				expect(await registry.getProviderAuth("unregistered-gateway")).toBeUndefined();
+				expect(await registry.getStoredApiKey("unregistered-gateway")).toBe("saved-key");
+				expect(await registry.getStoredApiKey("missing-provider")).toBeUndefined();
+			});
+
 			test("getApiKeyAndHeaders preserves the legacy missing-key authHeader error", async () => {
 				writeRawModelsJson({
 					"custom-provider": {
