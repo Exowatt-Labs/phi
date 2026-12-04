@@ -147,6 +147,9 @@ export async function resolveGatewayTarget(
 	signal?: AbortSignal,
 ): Promise<GatewayTarget> {
 	const registry = ctx.modelRegistry;
+	// A lookup that throws (e.g. a configured header references an unset variable) is not "unconfigured": keep the
+	// first such reason for the fallback note, and still try the next provider.
+	let keyError: string | undefined;
 	for (const provider of GATEWAY_PROVIDERS) {
 		signal?.throwIfAborted();
 		let auth: Awaited<ReturnType<typeof registry.getProviderAuth>>;
@@ -154,6 +157,7 @@ export async function resolveGatewayTarget(
 			auth = await registry.getProviderAuth(provider, { signal });
 		} catch (error) {
 			if (signal?.aborted) throw error;
+			keyError ??= lookupFailure(provider, error);
 			auth = undefined;
 		}
 		const apiKey = auth?.auth.apiKey?.trim();
@@ -178,11 +182,19 @@ export async function resolveGatewayTarget(
 			apiKey = await registry.getStoredApiKey(provider, { signal });
 		} catch (error) {
 			if (signal?.aborted) throw error;
+			keyError ??= lookupFailure(provider, error);
 			apiKey = undefined;
 		}
 		if (apiKey) return { origin: DEFAULT_GATEWAY_ORIGIN, apiKey };
 	}
-	return { origin: DEFAULT_GATEWAY_ORIGIN };
+	return { origin: DEFAULT_GATEWAY_ORIGIN, ...(keyError ? { keyError } : {}) };
+}
+
+/** A short, key-free reason for a failed credential lookup (the message can quote command output). */
+function lookupFailure(provider: string, error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	const reason = truncate(scrub(message.replace(/\s+/g, " ").trim(), []), 120);
+	return `gateway key lookup for ${provider} failed${reason ? `: ${reason}` : ""}`;
 }
 
 /** Stop waiting when `signal` aborts; a late rejection of the abandoned promise stays handled. */
@@ -243,8 +255,8 @@ function mergeRequestHeaders(base: Record<string, string>, extra: ProviderHeader
 }
 
 /** A failed body read: the timeout or abort when that is what stopped it, otherwise a format problem. */
-function bodyReadError(signal: AbortSignal, ms: number, secret?: string): SearchError {
-	return new SearchError(signal.aborted ? redact(describeError(signal.reason, ms), secret) : "unreadable response");
+function bodyReadError(signal: AbortSignal, ms: number, secrets: string[] = []): SearchError {
+	return new SearchError(signal.aborted ? scrub(describeError(signal.reason, ms), secrets) : "unreadable response");
 }
 
 function describeError(error: unknown, ms: number): string {
@@ -256,19 +268,57 @@ function describeError(error: unknown, ms: number): string {
 	return String(error);
 }
 
-/** Gateway error bodies can echo (masked) keys; drop anything key-shaped before it reaches the transcript. */
-function redact(text: string, secret?: string): string {
-	const scrubbed = secret ? text.split(secret).join("[redacted]") : text;
-	return scrubbed.replace(/\bsk-[A-Za-z0-9._*-]+/g, "[redacted]");
+/**
+ * Drop every sent credential value, anything key-shaped (`sk-…`), and any long opaque token (a run of 20+ letters,
+ * digits and `_-.=+/` mixing letters and digits) before text reaches the transcript.
+ */
+function scrub(text: string, secrets: string[]): string {
+	let scrubbed = text;
+	for (const secret of secrets) {
+		if (secret.length >= 4) scrubbed = scrubbed.split(secret).join("[redacted]");
+	}
+	return scrubbed
+		.replace(/\bsk-[A-Za-z0-9._*-]+/g, "[redacted]")
+		.replace(/[A-Za-z0-9_\-.=+/]{20,}/g, (token) =>
+			/[A-Za-z]/.test(token) && /\d/.test(token) && !/^https?:/.test(token) ? "[redacted]" : token,
+		);
 }
 
-async function errorBody(response: Response, secret?: string): Promise<string> {
+/** Exa receives no credentials, so its error body is safe to quote (whitespace-collapsed and truncated). */
+async function errorBody(response: Response): Promise<string> {
 	try {
-		const text = redact((await response.text()).replace(/\s+/g, " ").trim(), secret);
+		const text = scrub((await response.text()).replace(/\s+/g, " ").trim(), []);
 		return text ? `: ${truncate(text, 200)}` : "";
 	} catch {
 		return "";
 	}
+}
+
+/**
+ * Gateway errors: never the raw body, which a proxy can fill with an echoed credential. Only LiteLLM's JSON
+ * `error.type` / `error.code` (when token-shaped) and `error.message` (scrubbed of every sent header value), truncated.
+ */
+async function gatewayErrorDetail(response: Response, secrets: string[]): Promise<string> {
+	let payload: unknown;
+	try {
+		payload = JSON.parse(await response.text());
+	} catch {
+		return "";
+	}
+	const error = (payload as { error?: unknown } | null)?.error;
+	if (!error || typeof error !== "object") return "";
+	const { message, type, code } = error as { message?: unknown; type?: unknown; code?: unknown };
+	const parts: string[] = [];
+	for (const value of [type, code]) {
+		const token = typeof value === "number" ? String(value) : value;
+		if (typeof token === "string" && /^[A-Za-z0-9_.-]{1,48}$/.test(token) && !parts.includes(token))
+			parts.push(token);
+	}
+	if (typeof message === "string") {
+		const text = scrub(message.replace(/\s+/g, " ").trim(), secrets);
+		if (text) parts.push(truncate(text, 160));
+	}
+	return parts.length > 0 ? `: ${parts.join(": ")}` : "";
 }
 
 class SearchError extends Error {}
@@ -288,26 +338,40 @@ export async function searchGateway(
 	const body: Record<string, unknown> = { query: params.query, max_results: params.count };
 	if (params.site) body.search_domain_filter = [params.site];
 	const requestSignal = timeoutSignal(signal, ms);
+	const headers = mergeRequestHeaders(
+		{ "content-type": "application/json", authorization: `Bearer ${target.apiKey}` },
+		target.headers,
+	);
+	// Every value sent with the request, plus the bare key: none may be echoed into the transcript.
+	const secrets = [
+		target.apiKey,
+		...Object.entries(headers)
+			.filter(([name]) => name.toLowerCase() !== "content-type")
+			.map(([, value]) => value),
+	].sort((a, b) => b.length - a.length);
 	let response: Response;
 	try {
 		response = await doFetch(`${target.origin}/v1/search/${GATEWAY_SEARCH_TOOL}`, {
 			method: "POST",
-			headers: mergeRequestHeaders(
-				{ "content-type": "application/json", authorization: `Bearer ${target.apiKey}` },
-				target.headers,
-			),
+			headers,
 			body: JSON.stringify(body),
+			// Following a redirect could carry the configured credential headers to another origin.
+			redirect: "manual",
 			signal: requestSignal,
 		});
 	} catch (error) {
-		throw new SearchError(redact(describeError(error, ms), target.apiKey));
+		throw new SearchError(scrub(describeError(error, ms), secrets));
 	}
-	if (!response.ok) throw new SearchError(`HTTP ${response.status}${await errorBody(response, target.apiKey)}`);
+	if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+		void response.body?.cancel().catch(() => {});
+		throw new SearchError(`redirected (HTTP ${response.status || "3xx"}), not followed`);
+	}
+	if (!response.ok) throw new SearchError(`HTTP ${response.status}${await gatewayErrorDetail(response, secrets)}`);
 	let json: GatewayResponse;
 	try {
 		json = (await raceAbort(response.json(), requestSignal)) as GatewayResponse;
 	} catch {
-		throw bodyReadError(requestSignal, ms, target.apiKey);
+		throw bodyReadError(requestSignal, ms, secrets);
 	}
 	return (json.results ?? [])
 		.filter((result) => result?.url)
@@ -322,7 +386,9 @@ export async function searchGateway(
 /** Parse Exa's plain-text result blocks ("Title: …\nURL: …\nPublished: …\nHighlights: …"). */
 export function parseExaText(text: string): SearchResult[] {
 	const results: SearchResult[] = [];
-	for (const block of text.split(/\n(?=Title:)/)) {
+	// A result starts only at a full header (a `Title:` line directly followed by a `URL:` line), so a `Title:` line
+	// quoted inside a Text or Highlights block stays part of that snippet.
+	for (const block of text.split(/\n(?=Title:[^\n]*\nURL:)/)) {
 		const lines = block.split("\n");
 		let title = "";
 		let url = "";
@@ -402,7 +468,8 @@ async function readSseReply(
 			const { done, value } = await reader.read();
 			signal.throwIfAborted();
 			if (done) break;
-			buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
+			// Normalize after joining, so a CRLF pair split across reads still forms a frame boundary.
+			buffer = (buffer + decoder.decode(value, { stream: true })).replaceAll("\r\n", "\n");
 			let boundary = buffer.indexOf("\n\n");
 			while (boundary !== -1) {
 				const reply = asReplyTo(decodeSseFrame(buffer.slice(0, boundary)), id);

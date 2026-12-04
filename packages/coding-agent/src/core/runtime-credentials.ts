@@ -27,6 +27,12 @@ export class RuntimeCredentials implements CredentialStore {
 		return override ? { type: "api_key", key: override } : this.store.read(providerId, options);
 	}
 
+	/** The persisted credential, ignoring any runtime override. */
+	readStored(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
+		options?.signal?.throwIfAborted();
+		return this.store.read(providerId, options);
+	}
+
 	async list(options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> {
 		const entries = new Map((await this.store.list(options)).map((entry) => [entry.providerId, entry]));
 		options?.signal?.throwIfAborted();

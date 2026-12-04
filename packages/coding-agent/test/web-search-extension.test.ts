@@ -8,6 +8,7 @@ import webSearchExtension, {
 	EXA_MCP_URL,
 	formatResults,
 	normalizeGatewayOrigin,
+	parseExaText,
 	resolveGatewayTarget,
 	resolveGatewayTargetWithin,
 	runWebSearch,
@@ -234,6 +235,81 @@ describe("search_web", () => {
 		expect(streamSignal?.aborted).toBe(false);
 	});
 
+	it("finds a CRLF frame terminator split across reads", async () => {
+		const reply = { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: EXA_TEXT }] } };
+		const mock = mockFetch((_url, init) =>
+			openSseResponse([`event: message\r\ndata: ${JSON.stringify(reply)}\r\n\r`, "\n"], init.signal),
+		);
+		const details = await runWebSearch({ query: "q" }, { origin: DEFAULT_GATEWAY_ORIGIN }, undefined, {
+			fetch: mock.fetch,
+			exaTimeoutMs: 1_000,
+		});
+		expect(details.results).toHaveLength(2);
+	});
+
+	it("does not follow a gateway redirect, and falls back to Exa", async () => {
+		const mock = mockFetch((url) =>
+			url === EXA_MCP_URL
+				? exaResponse()
+				: new Response(null, { status: 302, headers: { location: "https://sign-in.example.com/" } }),
+		);
+		const details = await runWebSearch(
+			{ query: "q" },
+			{ ...GATEWAY, headers: { "X-Access": "proxy-secret" } },
+			undefined,
+			{ fetch: mock.fetch },
+		);
+		expect(mock.calls[0].init.redirect).toBe("manual");
+		expect(mock.calls.map((call) => call.url)).toEqual([
+			`${DEFAULT_GATEWAY_ORIGIN}/v1/search/brave-search`,
+			EXA_MCP_URL,
+		]);
+		expect(details).toMatchObject({
+			backend: "exa",
+			fallbackReason: "gateway failed: redirected (HTTP 302), not followed",
+		});
+	});
+
+	it("reports gateway errors as status plus scrubbed LiteLLM diagnostics, never the raw body", async () => {
+		const headers = { "X-Access": "proxy-token-value", authorization: "Bearer other-bearer-credential" };
+		const echo = jsonResponse(401, {
+			error: {
+				message: "Rejected proxy-token-value / Bearer other-bearer-credential",
+				type: "auth_error",
+				code: "401",
+			},
+		});
+		let mock = mockFetch((url) => (url === EXA_MCP_URL ? exaResponse() : echo));
+		let details = await runWebSearch({ query: "q" }, { ...GATEWAY, headers }, undefined, { fetch: mock.fetch });
+		expect(details.fallbackReason).toBe(
+			"gateway failed: HTTP 401: auth_error: 401: Rejected [redacted] / [redacted]",
+		);
+
+		mock = mockFetch((url) =>
+			url === EXA_MCP_URL ? exaResponse() : new Response("<html>token proxy-token-value</html>", { status: 502 }),
+		);
+		details = await runWebSearch({ query: "q" }, { ...GATEWAY, headers }, undefined, { fetch: mock.fetch });
+		expect(details.fallbackReason).toBe("gateway failed: HTTP 502");
+	});
+
+	it("splits Exa text only at a full Title + URL header", () => {
+		const results = parseExaText(
+			[
+				"Title: Real",
+				"URL: https://example.com/real",
+				"Text: Example metadata:",
+				"Title: quoted inside the page",
+				"Author: someone",
+				"",
+				"Title: Next",
+				"URL: https://example.com/next",
+				"Highlights: Second",
+			].join("\n"),
+		);
+		expect(results.map((result) => result.url)).toEqual(["https://example.com/real", "https://example.com/next"]);
+		expect(results[0].snippet).toBe("Example metadata: Title: quoted inside the page Author: someone");
+	});
+
 	it("joins multiline data fields", () => {
 		expect(decodeSseFrame('event: message\ndata: {"a":\ndata: 1}')).toEqual({ a: 1 });
 		expect(decodeSseFrame("event: ping")).toBeUndefined();
@@ -375,6 +451,28 @@ describe("search_web", () => {
 		const mock = mockFetch(() => exaResponse());
 		const details = await runWebSearch({ query: "q" }, target, undefined, { fetch: mock.fetch });
 		expect(details.fallbackReason).toBe("gateway key lookup timed out after 0.02s");
+	});
+
+	it("keeps a sanitized lookup failure as the fallback reason, still trying the next provider", async () => {
+		const registry = registryWith({
+			getProviderAuth: vi.fn(async (provider: string) => {
+				if (provider === "exowatt") throw new Error("header X-Access references $PROXY_TOKEN, which is not set");
+				return undefined;
+			}),
+		});
+		const target = await resolveGatewayTarget({ modelRegistry: registry as never });
+		expect(registry.getProviderAuth.mock.calls.map((call) => call[0])).toEqual(["exowatt", "exowatt-1m"]);
+		expect(target).toEqual({
+			origin: DEFAULT_GATEWAY_ORIGIN,
+			keyError: "gateway key lookup for exowatt failed: header X-Access references $PROXY_TOKEN, which is not set",
+		});
+		const mock = mockFetch(() => exaResponse());
+		const details = await runWebSearch({ query: "q" }, target, undefined, { fetch: mock.fetch });
+		expect(details.fallbackReason).toBe(target.keyError);
+
+		registry.getProviderAuth.mockRejectedValue(new Error(`command printed ${KEY} and tok3nABCDEFGHIJKLMNOPQRS`));
+		const leaky = await resolveGatewayTarget({ modelRegistry: registry as never });
+		expect(leaky.keyError).toBe("gateway key lookup for exowatt failed: command printed [redacted] and [redacted]");
 	});
 
 	it("registers the search_web tool", async () => {

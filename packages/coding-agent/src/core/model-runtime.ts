@@ -682,9 +682,12 @@ export class ModelRuntime implements Models {
 		});
 	}
 
-	/** The stored API key for a provider, registered or not; OAuth credentials are not returned. */
+	/**
+	 * The API key saved for a provider (e.g. by `/login`), registered or not. Runtime overrides and OAuth
+	 * credentials are not returned.
+	 */
 	async getStoredApiKey(providerId: string, options?: AuthOperationOptions): Promise<string | undefined> {
-		const credential = await this.credentials.read(providerId, options);
+		const credential = await this.credentials.readStored(providerId, options);
 		return credential?.type === "api_key" ? credential.key?.trim() || undefined : undefined;
 	}
 
