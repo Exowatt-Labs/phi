@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ModelsJsonProvider } from "../src/core/model-config.ts";
 import { clearApiKeyCache, type ModelRegistry, type ProviderConfigInput } from "../src/core/model-registry.ts";
-import { createModelRegistry } from "./model-runtime-test-utils.ts";
+import { createModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 
 describe("ModelRegistry", () => {
 	let tempDir: string;
@@ -2105,6 +2105,28 @@ describe("ModelRegistry", () => {
 
 				expect(auth).toMatchObject({ ok: true, apiKey: "stored-key" });
 				expect(readFileSync(counterFile, "utf-8").trim()).toBe("0");
+			});
+
+			test("getStoredApiKey reads a saved key for a provider that is not registered", async () => {
+				await authStorage.modify("unregistered-gateway", async () => ({ type: "api_key", key: " saved-key " }));
+				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+
+				expect(registry.getProvider("unregistered-gateway")).toBeUndefined();
+				expect(await registry.getProviderAuth("unregistered-gateway")).toBeUndefined();
+				expect(await registry.getStoredApiKey("unregistered-gateway")).toBe("saved-key");
+				expect(await registry.getStoredApiKey("missing-provider")).toBeUndefined();
+			});
+
+			test("getStoredApiKey returns the saved key, not a runtime override", async () => {
+				await authStorage.modify("custom-provider", async () => ({ type: "api_key", key: "saved-key" }));
+				const registry = await createModelRegistry(authStorage, modelsJsonPath);
+				await getModelRuntime(registry).setRuntimeApiKey("custom-provider", "runtime-key");
+				expect(getModelRuntime(registry).getProviderAuthStatus("custom-provider")).toEqual({
+					configured: true,
+					source: "runtime",
+				});
+
+				expect(await registry.getStoredApiKey("custom-provider")).toBe("saved-key");
 			});
 
 			test("getApiKeyAndHeaders preserves the legacy missing-key authHeader error", async () => {

@@ -191,8 +191,16 @@ export class ModelRegistry {
 		return this.runtime.getProvider(provider)?.name ?? provider;
 	}
 
-	getProviderAuth(provider: string): Promise<AuthResult | undefined> {
-		return this.runtime.getAuth(provider);
+	getProviderAuth(provider: string, options?: AuthOperationOptions): Promise<AuthResult | undefined> {
+		return this.runtime.getAuth(provider, options);
+	}
+
+	/**
+	 * The API key saved for a provider in credential storage (`/login`), read even when the provider is not
+	 * registered. Prefer `getProviderAuth()`, which also applies environment and models.json configuration.
+	 */
+	getStoredApiKey(provider: string, options?: AuthOperationOptions): Promise<string | undefined> {
+		return this.runtime.getStoredApiKey(provider, options);
 	}
 
 	async getApiKeyForProvider(provider: string): Promise<string | undefined> {

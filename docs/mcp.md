@@ -96,19 +96,51 @@ and `disable` remain machine-global control commands and do not read or write
 project files. This keeps host control independent of the current shell's
 working directory.
 
-### Web access: fetch and Brave Search
+### Web access: fetch and web search
 
-The standard web-access pair is documented here as the single source of truth.
-The `exowatt/phi-first-run-setup` hub skill carries the setup workflow and safe
-`phi.env.op` generator; it links here rather than bundling another copy of these
-entries.
+Web access is documented here as the single source of truth. The
+`exowatt/phi-first-run-setup` hub skill carries the setup workflow and links here
+rather than bundling another copy.
 
-- `fetch`, the official Model Context Protocol reference server, for retrieving a
-  known URL as Markdown. Its `fetch` tool supports pagination through `start_index`.
-- `brave-search`, Brave's official Search API MCP server, for finding URLs and
-  current information through `brave_web_search` and its specialized search tools.
+- **Search: the built-in `search_web` tool.** Every phi session has it; there is
+  nothing to install or configure. It finds URLs and current information and
+  returns a numbered list (title, URL, date, short snippet) with a line naming the
+  backend that answered. Parameters: `query`, `count` (1-20, default 8), and an
+  optional `site` domain filter. It is not named `web_search` because the gateway
+  hides a client tool of that name from Claude models.
+- **Reading pages: the `fetch` MCP server**, the official Model Context Protocol
+  reference server, retrieves a known URL as Markdown. Its `fetch` tool supports
+  pagination through `start_index`.
 
-Add these entries to `mcpServers`:
+#### How `search_web` works
+
+1. **Company gateway (primary).** `search_web` calls the LiteLLM gateway's
+   `brave-search` search tool (`POST https://llm.dev.exowatt.com/v1/search/brave-search`)
+   with your own `exowatt` virtual key, the same key phi already uses for
+   `exowatt/*` models (`/login`, or `auth.json`). The gateway holds the company
+   Brave Search API key, so usage is attributed per user and nobody needs a
+   personal Brave account. A `baseUrl` override on the `exowatt` provider is
+   respected. `GET /v1/search/tools` on the gateway lists the search tools your
+   key may call.
+2. **Exa (fallback).** When you have no `exowatt` key, or the gateway call fails,
+   times out (15 s) or finds nothing, `search_web` asks Exa's keyless hosted MCP
+   endpoint (`https://mcp.exa.ai/mcp`, 20 s timeout) instead and says why in its
+   output. The gateway key is never sent to Exa. When both fail, the tool error
+   names both causes.
+
+Privacy: gateway queries go to Brave through the company account (Brave operates
+its own independent index and documents narrow, DPA-governed uses of API data;
+Zero Data Retention is an enterprise contract option, so do not assume it). The
+Exa fallback is a **public, unauthenticated endpoint with no ZDR**. Either way,
+never put secrets, credentials, export-controlled data, or other sensitive
+internal text in a search query.
+
+Disable the tool with `-builtin:web-search` in the `extensions` setting (user or
+project `settings.json`); `+builtin:web-search` in a project re-enables it.
+
+#### `fetch` setup
+
+Add this entry to `mcpServers` (credential-free):
 
 ```json
 {
@@ -118,65 +150,30 @@ Add these entries to `mcpServers`:
     "args": ["mcp-server-fetch"],
     "toolMode": "lazy",
     "injectInstructions": false
-  },
-  "brave-search": {
-    "type": "stdio",
-    "command": "npx",
-    "args": ["-y", "@brave/brave-search-mcp-server@2.1.4", "--transport", "stdio"],
-    "env": { "BRAVE_API_KEY": "$BRAVE_API_KEY" },
-    "toolMode": "lazy",
-    "injectInstructions": false
   }
 }
 ```
 
-`mcp-server-fetch` is credential-free. `brave-search` requires an account at
-<https://brave.com/search/api/> and a `BRAVE_API_KEY`. Treat that key as a
-**personal credential**: each developer creates a separate account/key and stores
-it as a separate item in the approved Exowatt team-secrets 1Password vault, named
-`Brave Search API — phi web search — <developer>`, field `api_key`.
-Per-developer keys preserve attribution and keep the free monthly credits from
-becoming one shared team quota.
-
-Reference the 1Password item by ID in `~/.pi/agent/phi.env.op`:
-
-```dotenv
-BRAVE_API_KEY=op://Software/<item-id>/api_key
-```
-
-Add `BRAVE_API_KEY` to the explicit variable allowlist in
-`~/.pi/agent/phi-env-gen.sh`, run the generator, and start a **new login-shell phi
-process**. `/reload` cannot add an environment variable to an existing process.
-Verify presence without printing the key:
-
-```bash
-zsh -lc 'printf "BRAVE_API_KEY length=%s\n" "${#BRAVE_API_KEY}"'
-```
-
-Brave was selected over Tavily because it operates its own independent index,
-documents privacy/security controls and narrow DPA-governed
-uses of API data, and offers contractual Zero Data Retention (ZDR). That last
-property needs an important qualifier: Brave's public documentation says ZDR is
-an **enterprise custom-plan option**, not a property of the free plan. Do not put
-secrets, credentials, export-controlled data, or other sensitive internal text in
-a free-plan query; teams that require queries never to be retained must enable ZDR
-contractually before using that data.
-
-After restarting, verify both servers from a scratch directory:
+After restarting, verify from a scratch directory:
 
 ```text
+search_web({ query: "phi coding agent Exowatt", count: 3 })
 find_mcp_tools({ server: "fetch", query: "fetch" })
 mcp__fetch__fetch({ url: "https://phi.docs.exowatt.com/" })
-find_mcp_tools({ server: "brave-search", query: "brave_web_search" })
-mcp__brave_search__brave_web_search({ query: "phi coding agent Exowatt" })
 ```
 
-The first and third calls should expose `fetch` and `brave_web_search`,
-respectively. The second should return Markdown from the phi docs, and the fourth
-should return ranked search results. P3-launched phi
-uses the same environment only when its startup login shell sources
-`~/.pi/agent/phi.env`; verify the key length inside a fresh P3 thread before
-relying on Brave Search there.
+The first call should return ranked results ending in a `Search backend:` line;
+the third should return Markdown from the phi docs.
+
+#### Retired: the personal `brave-search` MCP server
+
+The per-developer `brave-search` MCP server (`@brave/brave-search-mcp-server`)
+and personal `BRAVE_API_KEY` are retired: the free per-developer credits ran out
+and searches started failing with HTTP 402. If you set it up, remove the
+`brave-search` entry from `~/.pi/agent/mcp.json`, remove the `BRAVE_API_KEY`
+line from `~/.pi/agent/phi.env.op` (and from the allowlist in
+`~/.pi/agent/phi-env-gen.sh`), and re-run the generator. Your personal 1Password
+item can be archived.
 
 ## OAuth for HTTP servers
 
