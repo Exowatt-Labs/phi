@@ -184,6 +184,7 @@ Response:
     "sessionFile": "/path/to/session.jsonl",
     "sessionId": "abc123",
     "sessionName": "my-feature-work",
+    "leafId": "def456",
     "autoCompactionEnabled": true,
     "messageCount": 5,
     "pendingMessageCount": 0
@@ -191,7 +192,7 @@ Response:
 }
 ```
 
-The `model` field is a full [Model](#model-object) object, or omitted when no model is selected. The `sessionName` field is the display name set via `set_session_name`, or omitted if not set.
+The `model` field is a full [Model](#model-object) object, or omitted when no model is selected. The `sessionName` field is the display name set via `set_session_name`, or omitted if not set. The `leafId` field is the id of the current leaf entry (`null` for an empty session), the same value [`get_entries`](#get_entries) returns, so a client can learn the leaf without fetching every entry.
 
 ### get_messages
 

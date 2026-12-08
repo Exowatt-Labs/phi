@@ -139,6 +139,8 @@ export interface RpcSessionState {
 	sessionFile?: string;
 	sessionId: string;
 	sessionName?: string;
+	/** Id of the current leaf entry, or null for an empty session (same value as get_entries' leafId). */
+	leafId: string | null;
 	autoCompactionEnabled: boolean;
 	messageCount: number;
 	pendingMessageCount: number;
