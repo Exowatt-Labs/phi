@@ -9,6 +9,7 @@ import type {
 	CommandUsage,
 	ControlOp,
 	DeviceInfo,
+	DraftView,
 	LiveEvent,
 	LiveState,
 	ModelsPayload,
@@ -68,6 +69,8 @@ export type ClientFrame =
 			answers?: Array<QuestionAnswer | null>;
 			cancel?: boolean;
 	  }
+	/** The composer's text for the terminal's editor (feature `draft`). */
+	| { t: "session.draft"; id: string; sessionId: string; text: string; baseRev: number; clientRev: number }
 	| { t: "commands.usage"; id: string; sessionId?: string }
 	| { t: "transfer.devices"; id: string }
 	| { t: "session.transfer"; id: string; sessionId: string; device: string }
@@ -129,6 +132,8 @@ export type HubFrame =
 	| { t: "ack"; re: string; ok: true; queued: true; queueId: string }
 	/** `session.sendNow`: how many queued messages were sent. */
 	| { t: "ack"; re: string; ok: true; sent: number }
+	/** `session.draft`: whether the text was applied, and the session's draft after handling it. */
+	| { t: "ack"; re: string; ok: true; applied: boolean; draft: DraftView }
 	| ({ t: "ack"; re: string; ok: true } & TransferResult)
 	| { t: "commands.usage"; re: string; items: CommandUsage[]; indexing?: true }
 	| { t: "transfer.devices"; re: string; devices: TransferDevice[]; error?: string }

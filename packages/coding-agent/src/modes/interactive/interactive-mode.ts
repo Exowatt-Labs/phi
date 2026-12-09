@@ -604,6 +604,8 @@ export class InteractiveMode {
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined;
 		unsubscribe: () => void;
 	}>();
+	/** `ctx.ui.onEditorChange` listeners (phi remote draft sync). */
+	private readonly extensionEditorChangeListeners = new Set<(text: string) => void>();
 
 	// Extension widgets (components rendered above/below the editor)
 	private extensionWidgetsAbove = new Map<string, Component & { dispose?(): void }>();
@@ -2658,6 +2660,7 @@ export class InteractiveMode {
 		}
 		this.ui.hideOverlay();
 		this.clearExtensionTerminalInputListeners();
+		this.extensionEditorChangeListeners.clear();
 		this.setExtensionFooter(undefined);
 		this.setExtensionHeader(undefined);
 		this.clearExtensionWidgets();
@@ -2810,6 +2813,19 @@ export class InteractiveMode {
 		this.extensionTerminalInputSubscriptions.clear();
 	}
 
+	/** The editor's text changed: tell `ctx.ui.onEditorChange` listeners (expanded text, as getEditorText). */
+	private notifyEditorChange(): void {
+		if (this.extensionEditorChangeListeners.size === 0) return;
+		const text = this.editor.getExpandedText?.() ?? this.editor.getText();
+		for (const listener of [...this.extensionEditorChangeListeners]) {
+			try {
+				listener(text);
+			} catch {
+				// A listener never breaks typing.
+			}
+		}
+	}
+
 	/**
 	 * Create the ExtensionUIContext for extensions.
 	 */
@@ -2851,8 +2867,17 @@ export class InteractiveMode {
 			setTitle: (title) => this.ui.terminal.setTitle(title),
 			custom: (factory, options) => this.showExtensionCustom(factory, options),
 			pasteToEditor: (text) => this.editor.handleInput(`\x1b[200~${text}\x1b[201~`),
-			setEditorText: (text) => this.editor.setText(text),
+			setEditorText: (text) => {
+				this.editor.setText(text);
+				this.ui.requestRender();
+			},
 			getEditorText: () => this.editor.getExpandedText?.() ?? this.editor.getText(),
+			onEditorChange: (handler) => {
+				this.extensionEditorChangeListeners.add(handler);
+				return () => {
+					this.extensionEditorChangeListeners.delete(handler);
+				};
+			},
 			editor: (title, prefill) => this.showExtensionEditor(title, prefill),
 			addAutocompleteProvider: (factory) => {
 				this.autocompleteProviderWrappers.push(factory);
@@ -3306,6 +3331,7 @@ export class InteractiveMode {
 			if (wasBashMode !== this.isBashMode) {
 				this.updateEditorBorderColor();
 			}
+			this.notifyEditorChange();
 		};
 
 		// Handle clipboard paste (triggered on Ctrl+V). Copied files use their original paths,
@@ -7961,6 +7987,7 @@ export class InteractiveMode {
 		this.clearStatusIndicator();
 		this.themeController.disableAutoSync();
 		this.clearExtensionTerminalInputListeners();
+		this.extensionEditorChangeListeners.clear();
 		this.footer.dispose();
 		this.footerDataProvider.dispose();
 		if (this.unsubscribe) {

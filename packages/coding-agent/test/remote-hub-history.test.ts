@@ -229,6 +229,7 @@ describe("capability", () => {
 				"queue",
 				"questions",
 				"inline",
+				"draft",
 			],
 		});
 		// Everything an old app does still works the same.
@@ -248,6 +249,7 @@ describe("capability", () => {
 			"queue",
 			"questions",
 			"inline",
+			"draft",
 		]);
 	});
 });

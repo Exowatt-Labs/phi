@@ -43,6 +43,8 @@ import {
 	type CtlSnapshotData,
 	type CtlSpawnData,
 	type DeviceInfo,
+	DRAFT_MAX_CHARS,
+	type DraftView,
 	type HubToControl,
 	type HubToSession,
 	INLINE_MAX_COLUMNS,
@@ -69,6 +71,7 @@ import {
 	REMOTE_FEATURE_SUBAGENTS,
 	REMOTE_FEATURE_TRANSFER,
 	REMOTE_HOST_FEATURE_COMMANDS_USAGE,
+	REMOTE_HOST_FEATURE_DRAFT,
 	REMOTE_HOST_FEATURE_HISTORY,
 	REMOTE_HOST_FEATURE_MAIL,
 	REMOTE_HOST_FEATURE_MODELS_USAGE,
@@ -305,6 +308,8 @@ interface SessionEntry {
 	overseerKey?: string;
 	/** Running inline displays by tool call id: the screen as the apps last saw it (keyframes, diffs). */
 	inline?: Map<string, InlineScreen>;
+	/** The editor's last draft (`draft` events), for snapshots whose state lacks it ("Draft sync"). */
+	draft?: DraftView;
 }
 
 /** A running inline display as the hub keeps it (see `onInlineFrame`). */
@@ -414,6 +419,7 @@ interface PendingResume {
 
 const ACK_FRAMES = new Set([
 	"session.prompt",
+	"session.draft",
 	"session.sendNow",
 	"session.unqueue",
 	"session.answer",
@@ -443,6 +449,7 @@ const SPAWN_GRACE_PER_PENDING_MS = 1000;
 /** Requests a subagent session does not take. */
 const SUBAGENT_UNSUPPORTED = new Set([
 	"session.close",
+	"session.draft",
 	"session.transfer",
 	"session.sendNow",
 	"session.unqueue",
@@ -1514,6 +1521,7 @@ export class Hub {
 					REMOTE_HOST_FEATURE_QUEUE,
 					REMOTE_HOST_FEATURE_QUESTIONS,
 					REMOTE_FEATURE_INLINE,
+					REMOTE_HOST_FEATURE_DRAFT,
 					...(relay ? [REMOTE_HOST_FEATURE_RELAY, REMOTE_HOST_FEATURE_MAIL] : []),
 				],
 			},
@@ -1703,6 +1711,9 @@ export class Hub {
 			}
 			case "session.inline.input":
 				this.inlineInput(client, t, id, f);
+				return;
+			case "session.draft":
+				this.sessionDraft(client, t, id, f);
 				return;
 			case "commands.usage":
 				this.commandUsage.get().then(
@@ -1962,18 +1973,25 @@ export class Hub {
 			}
 			const d = (isObject(data) ? data : {}) as Record<string, unknown>;
 			const entry = this.sessions.get(sid);
+			const state: Record<string, unknown> = isObject(d.state)
+				? { ...d.state }
+				: {
+						status: entry?.status ?? "idle",
+						...(entry?.summary.activity ? { activity: entry.summary.activity } : {}),
+					};
+			// Draft sync: the session's draft, else the last one it sent.
+			const draft = sanitizeDraft(state.draft);
+			if (draft && entry && (!entry.draft || draft.rev >= entry.draft.rev)) entry.draft = draft;
+			const shown = draft ?? entry?.draft;
+			if (shown) state.draft = shown;
+			else delete state.draft;
 			this.send(client, {
 				t: "session.snapshot",
 				re,
 				sessionId: sid,
 				items: Array.isArray(d.items) ? (d.items as never[]) : [],
 				hasMore: d.hasMore === true,
-				state: isObject(d.state)
-					? (d.state as never)
-					: {
-							status: entry?.status ?? "idle",
-							...(entry?.summary.activity ? { activity: entry.summary.activity } : {}),
-						},
+				state: state as never,
 			});
 			client.subs.set(sid, "active");
 			// Running inline displays: a whole screen each, so the diffs that follow apply.
@@ -3244,6 +3262,7 @@ export class Hub {
 		summary.subagent = value.subagent as unknown as SessionSummary["subagent"];
 		delete summary.subagents;
 		delete summary.commandsVersion;
+		delete summary.draftSync;
 		const existing = this.sessions.get(childId);
 		if (existing && existing.conn === conn) {
 			this.updateSummary(existing, summary);
@@ -3381,6 +3400,8 @@ export class Hub {
 		const questions = sanitizeQuestions(value.questions);
 		if (questions) summary.questions = questions;
 		else delete summary.questions;
+		// Draft sync: interactive terminal sessions only.
+		if (value.draftSync !== true || summary.kind !== "interactive") delete summary.draftSync;
 		return summary;
 	}
 
@@ -3445,6 +3466,9 @@ export class Hub {
 			entry.lastAssistant = { text: str(item.text) ?? "", error: str(item.error) };
 		} else if (event.type === "inline.frame" || event.type === "inline.end") {
 			this.onInlineEvent(entry, event);
+			return;
+		} else if (event.type === "draft") {
+			this.onDraftEvent(entry, event.draft);
 			return;
 		}
 		const sid = entry.summary.sessionId;
@@ -3599,6 +3623,60 @@ export class Hub {
 		this.forward(client, t, re, sid, { op: "inline", args }, () => {
 			this.sendAck(client, re);
 			keyframe();
+		});
+	}
+
+	// ----------------------------------------------------------------------------------------
+	// Draft sync (docs/remote-protocol.md, "Draft sync")
+	// ----------------------------------------------------------------------------------------
+
+	/** The editor's draft changed: to the apps subscribed to the session only. Not activity: no upsert, no push. */
+	private onDraftEvent(entry: SessionEntry, value: unknown): void {
+		const draft = sanitizeDraft(value);
+		if (!draft) return;
+		entry.draft = draft;
+		const sid = entry.summary.sessionId;
+		const frame = JSON.stringify({
+			t: "session.event",
+			sessionId: sid,
+			event: { type: "draft", draft },
+		} satisfies HubFrame);
+		for (const client of this.clients) {
+			if (client.deviceId && client.subs.get(sid) === "active") client.ws.send(frame);
+		}
+	}
+
+	/** `session.draft`: the phone's composer text for the terminal's editor, with this device's id. */
+	private sessionDraft(client: AppClient, t: string, re: string, f: Record<string, unknown>): void {
+		const sid = this.requireSession(client, t, re, f);
+		if (!sid) return;
+		const { text, baseRev, clientRev } = f;
+		if (typeof text !== "string" || text.length > DRAFT_MAX_CHARS || !isRevision(baseRev) || !isRevision(clientRev)) {
+			this.fail(client, t, re, {
+				code: "bad_request",
+				message: `text (at most ${DRAFT_MAX_CHARS} characters), baseRev and clientRev (integers >= 0) are required`,
+			});
+			return;
+		}
+		const summary = this.sessions.get(sid)?.summary;
+		if (summary?.draftSync !== true || summary.kind !== "interactive") {
+			this.fail(client, t, re, { code: "bad_request", message: "this session does not sync its draft" });
+			return;
+		}
+		const transferring = this.transferBlock(sid);
+		if (transferring) {
+			this.fail(client, t, re, transferring);
+			return;
+		}
+		const args = { text, baseRev, clientRev, deviceId: client.deviceId as string };
+		this.forward(client, t, re, sid, { op: "draft", args }, (data) => {
+			const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+			const draft = sanitizeDraft(d.draft);
+			if (!draft) {
+				this.fail(client, t, re, { code: "internal", message: "the session answered without its draft" });
+				return;
+			}
+			this.send(client, { t: "ack", re, ok: true, applied: d.applied === true, draft });
 		});
 	}
 
@@ -4333,6 +4411,28 @@ export function sanitizeQueue(value: unknown): QueuedMessage[] | undefined {
 		});
 	}
 	return out;
+}
+
+/** A session's `DraftView` ("Draft sync"), known fields only; undefined when malformed. */
+export function sanitizeDraft(value: unknown): DraftView | undefined {
+	if (!isObject(value)) return undefined;
+	const { text, rev, origin, deviceId, clientRev, at } = value;
+	if (typeof text !== "string" || text.length > DRAFT_MAX_CHARS || !isRevision(rev)) return undefined;
+	if (origin !== "tui" && origin !== "app") return undefined;
+	return {
+		text,
+		rev,
+		origin,
+		...(origin === "app" && typeof deviceId === "string" && deviceId.length <= 200 ? { deviceId } : {}),
+		...(origin === "app" && isRevision(clientRev) ? { clientRev } : {}),
+		at: typeof at === "number" && Number.isFinite(at) ? at : Date.now(),
+		...(value.tooLong === true ? { tooLong: true as const } : {}),
+	};
+}
+
+/** A draft `rev` / `clientRev`: an integer >= 0. */
+function isRevision(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 export function sanitizeCommands(value: unknown): CommandInfo[] {

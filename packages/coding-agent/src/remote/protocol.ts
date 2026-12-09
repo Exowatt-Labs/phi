@@ -49,6 +49,54 @@ export const REMOTE_HOST_FEATURE_MODELS_USAGE = "modelsUsage";
  */
 export const REMOTE_HOST_FEATURE_QUEUE = "queue";
 
+// ---------------------------------------------------------------------------------------------
+// Draft sync (v1 addition, feature `draft`; docs/remote-protocol.md, "Draft sync")
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Hub capability: answers `session.draft` (the phone writes into the terminal's editor). Without it
+ * the app only mirrors the terminal's draft (`draft` live events reach it through any hub).
+ */
+export const REMOTE_HOST_FEATURE_DRAFT = "draft";
+/** Longest draft that is synced (UTF-16 code units); a longer terminal draft is reported `tooLong`. */
+export const DRAFT_MAX_CHARS = 32_000;
+
+/**
+ * The unsent text of an interactive session's editor, shared with the phone composer. Rides on the
+ * snapshot reply's `state.draft` and on `draft` live events, never on summaries.
+ */
+export interface DraftView {
+	/** The editor's whole text as it would be submitted (paste markers expanded), ≤ DRAFT_MAX_CHARS. */
+	text: string;
+	/** Session-process-local; +1 on every change from either side. */
+	rev: number;
+	origin: "tui" | "app";
+	/** origin "app": the paired device that set it (filled by the hub, never by the app). */
+	deviceId?: string;
+	/** origin "app": the `session.draft.clientRev` that produced this rev (echo suppression). */
+	clientRev?: number;
+	/** Epoch ms of the change (session host clock). */
+	at: number;
+	/** The terminal's draft is longer than DRAFT_MAX_CHARS: `text` is the last one synced. */
+	tooLong?: true;
+}
+
+/** `draft` session op: a phone's composer text (hub -> session; `deviceId` is the hub's). */
+export interface DraftArgs {
+	text: string;
+	/** The rev the phone's text is based on (the last rev it saw). */
+	baseRev: number;
+	/** The phone's own counter, echoed on the resulting `DraftView`. */
+	clientRev: number;
+	deviceId: string;
+}
+
+/** `draft` op reply: whether the phone's text was applied, and the session's draft after handling it. */
+export interface DraftResult {
+	applied: boolean;
+	draft: DraftView;
+}
+
 /**
  * Heliograph (contract: ~/src/heliograph/docs/PROTOCOL.md §7): the hub keeps links to the relay, so
  * the app can reach it without Tailscale (`relay`) and leave sealed prompts, spawns and resumes in
@@ -550,6 +598,8 @@ export interface SessionSummary {
 	 * on sessions that support answering from the phone; absent on older ones. Additive.
 	 */
 	questions?: PendingQuestion[];
+	/** This session has a live terminal editor that syncs its draft ("Draft sync"). Additive. */
+	draftSync?: true;
 }
 
 /** `SessionSummary.overseer`: the overseer that owns this session (a "thread"). */
@@ -599,6 +649,8 @@ export interface LiveState {
 	queue?: QueuedMessage[];
 	/** Same as `SessionSummary.questions`. Additive. */
 	questions?: PendingQuestion[];
+	/** The editor's draft; only on the snapshot reply's state, never on `state` events ("Draft sync"). */
+	draft?: DraftView;
 }
 
 export type TranscriptItem =
@@ -654,7 +706,9 @@ export type LiveEvent =
 	| { type: "reset"; replacedBy?: string }
 	/** Inline displays (feature `inline`): only to clients that list it. */
 	| InlineLiveFrame
-	| InlineLiveEnd;
+	| InlineLiveEnd
+	/** Draft sync: the editor's draft changed (either side). Only to clients subscribed to the session. */
+	| { type: "draft"; draft: DraftView };
 
 /**
  * `ModelInfo.usage` (feature `modelsUsage`): this model's responses in the stored sessions on this
@@ -731,6 +785,8 @@ export type SessionOp =
 	| { op: "commands"; args: Record<string, never> }
 	/** Inline displays: keys, resize or keyframe request for a running display (`not_found` once it ended). */
 	| { op: "inline"; args: InlineInputArgs }
+	/** Draft sync: a phone's composer text for the terminal's editor -> DraftResult. */
+	| { op: "draft"; args: DraftArgs }
 	/** `overseer`: set by a control-wire close; an interactive session closes only for its own overseer. */
 	/** `transfer`: the hub ends a session it moved to another computer (any kind; exits as /quit does). */
 	| { op: "close"; args: { overseer?: string; transfer?: true } };
@@ -742,6 +798,7 @@ export type SessionOpReplyData =
 	| { commands: CommandInfo[] } // commands
 	| { queued: true; queueId: string } // prompt that was queued
 	| { sent: number } // sendNow
+	| DraftResult // draft
 	| Record<string, never>; // everything else
 
 /** Session -> hub. */

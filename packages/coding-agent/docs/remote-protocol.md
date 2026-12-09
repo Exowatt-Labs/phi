@@ -100,6 +100,7 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 | `push.unregister` | `id` | `ack` |
 | `focus` | `sessionId \| null` (what the app has on screen in the foreground; suppresses pushes for it) | — |
 | `session.inline.input` | `id`, `sessionId`, `toolCallId`, `data?`, `cols?` + `rows?`, `refresh?` (see [Inline displays](#inline-displays-v1-addition)) | `ack` |
+| `session.draft` | `id`, `sessionId`, `text`, `baseRev`, `clientRev` (see [Draft sync](#draft-sync-v1-addition)) | `ack` with `applied`, `draft` |
 
 `mode: "auto"` (default): idle session → new prompt; working session → steer (delivered after the
 current tool call, like pressing Enter while phi works). `followUp` queues it until the agent is done.
@@ -1153,6 +1154,94 @@ The hub forwards `data` and the size to the session (session op `inline`, args
   directly as before.
 - An animated Contract (one with `every(ms, action)`) is run on a pty for up to 3 s to capture its
   frames when a phone may see them.
+
+## Draft sync (v1 addition)
+
+Additive to protocol v1. Sessions and hubs after phi 1.4.0-exo.45 implement it. The unsent text in
+an interactive session's terminal editor (the "draft") and the phone composer's unsent text are one
+buffer: typing in the terminal shows up in the phone's composer within a few hundred milliseconds,
+and typing on the phone shows up in the terminal's editor. Text only; images are not synced.
+
+### Capability
+
+- A session that syncs its draft reports `draftSync: true` on its summary. Only interactive terminal
+  sessions do: never headless, RPC, print or subagent sessions, and not with `PHI_REMOTE_DRAFT=0` in
+  the session's environment.
+- `welcome.host.features` includes `"draft"` on hubs that answer `session.draft` (phone -> terminal).
+- Terminal -> phone needs no hub support. Older hubs forward live events of unknown types to
+  subscribed apps, pass the snapshot's `state` through unchanged and copy unknown summary fields, so
+  a new session and a new app mirror the terminal's draft through an older hub too. Without
+  `"draft"` in `welcome.host.features` the app is receive-only: it mirrors the terminal and keeps its
+  own typing local.
+
+### Fields
+
+```ts
+type DraftView = {
+  text: string;        // the editor's whole text as it would be submitted (paste markers expanded),
+                       // at most 32,000 characters
+  rev: number;         // session-process-local, +1 on every change from either side
+  origin: "tui" | "app";
+  deviceId?: string;   // origin "app": the device that set it (filled by the hub, never by the app)
+  clientRev?: number;  // origin "app": the session.draft clientRev that produced this rev
+  at: number;          // epoch ms of the change (session host clock)
+  tooLong?: true;      // the terminal's draft is over 32,000 characters; text is the last one synced
+};
+type SessionSummary = { /* existing fields, plus: */ draftSync?: true };
+type LiveState = { /* existing fields, plus: */ draft?: DraftView }; // snapshot reply only
+type LiveEvent = /* existing members, plus: */ | { type: "draft"; draft: DraftView };
+```
+
+The draft text is never on a summary (summaries go to every app). It rides on the `snapshot`
+reply's `state` and on `draft` live events, which go only to apps subscribed to that session. A
+`state` live event never carries `draft`.
+
+### Requests
+
+```ts
+// The composer's text. baseRev: the last rev this app saw. clientRev: the app's own counter.
+{ t: "session.draft", id, sessionId, text: string, baseRev: number, clientRev: number }
+{ t: "ack", re, ok: true, applied: boolean, draft: DraftView } // draft: the session's draft after it
+// errors: bad_request (text not a string or over 32,000 characters, baseRev / clientRev not integers
+// >= 0, a session without draftSync, a subagent session), not_found (no such live session),
+// busy (the session is being transferred), session_offline
+```
+
+The hub forwards it to the session as op `draft` with args `{ text, baseRev, clientRev, deviceId }`,
+`deviceId` being the device that authenticated the connection. Drafts never go through the relay
+mailbox; they are live only.
+
+### Semantics
+
+- **Terminal changes.** Every change of the editor (typing, paste, history, Ctrl+C, Escape putting
+  the queue back, Enter clearing it) is a new rev with origin `tui`. The first change goes out at
+  once; after that at most one `draft` event per 80 ms, and the last one always carries the final
+  text. Submitting with Enter empties the editor, so a `""` draft follows.
+- **Phone changes and conflicts.** The session applies a `session.draft` only if nothing else changed
+  the draft since the phone's `baseRev`: it applies iff `baseRev` is at least the rev of the last
+  change not made by that device. Example: the phone has seen rev 5 and sends "a" and then "ab",
+  both with `baseRev: 5`; both apply (revs 6 and 7), because the only changes since 5 are its own.
+  If the terminal typed in between (rev 6), "ab" loses: the ack says `applied: false` and carries
+  the terminal's draft, which the phone adopts. The terminal wins races, so typing on both sides at
+  once never loses the terminal's text.
+- **Applying.** The editor gets the text with the cursor at the end, the rev goes up, and a `draft`
+  event with origin `app`, `deviceId` and `clientRev` goes out at once (before the ack). The app
+  recognizes its own text by `deviceId` and `clientRev` and only advances its rev. Text equal to the
+  current draft is acked `applied: true` with no new rev and no event.
+- **Too long.** A terminal draft over 32,000 characters is not synced: the session reports the last
+  synced text with `tooLong: true` and refuses phone updates (`applied: false`) until the draft is
+  short again.
+- **Prompts.** When a phone `session.prompt` arrives whose trimmed text equals the trimmed draft,
+  the session empties the editor (the phone sent what both sides were typing); the `""` draft
+  follows as a terminal change.
+- **Snapshots.** Right after answering a `snapshot`, the session sends one `draft` event with its
+  current draft, so a new subscriber gets it even through a hub that dropped `state.draft`. The hub
+  keeps the last `draft` event per session and fills `state.draft` in when a snapshot lacks it; it
+  forgets it when the session goes away.
+- **Not activity.** A `draft` event does not change `lastActivityAt`, sends no `session.upsert`,
+  never sends a push and is never part of the transcript.
+- **Session replacement.** After `/new`, `/resume` or `/fork` the new session starts from the
+  editor's current text; revs continue from the same process counter.
 
 ## Heliograph relay and mailbox (addition)
 

@@ -23,6 +23,8 @@ import type { SessionEntry } from "../../core/session-manager.ts";
 import type { SlashCommandInfo } from "../../core/slash-commands.ts";
 import {
 	type CommandInfo,
+	DRAFT_MAX_CHARS,
+	type DraftResult,
 	type HubToSession,
 	INLINE_MAX_COLUMNS,
 	INLINE_MAX_INPUT,
@@ -53,6 +55,7 @@ import {
 	type RemoteBuiltin,
 	resolveSlash,
 } from "./commands.ts";
+import { DRAFT_INTERVAL_MS, DraftSync, draftEditorOf } from "./draft.ts";
 import type { LinkLike } from "./link.ts";
 import { DELIVERY_WAIT_MS, type Delivery, QueueMirror } from "./queue.ts";
 import { type ChildReply, ChildThreads, isChildSessionId } from "./subagents.ts";
@@ -285,6 +288,8 @@ export class SessionBridge {
 	private inlineWatching = false;
 	private readonly onInlineWatching: BridgeOptions["onInlineWatching"];
 	private readonly onInlineInput: BridgeOptions["onInlineInput"];
+	/** The terminal editor's draft, shared with the phone composer (interactive terminal sessions only). */
+	private readonly draft: DraftSync | undefined;
 
 	constructor(options: BridgeOptions) {
 		this.pi = options.pi;
@@ -336,6 +341,18 @@ export class SessionBridge {
 						exclusive: headless,
 						onChange: () => this.guard(() => this.pushQueue()),
 					});
+		const editor = draftEditorOf(this.ctx, options.env ?? process.env, this.spawnId);
+		this.draft = editor
+			? new DraftSync({
+					editor,
+					now: this.now,
+					// Terminal typing: leading edge, then at most one event per DRAFT_INTERVAL_MS. A phone's text: now.
+					onChange: (origin) =>
+						this.guard(() =>
+							this.schedule("draft", DRAFT_INTERVAL_MS, () => this.draftFrame(), origin === "app"),
+						),
+				})
+			: undefined;
 	}
 
 	get kind(): SessionSummary["kind"] {
@@ -534,6 +551,7 @@ export class SessionBridge {
 		this.flushSlots();
 		this.disposed = true;
 		this.guard(() => this.detachQuestions());
+		this.guard(() => this.draft?.dispose());
 		if (this.deliveryTimer) clearTimeout(this.deliveryTimer);
 		this.deliveryTimer = undefined;
 		this.stopPoll();
@@ -827,6 +845,35 @@ export class SessionBridge {
 			...(this.queueSupported() ? { queue: this.queue.list() } : {}),
 			questions: this.questions.list(),
 		};
+	}
+
+	/** A `draft` live event with the current draft (never counted as activity). */
+	private draftFrame(): SessionToHub | undefined {
+		const sessionId = this.currentSessionId();
+		if (!sessionId || !this.draft) return undefined;
+		return { t: "event", sessionId, event: { type: "draft", draft: this.draft.current() } };
+	}
+
+	/** `draft` op: the phone's composer text for the editor. */
+	private applyDraft(args: Record<string, unknown>): DraftResult {
+		if (!this.draft) throw new OpError("bad_request", "this session does not sync its draft");
+		const { text, baseRev, clientRev, deviceId } = args;
+		const revision = (value: unknown): value is number =>
+			typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+		if (
+			typeof text !== "string" ||
+			text.length > DRAFT_MAX_CHARS ||
+			!revision(baseRev) ||
+			!revision(clientRev) ||
+			typeof deviceId !== "string" ||
+			!deviceId
+		) {
+			throw new OpError(
+				"bad_request",
+				`text (at most ${DRAFT_MAX_CHARS} characters), baseRev and clientRev (integers >= 0) and deviceId are required`,
+			);
+		}
+		return this.draft.apply({ text, baseRev, clientRev, deviceId });
 	}
 
 	/** This session can show its queue (phi with the extension queue API). */
@@ -1239,6 +1286,7 @@ export class SessionBridge {
 			...(this.overseer ? { overseer: this.overseer } : {}),
 			...(this.waits ? { waits: this.waits } : {}),
 			questions: this.questions.list(),
+			...(this.draft ? { draftSync: true as const } : {}),
 		};
 	}
 
@@ -1303,6 +1351,12 @@ export class SessionBridge {
 		}
 		this.link.send({ t: "reply", re: id, ok: true, data });
 		if (frame.op === "close") this.closeSoon();
+		// The draft rides on the snapshot's state; this event also reaches the new subscriber through a
+		// hub that drops unknown state fields.
+		if (frame.op === "snapshot") {
+			const draft = this.draftFrame();
+			if (draft) this.link.send(draft, { droppable: true });
+		}
 	}
 
 	private async perform(frame: ReqFrame): Promise<SessionOpReplyData> {
@@ -1311,7 +1365,8 @@ export class SessionBridge {
 			case "snapshot": {
 				this.reconcile();
 				const { items, hasMore } = this.transcript(this.pageLimit(args.limit));
-				return { items, hasMore, state: this.liveState() };
+				const state = this.liveState();
+				return { items, hasMore, state: this.draft ? { ...state, draft: this.draft.current() } : state };
 			}
 			case "history":
 				return this.history(args);
@@ -1340,6 +1395,8 @@ export class SessionBridge {
 			}
 			case "inline":
 				return this.inlineInput(args);
+			case "draft":
+				return this.applyDraft(args);
 			case "setModel":
 				return this.setModel(args);
 			case "setThinking": {
@@ -1439,9 +1496,12 @@ export class SessionBridge {
 		if (route?.kind === "refused") {
 			throw new OpError("bad_request", `/${route.name} needs the phi terminal; it is not available from phi remote`);
 		}
+		// The phone sent the text being co-typed in the terminal: it leaves the editor too.
+		const sendsDraft = this.draft?.matches(text) === true;
 		if (route?.kind === "builtin") {
 			if (images.length > 0) throw new OpError("bad_request", `/${route.name} does not take images`);
 			await this.runBuiltin(route.name, route.args);
+			if (sendsDraft) this.guard(() => this.draft?.clear());
 			return {};
 		}
 		// Extension commands run without a model (`/mcp`, `/loop`, ...); everything else reaches it.
@@ -1476,6 +1536,7 @@ export class SessionBridge {
 			this.queue.unexpect(queueId, clientId);
 			throw error;
 		}
+		if (sendsDraft) this.guard(() => this.draft?.clear());
 		this.touch();
 		return queued && queueId ? { queued: true, queueId } : {};
 	}

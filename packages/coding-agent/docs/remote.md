@@ -226,6 +226,21 @@ prefix (`/use-subs ...` runs `/skill:use-subs ...`) when nothing else has that n
 shows a skill prompt the way you typed it. See
 [Slash commands](remote-protocol.md#slash-commands-v1-addition) in the protocol.
 
+## Typing on both sides (draft sync)
+
+What you have typed but not sent in a terminal session's editor shows up in the phone's composer
+when you open that session in the app, and keeps updating as you type (well under a second on a
+local network). It works the other way too: what you type on the phone appears in the terminal's
+editor, cursor at the end. Send from either side and both clear. If both sides type at the same
+moment, the terminal's text wins and the phone takes it over. Only text is synced, not images, up
+to 32,000 characters.
+
+This is on in every interactive terminal session (also inside tmux, and with `PI_TUI_MODE=1`); headless
+sessions started from the phone have no terminal editor and do not sync. Start phi with
+`PHI_REMOTE_DRAFT=0` to turn it off for a session. Terminal to phone works through any hub; phone
+to terminal needs a hub that has it, so run `phi remote install` (or restart `phi remote serve`)
+after updating phi. See [Draft sync](remote-protocol.md#draft-sync-v1-addition) in the protocol.
+
 ## Subagents
 
 When a session runs the `subagent` tool, each subagent shows up in the app as a thread of its own

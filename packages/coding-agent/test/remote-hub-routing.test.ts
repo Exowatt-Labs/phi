@@ -196,6 +196,7 @@ describe("hello auth", () => {
 					"queue",
 					"questions",
 					"inline",
+					"draft",
 				],
 			},
 			deviceId,

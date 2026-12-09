@@ -243,6 +243,14 @@ export interface ExtensionUIContext {
 	/** Get the current text from the core input editor. */
 	getEditorText(): string;
 
+	/**
+	 * Listen to changes of the core input editor's text, including `setEditorText` and a custom editor
+	 * component. The handler runs synchronously after each change with the text `getEditorText()` returns.
+	 * Returns an unsubscribe function. Only the interactive terminal UI provides it; RPC, JSON and print
+	 * modes leave it undefined, so check before calling.
+	 */
+	onEditorChange?(handler: (text: string) => void): () => void;
+
 	/** Show a multi-line editor for text editing. */
 	editor(title: string, prefill?: string): Promise<string | undefined>;
 
