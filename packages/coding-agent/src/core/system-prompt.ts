@@ -46,7 +46,7 @@ export interface SystemPromptRuntime {
 	speed?: string;
 }
 
-/** Body of the `runtime` section: current date/time and, when known, the model, thinking level and speed. */
+/** Body of the `runtime` section: current date and, when known, the model, thinking level and speed. */
 function formatRuntime(runtime: SystemPromptRuntime | undefined): string {
 	if (!runtime) return "";
 	const date = runtime.now.toLocaleString("en-US", {
@@ -54,11 +54,10 @@ function formatRuntime(runtime: SystemPromptRuntime | undefined): string {
 		year: "numeric",
 		month: "long",
 		day: "numeric",
-		hour: "numeric",
-		minute: "2-digit",
-		timeZoneName: "short",
 	});
-	let text = `Current date and time: ${date}`;
+	// Date only: a minute-level clock changed this section at every run start, and each
+	// change cost a full prompt-cache rewrite (upstream also keeps the date only, #2131).
+	let text = `Current date: ${date}`;
 	if (runtime.model) {
 		text += `\nCurrent model: ${runtime.model} (thinking: ${runtime.thinkingLevel ?? "off"}, speed: ${runtime.speed ?? "standard"})`;
 	}

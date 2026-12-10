@@ -49,7 +49,7 @@ describe("AgentSession system prompt runtime context", () => {
 
 		const model = harness.getModel();
 		expect(sent).toHaveLength(2);
-		expect(sent[0]).toMatch(/\nCurrent date and time: \w+day, \w+ \d{1,2}, \d{4} at \d{1,2}:\d{2}/);
+		expect(sent[0]).toMatch(/\nCurrent date: \w+day, \w+ \d{1,2}, \d{4}\n/);
 		expect(sent[0]).toContain(`\nCurrent model: ${model.provider}/${model.id} (thinking: low, speed: standard)`);
 		expect(sent[0]).toMatch(/\n\nEXTENSION TEXT$/);
 		expect(sent[1]).toBe(sent[0]);
