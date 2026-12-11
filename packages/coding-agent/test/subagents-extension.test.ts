@@ -709,6 +709,44 @@ describe("subagents live-board keyboard navigation", () => {
 		dashboard.dispose();
 		expect(inputHandler).toBeUndefined();
 	});
+
+	it("leaves arrows, enter and esc alone while something else has the keyboard", async () => {
+		initTheme("dark");
+		const { SubagentDashboard } = await import("../src/extensions/subagents/dashboard.ts");
+		const { theme } = await import("../src/modes/interactive/theme/theme.ts");
+		let inputHandler: ((data: string) => { consume?: boolean } | undefined) | undefined;
+		let editorFocused = true;
+		const inspected: SubagentRunSnapshot[] = [];
+		const dashboard = new SubagentDashboard();
+		const ui = {
+			theme,
+			onTerminalInput(handler: typeof inputHandler) {
+				inputHandler = handler;
+				return () => {
+					inputHandler = undefined;
+				};
+			},
+			isEditorFocused: () => editorFocused,
+			getEditorText: () => "",
+			setWidget() {},
+			setStatus() {},
+		} as never;
+		dashboard.attach(ui, (run) => {
+			inspected.push(run);
+		});
+		dashboard.register("tool-1", "parallel", [makeRun({ name: "ws-a", status: "running" })]);
+		expect(inputHandler?.("\x1b[B")).toEqual({ consume: true });
+
+		// A form or dialog takes the editor's place: its keys pass through to it.
+		editorFocused = false;
+		for (const key of ["\x1b[B", "\x1b[A", "\r", "\x1b"]) expect(inputHandler?.(key)).toBeUndefined();
+		expect(inspected).toEqual([]);
+
+		editorFocused = true;
+		expect(inputHandler?.("\r")).toEqual({ consume: true });
+		expect(inspected.map((run) => run.name)).toEqual(["ws-a"]);
+		dashboard.dispose();
+	});
 });
 
 describe("subagents interactive viewer", () => {

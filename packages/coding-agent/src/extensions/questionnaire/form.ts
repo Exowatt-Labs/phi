@@ -124,8 +124,10 @@ export class QuestionnaireForm implements Component, Focusable {
 		return this.tab === this.count;
 	}
 
+	/** A question without options; never the review tab (`index === count`), which has no text field. */
 	private isFreeText(index: number): boolean {
-		return (this.questions[index]?.options.length ?? 0) === 0;
+		const question = this.questions[index];
+		return question !== undefined && question.options.length === 0;
 	}
 
 	/** Rows of a list question: its options, then "Other…" when allowed. */
@@ -277,7 +279,8 @@ export class QuestionnaireForm implements Component, Focusable {
 			}
 		}
 
-		if (this.editing) {
+		// The review tab has no text field: its keys, Enter above all, never go to a typed answer's input.
+		if (this.editing && !this.onReview()) {
 			if (matchesKey(data, Key.enter)) {
 				this.commitTyped();
 				this.editing = this.isFreeText(this.tab);

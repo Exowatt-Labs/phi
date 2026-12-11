@@ -103,6 +103,9 @@ export class SubagentDashboard {
 	private handleTerminalInput(data: string): { consume?: boolean } | undefined {
 		const runs = this.activeRuns();
 		if (this.viewerOpen || runs.length === 0 || !this.ui || this.ui.getEditorText().length > 0) return undefined;
+		// Raw input reaches this listener before the focused component. Take the board keys only from the editor:
+		// a questionnaire, dialog or viewer in the editor's place owns its arrows, Enter and Esc.
+		if (this.ui.isEditorFocused?.() === false) return undefined;
 
 		if (matchesKey(data, "up") || matchesKey(data, "down")) {
 			const current = runs.findIndex((run) => run.id === this.selectedRunId);

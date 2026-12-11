@@ -166,8 +166,19 @@ export interface ExtensionUIContext {
 	/** Show a notification to the user. */
 	notify(message: string, type?: "info" | "warning" | "error"): void;
 
-	/** Listen to raw terminal input (interactive mode only). Returns an unsubscribe function. */
+	/**
+	 * Listen to raw terminal input (interactive mode only). Returns an unsubscribe function.
+	 *
+	 * Handlers run before the focused component, whatever has focus. A handler that acts on editor keys (arrows,
+	 * Enter, Esc) must check `isEditorFocused()`, or it takes them from a dialog or form in the editor's place.
+	 */
 	onTerminalInput(handler: TerminalInputHandler): () => void;
+
+	/**
+	 * Whether the core input editor has keyboard focus. False while a dialog, a `custom()` component, a selector or
+	 * an overlay owns the keyboard. Only the interactive terminal UI provides it; other modes leave it undefined.
+	 */
+	isEditorFocused?(): boolean;
 
 	/** Set status text in the footer/status bar. Pass undefined to clear. */
 	setStatus(key: string, text: string | undefined): void;

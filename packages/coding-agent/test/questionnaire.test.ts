@@ -279,6 +279,28 @@ describe("form", () => {
 		expect(outcome()?.status).toBe("cancelled");
 	});
 
+	it("leaves the text field for the review tab after a typed answer, so enter there finishes", () => {
+		for (const save of [KEY.enter, KEY.tab]) {
+			const { form, press, type, screen, outcome } = makeForm([q("Color?", ["red"]), q("Name?")]);
+			press("2"); // Color: the "Other…" row
+			type("teal");
+			press(KEY.enter);
+			type("Orion");
+			press(save);
+			expect(form.currentTab()).toBe(2);
+			expect(form.isEditing()).toBe(false);
+			expect(screen()).toMatch(/Review your answers/);
+			press(KEY.enter);
+			expect(outcome()).toEqual({
+				status: "finished",
+				answers: [
+					{ selected: [], other: "teal" },
+					{ selected: [], other: "Orion" },
+				],
+			});
+		}
+	});
+
 	it("finishes with unanswered questions from the review tab", () => {
 		const { press, screen, outcome } = makeForm([q("A?", ["x"]), q("B?", ["y"])]);
 		press(KEY.left);

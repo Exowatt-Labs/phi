@@ -17,7 +17,7 @@ Some `ExtensionUIContext` methods are not supported or degraded in RPC mode beca
 - `onTerminalInput()` returns a no-op unsubscribe function.
 - `setWorkingMessage()`, `setWorkingVisible()`, `setWorkingIndicator()`, `setHiddenThinkingLabel()`, `setFooter()`, `setHeader()`, `addAutocompleteProvider()`, `setEditorComponent()`, and `setToolsExpanded()` are no-ops.
 - `getEditorText()` returns `""` and `getEditorComponent()` returns `undefined`.
-- `onEditorChange` is undefined (there is no editor to watch).
+- `onEditorChange` is undefined (there is no editor to watch), and so is `isEditorFocused`.
 - `getToolsExpanded()` returns `false`.
 - `pasteToEditor()` delegates to `setEditorText()` without terminal paste handling.
 - `getAllThemes()` returns `[]`, and `getTheme()` returns `undefined`.
