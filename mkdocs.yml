@@ -25,6 +25,7 @@ nav:
   - Onboarding: onboarding.md
   - Install phi: install.md
   - Gateway token for external tools: auth-token.md
+  - Embedding phi in an app (on the person's key): embedding-phi-in-an-app.md
   - Distribution & updates: distribution.md
   - '"/btw" — side questions': btw.md
   - Memory — persistent project knowledge: memory.md

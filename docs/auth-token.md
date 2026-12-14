@@ -8,7 +8,9 @@ phi auth token
 ```
 
 This is the sanctioned credential contract for scripts, wrappers, and other
-integrations. It is deliberately separate from the human setup and backup
+integrations. An Exowatt app that embeds phi as its in-app agent should
+follow [Embedding phi in an app](embedding-phi-in-an-app.md), which builds on
+this command. It is deliberately separate from the human setup and backup
 workflow for [`~/.pi/agent/auth.json`](install.md#configuring-the-exowatt-gateway).
 
 ## Command contract
