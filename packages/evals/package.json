@@ -1,6 +1,6 @@
 {
 	"name": "@earendil-works/pi-evals",
-	"version": "1.4.0-exo.48",
+	"version": "1.4.0-exo.49",
 	"private": true,
 	"license": "Apache-2.0",
 	"type": "module",
@@ -13,8 +13,8 @@
 		"eval:skills": "node --experimental-strip-types src/skills/run.ts"
 	},
 	"devDependencies": {
-		"@earendil-works/pi-ai": "1.4.0-exo.48",
-		"@earendil-works/pi-coding-agent": "1.4.0-exo.48",
+		"@earendil-works/pi-ai": "1.4.0-exo.49",
+		"@earendil-works/pi-coding-agent": "1.4.0-exo.49",
 		"@types/node": "22.19.19",
 		"@vitest-evals/core": "0.15.0",
 		"autoevals": "0.3.0",
