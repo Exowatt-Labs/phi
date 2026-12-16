@@ -160,6 +160,8 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 			link: current,
 			host: shortHostname(),
 			spawnId: process.env.PHI_REMOTE_SPAWN_ID || undefined,
+			// A session the hub started in a FORCA tab has a spawn id and a terminal: interactive.
+			headless: !!process.env.PHI_REMOTE_SPAWN_ID && ctx.mode !== "tui",
 			previousSessionId: adopted ? parked?.sessionId : undefined,
 			shutdown: () => shutdownGracefully(ctx),
 			withCommandContext,
@@ -225,6 +227,7 @@ export default function remoteExtension(pi: ExtensionAPI): void {
 	);
 	pi.on("model_select", () => guard(() => bridge?.onSummaryChanged()));
 	pi.on("thinking_level_select", () => guard(() => bridge?.onSummaryChanged()));
+	pi.on("service_tier_select", () => guard(() => bridge?.onSummaryChanged()));
 	pi.on("session_info_changed", () => guard(() => bridge?.onSummaryChanged()));
 	pi.on("session_compact", () => guard(() => bridge?.onTranscriptRewritten()));
 	pi.on("session_tree", () => guard(() => bridge?.onTranscriptRewritten()));

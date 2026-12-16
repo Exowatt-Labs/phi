@@ -86,7 +86,7 @@ function localRecord(name: string, sessionId: string): ThreadRecord {
 	return {
 		name,
 		sessionId,
-		backend: "forca",
+		backend: "headless",
 		cwd: "/tmp",
 		createdAt: NOW - 12 * MIN,
 		watch: { ...DEFAULT_WATCH },
@@ -276,7 +276,7 @@ describe("remote (ro) threads: the board", () => {
 		expect(lines).toHaveLength(5);
 		expect(lines[0]).toContain("overseeing 2 threads · 1 local · 1 on aws · 1 working · 1 idle");
 		expect(lines[1]).toMatch(/api-filters\s+local\s+idle/);
-		expect(lines[2]).toMatch(/forca · 0190bbbb · age 12m$/);
+		expect(lines[2]).toMatch(/headless · 0190bbbb · age 12m$/);
 		expect(lines[3]).toMatch(/identity-core\s+⇄ aws\s+working/);
 		expect(lines[4]).toContain("⚒ bash cargo test -p identity-core");
 		expect(lines[4]).toMatch(/farce@devbox · 0190cccc · age 30m$/);

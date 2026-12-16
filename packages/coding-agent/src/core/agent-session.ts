@@ -37,8 +37,6 @@ import {
 	getCurrentSystemMessage,
 	getCurrentSystemPrompt,
 	getCurrentTools,
-	getOpenAIResponsesFastServiceTier,
-	isBedrockOpenAIEndpoint,
 	retryDelayMs,
 } from "@earendil-works/pi-ai";
 import type {
@@ -68,7 +66,6 @@ import {
 	type RetryCallbacks,
 	resetApiProviders,
 	streamSimple,
-	supportsFastMode,
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -145,6 +142,7 @@ import {
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { SideQuestionRequest } from "./extensions/types.ts";
+import { type FastTierKind, getFastTierKind } from "./fast-tier.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -421,30 +419,7 @@ function readServiceTierEntry(data: unknown): ServiceTier | undefined {
 	return typeof tier === "string" && SERVICE_TIERS.has(tier) ? (tier as ServiceTier) : undefined;
 }
 
-/** Which fast tier, if any, a model can be served at. */
-export type FastTierKind = "anthropic" | "openai";
-
-const OPENAI_TIERED_APIS: ReadonlySet<string> = new Set([
-	"openai-completions",
-	"openai-responses",
-	"azure-openai-responses",
-	"openai-codex-responses",
-]);
-
-/**
- * "anthropic" for Claude Opus models the Claude API serves in fast mode,
- * "openai" for OpenAI-style APIs that take `service_tier` (GitHub Copilot
- * rejects it), undefined when a fast tier would be ignored or refused. Amazon
- * Bedrock's OpenAI endpoints have no `fast` tier of their own, so only models
- * with a known fast wire tier there (GPT-6 Astra: `ultrafast`) qualify.
- */
-export function getFastTierKind(model: Model<any> | undefined): FastTierKind | undefined {
-	if (!model) return undefined;
-	if (model.api === "anthropic-messages") return supportsFastMode(model) ? "anthropic" : undefined;
-	if (isBedrockOpenAIEndpoint(model) && !getOpenAIResponsesFastServiceTier(model)) return undefined;
-	if (OPENAI_TIERED_APIS.has(model.api) && model.provider !== "github-copilot") return "openai";
-	return undefined;
-}
+export { type FastTierKind, getFastTierKind };
 
 export interface ExtensionBindings {
 	uiContext?: ExtensionUIContext;
@@ -3763,6 +3738,7 @@ export class AgentSession {
 		if (next !== previous) {
 			this._refreshSystemPrompt();
 			this._emit({ type: "service_tier_changed", tier: next });
+			void this._extensionRunner?.emit({ type: "service_tier_select", tier: next, previousTier: previous });
 		}
 	}
 
@@ -5155,6 +5131,9 @@ export class AgentSession {
 				},
 				getThinkingLevel: () => this.thinkingLevel,
 				setThinkingLevel: (level) => this.setThinkingLevel(level, { persist: false }),
+				// Session-scoped like `/fast`: recorded in the session, never in the `serviceTier` setting.
+				getServiceTier: () => this.serviceTier,
+				setServiceTier: (tier) => this.setServiceTier(tier),
 			},
 			{
 				getModel: () => this.model,

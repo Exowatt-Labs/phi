@@ -21,6 +21,8 @@ import type {
 	RelayWelcomeInfo,
 	RemoteError,
 	RemoteErrorCode,
+	RemoteServiceTier,
+	ServiceTierData,
 	SessionSummary,
 	TranscriptItem,
 	TransferDevice,
@@ -79,6 +81,8 @@ export type ClientFrame =
 	| { t: "models.list"; id: string; sessionId: string }
 	| { t: "session.setModel"; id: string; sessionId: string; provider: string; modelId: string }
 	| { t: "session.setThinking"; id: string; sessionId: string; level: string }
+	/** Fast mode on (`fast`) or off (`default`) for a live session; acked with `ServiceTierData`. */
+	| { t: "session.setServiceTier"; id: string; sessionId: string; tier: RemoteServiceTier }
 	| { t: "commands.list"; id: string; sessionId: string }
 	| { t: "cwds.recent"; id: string }
 	| {
@@ -91,6 +95,8 @@ export type ClientFrame =
 			thinkingLevel?: string;
 			/** Overseers (v1 addition): one line, ≤ 200 chars, passed as `--name`. */
 			name?: string;
+			/** `fast` -> `--service-tier fast`; `default` or absent -> no flag. */
+			serviceTier?: RemoteServiceTier;
 	  }
 	| { t: "session.close"; id: string; sessionId: string }
 	// Session history (v1 addition; hubs advertise it with welcome.host.features "history").
@@ -104,6 +110,8 @@ export type ClientFrame =
 			provider?: string;
 			modelId?: string;
 			thinkingLevel?: string;
+			/** As `session.spawn` (a process the resume starts; ignored for a live session). */
+			serviceTier?: RemoteServiceTier;
 	  }
 	// Overseers (v1 addition; hubs advertise it with welcome.host.features "overseer").
 	| { t: "overseer.board"; id: string; sessionId: string }
@@ -134,6 +142,8 @@ export type HubFrame =
 	| { t: "ack"; re: string; ok: true; sent: number }
 	/** `session.draft`: whether the text was applied, and the session's draft after handling it. */
 	| { t: "ack"; re: string; ok: true; applied: boolean; draft: DraftView }
+	/** `session.setServiceTier`: the tier now in effect and whether the model has a fast tier. */
+	| ({ t: "ack"; re: string; ok: true } & ServiceTierData)
 	| ({ t: "ack"; re: string; ok: true } & TransferResult)
 	| { t: "commands.usage"; re: string; items: CommandUsage[]; indexing?: true }
 	| { t: "transfer.devices"; re: string; devices: TransferDevice[]; error?: string }

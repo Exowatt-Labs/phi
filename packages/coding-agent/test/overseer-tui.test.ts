@@ -42,7 +42,7 @@ function record(name: string, sessionId: string, extra: Partial<ThreadRecord> = 
 	return {
 		name,
 		sessionId,
-		backend: "forca",
+		backend: "external",
 		cwd: "/tmp",
 		createdAt: NOW - 12 * MIN,
 		watch: { ...DEFAULT_WATCH },
@@ -135,7 +135,7 @@ describe("overseer TUI board: views", () => {
 			status: "working",
 			health: "ok",
 			model: "anthropic/claude-opus-5-5:high",
-			backend: "forca",
+			backend: "external",
 			costUsd: 1.24,
 			contextPercent: 38,
 			subagentsRunning: 2,
@@ -216,7 +216,7 @@ describe("overseer TUI board: lines", () => {
 		])
 			expect(api).toContain(part);
 		expect(apiNote).toContain("⚒ bash npm test -- items");
-		expect(apiNote).toMatch(/forca · 0190bbbb-1 · age 12m$/);
+		expect(apiNote).toMatch(/external · 0190bbbb-1 · age 12m$/);
 		expect(docs).toContain("idle");
 		expect(docs).toContain("exowatt/luna:max");
 		expect(docsNote).toContain("last Docs updated");
@@ -224,6 +224,25 @@ describe("overseer TUI board: lines", () => {
 		expect(lint).toContain("error");
 		expect(lintNote).toContain("error: 429 rate limited by provider");
 		expect(lintNote).toContain("headless*");
+	});
+
+	it("shows fast mode on the stats line, from the record or the live session", () => {
+		const { records, live } = sampleBoard();
+		records[1].fast = true; // docs: set by the overseer
+		live.set(ids.lint, { ...(live.get(ids.lint) as SessionSummary), fast: true }); // lint: reported live
+		const views = buildThreadViews(records, live, NOW);
+		expect(views.map((view) => view.fast)).toEqual([undefined, true, true]);
+		const lines = plain(buildOverseerBoardLines(views, theme, 110, NOW));
+		expect(lines[1]).not.toContain("fast");
+		expect(lines[3]).toContain("exowatt/luna:max · ↯ fast · ctx 21%");
+		expect(lines[5]).toContain("↯ fast");
+		// It outlasts context and cost (and then the quiet clock) on a narrow terminal.
+		const narrow = plain(buildOverseerBoardLines(views, theme, 60, NOW));
+		expect(narrow[3]).toContain("luna:max · ↯ fast · quiet 3m");
+		expect(narrow[3]).not.toContain("ctx");
+		const narrower = plain(buildOverseerBoardLines(views, theme, 46, NOW));
+		expect(narrower[3]).toContain("↯ fast");
+		expect(narrower[3]).not.toContain("quiet");
 	});
 
 	it("degrades gracefully on a narrow terminal", () => {

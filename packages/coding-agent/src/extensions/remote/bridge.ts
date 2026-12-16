@@ -17,6 +17,7 @@ import { basename } from "node:path";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
+import { getFastTierKind } from "../../core/fast-tier.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import { type RemoteQuestions, remoteQuestions } from "../../core/remote-questions.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
@@ -37,6 +38,7 @@ import {
 	type PromptImage,
 	REMOTE_FEATURE_INLINE,
 	type RemoteError,
+	type ServiceTierData,
 	type SessionOpReplyData,
 	type SessionStatus,
 	type SessionSummary,
@@ -201,12 +203,19 @@ export function overseerFromEnv(env: NodeJS.ProcessEnv): OverseerLink | undefine
 
 export interface BridgeOptions {
 	pi: Pick<ExtensionAPI, "sendUserMessage" | "setModel" | "setThinkingLevel" | "getThinkingLevel" | "getSessionName"> &
-		Partial<Pick<ExtensionAPI, "getCommands" | "getSettings" | "setSessionName">>;
+		Partial<
+			Pick<ExtensionAPI, "getCommands" | "getSettings" | "setSessionName" | "getServiceTier" | "setServiceTier">
+		>;
 	ctx: ExtensionContext;
 	link: LinkLike;
 	host: string;
-	/** PHI_REMOTE_SPAWN_ID: this session was spawned by the hub (headless). */
+	/** PHI_REMOTE_SPAWN_ID: the hub started this session; sent on register so the hub settles its spawn. */
 	spawnId?: string;
+	/**
+	 * No terminal: a headless `phi --mode rpc` child of the hub. Default: `spawnId` is set. A session
+	 * the hub started in a FORCA tab has a spawn id and a terminal (index.ts passes `false` in TUI mode).
+	 */
+	headless?: boolean;
 	/** Session id this link last registered under (session replacement on the same connection). */
 	previousSessionId?: string;
 	/** Process shutdown for an accepted `close` (headless sessions, or a thread closed by its overseer). */
@@ -235,6 +244,7 @@ export class SessionBridge {
 	private readonly link: LinkLike;
 	private readonly host: string;
 	private readonly spawnId: string | undefined;
+	private readonly headless: boolean;
 	private readonly shutdownProcess: () => void;
 	private readonly withCommandContext: BridgeOptions["withCommandContext"];
 	private readonly now: () => number;
@@ -297,6 +307,7 @@ export class SessionBridge {
 		this.link = options.link;
 		this.host = options.host;
 		this.spawnId = options.spawnId;
+		this.headless = options.headless ?? !!options.spawnId;
 		this.registeredId = options.previousSessionId;
 		this.shutdownProcess = options.shutdown ?? (() => this.ctx.shutdown());
 		this.withCommandContext = options.withCommandContext;
@@ -304,7 +315,7 @@ export class SessionBridge {
 		this.onInlineInput = options.onInlineInput;
 		this.overseer = overseerFromEnv(options.env ?? process.env);
 		this.now = options.now ?? Date.now;
-		this.queue = new QueueMirror({ now: this.now, interactive: !this.spawnId });
+		this.queue = new QueueMirror({ now: this.now, interactive: !this.headless });
 		this.startedAt = this.now();
 		this.lastActivityAt = this.startedAt;
 		try {
@@ -333,7 +344,7 @@ export class SessionBridge {
 		this.questions = options.questions ?? remoteQuestions;
 		// Without a terminal (headless, spawned by the hub) the phone is the only way to answer. An
 		// overseer's thread keeps its dialogs as they were (the hub cancels them): nobody waits on its phone.
-		const headless = !!this.spawnId && this.ctx.mode !== "tui";
+		const headless = this.headless && this.ctx.mode !== "tui";
 		this.detachQuestions =
 			headless && this.overseer
 				? () => {}
@@ -341,7 +352,7 @@ export class SessionBridge {
 						exclusive: headless,
 						onChange: () => this.guard(() => this.pushQueue()),
 					});
-		const editor = draftEditorOf(this.ctx, options.env ?? process.env, this.spawnId);
+		const editor = draftEditorOf(this.ctx, options.env ?? process.env, this.headless ? this.spawnId : undefined);
 		this.draft = editor
 			? new DraftSync({
 					editor,
@@ -356,7 +367,7 @@ export class SessionBridge {
 	}
 
 	get kind(): SessionSummary["kind"] {
-		return this.spawnId ? "headless" : "interactive";
+		return this.headless ? "headless" : "interactive";
 	}
 
 	get connectedHubId(): string | undefined {
@@ -768,7 +779,7 @@ export class SessionBridge {
 		if (changed && !this.deliveryTimer) this.pushQueue();
 	}
 
-	/** Model, thinking level or name changed: just refresh the summary. */
+	/** Model, thinking level, service tier or name changed: just refresh the summary. */
 	onSummaryChanged(): void {
 		this.pushSummary();
 	}
@@ -1265,6 +1276,7 @@ export class SessionBridge {
 				? { model: { provider: model.provider, id: model.id, ...(model.name ? { name: model.name } : {}) } }
 				: {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
+			...(this.fastMode() ? { fast: true as const } : {}),
 			startedAt: this.startedAt,
 			lastActivityAt: this.lastActivityAt,
 			...(this.lastText ? { lastText: this.lastText } : {}),
@@ -1408,13 +1420,17 @@ export class SessionBridge {
 				this.pushSummary();
 				return {};
 			}
+			case "setServiceTier":
+				return this.setServiceTier(args);
 			case "close":
 				// A headless session closes for anyone on the hub; an interactive one only for the
-				// overseer that started it (its PHI_OVERSEER_SESSION_ID) or when the hub moved it to
-				// another computer (session.transfer.finish), and then exits as /quit does.
+				// overseer that started it (its PHI_OVERSEER_SESSION_ID), when the hub moved it to
+				// another computer (session.transfer.finish), or when the hub itself started it in a FORCA
+				// tab (`hub`, with this process's spawn id), and then exits as /quit does.
 				if (
 					this.kind !== "headless" &&
 					args.transfer !== true &&
+					!(args.hub === true && this.spawnId) &&
 					!(this.overseer && typeof args.overseer === "string" && args.overseer === this.overseer.sessionId)
 				) {
 					throw new OpError("forbidden", "only headless sessions can be closed remotely");
@@ -1422,6 +1438,40 @@ export class SessionBridge {
 				return {};
 			default:
 				throw new OpError("bad_request", `unknown op: ${String(frame.op)}`);
+		}
+	}
+
+	/**
+	 * `setServiceTier` op: `fast` (refused on a model without a fast tier) or `default`, which pins the
+	 * standard tier over a `serviceTier` setting exactly like `/fast off`.
+	 */
+	private setServiceTier(args: Record<string, unknown>): ServiceTierData {
+		const tier = args.tier;
+		if (tier !== "default" && tier !== "fast") throw new OpError("bad_request", "tier must be default or fast");
+		const pi = this.pi;
+		if (!pi.setServiceTier || !pi.getServiceTier) {
+			throw new OpError("bad_request", "this session cannot change its service tier");
+		}
+		const model = this.ctx.model;
+		const fastSupported = getFastTierKind(model) !== undefined;
+		if (tier === "fast" && !fastSupported) {
+			throw new OpError(
+				"bad_request",
+				model ? `model ${model.provider}/${model.id} has no fast mode` : "the session has no model",
+			);
+		}
+		pi.setServiceTier(tier);
+		this.pushSummary();
+		return { serviceTier: pi.getServiceTier(), fastSupported };
+	}
+
+	/** The session asks for a fast tier (`fast`, or an explicit `ultrafast`). */
+	private fastMode(): boolean {
+		try {
+			const tier = this.pi.getServiceTier?.();
+			return tier === "fast" || tier === "ultrafast";
+		} catch {
+			return false;
 		}
 	}
 

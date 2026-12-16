@@ -147,8 +147,6 @@ export class ThreadMonitor {
 		record.exitedAt = now;
 		record.lastStatus = undefined;
 		const hints: string[] = [];
-		if (record.terminal)
-			hints.push(`FORCA tab may still be open: forca terminal read --terminal ${record.terminal} --screen`);
 		if (record.tmuxSession)
 			hints.push(`tmux session: ${tmuxCommand(record.tmuxSocket)} capture-pane -p -t =${record.tmuxSession}:`);
 		hints.push(`resume it with overseer {action:"resume", target:"${record.name}"}, or close it`);

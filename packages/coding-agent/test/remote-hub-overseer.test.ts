@@ -370,7 +370,7 @@ describe("overseer.board", () => {
 				costUsd: 0.5,
 				subagentModels: { default: "anthropic/claude-haiku-4-5", allow: ["anthropic/claude-haiku-4-5"] },
 			}),
-			record("t-ex", "gone", { state: "exited", exitedAt: 5000, createdAt: 2000, lastText: "bye" }),
+			record("t-ex", "gone", { state: "exited", exitedAt: 5000, createdAt: 2000, lastText: "bye", fast: true }),
 			record("t-cl", "done", { state: "closed", closedAt: 6000, createdAt: 3000, backend: "tmux", adopted: true }),
 		]);
 		await startHub();
@@ -389,7 +389,7 @@ describe("overseer.board", () => {
 				...threadOf("runner"),
 			}),
 		);
-		await connectSession(summary("t-new", { kind: "headless", startedAt: 9000, ...threadOf("fresh") }));
+		await connectSession(summary("t-new", { kind: "headless", startedAt: 9000, fast: true, ...threadOf("fresh") }));
 		const board = await request(app, { t: "overseer.board", sessionId: O });
 		expect(board.t).toBe("overseer.board");
 		expect(board.sessionId).toBe(O);
@@ -415,10 +415,12 @@ describe("overseer.board", () => {
 			subagentModels: { default: "anthropic/claude-haiku-4-5", allow: ["anthropic/claude-haiku-4-5"] },
 		});
 		expect(run.lastError).toBeUndefined(); // live summary without an error: the error is gone
-		expect(ex).toMatchObject({ backend: "headless", lastText: "bye", exitedAt: 5000, createdAt: 2000 });
+		expect(run.fast).toBeUndefined();
+		expect(ex).toMatchObject({ backend: "headless", lastText: "bye", exitedAt: 5000, createdAt: 2000, fast: true });
 		expect(ex.status).toBeUndefined();
 		expect(cl).toMatchObject({ backend: "tmux", adopted: true, closedAt: 6000 });
-		expect(fresh).toMatchObject({ backend: "headless", status: "idle", createdAt: 9000 });
+		expect(fresh).toMatchObject({ backend: "headless", status: "idle", createdAt: 9000, fast: true });
+		expect(cl.fast).toBeUndefined();
 
 		// The runner leaves: still on the board from the registry, not live.
 		runner.close();
@@ -569,6 +571,14 @@ describe("registry parsing", () => {
 		expect(() => parseRegistry("[]")).toThrow(/object/);
 		expect(() => parseRegistry('{"threads":3}')).toThrow(/array/);
 		expect(() => parseRegistry("{")).toThrow(/JSON/);
+	});
+
+	it("shows a legacy terminal-tab record as an external thread", () => {
+		const [legacy] = parseRegistry(
+			JSON.stringify({ threads: [record("old-tab", "tab", { backend: "forca", terminal: "term_1" })] }),
+		);
+		expect(legacy).toMatchObject({ sessionId: "old-tab", backend: "external" });
+		expect(legacy).not.toHaveProperty("terminal");
 	});
 
 	it("re-reads a file only when it changes and ignores temp files", async () => {

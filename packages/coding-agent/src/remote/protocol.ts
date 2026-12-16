@@ -466,12 +466,17 @@ export interface ThreadCounts {
 export interface BoardThread {
 	name: string;
 	sessionId: string;
-	backend: "forca" | "tmux" | "headless" | "external";
+	backend: "tmux" | "headless" | "external";
 	adopted?: boolean;
 	cwd: string;
 	/** `provider/id`. */
 	model?: string;
 	thinking?: string;
+	/**
+	 * Fast mode (service tier `fast`): the overseer started or set the thread fast (registry), or its
+	 * live summary has `fast`. Absent = the standard tier. Additive.
+	 */
+	fast?: true;
 	/** Registry state ("running" for a live thread the registry does not list yet). */
 	state: "running" | "exited" | "closed";
 	/** Registered with the hub right now. */
@@ -535,7 +540,9 @@ export interface SessionSummary {
 	host: string;
 	pid: number;
 	/**
-	 * headless = spawned by the hub via `session.spawn`. subagent = a run of a session's `subagent`
+	 * headless = spawned by the hub without a terminal (`session.spawn` / `session.resume`; an app's
+	 * spawn on a computer running FORCA is an interactive session in a FORCA tab instead, `closable`).
+	 * subagent = a run of a session's `subagent`
 	 * tool, served by its parent (only to clients whose `hello.features` has "subagents").
 	 */
 	kind: "interactive" | "headless" | "subagent";
@@ -600,6 +607,16 @@ export interface SessionSummary {
 	questions?: PendingQuestion[];
 	/** This session has a live terminal editor that syncs its draft ("Draft sync"). Additive. */
 	draftSync?: true;
+	/**
+	 * Set by the session: it asks for a fast service tier (Anthropic fast mode / OpenAI fast processing;
+	 * `/fast`, `--service-tier fast`, `session.setServiceTier`). Absent at the standard tier. Additive.
+	 */
+	fast?: true;
+	/**
+	 * Set by the hub (never by a session): `session.close` from the app ends this session — every
+	 * headless session, and interactive sessions the hub itself started in a FORCA tab. Additive.
+	 */
+	closable?: true;
 }
 
 /** `SessionSummary.overseer`: the overseer that owns this session (a "thread"). */
@@ -782,6 +799,12 @@ export type SessionOp =
 	| { op: "models"; args: Record<string, never> }
 	| { op: "setModel"; args: { provider: string; modelId: string } }
 	| { op: "setThinking"; args: { level: string } }
+	/**
+	 * Service tier for this session (`fast` = Anthropic fast mode / OpenAI fast processing, `default` =
+	 * standard, overriding a `serviceTier` setting). `bad_request` when `fast` and the model has none.
+	 * -> ServiceTierData.
+	 */
+	| { op: "setServiceTier"; args: { tier: RemoteServiceTier } }
 	| { op: "commands"; args: Record<string, never> }
 	/** Inline displays: keys, resize or keyframe request for a running display (`not_found` once it ended). */
 	| { op: "inline"; args: InlineInputArgs }
@@ -789,7 +812,18 @@ export type SessionOp =
 	| { op: "draft"; args: DraftArgs }
 	/** `overseer`: set by a control-wire close; an interactive session closes only for its own overseer. */
 	/** `transfer`: the hub ends a session it moved to another computer (any kind; exits as /quit does). */
-	| { op: "close"; args: { overseer?: string; transfer?: true } };
+	/** `hub`: the hub ends an interactive session it started itself in a FORCA tab (exits as /quit does). */
+	| { op: "close"; args: { overseer?: string; transfer?: true; hub?: true } };
+
+/** Service tiers the remote wire can set (`session.spawn` / `session.resume` / `session.setServiceTier`). */
+export type RemoteServiceTier = "default" | "fast";
+export const REMOTE_SERVICE_TIERS: readonly RemoteServiceTier[] = ["default", "fast"];
+
+/** Reply of `setServiceTier`: the tier now in effect and whether the current model has a fast tier. */
+export interface ServiceTierData {
+	serviceTier: string;
+	fastSupported: boolean;
+}
 
 export type SessionOpReplyData =
 	| { items: TranscriptItem[]; hasMore: boolean; state: LiveState } // snapshot
@@ -799,6 +833,7 @@ export type SessionOpReplyData =
 	| { queued: true; queueId: string } // prompt that was queued
 	| { sent: number } // sendNow
 	| DraftResult // draft
+	| ServiceTierData // setServiceTier
 	| Record<string, never>; // everything else
 
 /** Session -> hub. */
@@ -865,12 +900,16 @@ export type CtlSessionOp =
 			name?: string;
 			appendSystemPrompt?: string;
 			env?: Record<string, string>;
+			/** `fast` -> `--service-tier fast`; `default` or absent -> no flag. */
+			serviceTier?: RemoteServiceTier;
 	  }
 	/** -> {} once the session accepted it. A text starting with `/` runs as a slash command. */
 	| { op: "session.prompt"; sessionId: string; text: string; mode?: PromptMode }
 	| { op: "session.abort"; sessionId: string }
 	| { op: "session.setModel"; sessionId: string; provider: string; modelId: string }
 	| { op: "session.setThinking"; sessionId: string; level: string }
+	/** Turn fast mode on (`fast`) or off (`default`) for a live session -> ServiceTierData. */
+	| { op: "session.setServiceTier"; sessionId: string; tier: RemoteServiceTier }
 	/**
 	 * End a session. Headless: as from the phone. Interactive: allowed only when the session's
 	 * `summary.overseer.sessionId === overseer` (the session shuts itself down; its terminal stays).
@@ -891,6 +930,8 @@ export type CtlSessionOp =
 			modelId?: string;
 			thinkingLevel?: string;
 			env?: Record<string, string>;
+			/** As `session.spawn`. */
+			serviceTier?: RemoteServiceTier;
 	  }
 	/** An overseer's threads (registry + live) -> OverseerBoardData, as the app's `overseer.board`. */
 	| { op: "overseer.board"; sessionId: string };

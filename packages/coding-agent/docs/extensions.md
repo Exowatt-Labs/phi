@@ -502,6 +502,8 @@ pi.registerCommand("no-feads", {
 
 Like `pi.setModel()`, `pi.setThinkingLevel()` is scoped to the current session and does not change `defaultThinkingLevel` in `settings.json` — including the clamped level applied when `pi.setModel()` switches to a model with fewer thinking levels. Built-in thinking-level controls (settings, keybindings, RPC) may still persist the level as the default.
 
+`pi.getServiceTier()` returns the processing tier the next request asks for (`default`, `fast`, `flex`, `ultrafast`), and `pi.setServiceTier(tier)` sets it for the current session exactly as `/fast` does: recorded in the session (so `/resume` restores it), never written to the `serviceTier` setting. `"default"` pins the standard tier over a `serviceTier: fast` setting; `undefined` clears the override. A change fires `service_tier_select` (`{ tier, previousTier }`).
+
 ### Tool result rendering fallback
 
 If a tool's `renderResult` slot renderer is not defined or throws, phi shows text from `content`, collapsed to `toolOutputLines` visual lines with a

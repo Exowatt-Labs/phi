@@ -16,7 +16,17 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { Theme, ThemeColor } from "../../modes/interactive/theme/theme.ts";
 import type { SessionSummary } from "../../remote/protocol.ts";
 import { spinnerFrame } from "../subagents/format.ts";
-import { formatAge, formatCost, type Health, oneLine, shortIds, threadHealth, toolActivityText } from "./format.ts";
+import {
+	FAST_BADGE,
+	formatAge,
+	formatCost,
+	type Health,
+	oneLine,
+	shortIds,
+	threadFast,
+	threadHealth,
+	toolActivityText,
+} from "./format.ts";
 import { modelLabel } from "./model.ts";
 import { deviceStale, type RemoteDevice } from "./remote-threads.ts";
 import type { RemoteLocation, ThreadRecord } from "./types.ts";
@@ -63,6 +73,8 @@ export interface ThreadView {
 	health: Health;
 	/** `provider/id[:thinking]`. */
 	model?: string;
+	/** Fast mode (service tier `fast`), set by the overseer or reported by the live session. */
+	fast?: boolean;
 	costUsd?: number;
 	contextPercent?: number;
 	createdAt: number;
@@ -118,6 +130,7 @@ export function buildThreadViews(
 			status: summary ? summary.status : "offline",
 			health,
 			model: model ? modelLabel(model, thinking) : undefined,
+			...(threadFast(record, summary) ? { fast: true } : {}),
 			costUsd: summary?.usage?.costUsd ?? record.costUsd,
 			contextPercent: summary?.usage?.contextPercent ?? record.contextPercent,
 			createdAt: record.createdAt,
@@ -298,6 +311,8 @@ function rowHead(view: ThreadView, theme: Theme, now: number, layout: RowLayout)
 function statParts(view: ThreadView, now: number, compact: boolean): Part[] {
 	const parts: Part[] = [];
 	if (view.model) parts.push({ text: view.model, color: "muted", keep: 6, short: modelShort(view.model) });
+	// Fast mode costs more: it outlasts the quiet clock, context and cost.
+	if (view.fast) parts.push({ text: FAST_BADGE, color: "warning", keep: 5.5 });
 	if (view.contextPercent !== undefined)
 		parts.push({ text: `ctx ${Math.round(view.contextPercent)}%`, color: "muted", keep: 4 });
 	if (view.costUsd !== undefined) parts.push({ text: formatCost(view.costUsd), color: "muted", keep: 3 });

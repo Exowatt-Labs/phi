@@ -7,12 +7,13 @@
  * - Network side: plain HTTP + WebSocket (protocol v1, docs/remote-protocol.md) on 127.0.0.1 and
  *   every Tailscale IPv4 (or `--bind`). Phones pair with one-time codes, then authenticate each
  *   socket with a device token in the first `hello` frame.
- * - Headless sessions (`session.spawn`) and APNs pushes on working → idle.
+ * - Headless sessions (`session.spawn`), app spawns / resumes in FORCA tabs (forca-spawn.ts), and
+ *   APNs pushes on working → idle.
  * - Heliograph (../relay/): outbound links to the relay, whose phone streams reach the same
  *   connection handler as a Tailscale WebSocket, plus the relay's mailbox.
  */
 
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
 	accessSync,
 	chmodSync,
@@ -34,6 +35,7 @@ import {
 	hubLockPath,
 	hubLogPath,
 	hubSocketPath,
+	remoteDir,
 	transfersJsonPath,
 } from "../paths.ts";
 import {
@@ -83,6 +85,7 @@ import {
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
 	type RemoteErrorCode,
+	type ServiceTierData,
 	type SessionOp,
 	type SessionOpReplyData,
 	type SessionStatus,
@@ -110,6 +113,15 @@ import {
 	writePrivateFile,
 } from "./files.ts";
 import {
+	buildForcaLauncher,
+	Forca,
+	type ForcaOptions,
+	type ForcaSessionRecord,
+	ForcaSessions,
+	removeForcaLauncher,
+	writeForcaLauncher,
+} from "./forca-spawn.ts";
+import {
 	type AppConnectionInfo,
 	CLOSE_PROTOCOL_MISMATCH,
 	CLOSE_UNAUTHORIZED,
@@ -136,12 +148,15 @@ import { boardData, boardThreads, countThreads, OverseerIndex, registryLink } fr
 import { PairCodes, RateLimiter } from "./pairing.ts";
 import { readRecentSessionCwds } from "./recent-cwds.ts";
 import {
+	buildSessionArgs,
 	filterThreadEnv,
 	type HeadlessChild,
 	HeadlessManager,
+	isRemoteServiceTier,
 	isSafeModelArg,
 	isSpawnThinkingLevel,
 	type PhiInvocation,
+	resolvePhiInvocation,
 	resolveResumeCwd,
 	resolveSpawnCwd,
 	SPAWN_NAME_MAX,
@@ -211,8 +226,14 @@ export interface HubOptions {
 	pushEnabled?: () => boolean;
 	/** Extra time a pending spawn gets per other pending spawn (default 1 s; see spawnSession). */
 	spawnGracePerPendingMs?: number;
-	/** Command used for headless children (tests override). */
+	/** Command used for headless children and FORCA tabs (tests override). */
 	invocation?: PhiInvocation;
+	/**
+	 * App `session.spawn` / `session.resume` (never the control wire) start an interactive phi in a new
+	 * background FORCA tab when this machine's FORCA runtime is ready, else headless as before. Off by
+	 * default; `phi remote serve` turns it on. An object overrides the forca CLI's I/O (tests).
+	 */
+	forca?: boolean | ForcaOptions;
 	/** Models for `models.list` without a session and spawn validation (default: phi's registry). */
 	modelCatalog?: ModelCatalog;
 	magicDnsLookup?: () => Promise<string | undefined>;
@@ -286,6 +307,8 @@ interface SessionConn {
 	sessionId?: string;
 	/** Set when this connection is a child the hub spawned. */
 	headless?: HeadlessChild;
+	/** Set when this connection's process runs in a FORCA tab the hub started: its spawn id. */
+	forcaSpawnId?: string;
 	pending: Map<string, PendingRequest>;
 	/** Subagent sessions this connection serves (`child.upsert`), all owned by `sessionId`. */
 	children: Set<string>;
@@ -388,12 +411,20 @@ interface CtlReply {
 }
 
 interface PendingSpawn {
-	/** Requests acked when the child registers (several when resumes of one session joined). */
+	/** The id the session registers with (`PHI_REMOTE_SPAWN_ID`). */
+	spawnId: string;
+	/** Requests acked when the session registers (several when resumes of one session joined). */
 	waiters: Waiter[];
-	/** Sent in order once the child registers. */
+	/** Sent in order once the session registers. */
 	prompts: string[];
-	child: HeadlessChild;
-	timer: NodeJS.Timeout;
+	/** The folder it runs in. */
+	cwd: string;
+	/** A headless child of the hub. */
+	child?: HeadlessChild;
+	/** An interactive session in a FORCA tab: its launcher, and the tab once it was created. */
+	forca?: { launcher: string; handle?: string };
+	/** The connect deadline (armed once the process or tab exists). */
+	timer?: NodeJS.Timeout;
 	/** `session.resume`: the session this child continues. */
 	resumeOf?: string;
 	/** `session.resume`: the folder it runs in, for the ack. */
@@ -430,6 +461,7 @@ const ACK_FRAMES = new Set([
 	"session.abort",
 	"session.setModel",
 	"session.setThinking",
+	"session.setServiceTier",
 	"session.spawn",
 	"session.resume",
 	"session.close",
@@ -446,6 +478,10 @@ const MAX_INLINE_ROW_CHARS = 16 * 1024;
 const SGR_PATTERN = /\x1b\[[0-9;:]*m/g;
 const MAX_FEATURES = 32;
 const SPAWN_GRACE_PER_PENDING_MS = 1000;
+/** `session.close` of a FORCA session: how long phi gets to shut down before its tab is closed. */
+const FORCA_CLOSE_WAIT_MS = 5000;
+/** A FORCA session's connection closed: its process is checked after this long (gone = forgotten). */
+const FORCA_EXIT_CHECK_MS = 3000;
 /** Requests a subagent session does not take. */
 const SUBAGENT_UNSUPPORTED = new Set([
 	"session.close",
@@ -457,6 +493,7 @@ const SUBAGENT_UNSUPPORTED = new Set([
 	"models.list",
 	"session.setModel",
 	"session.setThinking",
+	"session.setServiceTier",
 	"commands.list",
 ]);
 /** `commands.list`: at most this many entries, each description one line of ≤ 160 chars. */
@@ -617,6 +654,26 @@ export function requestTarget(raw: string | undefined): { path: string; query: U
 	return { path, query };
 }
 
+/** A session's `setServiceTier` reply, if well-formed. */
+function serviceTierData(data: unknown): ServiceTierData | undefined {
+	if (!isObject(data) || typeof data.serviceTier !== "string" || typeof data.fastSupported !== "boolean") {
+		return undefined;
+	}
+	return { serviceTier: data.serviceTier, fastSupported: data.fastSupported };
+}
+
+/** Resolves once `socket` closed, or after `timeoutMs`. */
+function socketClosed(socket: Socket, timeoutMs: number): Promise<void> {
+	if (socket.destroyed) return Promise.resolve();
+	return new Promise((done) => {
+		const timer = setTimeout(done, timeoutMs);
+		socket.once("close", () => {
+			clearTimeout(timer);
+			done();
+		});
+	});
+}
+
 function isProcessAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
@@ -680,6 +737,12 @@ export class Hub {
 	private readonly pairCodes: PairCodes;
 	private readonly pairLimiter: RateLimiter;
 	private headless!: HeadlessManager;
+	/** The phi the hub starts (headless children, FORCA tabs). */
+	private invocation!: PhiInvocation;
+	/** FORCA tabs for app spawns and resumes (undefined: off). */
+	private readonly forca: Forca | undefined;
+	/** The FORCA tabs this hub started, by spawn id (persisted). */
+	private forcaSessions = new ForcaSessions("");
 	private readonly pendingSpawns = new Map<string, PendingSpawn>();
 	/** `session.resume`s in progress by session id; a second resume of one session joins the first. */
 	private readonly resumes = new Map<string, PendingResume>();
@@ -724,6 +787,7 @@ export class Hub {
 		this.version = options.version ?? VERSION;
 		this.pairCodes = new PairCodes(options.pairCodeTtlMs);
 		this.spawnGraceMs = options.spawnGracePerPendingMs ?? SPAWN_GRACE_PER_PENDING_MS;
+		this.forca = options.forca ? new Forca(options.forca === true ? {} : options.forca) : undefined;
 		this.models = options.modelCatalog ?? new PhiModelCatalog(this.home);
 		this.history = new SessionHistoryIndex({
 			sessionsDir: options.sessionsDir ?? getSessionsDir(),
@@ -780,8 +844,13 @@ export class Hub {
 		secureRemoteDir();
 		this.socketPath = hubSocketPath();
 		this.devices = new DeviceStore();
+		this.invocation = this.opts.invocation ?? resolvePhiInvocation();
+		this.forcaSessions = new ForcaSessions(join(remoteDir(), "forca-sessions.json"), {
+			log: (line) => this.log(line),
+		});
+		if (this.forca) this.forcaSessions.load();
 		this.headless = new HeadlessManager({
-			invocation: this.opts.invocation,
+			invocation: this.invocation,
 			log: new RotatingLog(headlessLogPath()),
 			onExit: (child) => this.onHeadlessExit(child),
 		});
@@ -884,6 +953,7 @@ export class Hub {
 		const shuttingDown: RemoteError = { code: "internal", message: "hub is shutting down" };
 		for (const pending of this.pendingSpawns.values()) {
 			clearTimeout(pending.timer);
+			if (pending.forca) removeForcaLauncher(pending.forca.launcher);
 			this.settleWaiters(pending.waiters, shuttingDown);
 		}
 		this.pendingSpawns.clear();
@@ -1807,6 +1877,19 @@ export class Hub {
 				this.forward(client, t, id, sid, { op: "setThinking", args: { level } }, () => this.sendAck(client, id));
 				return;
 			}
+			case "session.setServiceTier": {
+				const sid = this.requireSession(client, t, id, f);
+				if (!sid) return;
+				if (!isRemoteServiceTier(f.tier)) {
+					this.fail(client, t, id, { code: "bad_request", message: "tier must be default or fast" });
+					return;
+				}
+				this.forward(client, t, id, sid, { op: "setServiceTier", args: { tier: f.tier } }, (data) => {
+					const tier = serviceTierData(data);
+					this.send(client, { t: "ack", re: id, ok: true, ...(tier ?? {}) });
+				});
+				return;
+			}
 			case "commands.list": {
 				const sid = this.requireSession(client, t, id, f);
 				if (!sid) return;
@@ -2069,6 +2152,10 @@ export class Hub {
 		if (thinkingLevel !== undefined && !isSpawnThinkingLevel(thinkingLevel)) {
 			return { error: { code: "bad_request", message: "invalid thinkingLevel" } };
 		}
+		const serviceTier = f.serviceTier === undefined || f.serviceTier === null ? undefined : f.serviceTier;
+		if (serviceTier !== undefined && !isRemoteServiceTier(serviceTier)) {
+			return { error: { code: "bad_request", message: "serviceTier must be default or fast" } };
+		}
 		if (provider !== undefined || modelId !== undefined) {
 			let known: boolean;
 			try {
@@ -2087,7 +2174,7 @@ export class Hub {
 				return { error: { code: "not_found", message: `unknown model ${label}` } };
 			}
 		}
-		return { args: { provider, modelId, thinkingLevel } };
+		return { args: { provider, modelId, thinkingLevel, ...(serviceTier ? { serviceTier } : {}) } };
 	}
 
 	/** An app request answered with an `ack` when its spawn or resume settles. */
@@ -2117,9 +2204,10 @@ export class Hub {
 	}
 
 	/**
-	 * Start a headless session; `waiter` is answered once it registers, fails or times out. App spawns
-	 * (`ctl` false) must stay inside the allowed roots. Control-wire spawns (`ctl` true, hub.sock is
-	 * this user's alone) need only an existing directory, and may set `--name`,
+	 * Start a session; `waiter` is answered once it registers, fails or times out. App spawns
+	 * (`ctl` false) must stay inside the allowed roots, and run in a FORCA tab when this machine's FORCA
+	 * is ready (`startForca`), else headless. Control-wire spawns (`ctl` true, hub.sock is this user's
+	 * alone) are always headless, need only an existing directory, and may set `--name`,
 	 * `--append-system-prompt` and thread environment variables.
 	 */
 	private async startSpawn(f: Record<string, unknown>, waiter: Waiter, ctl: boolean, inline = false): Promise<void> {
@@ -2146,15 +2234,129 @@ export class Hub {
 		const model = await this.checkModelArgs(f);
 		if ("error" in model) return waiter(model.error);
 		if (this.stopping) return waiter({ code: "internal", message: "hub is shutting down" });
+		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
+		const prompts = prompt ? [prompt] : [];
+		const cli = ctl ? undefined : await this.forcaCli();
+		if (this.stopping) return waiter({ code: "internal", message: "hub is shutting down" });
+		if (cli) {
+			const started = await this.startForca(cli, {
+				cwd: checked.cwd,
+				args: { ...model.args, ...(extra.name ? { name: extra.name } : {}) },
+				title: extra.name ?? (basename(checked.cwd) || checked.cwd),
+				waiters: [waiter],
+				prompts,
+			});
+			if (started) return;
+			if (this.stopping) return waiter({ code: "internal", message: "hub is shutting down" });
+		}
 		let child: HeadlessChild;
 		try {
 			child = this.headless.spawn({ cwd: checked.cwd, ...model.args, ...extra, ...(inline ? { inline } : {}) });
 		} catch (error) {
 			return waiter({ code: "internal", message: `spawn failed: ${(error as Error).message}` });
 		}
-		const prompt = typeof f.prompt === "string" && f.prompt.trim().length > 0 ? f.prompt : undefined;
-		this.trackSpawn(child, [waiter], prompt ? [prompt] : []);
+		this.trackSpawn(child, [waiter], prompts);
 		this.log(`spawned headless session pid=${child.pid ?? "?"} in ${checked.cwd}${ctl ? " (local control)" : ""}`);
+	}
+
+	/**
+	 * The forca CLI when app sessions should start in a FORCA tab: FORCA is on for this hub and its
+	 * runtime answers ready (bounded, ~3 s). Otherwise undefined, with the reason in hub.log.
+	 */
+	private async forcaCli(): Promise<string | undefined> {
+		if (!this.forca) return undefined;
+		try {
+			const ready = await this.forca.ready();
+			if ("cli" in ready) return ready.cli;
+			this.log(`FORCA unavailable (${ready.reason}); starting the session headless`);
+		} catch (error) {
+			this.log(`FORCA unavailable (${error instanceof Error ? error.message : String(error)}); starting headless`);
+		}
+		return undefined;
+	}
+
+	/**
+	 * Start an interactive phi in a new background FORCA tab: write its launcher, register the pending
+	 * spawn (so a session that registers while the tab is still being created settles it), open the tab
+	 * and arm the connect deadline. True when the FORCA path owns `spec.waiters` from now on; false when
+	 * no tab could be opened and nothing was settled (the caller starts the session headless with the
+	 * same waiters). `spec.onPending` follows the pending spawn id (a resume joins by it).
+	 */
+	private async startForca(
+		cli: string,
+		spec: {
+			cwd: string;
+			args: SpawnArgsOptions;
+			title: string;
+			waiters: Waiter[];
+			prompts: string[];
+			resumeOf?: string;
+			ackCwd?: AckCwd;
+			onPending?: (spawnId: string | undefined) => void;
+		},
+	): Promise<boolean> {
+		const forca = this.forca;
+		if (!forca) return false;
+		const spawnId = randomUUID();
+		let launcher: string;
+		try {
+			const script = buildForcaLauncher({
+				spawnId,
+				cwd: spec.cwd,
+				invocation: this.invocation,
+				args: buildSessionArgs(spec.args),
+				hostEnv: process.env,
+			});
+			launcher = writeForcaLauncher(join(remoteDir(), "forca-launch"), spawnId, script);
+		} catch (error) {
+			this.log(
+				`FORCA launcher not written (${error instanceof Error ? error.message : String(error)}); starting headless`,
+			);
+			return false;
+		}
+		const pending: PendingSpawn = {
+			spawnId,
+			waiters: spec.waiters,
+			prompts: spec.prompts,
+			cwd: spec.cwd,
+			forca: { launcher },
+			...(spec.resumeOf ? { resumeOf: spec.resumeOf } : {}),
+			...(spec.ackCwd ? { ackCwd: spec.ackCwd } : {}),
+		};
+		this.pendingSpawns.set(spawnId, pending);
+		spec.onPending?.(spawnId);
+		let created: { handle: string; worktree: string };
+		try {
+			created = await forca.createTerminal(cli, {
+				cwd: spec.cwd,
+				title: oneLine(spec.title, 80) || "phi",
+				launcher,
+			});
+		} catch (error) {
+			// Settled meanwhile (it registered, or the hub is stopping): nothing to fall back from.
+			if (this.pendingSpawns.get(spawnId) !== pending) return true;
+			this.pendingSpawns.delete(spawnId);
+			spec.onPending?.(undefined);
+			removeForcaLauncher(launcher);
+			this.log(
+				`FORCA tab not opened (${error instanceof Error ? error.message : String(error)}); starting headless`,
+			);
+			return false;
+		}
+		pending.forca = { launcher, handle: created.handle };
+		this.forcaSessions.add({ spawnId, handle: created.handle, cwd: spec.cwd, startedAt: Date.now() });
+		// A session that registered while the tab was being created is closable from now on.
+		for (const conn of this.sessionConns) {
+			if (conn.forcaSpawnId !== spawnId || !conn.sessionId) continue;
+			const entry = this.sessions.get(conn.sessionId);
+			this.forcaSessions.registered(spawnId, conn.sessionId, entry?.summary.pid || undefined);
+			if (entry && entry.conn === conn) this.publish(entry);
+		}
+		if (this.pendingSpawns.get(spawnId) === pending) this.armSpawnTimer(pending);
+		this.log(
+			`${spec.resumeOf ? `resuming session ${spec.resumeOf}` : "started a session"} in FORCA tab ${created.handle} (worktree ${created.worktree}) in ${spec.cwd}`,
+		);
+		return true;
 	}
 
 	/** Wait for `child` to register: then ack `waiters` with its session id and send `prompts`. */
@@ -2165,34 +2367,57 @@ export class Hub {
 		resumeOf?: string,
 		ackCwd?: AckCwd,
 	): void {
-		// Children spawned together boot together and share the CPU: 80 at once on a 10-core Mac all
-		// register after ~18 s, a few hundred would all pass a fixed 30 s. So a deadline that fires
-		// while other spawns are still pending is extended by SPAWN_GRACE_PER_PENDING_MS per other
-		// pending spawn; once the burst drains, a child that never connects gets the base timeout.
+		const pending: PendingSpawn = {
+			spawnId: child.spawnId,
+			waiters,
+			prompts,
+			cwd: child.cwd,
+			child,
+			...(resumeOf ? { resumeOf } : {}),
+			...(ackCwd ? { ackCwd } : {}),
+		};
+		this.pendingSpawns.set(child.spawnId, pending);
+		this.armSpawnTimer(pending);
+	}
+
+	/**
+	 * The connect deadline of a pending spawn. Children spawned together boot together and share the
+	 * CPU: 80 at once on a 10-core Mac all register after ~18 s, a few hundred would all pass a fixed
+	 * 30 s. So a deadline that fires while other spawns are still pending is extended by
+	 * SPAWN_GRACE_PER_PENDING_MS per other pending spawn; once the burst drains, a session that never
+	 * connects gets the base timeout. A headless child is then ended; a FORCA tab stays open (the person
+	 * sees why phi did not start there, or answers what it waits on, and the session still shows up
+	 * when it registers late).
+	 */
+	private armSpawnTimer(pending: PendingSpawn): void {
 		const base = this.opts.spawnTimeoutMs ?? 30_000;
 		const startedAt = Date.now();
 		const expire = () => {
-			if (this.pendingSpawns.get(child.spawnId) !== pending) return;
+			if (this.pendingSpawns.get(pending.spawnId) !== pending) return;
 			const allowed = base + this.spawnGraceMs * (this.pendingSpawns.size - 1);
 			const left = startedAt + allowed - Date.now();
 			if (left > 0) {
 				pending.timer = setTimeout(expire, left);
 				return;
 			}
-			this.pendingSpawns.delete(child.spawnId);
+			this.pendingSpawns.delete(pending.spawnId);
 			this.forgetResume(pending);
-			this.settleWaiters(pending.waiters, { code: "internal", message: "headless session did not connect in time" });
-			void this.headless.end(child);
+			if (pending.child) {
+				this.settleWaiters(pending.waiters, {
+					code: "internal",
+					message: "headless session did not connect in time",
+				});
+				void this.headless.end(pending.child);
+				return;
+			}
+			if (pending.forca) removeForcaLauncher(pending.forca.launcher);
+			this.log(`session in FORCA tab ${pending.forca?.handle ?? "?"} did not connect in time; the tab stays open`);
+			this.settleWaiters(pending.waiters, {
+				code: "internal",
+				message: "the session in its FORCA tab did not connect in time",
+			});
 		};
-		const pending: PendingSpawn = {
-			waiters,
-			prompts,
-			child,
-			timer: setTimeout(expire, base),
-			...(resumeOf ? { resumeOf } : {}),
-			...(ackCwd ? { ackCwd } : {}),
-		};
-		this.pendingSpawns.set(child.spawnId, pending);
+		pending.timer = setTimeout(expire, base);
 	}
 
 	private settleWaiters(waiters: readonly Waiter[], error?: RemoteError, settled?: SpawnSettled): void {
@@ -2217,7 +2442,7 @@ export class Hub {
 	}
 
 	private forgetResume(pending: PendingSpawn): void {
-		if (pending.resumeOf && this.resumes.get(pending.resumeOf)?.spawnId === pending.child.spawnId) {
+		if (pending.resumeOf && this.resumes.get(pending.resumeOf)?.spawnId === pending.spawnId) {
 			this.resumes.delete(pending.resumeOf);
 		}
 	}
@@ -2409,9 +2634,10 @@ export class Hub {
 
 	/**
 	 * `session.resume`: a live session acks at once (no new process) and gets the prompt like
-	 * `session.prompt` mode `auto`; any other listed session is continued by a headless
-	 * `phi --mode rpc --session <file>` in its cwd, acked once it registers (same id, same file). A
-	 * second resume of a session whose resume is in progress joins it.
+	 * `session.prompt` mode `auto`; any other listed session is continued by `phi --session <file>` in
+	 * its cwd — interactive in a new FORCA tab when this machine's FORCA is ready, else a headless
+	 * `phi --mode rpc` — acked once it registers (same id, same file). A second resume of a session
+	 * whose resume is in progress joins it.
 	 */
 	private resumeSession(client: AppClient, re: string, f: Record<string, unknown>): Promise<void> {
 		return this.resume(f, this.appWaiter(client, re), false, client.features.has(REMOTE_FEATURE_INLINE));
@@ -2455,7 +2681,7 @@ export class Hub {
 		// Whoever takes `pending` out of `resumes` (registration, exit, shutdown, this) acks its waiters.
 		let error: RemoteError | undefined;
 		try {
-			error = await this.startResume(pending, model.args, env, inline);
+			error = await this.startResume(pending, model.args, env, inline, !ctl);
 		} catch (thrown) {
 			error = { code: "internal", message: thrown instanceof Error ? thrown.message : String(thrown) };
 		}
@@ -2465,12 +2691,16 @@ export class Hub {
 		}
 	}
 
-	/** Start the child for `pending`, or settle it as live; returns the error to ack with, if any. */
+	/**
+	 * Start the process for `pending` (a FORCA tab when `forca` and FORCA is ready, else a headless
+	 * child), or settle it as live; returns the error to ack with, if any.
+	 */
 	private async startResume(
 		pending: PendingResume,
 		model: Omit<SpawnModelOptions, "sessionFile">,
 		env?: Record<string, string>,
 		inline = false,
+		forca = false,
 	): Promise<RemoteError | undefined> {
 		const sid = pending.sessionId;
 		const settledLive = (): boolean => {
@@ -2501,6 +2731,28 @@ export class Hub {
 		// Allowed roots are for fresh spawns only: this file is already on this machine, so it is
 		// resumed wherever its folder is, or the nearest folder that still exists.
 		const { cwd, fallback } = resolveResumeCwd(session.cwd, this.home);
+		const ackCwd: AckCwd = { cwd, ...(fallback ? { cwdFallback: true as const } : {}) };
+		const cli = forca ? await this.forcaCli() : undefined;
+		if (cli) {
+			if (this.stopping) return { code: "internal", message: "hub is shutting down" };
+			// It may have re-registered while FORCA answered.
+			if (settledLive()) return undefined;
+			const started = await this.startForca(cli, {
+				cwd,
+				args: { ...model, sessionFile: session.path, sessionCwd: cwd },
+				title: oneLine(session.title, 80) || basename(cwd) || cwd,
+				waiters: pending.waiters,
+				prompts: pending.prompts,
+				resumeOf: sid,
+				ackCwd,
+				onPending: (spawnId) => {
+					pending.spawnId = spawnId;
+				},
+			});
+			if (started) return undefined;
+			if (this.stopping) return { code: "internal", message: "hub is shutting down" };
+			if (settledLive()) return undefined;
+		}
 		let child: HeadlessChild;
 		try {
 			child = this.headless.spawn({
@@ -2515,10 +2767,7 @@ export class Hub {
 			return { code: "internal", message: `spawn failed: ${(error as Error).message}` };
 		}
 		pending.spawnId = child.spawnId;
-		this.trackSpawn(child, pending.waiters, pending.prompts, sid, {
-			cwd,
-			...(fallback ? { cwdFallback: true } : {}),
-		});
+		this.trackSpawn(child, pending.waiters, pending.prompts, sid, ackCwd);
 		this.log(
 			`resuming session ${sid} pid=${child.pid ?? "?"} in ${cwd}${fallback ? ` (recorded ${session.cwd || "no folder"})` : ""}`,
 		);
@@ -2569,14 +2818,31 @@ export class Hub {
 		return out;
 	}
 
-	/** The summary apps see: an overseer's gets `isOverseer` and `threadCounts`. */
+	/**
+	 * The summary apps see: `closable` on every session `session.close` ends (headless ones and the
+	 * FORCA tabs this hub started), and an overseer's gets `isOverseer` and `threadCounts`.
+	 */
 	private present(summary: SessionSummary, threadsByOverseer?: Map<string, SessionSummary[]>): SessionSummary {
 		if (summary.kind === "subagent") return summary;
+		const base = this.closable(summary) ? { ...summary, closable: true as const } : summary;
 		const id = summary.sessionId;
 		const registry = this.overseers.get(id)?.threads ?? [];
 		const liveThreads = threadsByOverseer ? (threadsByOverseer.get(id) ?? []) : this.liveThreadsOf(id);
-		if (registry.length === 0 && liveThreads.length === 0) return summary;
-		return { ...summary, isOverseer: true, threadCounts: countThreads(registry, liveThreads, this.liveSummary) };
+		if (registry.length === 0 && liveThreads.length === 0) return base;
+		return { ...base, isOverseer: true, threadCounts: countThreads(registry, liveThreads, this.liveSummary) };
+	}
+
+	/** `session.close` from an app ends this session: headless, or interactive in a FORCA tab this hub started. */
+	private closable(summary: SessionSummary): boolean {
+		if (summary.kind === "headless") return true;
+		const entry = this.sessions.get(summary.sessionId);
+		return summary.kind === "interactive" && !!entry && this.forcaRecordOf(entry) !== undefined;
+	}
+
+	/** The FORCA tab this hub started for the session's process, if any. */
+	private forcaRecordOf(entry: SessionEntry): ForcaSessionRecord | undefined {
+		const spawnId = entry.conn.forcaSpawnId;
+		return spawnId ? this.forcaSessions.get(spawnId) : undefined;
 	}
 
 	private presentAll(summaries: SessionSummary[]): SessionSummary[] {
@@ -2992,14 +3258,77 @@ export class Hub {
 		const sid = this.requireSession(client, t, re, f);
 		if (!sid) return;
 		const entry = this.sessions.get(sid) as SessionEntry;
-		if (entry.summary.kind !== "headless") {
-			this.fail(client, t, re, {
-				code: "forbidden",
-				message: "only headless sessions can be closed remotely",
-			});
+		if (entry.summary.kind === "headless") {
+			this.closeHeadless(sid, entry, {}, (error) => this.sendAck(client, re, error));
 			return;
 		}
-		this.closeHeadless(sid, entry, {}, (error) => this.sendAck(client, re, error));
+		const record = entry.summary.kind === "interactive" ? this.forcaRecordOf(entry) : undefined;
+		if (record) {
+			this.closeForca(sid, entry, record, (error) => this.sendAck(client, re, error));
+			return;
+		}
+		this.fail(client, t, re, {
+			code: "forbidden",
+			message: "only headless sessions can be closed remotely",
+		});
+	}
+
+	/**
+	 * End an interactive session this hub started in a FORCA tab: the session exits as `/quit` does
+	 * (close op with `hub: true`), then its tab is closed once phi is gone (at most FORCA_CLOSE_WAIT_MS),
+	 * and the record is dropped. `done` runs once, after the session answered.
+	 */
+	private closeForca(
+		sid: string,
+		entry: SessionEntry,
+		record: ForcaSessionRecord,
+		done: (error?: RemoteError) => void,
+	): void {
+		const conn = entry.conn;
+		this.requestSession(sid, { op: "close", args: { hub: true } }, (error) => {
+			// Disconnected or silent: the tab is closed all the same, which ends what is left of it.
+			if (error && error.code !== "session_offline") {
+				done(error);
+				return;
+			}
+			this.forcaSessions.delete(record.spawnId);
+			done();
+			void this.closeForcaTab(record, conn);
+		});
+	}
+
+	private async closeForcaTab(record: ForcaSessionRecord, conn: SessionConn): Promise<void> {
+		// phi saves its session while it shuts down; the tab (and the shell phi returns to) goes after.
+		await socketClosed(conn.socket, FORCA_CLOSE_WAIT_MS);
+		try {
+			const result = (await this.forca?.closeTerminal(record.handle)) ?? { ok: false, detail: "FORCA is off" };
+			this.log(
+				result.ok
+					? `closed FORCA tab ${record.handle} (session ${record.sessionId ?? "?"})`
+					: `could not close FORCA tab ${record.handle}: ${result.detail}`,
+			);
+		} catch (error) {
+			this.log(
+				`could not close FORCA tab ${record.handle}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	}
+
+	/**
+	 * A FORCA session's connection closed. A hub restart is not seen here; a process that exited (`/quit`
+	 * in the tab) is: once it is gone and nothing re-registered with its spawn id, its record is dropped.
+	 */
+	private forgetForcaIfGone(spawnId: string): void {
+		const timer = setTimeout(() => {
+			if (this.stopping) return;
+			const record = this.forcaSessions.get(spawnId);
+			if (!record || record.pid === undefined) return;
+			for (const conn of this.sessionConns) {
+				if (conn.forcaSpawnId === spawnId && !conn.socket.destroyed) return;
+			}
+			if (!isProcessAlive(record.pid)) this.forcaSessions.delete(spawnId);
+		}, FORCA_EXIT_CHECK_MS);
+		timer.unref?.();
 	}
 
 	/** Ask a headless session to close, then end its process; `done` runs once. */
@@ -3072,6 +3401,7 @@ export class Hub {
 			this.failPending(conn, "session disconnected");
 			if (conn.sessionId) this.removeSession(conn.sessionId, conn);
 			for (const childId of [...conn.children]) this.removeSession(childId, conn);
+			if (conn.forcaSpawnId) this.forgetForcaIfGone(conn.forcaSpawnId);
 		});
 	}
 
@@ -3125,6 +3455,10 @@ export class Hub {
 		if (spawnId && !conn.headless) {
 			const child = this.headless.get(spawnId);
 			if (child) conn.headless = child;
+			// A FORCA tab this hub started (now, or before a restart: its record survives).
+			else if (this.pendingSpawns.get(spawnId)?.forca || this.forcaSessions.get(spawnId)) {
+				conn.forcaSpawnId = spawnId;
+			}
 		}
 		const summary = this.normalizeSummary(msg.session, conn);
 		if (!summary) {
@@ -3152,11 +3486,13 @@ export class Hub {
 				if (pending.resumeOf && pending.resumeOf !== summary.sessionId) {
 					this.log(`resume of ${pending.resumeOf} registered as ${summary.sessionId}`);
 				}
-				const pid = pending.child.pid ?? (summary.pid || undefined);
+				// The tab's shell has exec'd phi by now.
+				if (pending.forca) removeForcaLauncher(pending.forca.launcher);
+				const pid = pending.child?.pid ?? (summary.pid || undefined);
 				this.settleWaiters(pending.waiters, undefined, {
 					sessionId: summary.sessionId,
 					...(pending.ackCwd ? { ackCwd: pending.ackCwd } : {}),
-					cwd: pending.ackCwd?.cwd ?? pending.child.cwd,
+					cwd: pending.ackCwd?.cwd ?? pending.cwd,
 					...(pid !== undefined ? { pid } : {}),
 				});
 				if (pending.prompts.length > 0) this.promptSession(summary.sessionId, pending.prompts);
@@ -3172,6 +3508,7 @@ export class Hub {
 		const id = summary.sessionId;
 		if (conn.sessionId && conn.sessionId !== id) this.replaceSession(conn.sessionId, id, conn);
 		if (conn.headless) conn.headless.sessionId = id;
+		if (conn.forcaSpawnId) this.forcaSessions.registered(conn.forcaSpawnId, id, summary.pid || undefined);
 		const existing = this.sessions.get(id);
 		if (existing && existing.conn === conn) {
 			this.updateSummary(existing, summary);
@@ -3383,6 +3720,9 @@ export class Hub {
 		// Overseer fields are the hub's to compute (registry + live threads), never a session's to claim.
 		delete summary.isOverseer;
 		delete summary.threadCounts;
+		// So is `closable` (see `present`). `fast`: exactly `true` or absent.
+		delete summary.closable;
+		if (summary.fast !== true) delete summary.fast;
 		// Overseer threads (sessions.list for the control wire): well-formed or absent.
 		const overseer = overseerLink(value.overseer);
 		if (overseer) summary.overseer = overseer;
@@ -3824,6 +4164,7 @@ export class Hub {
 				case "session.abort":
 				case "session.setModel":
 				case "session.setThinking":
+				case "session.setServiceTier":
 				case "session.close":
 				case "session.snapshot":
 				case "session.history":
@@ -3922,6 +4263,12 @@ export class Hub {
 				const level = str(f.level);
 				if (!level) return bad("level is required");
 				return forward({ op: "setThinking", args: { level } }, () => reply.ok({}));
+			}
+			case "session.setServiceTier": {
+				if (!isRemoteServiceTier(f.tier)) return bad("tier must be default or fast");
+				return forward({ op: "setServiceTier", args: { tier: f.tier } }, (data) =>
+					reply.ok(serviceTierData(data) ?? {}),
+				);
 			}
 			case "session.snapshot": {
 				const limit = limitArg(f.limit);

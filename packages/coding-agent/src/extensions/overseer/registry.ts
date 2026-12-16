@@ -14,7 +14,14 @@ import { oneLine, shortIds } from "./format.ts";
 import { DEFAULT_WATCH, type ThreadBackend, type ThreadRecord, type ThreadState, type WatchConfig } from "./types.ts";
 
 const FILE_VERSION = 1;
-const BACKENDS = new Set<ThreadBackend>(["forca", "tmux", "headless", "external"]);
+const BACKENDS = new Set<ThreadBackend>(["headless", "tmux", "external"]);
+/**
+ * The one legacy read: records from before threads were always headless (or tmux on request) may
+ * name the retired terminal-tab backend. Such a record loads as `external`: an interactive session
+ * this overseer still prompts, reads and closes through the hub (ctl close with its id), like an
+ * adopted one. Its tab handle (`terminal`) is dropped.
+ */
+const LEGACY_BACKENDS = new Map<string, ThreadBackend>([["forca", "external"]]);
 const STATES = new Set<ThreadState>(["running", "exited", "closed"]);
 
 export function registryPath(agentDir: string, overseerSessionId: string): string {
@@ -34,7 +41,9 @@ function normalizeWatch(value: unknown): WatchConfig {
 
 function validRecord(value: unknown): ThreadRecord | undefined {
 	if (!value || typeof value !== "object") return undefined;
-	const record = value as ThreadRecord;
+	const { terminal: _legacyTab, fast, ...stored } = value as ThreadRecord & { terminal?: unknown };
+	const legacy = LEGACY_BACKENDS.get(stored.backend);
+	const record: ThreadRecord = legacy ? { ...stored, backend: legacy } : stored;
 	if (
 		typeof record.name !== "string" ||
 		typeof record.sessionId !== "string" ||
@@ -49,6 +58,7 @@ function validRecord(value: unknown): ThreadRecord | undefined {
 		createdAt: typeof record.createdAt === "number" ? record.createdAt : 0,
 		registered: record.registered === true,
 		watch: normalizeWatch(record.watch),
+		...(fast === true ? { fast: true } : {}),
 	};
 }
 
@@ -207,13 +217,8 @@ export class ThreadRegistry {
 	}
 
 	/**
-	 * Re-match against the hub: live sessions whose `summary.overseer.sessionId` names this overseer
-	 * but that the registry does not know (a lost or older registry file) are added back, silently.
-	 * Transitions of known threads are the monitor's job. Returns the records added.
-	 */
-	/**
-	 * A FORCA/tmux thread's launcher, when it is still on disk: kept on a re-added record so a
-	 * later close removes the launch files. (The FORCA tab handle is not recoverable.)
+	 * A tmux thread's launcher, when it is still on disk: kept on a re-added record so a later close
+	 * removes the launch files.
 	 */
 	private launcherOf(sessionId: string): { launcher: string } | undefined {
 		try {
@@ -224,6 +229,11 @@ export class ThreadRegistry {
 		}
 	}
 
+	/**
+	 * Re-match against the hub: live sessions whose `summary.overseer.sessionId` names this overseer
+	 * but that the registry does not know (a lost or older registry file) are added back, silently.
+	 * Transitions of known threads are the monitor's job. Returns the records added.
+	 */
 	rematch(sessions: readonly SessionSummary[], now: number): ThreadRecord[] {
 		const added: ThreadRecord[] = [];
 		for (const summary of sessions) {

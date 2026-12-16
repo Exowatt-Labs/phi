@@ -39,6 +39,7 @@ import type {
 	ProviderId,
 	ProviderImages,
 	RefreshModelsContext,
+	ServiceTier,
 	SimpleStreamOptions,
 	TextContent,
 	ToolResultMessage,
@@ -1316,6 +1317,14 @@ export interface ThinkingLevelSelectEvent {
 	previousLevel: ThinkingLevel;
 }
 
+/** Fired when the session's service tier changes (`/fast`, `pi.setServiceTier`, RPC `set_service_tier`). */
+export interface ServiceTierSelectEvent {
+	type: "service_tier_select";
+	/** The tier now in effect (the session override, else the `serviceTier` setting). */
+	tier: ServiceTier;
+	previousTier: ServiceTier;
+}
+
 // ============================================================================
 // User Bash Events
 // ============================================================================
@@ -1612,6 +1621,7 @@ export type ExtensionEvent =
 	| ToolExecutionEndEvent
 	| ModelSelectEvent
 	| ThinkingLevelSelectEvent
+	| ServiceTierSelectEvent
 	| UserBashEvent
 	| InputEvent
 	| ToolCallEvent
@@ -1860,6 +1870,7 @@ export interface ExtensionAPI {
 	on(event: "tool_execution_end", handler: ExtensionHandler<ToolExecutionEndEvent>): () => void;
 	on(event: "model_select", handler: ExtensionHandler<ModelSelectEvent>): () => void;
 	on(event: "thinking_level_select", handler: ExtensionHandler<ThinkingLevelSelectEvent>): () => void;
+	on(event: "service_tier_select", handler: ExtensionHandler<ServiceTierSelectEvent>): () => void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): () => void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): () => void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): () => void;
@@ -2018,6 +2029,19 @@ export interface ExtensionAPI {
 	 * for new sessions.
 	 */
 	setThinkingLevel(level: ThinkingLevel): void;
+
+	/**
+	 * Processing tier the session's next request asks for: the session override (`/fast`,
+	 * `--service-tier`, `setServiceTier`), else the `serviceTier` setting and `*-fast` model ids.
+	 */
+	getServiceTier(): ServiceTier;
+
+	/**
+	 * Set the session's processing tier, as `/fast` does: recorded in the session (so `/resume` restores
+	 * it), never written to the `serviceTier` setting. `"default"` pins the standard tier over a
+	 * `serviceTier: fast` setting; `undefined` clears the override so the setting applies again.
+	 */
+	setServiceTier(tier: ServiceTier | undefined): void;
 
 	// =========================================================================
 	// Provider Registration
@@ -2365,6 +2389,10 @@ export type GetThinkingLevelHandler = () => ThinkingLevel;
 
 export type SetThinkingLevelHandler = (level: ThinkingLevel) => void;
 
+export type GetServiceTierHandler = () => ServiceTier;
+
+export type SetServiceTierHandler = (tier: ServiceTier | undefined) => void;
+
 export type SetLabelHandler = (entryId: string, label: string | undefined) => void;
 
 /**
@@ -2424,6 +2452,9 @@ export interface ExtensionActions {
 	setModel: SetModelHandler;
 	getThinkingLevel: GetThinkingLevelHandler;
 	setThinkingLevel: SetThinkingLevelHandler;
+	/** Optional for embedders that bind their own actions; without them the getter reports "default". */
+	getServiceTier?: GetServiceTierHandler;
+	setServiceTier?: SetServiceTierHandler;
 }
 
 export interface SideQuestionRequest {
@@ -2503,7 +2534,10 @@ export interface ExtensionCommandContextActions {
  * Full runtime = state + actions.
  * Created by loader with throwing action stubs, completed by runner.initialize().
  */
-export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {}
+export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {
+	getServiceTier: GetServiceTierHandler;
+	setServiceTier: SetServiceTierHandler;
+}
 
 /** Loaded extension with all registered items. */
 export interface Extension {

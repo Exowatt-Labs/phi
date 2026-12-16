@@ -89,13 +89,14 @@ Every frame has `t` (type). Requests carry a client-chosen `id` (string); the re
 | `models.list` | `id`, `sessionId` | `models` |
 | `session.setModel` | `id`, `sessionId`, `provider`, `modelId` | `ack` |
 | `session.setThinking` | `id`, `sessionId`, `level` | `ack` |
+| `session.setServiceTier` | `id`, `sessionId`, `tier: "default" \| "fast"` (see [FORCA tabs, closable and fast mode](#forca-tabs-closable-and-fast-mode-v1-addition)) | `ack` with `serviceTier`, `fastSupported` |
 | `commands.list` | `id`, `sessionId` (see [Slash commands](#slash-commands-v1-addition)) | `commands` |
 | `cwds.recent` | `id` | `cwds` |
-| `session.spawn` | `id`, `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` | `ack` with `sessionId` |
-| `session.close` | `id`, `sessionId` (headless sessions only) | `ack` |
+| `session.spawn` | `id`, `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `serviceTier?` | `ack` with `sessionId` |
+| `session.close` | `id`, `sessionId` (sessions with `closable`: headless ones and FORCA tabs the hub started) | `ack` |
 | `sessions.past` | `id`, `limit?`, `cursor?`, `query?`, `cwd?` (see [Session history](#session-history-v1-addition)) | `sessions.past` |
 | `session.transcript` | `id`, `sessionId`, `before?`, `limit?` (see [Session history](#session-history-v1-addition)) | `session.transcript` |
-| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?` (see [Session history](#session-history-v1-addition)) | `ack` with `sessionId`, `cwd?`, `cwdFallback?` |
+| `session.resume` | `id`, `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `serviceTier?` (see [Session history](#session-history-v1-addition)) | `ack` with `sessionId`, `cwd?`, `cwdFallback?` |
 | `push.register` | `id`, `apnsToken`, `env: "sandbox" \| "production"`, `bundleId` | `ack` |
 | `push.unregister` | `id` | `ack` |
 | `focus` | `sessionId \| null` (what the app has on screen in the foreground; suppresses pushes for it) | — |
@@ -137,7 +138,7 @@ type SessionSummary = {
   cwd: string;
   host: string;               // hostname
   pid: number;
-  kind: "interactive" | "headless"; // headless = spawned by the hub; "subagent": see Subagents
+  kind: "interactive" | "headless"; // headless = spawned by the hub without a terminal; "subagent": see Subagents
   status: "working" | "idle";
   model?: { provider: string; id: string; name?: string };
   thinkingLevel?: string;
@@ -147,6 +148,8 @@ type SessionSummary = {
   activity?: { tool: string; summary?: string }; // current tool while working
   usage?: { costUsd?: number; contextPercent?: number };
   commandsVersion?: string;   // v1 addition: see Slash commands
+  fast?: true;                // v1 addition: fast service tier (see FORCA tabs, closable and fast mode)
+  closable?: true;            // v1 addition, set by the hub: `session.close` ends it (same section)
 };
 
 type LiveState = { status: "working" | "idle"; activity?: { tool: string; summary?: string } };
@@ -194,7 +197,67 @@ The hub starts `phi --mode rpc` in `cwd` (must exist and be inside `$HOME` unles
 cancel, and sends `prompt` (if given) once the child's remote extension registers. The child is a
 normal phi session: persisted, resumable from a terminal later. `session.close` ends it.
 `thinkingLevel` (v1 addition) starts it with that thinking level (`--thinking`); absent, it uses the
-machine's default. There is no limit on how many headless sessions a hub runs.
+machine's default. There is no limit on how many headless sessions a hub runs. On a computer that
+runs FORCA, phi's hub starts an app's spawn as an interactive session in a FORCA tab instead (next
+section); the control wire's spawns are always headless.
+
+## FORCA tabs, closable and fast mode (v1 addition)
+
+Additive to protocol v1; hubs and sessions after phi 1.4.0-exo.48 implement it. Older hubs ignore
+`serviceTier`, never send `closable` or `fast`, and answer `session.setServiceTier` with
+`error bad_request` ("unknown frame type").
+
+### FORCA tabs for `session.spawn` / `session.resume`
+
+When the hub's computer runs FORCA (Exowatt's desktop terminal app; its `forca` CLI on `PATH` or in
+`/Applications/FORCA.app`) and `forca status` reports the runtime ready within ~3 s, an **app's**
+`session.spawn`, and an app's `session.resume` of a session that is not live, start an
+**interactive** phi in a new background FORCA tab (never focused), so the person sees it on the
+computer at once without `/resume`. Nothing changes on the wire: the app gets the usual `ack` with
+`sessionId` (and `cwd` / `cwdFallback` for a resume) once the session registers, then opens it. The
+session's summary has `kind: "interactive"` and `closable: true`.
+
+- The tab runs a launcher script (0700, in `<remote dir>/forca-launch/`, removed once the session
+  registered or failed) that `cd`s to the folder (a resume: the stored session's folder, as below),
+  clears the session, overseer and subagent variables the tab's shell may carry, exports
+  `PHI_REMOTE_SPAWN_ID` (how the hub matches the registration to the request), `PI_TUI_MODE=1` and
+  the hub's own `PI_REMOTE_DIR` / agent and session directory overrides, then `exec`s the hub's phi
+  with `--model` / `--thinking` / `--name` / `--service-tier fast` as validated for a headless
+  spawn, and a resume's `--session <file> --session-cwd <dir>`. The prompt is never on the command
+  line: the hub sends it after registration, as for a headless session. `inline` is headless only.
+- FORCA is tried in the folder's own worktree (`--worktree path:<cwd>`), then the active one.
+- No usable FORCA (no CLI, runtime not ready, the tab could not be opened) → the session starts
+  headless exactly as before; the hub logs why in `hub.log`. The ack timeout is the headless one; a
+  FORCA tab whose session does not register in time stays open (the person sees why), and the ack
+  is `ok: false internal`.
+- The control wire (`ctl`, overseer threads) never uses FORCA. `PHI_REMOTE_FORCA=0` in the hub's
+  environment turns it off.
+- The hub remembers the tabs it started (`<remote dir>/forca-sessions.json`, by spawn id), so their
+  sessions stay `closable` after a hub restart (they re-register with the same spawn id).
+
+### `closable` (set by the hub)
+
+`SessionSummary.closable: true` (never set by a session) marks every session `session.close` ends:
+every headless session, and interactive sessions the hub itself started in a FORCA tab. Closing a
+FORCA session asks it to exit as `/quit` does, then closes its tab. Any other interactive session
+stays unclosable (`forbidden`).
+
+### Fast mode: `serviceTier`, `session.setServiceTier`, `fast`
+
+- `session.spawn` and `session.resume` (app and control wire) take `serviceTier?: "default" | "fast"`:
+  `fast` starts the session with `--service-tier fast` (Anthropic fast mode / OpenAI fast
+  processing), `default` or absent adds nothing. Any other value → `bad_request` ("serviceTier must
+  be default or fast"). A resume of a live session ignores it (use `session.setServiceTier`).
+- `session.setServiceTier { id, sessionId, tier }` turns fast mode on (`fast`) or off (`default`,
+  which pins the standard tier over a `serviceTier: fast` setting, as `/fast off` does) for a live
+  session, recorded in that session like `/fast`. Reply:
+  `ack { re, ok: true, serviceTier: string, fastSupported: boolean }` (the tier now in effect, and
+  whether the current model has a fast tier). `tier` not `default` / `fast` → `bad_request`; `fast` on
+  a model without a fast tier → `bad_request` ("model <provider>/<id> has no fast mode"); a subagent
+  session → `bad_request`. The control wire's `session.setServiceTier { sessionId, tier }` replies
+  with the same `{ serviceTier, fastSupported }`.
+- `SessionSummary.fast: true` (set by the session) while it asks for a fast tier (`fast`, or an
+  explicit `ultrafast`); absent at the standard tier. A change pushes a `session.upsert`.
 
 ## App constants
 
@@ -215,7 +278,7 @@ Additive; everything above still holds. Both hub and app follow these.
 3. **Malformed frames after auth** (bad JSON, unknown `t`, missing `id` on a request): `error { re?, code: "bad_request", message }`; the socket stays open.
 4. **`session.history`**: default `limit` 120, maximum 500 (larger values are clamped). Unknown `before` id → `error not_found`. `session.subscribe` `limit` has the same default and cap.
 5. **`POST /v1/pair`**: every attempt counts toward 5/min/IP. 429 body `{ "error": "rate_limited" }`; malformed body → 400 `{ "error": "bad_request" }`. The app strips spaces/dashes and uppercases before sending; the hub also normalises.
-6. **`session.spawn`**: missing/non-directory `cwd` → `bad_request`; outside allowed roots → `forbidden`; a `cwd` whose volume does not answer within 2 s (offline, or macOS waiting on a permission prompt) → `internal`; unknown model → `not_found`; `thinkingLevel` that is not one of phi's levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, the superset of every `models.list` `thinkingLevels`) → `bad_request` ("invalid thinkingLevel"). A valid level the model does not support is clamped by the session as `--thinking` is (a non-reasoning model reports `off`); hubs that predate `thinkingLevel` ignore it. The number of headless sessions is not capped (hubs before 1.4.0-exo.6 refused the 17th with `forbidden`). The `ack` is sent only after the child has registered (hub-side timeout 30 s, extended by 1 s for every other spawn still pending when it expires, since children started together boot together → `ack ok:false internal`). A `session.upsert` for the new session may arrive before the `ack`. `cwds.recent` lists only directories `session.spawn` would accept (a folder that does not answer within 2 s is left out).
+6. **`session.spawn`**: missing/non-directory `cwd` → `bad_request`; outside allowed roots → `forbidden`; a `cwd` whose volume does not answer within 2 s (offline, or macOS waiting on a permission prompt) → `internal`; unknown model → `not_found`; `serviceTier` other than `default` / `fast` → `bad_request`; `thinkingLevel` that is not one of phi's levels (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, the superset of every `models.list` `thinkingLevels`) → `bad_request` ("invalid thinkingLevel"). A valid level the model does not support is clamped by the session as `--thinking` is (a non-reasoning model reports `off`); hubs that predate `thinkingLevel` ignore it. The number of headless sessions is not capped (hubs before 1.4.0-exo.6 refused the 17th with `forbidden`). The `ack` is sent only after the child has registered (hub-side timeout 30 s, extended by 1 s for every other spawn still pending when it expires, since children started together boot together → `ack ok:false internal`). A `session.upsert` for the new session may arrive before the `ack`. `cwds.recent` lists only directories `session.spawn` would accept (a folder that does not answer within 2 s is left out).
 7. **`session.setModel`** unknown model → `not_found`. **`session.setThinking`** invalid level → `bad_request`; on a non-reasoning model the level is reported as `off`.
 8. **`models.list`**: `sessionId` is optional. Without it the hub answers from its own model registry (same auth/config as phi on that machine; `current`/`thinkingLevel` are the user's defaults). Used by the new-thread screen.
 9. **`session.abort`** on an idle session → `ack ok:true` (no-op). Effect on the transcript: the streaming assistant item gets `error: "aborted"`, running tool items become `status: "error"`. An abort never triggers a push.
@@ -656,8 +719,9 @@ type OverseerBoard = {
 };
 type BoardThread = {
   name: string; sessionId: string;
-  backend: "forca" | "tmux" | "headless" | "external"; adopted?: boolean;
+  backend: "tmux" | "headless" | "external"; adopted?: boolean;
   cwd: string; model?: string; thinking?: string;            // model = "provider/id"
+  fast?: true;                                               // fast mode: registry record or live summary
   state: "running" | "exited" | "closed";                    // registry state
   live: boolean;                                             // registered with the hub right now
   status?: "working" | "idle";                               // live summary status when live

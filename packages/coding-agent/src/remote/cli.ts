@@ -306,6 +306,8 @@ async function serve(parsed: ParsedArgs): Promise<number> {
 		port: parsed.port,
 		binds: parsed.binds.length > 0 ? parsed.binds : undefined,
 		allowRoots: parsed.allowRoots,
+		// App spawns / resumes open a FORCA tab when FORCA runs here (`PHI_REMOTE_FORCA=0`: always headless).
+		forca: process.env.PHI_REMOTE_FORCA !== "0",
 		onShutdownRequested: shutdown,
 	});
 	try {

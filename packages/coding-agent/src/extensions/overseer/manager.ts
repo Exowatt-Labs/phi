@@ -13,18 +13,16 @@ import type {
 	CtlSnapshotData,
 	CtlSpawnData,
 	PromptMode,
+	ServiceTierData,
 	SessionSummary,
 	TranscriptItem,
 } from "../../remote/protocol.ts";
 import { isOptmemReadOnly, NO_OPTMEM_ENV } from "../no-optmem/index.ts";
 import {
-	closeForcaTerminal,
 	closeTmuxSession,
-	createForcaTerminal,
 	createTmuxSession,
 	OVERSEER_TMUX_SOCKET,
 	removeLaunchFiles,
-	renameForcaTerminal,
 	selectBackend,
 	tmuxClientEnv,
 	tmuxCommand,
@@ -33,6 +31,7 @@ import {
 } from "./backends.ts";
 import { HubConnection } from "./ctl.ts";
 import {
+	FAST_BADGE,
 	formatAge,
 	formatAllSessions,
 	formatBoard,
@@ -50,7 +49,6 @@ import { OverseerBoardWidget } from "./tui.ts";
 import {
 	type BackendChoice,
 	DEFAULT_WATCH,
-	type LaunchBackend,
 	OVERSEER_BOARD_ENTRY,
 	OVERSEER_EVENT_TYPE,
 	type OverseerDeps,
@@ -74,6 +72,8 @@ export interface SpawnParams {
 	model?: string;
 	thinking?: string;
 	backend?: BackendChoice;
+	/** Fast mode (service tier `fast`) from the start. */
+	fast?: boolean;
 	subagentModels?: SubagentModels;
 	appendSystemPrompt?: string;
 	watch?: Partial<WatchConfig>;
@@ -426,20 +426,25 @@ export class OverseerManager {
 		const overseerId = ctx.sessionManager.getSessionId();
 		const env = threadEnv(overseerId, this.overseerName(ctx), name, subagentModels, this.deps.env);
 
-		const choice = await selectBackend(params.backend, this.deps);
-		progress(`starting ${choice.backend} thread "${name}" on ${modelLabel(model, thinking)}…`);
+		const fast = params.fast === true;
+		// Headless unless the caller asked for tmux by name: `auto` never picks anything else.
+		const { backend } = selectBackend(params.backend, this.deps);
+		progress(
+			`starting ${backend} thread "${name}" on ${modelLabel(model, thinking)}${fast ? ` · ${FAST_BADGE}` : ""}…`,
+		);
 		// The hub must be up (and speak ctl session ops) before anything is launched.
 		await this.liveSessions(true);
 		const record =
-			choice.backend === "headless"
-				? await this.spawnHeadless({ name, cwd, prompt, provider, modelId, thinking, env, params, watch })
-				: await this.spawnInTerminal(choice.backend, {
+			backend === "headless"
+				? await this.spawnHeadless({ name, cwd, prompt, provider, modelId, thinking, fast, env, params, watch })
+				: await this.spawnInTmux({
 						registry,
 						name,
 						cwd,
 						prompt,
 						model,
 						thinking,
+						fast,
 						env,
 						params,
 						watch,
@@ -450,8 +455,7 @@ export class OverseerManager {
 		registry.add(record);
 		this.save(registry);
 		const lines = [
-			`Started thread "${name}" (${record.sessionId}) · ${this.backendLabel(record)} · ${modelLabel(record.model, record.thinking)} · ${record.cwd}`,
-			...(choice.note ? [`Backend: ${choice.backend} (${choice.note}).`] : []),
+			`Started thread "${name}" (${record.sessionId}) · ${this.backendLabel(record)} · ${modelLabel(record.model, record.thinking)}${record.fast ? ` · ${FAST_BADGE}` : ""} · ${record.cwd}`,
 			...(subagentModels
 				? [
 						`Subagent policy: ${[subagentModels.default ? `default ${subagentModels.default}` : "", subagentModels.allow ? `allow ${subagentModels.allow.join(", ")}` : ""].filter(Boolean).join("; ")}.`,
@@ -464,7 +468,6 @@ export class OverseerManager {
 	}
 
 	private backendLabel(record: ThreadRecord): string {
-		if (record.terminal) return `forca tab ${record.terminal}`;
 		if (record.tmuxSession)
 			return `tmux ${record.tmuxSession}${record.tmuxSocket ? ` (attach: ${tmuxCommand(record.tmuxSocket)} attach -t =${record.tmuxSession})` : ""}`;
 		return record.backend === "headless" ? `headless${record.pid ? ` pid ${record.pid}` : ""}` : record.backend;
@@ -477,6 +480,7 @@ export class OverseerManager {
 		provider: string;
 		modelId: string;
 		thinking: string | undefined;
+		fast: boolean;
 		env: Record<string, string>;
 		params: SpawnParams;
 		watch: WatchConfig;
@@ -492,6 +496,7 @@ export class OverseerManager {
 				name: input.name,
 				...(input.params.appendSystemPrompt?.trim() ? { appendSystemPrompt: input.params.appendSystemPrompt } : {}),
 				env: input.env,
+				...(input.fast ? { serviceTier: "fast" as const } : {}),
 			},
 			90_000,
 		);
@@ -502,6 +507,7 @@ export class OverseerManager {
 			cwd: data.cwd || input.cwd,
 			model: `${input.provider}/${input.modelId}`,
 			...(input.thinking ? { thinking: input.thinking } : {}),
+			...(input.fast ? { fast: true } : {}),
 			...(data.pid ? { pid: data.pid } : {}),
 			createdAt: this.deps.now(),
 			watch: input.watch,
@@ -512,22 +518,21 @@ export class OverseerManager {
 		};
 	}
 
-	private async spawnInTerminal(
-		backend: Exclude<LaunchBackend, "headless">,
-		input: {
-			registry: ThreadRegistry;
-			name: string;
-			cwd: string;
-			prompt: string;
-			model: string;
-			thinking: string | undefined;
-			env: Record<string, string>;
-			params: SpawnParams;
-			watch: WatchConfig;
-			signal: AbortSignal | undefined;
-			progress: Progress;
-		},
-	): Promise<ThreadRecord> {
+	/** A tmux thread (asked for by name): a launcher on the overseer's private tmux server. */
+	private async spawnInTmux(input: {
+		registry: ThreadRegistry;
+		name: string;
+		cwd: string;
+		prompt: string;
+		model: string;
+		thinking: string | undefined;
+		fast: boolean;
+		env: Record<string, string>;
+		params: SpawnParams;
+		watch: WatchConfig;
+		signal: AbortSignal | undefined;
+		progress: Progress;
+	}): Promise<ThreadRecord> {
 		const agentDir = this.deps.agentDir();
 		const sessionId = this.deps.newSessionId();
 		const files = writeLaunchFiles(
@@ -539,6 +544,7 @@ export class OverseerManager {
 				invocation: this.deps.invocation(),
 				model: input.model,
 				thinking: input.thinking,
+				...(input.fast ? { serviceTier: "fast" as const } : {}),
 				env: input.env,
 				hostEnv: this.deps.env,
 			},
@@ -548,35 +554,27 @@ export class OverseerManager {
 		const record: ThreadRecord = {
 			name: input.name,
 			sessionId,
-			backend,
+			backend: "tmux",
 			cwd: input.cwd,
 			model: input.model,
 			...(input.thinking ? { thinking: input.thinking } : {}),
+			...(input.fast ? { fast: true } : {}),
 			launcher: files.launcher,
+			// The overseer's own tmux server, never the terminal's (a devbox shell's server).
+			tmuxSocket: OVERSEER_TMUX_SOCKET,
 			createdAt: this.deps.now(),
 			watch: input.watch,
 			state: "running",
 			registered: false,
 		};
 		try {
-			if (backend === "forca") {
-				const created = await createForcaTerminal(this.deps.run, {
-					cwd: input.cwd,
-					title: input.name,
-					launcher: files.launcher,
-				});
-				record.terminal = created.handle;
-			} else {
-				// The overseer's own tmux server, never the terminal's (a devbox shell's server).
-				record.tmuxSocket = OVERSEER_TMUX_SOCKET;
-				record.tmuxSession = await createTmuxSession(this.deps.run, {
-					name: input.name,
-					sessionId,
-					cwd: input.cwd,
-					launcher: files.launcher,
-					socket: record.tmuxSocket,
-				});
-			}
+			record.tmuxSession = await createTmuxSession(this.deps.run, {
+				name: input.name,
+				sessionId,
+				cwd: input.cwd,
+				launcher: files.launcher,
+				socket: record.tmuxSocket,
+			});
 		} catch (error) {
 			removeLaunchFiles(agentDir, sessionId);
 			throw error;
@@ -598,20 +596,12 @@ export class OverseerManager {
 			throw error;
 		}
 		if (!summary) {
-			const inspect = record.terminal
-				? `FORCA terminal ${record.terminal}: inspect with \`forca terminal read --terminal ${record.terminal} --screen\``
-				: `tmux session ${record.tmuxSession}: inspect with \`${tmuxCommand(record.tmuxSocket)} capture-pane -p -t =${record.tmuxSession}:\``;
+			const inspect = `tmux session ${record.tmuxSession}: inspect with \`${tmuxCommand(record.tmuxSocket)} capture-pane -p -t =${record.tmuxSession}:\``;
 			throw new Error(
 				`Thread "${input.name}" (${sessionId}) did not register with the phi remote hub within ${REGISTER_TIMEOUT_MS / 1000} s. ${inspect}. Launcher: ${files.launcher}. The record is kept: if it registers later the monitor picks it up; discard it with overseer {action:"close", target:"${input.name}"}.`,
 			);
 		}
 		applySummary(record, summary, this.deps.now());
-		if (record.terminal) {
-			// Now that phi runs in the tab, pin its title to the thread name (best effort): FORCA
-			// otherwise shows phi's own title or its agent status ("phi ready").
-			const renamed = await renameForcaTerminal(this.deps.run, record.terminal, input.name);
-			if (!renamed.ok) input.progress(`could not set the FORCA tab title: ${renamed.detail}`);
-		}
 		// Its first turn (the prompt) is under way or about to start: report it when it ends.
 		record.awaitingReplySince = Math.max(this.deps.now(), summary.lastActivityAt);
 		return record;
@@ -817,16 +807,22 @@ export class OverseerManager {
 		};
 	}
 
-	async model(ctx: ExtensionContext, target: string, model?: string, thinking?: string): Promise<ActionResult> {
+	async model(
+		ctx: ExtensionContext,
+		target: string,
+		model?: string,
+		thinking?: string,
+		fast?: boolean,
+	): Promise<ActionResult> {
 		const registry = this.registry(ctx);
 		const record = registry.resolve(target);
-		if (!model?.trim() && !thinking?.trim())
-			throw new Error('model needs "model" ("provider/id[:thinking]") and/or "thinking".');
+		if (!model?.trim() && !thinking?.trim() && typeof fast !== "boolean")
+			throw new Error('model needs "model" ("provider/id[:thinking]"), "thinking" and/or "fast" (true/false).');
 		let level = thinking?.trim() ? validateThinking(thinking) : undefined;
 		const resolved = model?.trim() ? resolveModelRef(model, ctx.modelRegistry, thinking) : undefined;
 		// A turn under way (or one this overseer is waiting on) keeps the label of the model it started
 		// on: the switch applies from the next turn, and the monitor may not have seen this one working.
-		if (record.turnModel === undefined) {
+		if (record.turnModel === undefined && (resolved || level)) {
 			const live = await this.liveSummary(record.sessionId).catch(() => this.monitor.live.get(record.sessionId));
 			const before = live?.model
 				? modelLabel(`${live.model.provider}/${live.model.id}`, live.thinkingLevel)
@@ -850,10 +846,43 @@ export class OverseerManager {
 			await this.hub.call({ op: "session.setThinking", sessionId: record.sessionId, level });
 			record.thinking = level;
 		}
+		// After the model switch: whether fast mode exists depends on the model now in effect.
+		let tier: ServiceTierData | undefined;
+		if (typeof fast === "boolean") {
+			try {
+				tier = await this.hub.call<ServiceTierData>({
+					op: "session.setServiceTier",
+					sessionId: record.sessionId,
+					tier: fast ? "fast" : "default",
+				});
+			} catch (error) {
+				// A model or thinking switch that went through above stays recorded.
+				if (resolved || level) this.save(registry);
+				throw error;
+			}
+			const on = typeof tier?.serviceTier === "string" ? tier.serviceTier === "fast" : fast;
+			if (on) record.fast = true;
+			else delete record.fast;
+		}
 		this.save(registry);
+		const fastText =
+			typeof fast !== "boolean"
+				? ""
+				: record.fast
+					? ` · ${FAST_BADGE}`
+					: fast
+						? ` · fast mode not on (the thread reports the ${tier?.serviceTier} tier)`
+						: " · fast mode off";
 		return {
-			text: `"${record.name}" now runs ${modelLabel(record.model, record.thinking)} (applies from its next turn).`,
-			details: { action: "model", sessionId: record.sessionId, model: record.model, thinking: record.thinking },
+			text: `"${record.name}" now runs ${modelLabel(record.model, record.thinking)}${fastText} (applies from its next turn).`,
+			details: {
+				action: "model",
+				sessionId: record.sessionId,
+				model: record.model,
+				thinking: record.thinking,
+				...(tier ? { serviceTier: tier.serviceTier, fastSupported: tier.fastSupported } : {}),
+				fast: record.fast === true,
+			},
 		};
 	}
 
@@ -906,23 +935,17 @@ export class OverseerManager {
 			} catch (error) {
 				steps.push(`ctl close refused: ${(error as Error).message}`);
 			}
-			// Let an interactive session finish writing before its terminal goes away.
-			if (ctlClosed && (record.terminal || record.tmuxSession)) await this.waitGone(record.sessionId, 5000);
+			// Let an interactive session finish writing before its tmux session goes away.
+			if (ctlClosed && record.tmuxSession) await this.waitGone(record.sessionId, 5000);
 		} else {
 			steps.push("session was not live");
 		}
-		let terminalClosed = false;
-		// A tab or tmux session that could not be closed stays on the record (the user may close it).
-		const leftover: { terminal?: boolean; tmuxSession?: boolean } = {};
-		if (record.terminal) {
-			const result = await closeForcaTerminal(this.deps.run, record.terminal);
-			terminalClosed = result.ok;
-			leftover.terminal = !result.ok;
-			steps.push(result.ok ? `FORCA tab ${record.terminal} closed` : `FORCA tab close failed: ${result.detail}`);
-		}
+		let tmuxClosed = false;
+		// A tmux session that could not be closed stays on the record (the user may close it).
+		const leftover: { tmuxSession?: boolean } = {};
 		if (record.tmuxSession) {
 			const result = await closeTmuxSession(this.deps.run, record.tmuxSession, record.tmuxSocket);
-			terminalClosed = terminalClosed || result.ok;
+			tmuxClosed = result.ok;
 			leftover.tmuxSession = !result.ok;
 			steps.push(
 				result.gone
@@ -932,7 +955,7 @@ export class OverseerManager {
 						: `tmux kill failed: ${result.detail}`,
 			);
 		}
-		if (summary && !ctlClosed && !terminalClosed) {
+		if (summary && !ctlClosed && !tmuxClosed) {
 			throw new Error(`Could not close "${record.name}": ${steps.join("; ")}.`);
 		}
 		this.markClosed(registry, record, leftover);
@@ -943,22 +966,17 @@ export class OverseerManager {
 	}
 
 	/**
-	 * Mark a thread closed. Its launch files are deleted and the launcher, FORCA tab and tmux session
-	 * are forgotten (they are gone, or were never this overseer's), except a tab or tmux session that
-	 * `leftover` says could not be closed.
+	 * Mark a thread closed. Its launch files are deleted and the launcher and tmux session are
+	 * forgotten (they are gone, or were never this overseer's), except a tmux session that `leftover`
+	 * says could not be closed.
 	 */
-	private markClosed(
-		registry: ThreadRegistry,
-		record: ThreadRecord,
-		leftover: { terminal?: boolean; tmuxSession?: boolean } = {},
-	): void {
+	private markClosed(registry: ThreadRegistry, record: ThreadRecord, leftover: { tmuxSession?: boolean } = {}): void {
 		record.state = "closed";
 		record.closedAt = this.deps.now();
 		record.lastStatus = undefined;
 		delete record.turnModel;
 		if (record.launcher) removeLaunchFiles(this.deps.agentDir(), record.sessionId);
 		delete record.launcher;
-		if (!leftover.terminal) delete record.terminal;
 		if (!leftover.tmuxSession) {
 			delete record.tmuxSession;
 			delete record.tmuxSocket;
@@ -1011,22 +1029,17 @@ export class OverseerManager {
 					: {}),
 				...(record.thinking ? { thinkingLevel: record.thinking } : {}),
 				env,
+				...(record.fast ? { serviceTier: "fast" as const } : {}),
 			},
 			90_000,
 		);
-		const previous = { sessionId: record.sessionId, terminal: record.terminal, launcher: record.launcher };
+		const previous = { sessionId: record.sessionId, launcher: record.launcher };
 		record.sessionId = data.sessionId || record.sessionId;
 		record.backend = "headless";
-		// The old tab, tmux session and launcher belong to the previous process. A FORCA handle is
-		// unique, so its leftover tab is closed now; a tmux name may belong to a newer thread, so it is
-		// only forgotten. Nothing later (close, exit hints, labels) may act on them.
-		const cleanup: string[] = [];
-		if (previous.terminal) {
-			const closedTab = await closeForcaTerminal(this.deps.run, previous.terminal);
-			if (closedTab.ok) cleanup.push(`its old FORCA tab ${previous.terminal} was closed`);
-		}
+		// The old tmux session and launcher belong to the previous process. A tmux name may belong to
+		// a newer thread, so it is only forgotten, never killed. Nothing later (close, exit hints,
+		// labels) may act on them.
 		if (previous.launcher) removeLaunchFiles(this.deps.agentDir(), previous.sessionId);
-		delete record.terminal;
 		delete record.tmuxSession;
 		delete record.tmuxSocket;
 		delete record.launcher;
@@ -1041,7 +1054,7 @@ export class OverseerManager {
 		delete record.closedAt;
 		this.save(registry);
 		return {
-			text: `Resumed "${record.name}" (${record.sessionId}) headless${data.pid ? ` (pid ${data.pid})` : ""} in ${record.cwd}${data.cwdFallback ? " (its recorded folder is gone; fallback)" : ""}.${prompt?.trim() ? " It is working on the prompt." : " It is idle; send it a message."}${cleanup.length ? ` (${cleanup.join("; ")}.)` : ""}`,
+			text: `Resumed "${record.name}" (${record.sessionId}) headless${data.pid ? ` (pid ${data.pid})` : ""}${record.fast ? ` · ${FAST_BADGE}` : ""} in ${record.cwd}${data.cwdFallback ? " (its recorded folder is gone; fallback)" : ""}.${prompt?.trim() ? " It is working on the prompt." : " It is idle; send it a message."}`,
 			details: { action: "resume", thread: { ...record } },
 		};
 	}

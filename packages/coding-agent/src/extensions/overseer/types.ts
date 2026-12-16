@@ -1,7 +1,7 @@
 /**
  * Shared types of the overseer extension: thread records (the registry), watch configuration,
  * monitor events, and the injectable dependencies (hub connection, command runner, clock) that
- * keep every part testable without a real hub, FORCA or tmux.
+ * keep every part testable without a real hub or tmux.
  */
 
 import type { HubControlOp } from "../../remote/hub/frames.ts";
@@ -12,10 +12,11 @@ export const OVERSEER_EVENT_TYPE = "overseer_event";
 export const OVERSEER_BOARD_ENTRY = "overseer-board";
 export const STATUS_KEY = "overseer";
 
-export const BACKEND_CHOICES = ["auto", "forca", "tmux", "headless"] as const;
+/** `auto` is the default: headless. tmux only when asked for by name. */
+export const BACKEND_CHOICES = ["auto", "headless", "tmux"] as const;
 export type BackendChoice = (typeof BACKEND_CHOICES)[number];
 export type LaunchBackend = Exclude<BackendChoice, "auto">;
-/** `external`: an adopted interactive session whose terminal this overseer did not create. */
+/** `external`: an interactive session whose terminal this overseer did not create (adopted, re-added). */
 export type ThreadBackend = LaunchBackend | "external";
 export type ThreadState = "running" | "exited" | "closed";
 
@@ -71,8 +72,11 @@ export interface ThreadRecord {
 	/** `provider/id`. */
 	model?: string;
 	thinking?: string;
-	/** FORCA terminal handle (`term_…`). */
-	terminal?: string;
+	/**
+	 * Fast mode (service tier `fast`: Anthropic fast mode / OpenAI fast tier) as this overseer last set
+	 * it (`spawn`, `model`); `resume` asks for it again. Absent = the standard tier.
+	 */
+	fast?: boolean;
 	tmuxSession?: string;
 	/**
 	 * The tmux server of `tmuxSession`: a `-L` name (`phi-overseer` for threads this overseer
@@ -80,7 +84,7 @@ export interface ThreadRecord {
 	 * private server: those sessions live on the server `TMUX`/default resolves to.
 	 */
 	tmuxSocket?: string;
-	/** Launcher script (forca / tmux). */
+	/** Launcher script (tmux). */
 	launcher?: string;
 	pid?: number;
 	createdAt: number;

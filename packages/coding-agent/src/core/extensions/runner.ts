@@ -480,6 +480,12 @@ export class ExtensionRunner {
 		this.runtime.setModel = actions.setModel;
 		this.runtime.getThinkingLevel = actions.getThinkingLevel;
 		this.runtime.setThinkingLevel = actions.setThinkingLevel;
+		this.runtime.getServiceTier = actions.getServiceTier ?? (() => "default");
+		this.runtime.setServiceTier =
+			actions.setServiceTier ??
+			(() => {
+				throw new Error("This session cannot change its service tier");
+			});
 		this.runtime.createContext = () => this.createContext();
 
 		// Context actions (required)

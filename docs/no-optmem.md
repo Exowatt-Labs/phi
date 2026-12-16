@@ -49,7 +49,7 @@ trying to get around it.
 - **Shell commands and nested `phi`.** Commands the agent runs inherit `PHI_NO_OPTMEM=1`, so a `phi`
   started from one is read-only too.
 - **Overseer threads.** A read-only overseer starts read-only threads: `threadEnv` adds
-  `PHI_NO_OPTMEM=1` for FORCA, tmux and headless threads, and threads record it in their own session.
+  `PHI_NO_OPTMEM=1` for headless and tmux threads, and threads record it in their own session.
   Headless threads need a hub on 1.4.0-exo.24 or later, because older hubs drop variables they do not
   know.
 - **Not daemons.** The phi remote hub (started by `/remote`, an overseer or `phi remote start`) and a

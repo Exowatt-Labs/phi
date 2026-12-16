@@ -16,16 +16,11 @@ import { ENV_AGENT_DIR } from "../src/config.ts";
 import {
 	buildLauncherScript,
 	carriedEnv,
-	closeForcaTerminal,
 	closeTmuxSession,
-	createForcaTerminal,
 	createTmuxSession,
 	defaultRunner,
 	OVERSEER_TMUX_SOCKET,
-	parseForcaHandle,
-	parseForcaReady,
 	removeLaunchFiles,
-	renameForcaTerminal,
 	selectBackend,
 	shQuote,
 	tmuxClientEnv,
@@ -142,7 +137,7 @@ describe("overseer launcher", () => {
 			PHI_OVERSEER_NAME: "boss's $(id)",
 			PHI_OVERSEER_THREAD: NASTY_NAME,
 			PHI_SUBAGENT_MODEL_DEFAULT: "exowatt/luna:max",
-			// FORCA / tmux threads always run phi's own terminal UI.
+			// tmux threads always run phi's own terminal UI.
 			PI_TUI_MODE: "1",
 		});
 		expect(existsSync(marker)).toBe(false);
@@ -183,7 +178,7 @@ describe("overseer launcher", () => {
 			"go",
 		);
 		const out = join(dir, "carry.json");
-		// The tab's own environment (FORCA / tmux server) has no overrides, or other ones.
+		// The tmux server's own environment has no overrides, or other ones.
 		const result = spawnSync("sh", [files.launcher], {
 			encoding: "utf8",
 			env: { PATH: process.env.PATH, DUMP_FILE: out, PI_REMOTE_DIR: "/real/hub" },
@@ -222,6 +217,7 @@ describe("overseer launcher", () => {
 		);
 		expect(script).not.toContain("--model");
 		expect(script).not.toContain("--append-system-prompt");
+		expect(script).not.toContain("--service-tier");
 		expect(() =>
 			buildLauncherScript({
 				sessionId: "s",
@@ -233,150 +229,53 @@ describe("overseer launcher", () => {
 			}),
 		).toThrow(/Invalid environment variable name/);
 	});
+
+	it("starts a fast thread with --service-tier fast; the default tier adds no flag", () => {
+		const spec = {
+			sessionId: "s",
+			name: "n",
+			cwd: dir,
+			invocation: { command: "/bin/phi", args: [] },
+			model: "anthropic/claude-opus-5-5",
+			env: {},
+			promptFile: "/p",
+		};
+		expect(buildLauncherScript({ ...spec, serviceTier: "fast" })).toContain(
+			`exec '/bin/phi' '--session-id' 's' '--model' 'anthropic/claude-opus-5-5' '--service-tier' 'fast' '--name' 'n' -- "$(cat '/p')"`,
+		);
+		for (const serviceTier of ["default", undefined] as const) {
+			expect(buildLauncherScript({ ...spec, serviceTier })).not.toContain("--service-tier");
+		}
+	});
 });
 
 describe("overseer backend selection", () => {
-	const ready = JSON.stringify({ id: "x", ok: true, result: { runtime: { state: "ready", reachable: true } } });
 	const which = (available: string[]) => (command: string) =>
 		available.includes(command) ? `/bin/${command}` : undefined;
 
-	it("auto prefers a ready FORCA inside FORCA, then tmux, then headless", async () => {
-		const forcaReady = fakeRunner([{ match: (c) => c.command === "forca", result: { stdout: ready } }]);
-		expect(
-			await selectBackend("auto", {
-				env: { PHI_CLIENT: "forca" },
-				which: which(["forca", "tmux"]),
-				run: forcaReady,
-			}),
-		).toEqual({
-			backend: "forca",
-		});
-		expect(forcaReady.calls).toEqual([
-			{ command: "forca", args: ["status", "--json"], options: { timeoutMs: 3000 } },
-		]);
-
-		const notReady = fakeRunner([
-			{
-				match: (c) => c.command === "forca",
-				result: { stdout: JSON.stringify({ ok: true, result: { runtime: { state: "starting" } } }) },
-			},
-		]);
-		expect(
-			await selectBackend(undefined, {
-				env: { PHI_CLIENT: "forca" },
-				which: which(["forca", "tmux"]),
-				run: notReady,
-			}),
-		).toEqual({
-			backend: "tmux",
-			note: "FORCA not ready (runtime not ready)",
-		});
-		const failing = fakeRunner([{ match: () => true, result: { code: null, error: "timed out after 3000 ms" } }]);
-		expect(
-			await selectBackend("auto", { env: { PHI_CLIENT: "forca" }, which: which(["forca"]), run: failing }),
-		).toEqual({
-			backend: "headless",
-			note: "FORCA not ready (timed out after 3000 ms); tmux not on PATH",
-		});
-		// Outside FORCA the forca CLI is not consulted.
-		const untouched = fakeRunner();
-		expect(await selectBackend("auto", { env: {}, which: which(["forca", "tmux"]), run: untouched })).toEqual({
-			backend: "tmux",
-		});
-		expect(await selectBackend("auto", { env: {}, which: which([]), run: untouched })).toEqual({
-			backend: "headless",
-		});
-		expect(untouched.calls).toEqual([]);
-	});
-
-	it("explicit backends must be available", async () => {
-		const run = fakeRunner();
-		expect(await selectBackend("headless", { env: {}, which: which([]), run })).toEqual({ backend: "headless" });
-		await expect(selectBackend("forca", { env: {}, which: which([]), run })).rejects.toThrow(
-			/forca CLI is not on PATH/,
+	it("auto (or none) is always headless, whatever the machine has", () => {
+		// A terminal app's CLI and tmux on PATH, phi running inside that app: still headless.
+		const everything = which(["forca", "tmux", "screen"]);
+		for (const requested of ["auto", undefined]) {
+			expect(selectBackend(requested, { which: everything })).toEqual({ backend: "headless" });
+		}
+		const insideApp = { env: { PHI_CLIENT: "forca", TMUX: "/tmp/tmux-1000/default,1,0" }, which: everything };
+		expect(selectBackend("auto", insideApp)).toEqual({ backend: "headless" });
+		// The retired terminal-tab backend is not a choice any more.
+		expect(() => selectBackend("forca", insideApp)).toThrow(
+			'Unknown backend "forca". Use auto, headless, tmux (auto = headless).',
 		);
-		await expect(selectBackend("tmux", { env: {}, which: which([]), run })).rejects.toThrow(/tmux is not on PATH/);
-		expect(await selectBackend("tmux", { env: {}, which: which(["tmux"]), run })).toEqual({ backend: "tmux" });
-		await expect(selectBackend("screen", { env: {}, which: which([]), run })).rejects.toThrow(/Unknown backend/);
 	});
 
-	it("parses FORCA JSON", () => {
-		expect(
-			parseForcaHandle(
-				JSON.stringify({
-					id: "1",
-					ok: true,
-					result: { terminal: { handle: "term_abc", worktreeId: "w", title: "t" } },
-				}),
-			),
-		).toBe("term_abc");
-		expect(
-			parseForcaHandle(
-				`warning: something\n${JSON.stringify({ ok: true, result: { terminal: { handle: "term_x" } } })}\n`,
-			),
-		).toBe("term_x");
-		expect(parseForcaHandle(JSON.stringify({ ok: false, error: { code: "x", message: "nope" } }))).toBeUndefined();
-		expect(parseForcaHandle("not json")).toBeUndefined();
-		expect(parseForcaReady(ready)).toBe(true);
-		expect(
-			parseForcaReady(JSON.stringify({ ok: true, result: { runtime: { state: "ready", reachable: false } } })),
-		).toBe(false);
+	it("tmux only when asked for, and it must be on PATH", () => {
+		expect(selectBackend("headless", { which: which(["tmux"]) })).toEqual({ backend: "headless" });
+		expect(() => selectBackend("tmux", { which: which([]) })).toThrow(/tmux is not on PATH/);
+		expect(selectBackend("tmux", { which: which(["tmux"]) })).toEqual({ backend: "tmux" });
+		expect(() => selectBackend("screen", { which: which(["screen"]) })).toThrow(/Unknown backend/);
 	});
 });
 
 describe("overseer terminals", () => {
-	it("creates a FORCA tab in the cwd worktree, falling back to the active one, never focused", async () => {
-		const run = fakeRunner([
-			{
-				match: (c) => c.args.includes("path:/repo/sub dir"),
-				result: {
-					code: 1,
-					stdout: JSON.stringify({ ok: false, error: { code: "not_found", message: "no worktree matches" } }),
-				},
-			},
-			{
-				match: (c) => c.args.includes("active"),
-				result: { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: "term_42" } } }) },
-			},
-		]);
-		const created = await createForcaTerminal(run, {
-			cwd: "/repo/sub dir",
-			title: "api",
-			launcher: "/agent/launch/x y.sh",
-		});
-		expect(created).toEqual({ handle: "term_42", worktree: "active" });
-		expect(run.calls.map((c) => c.args)).toEqual([
-			[
-				"terminal",
-				"create",
-				"--worktree",
-				"path:/repo/sub dir",
-				"--title",
-				"api",
-				"--command",
-				"sh '/agent/launch/x y.sh'",
-				"--json",
-			],
-			[
-				"terminal",
-				"create",
-				"--worktree",
-				"active",
-				"--title",
-				"api",
-				"--command",
-				"sh '/agent/launch/x y.sh'",
-				"--json",
-			],
-		]);
-		expect(run.calls.every((c) => c.command === "forca" && !c.args.includes("--focus"))).toBe(true);
-
-		const broken = fakeRunner([{ match: () => true, result: { code: 1, stderr: "Orca is not running" } }]);
-		await expect(createForcaTerminal(broken, { cwd: "/r", title: "t", launcher: "/l.sh" })).rejects.toThrow(
-			/forca terminal create failed \(--worktree path:\/r: Orca is not running; --worktree active: Orca is not running\)/,
-		);
-	});
-
 	it("creates a detached tmux session on the private server, retrying a duplicate name once", async () => {
 		expect(tmuxSessionName("API: v2.fix")).toBe("phi-API-v2-fix");
 		expect(tmuxSessionName("§§§")).toBe("phi-thread");
@@ -425,35 +324,11 @@ describe("overseer terminals", () => {
 		expect(tmuxClientEnv({ TMUX: "x", PHI_NO_OPTMEM: "1" }, undefined)).toEqual({ TMUX: "x" });
 	});
 
-	it("pins a FORCA tab title with terminal rename (argv, no shell) and reports a failure", async () => {
-		const run = fakeRunner([
-			{ match: (c) => c.command === "forca", result: { stdout: JSON.stringify({ ok: true, result: {} }) } },
-		]);
-		expect(await renameForcaTerminal(run, "term_42", "api $(x)")).toEqual({ ok: true });
-		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
-			["forca", "terminal", "rename", "--terminal", "term_42", "--title", "api $(x)", "--json"],
-		]);
-		const failing = fakeRunner([
-			{
-				match: () => true,
-				result: { code: 1, stdout: JSON.stringify({ ok: false, error: { message: "terminal_handle_stale" } }) },
-			},
-		]);
-		expect(await renameForcaTerminal(failing, "term_x", "api")).toEqual({
-			ok: false,
-			detail: "terminal_handle_stale",
-		});
-	});
-
-	it("closes FORCA tabs and tmux sessions", async () => {
-		const run = fakeRunner([
-			{ match: (c) => c.command === "forca", result: { stdout: JSON.stringify({ ok: true, result: {} }) } },
-		]);
-		expect(await closeForcaTerminal(run, "term_42")).toEqual({ ok: true });
+	it("closes tmux sessions", async () => {
+		const run = fakeRunner();
 		expect(await closeTmuxSession(run, "phi-api")).toEqual({ ok: true });
 		expect(await closeTmuxSession(run, "phi-new", "phi-overseer")).toEqual({ ok: true });
 		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
-			["forca", "terminal", "close", "--terminal", "term_42", "--tab", "--json"],
 			["tmux", "kill-session", "-t", "=phi-api"],
 			["tmux", "-L", "phi-overseer", "kill-session", "-t", "=phi-new"],
 		]);

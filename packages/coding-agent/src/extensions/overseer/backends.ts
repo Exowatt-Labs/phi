@@ -1,15 +1,14 @@
 /**
- * Where threads run: a visible FORCA tab, a detached tmux session on the overseer's private tmux
- * server (`tmux -L phi-overseer`), or a headless hub child.
+ * Where threads run: a headless hub child (the default, `auto`), or, only when the caller asks for
+ * it, a detached tmux session on the overseer's private tmux server (`tmux -L phi-overseer`).
  *
- * FORCA and tmux threads start from a launcher script (0700) that `cd`s to the thread's cwd,
- * clears the session metadata inherited from the overseer, exports the thread environment and
- * `exec`s the same phi invocation with a pre-generated `--session-id`. The prompt sits in a 0600
- * file next to it and is read with `"$(cat file)"`; no user text is ever interpolated into shell
- * code. The prompt therefore ends up in phi's argv (visible in `ps`): phi has no prompt-file input
- * that yields the same first user message (`@file` wraps the text in `<file name=…>` tags, and piped
- * stdin switches phi to print mode). Every external program runs through an argument-array
- * `Runner` with a timeout.
+ * tmux threads start from a launcher script (0700) that `cd`s to the thread's cwd, clears the
+ * session metadata inherited from the overseer, exports the thread environment and `exec`s the
+ * same phi invocation with a pre-generated `--session-id`. The prompt sits in a 0600 file next to it
+ * and is read with `"$(cat file)"`; no user text is ever interpolated into shell code. The prompt
+ * therefore ends up in phi's argv (visible in `ps`): phi has no prompt-file input that yields the
+ * same first user message (`@file` wraps the text in `<file name=…>` tags, and piped stdin switches
+ * phi to print mode). Every external program runs through an argument-array `Runner` with a timeout.
  */
 
 import { execFile } from "node:child_process";
@@ -17,7 +16,8 @@ import { accessSync, chmodSync, constants, mkdirSync, statSync, unlinkSync, writ
 import { delimiter, join, resolve } from "node:path";
 import { ENV_AGENT_DIR, ENV_SESSION_DIR } from "../../config.ts";
 import type { PhiInvocation } from "../../remote/hub/spawn.ts";
-import type { LaunchBackend, Runner, RunResult } from "./types.ts";
+import type { RemoteServiceTier } from "../../remote/protocol.ts";
+import { BACKEND_CHOICES, type LaunchBackend, type Runner, type RunResult } from "./types.ts";
 
 /** Default runner: `execFile` (no shell), bounded output, never rejects. */
 export const defaultRunner: Runner = (command, args, options = {}) =>
@@ -89,8 +89,8 @@ export const UNSET_VARS = [
 	"PHI_NO_OPTMEM",
 ] as const;
 /**
- * Set in every launcher (after the unsets): FORCA and tmux threads always run phi's own terminal UI
- * that a human reads, whether or not the overseer itself is a terminal session. Headless threads
+ * Set in every launcher (after the unsets): a launched (tmux) thread always runs phi's own terminal
+ * UI that a human reads, whether or not the overseer itself is a terminal session. Headless threads
  * never get it (the hub's env allowlist drops it and they run in RPC mode).
  */
 export const LAUNCHER_TUI_ENV = { PI_TUI_MODE: "1" } as const;
@@ -99,9 +99,9 @@ export const UNSET_PREFIXES = ["PI_SESSION_", "PI_SUBAGENT_", "PHI_OVERSEER_", "
 
 /**
  * Location overrides of the overseer's own process that a thread must share: the hub directory
- * (else a FORCA/tmux thread registers with another hub and the spawn times out), the agent
- * directory (registry, agent mail, auth) and the session directory. A FORCA tab or tmux server
- * does not inherit the overseer's environment, so the launcher exports them when set.
+ * (else a launched thread registers with another hub and the spawn times out), the agent directory
+ * (registry, agent mail, auth) and the session directory. A tmux server does not inherit the
+ * overseer's environment, so the launcher exports them when set.
  */
 export const CARRIED_ENV_KEYS = [
 	"PI_REMOTE_DIR",
@@ -131,6 +131,8 @@ export interface LauncherSpec {
 	hostEnv?: NodeJS.ProcessEnv;
 	promptFile: string;
 	appendSystemPromptFile?: string;
+	/** `fast` adds `--service-tier fast` (fast mode); `default` or absent adds nothing. */
+	serviceTier?: RemoteServiceTier;
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -144,6 +146,7 @@ export function buildLauncherScript(spec: LauncherSpec): string {
 		spec.sessionId,
 		...(spec.model ? ["--model", spec.model] : []),
 		...(spec.thinking ? ["--thinking", spec.thinking] : []),
+		...(spec.serviceTier === "fast" ? ["--service-tier", "fast"] : []),
 		"--name",
 		spec.name,
 		...(spec.appendSystemPromptFile ? ["--append-system-prompt", spec.appendSystemPromptFile] : []),
@@ -268,89 +271,25 @@ export function runFailure(result: RunResult): string {
 	return text.replace(/\s+/g, " ").slice(0, 300);
 }
 
-/** Terminal handle from `forca terminal create --json` output; undefined when it failed. */
-export function parseForcaHandle(stdout: string): string | undefined {
-	const json = parseJson(stdout) as { ok?: unknown; result?: { terminal?: { handle?: unknown } } } | undefined;
-	if (!json || json.ok === false) return undefined;
-	const handle = json.result?.terminal?.handle;
-	return typeof handle === "string" && handle.trim() ? handle.trim() : undefined;
-}
-
-/** `forca status --json` says the runtime is ready. */
-export function parseForcaReady(stdout: string): boolean {
-	const json = parseJson(stdout) as
-		| { ok?: unknown; result?: { runtime?: { state?: unknown; reachable?: unknown } } }
-		| undefined;
-	if (!json || json.ok === false) return false;
-	const runtime = json.result?.runtime;
-	return runtime?.state === "ready" && runtime.reachable !== false;
-}
-
-export async function forcaReady(run: Runner, timeoutMs = 3000): Promise<{ ready: boolean; reason?: string }> {
-	const result = await run("forca", ["status", "--json"], { timeoutMs });
-	if (result.code === 0 && parseForcaReady(result.stdout)) return { ready: true };
-	return { ready: false, reason: result.code === 0 ? "runtime not ready" : runFailure(result) };
-}
-
 export interface BackendChoiceResult {
 	backend: LaunchBackend;
-	/** Why auto picked this backend when it is not the first preference. */
-	note?: string;
 }
 
 /**
- * Resolve `backend`: explicit choices must be available; `auto` prefers FORCA (inside FORCA,
- * `forca` on PATH, runtime ready within ~3 s), then tmux, then headless.
+ * Resolve `backend`. `auto` (or none) is always headless: nothing on the machine (a terminal app, a
+ * tmux on PATH, the client phi runs in) changes it. `tmux` must be asked for and must be on PATH.
  */
-export async function selectBackend(
+export function selectBackend(
 	requested: string | undefined,
-	deps: { env: NodeJS.ProcessEnv; which: (command: string) => string | undefined; run: Runner },
-): Promise<BackendChoiceResult> {
+	deps: { which: (command: string) => string | undefined },
+): BackendChoiceResult {
 	const choice = requested ?? "auto";
-	if (choice === "headless") return { backend: "headless" };
-	if (choice === "forca") {
-		if (!deps.which("forca")) throw new Error('backend "forca": the forca CLI is not on PATH.');
-		return { backend: "forca" };
-	}
+	if (choice === "auto" || choice === "headless") return { backend: "headless" };
 	if (choice === "tmux") {
 		if (!deps.which("tmux")) throw new Error('backend "tmux": tmux is not on PATH.');
 		return { backend: "tmux" };
 	}
-	if (choice !== "auto") throw new Error(`Unknown backend "${choice}". Use auto, forca, tmux or headless.`);
-	const notes: string[] = [];
-	if (deps.env.PHI_CLIENT?.trim().toLowerCase() === "forca") {
-		if (deps.which("forca")) {
-			const status = await forcaReady(deps.run);
-			if (status.ready) return { backend: "forca" };
-			notes.push(`FORCA not ready (${status.reason})`);
-		} else notes.push("forca CLI not on PATH");
-	}
-	if (deps.which("tmux")) return { backend: "tmux", ...(notes.length ? { note: notes.join("; ") } : {}) };
-	if (notes.length) notes.push("tmux not on PATH");
-	return { backend: "headless", ...(notes.length ? { note: notes.join("; ") } : {}) };
-}
-
-/**
- * Open a background FORCA tab running the launcher. Tries the thread's cwd as the worktree, then
- * the active worktree (the launcher `cd`s to the cwd either way). Never focuses the tab.
- */
-export async function createForcaTerminal(
-	run: Runner,
-	options: { cwd: string; title: string; launcher: string },
-): Promise<{ handle: string; worktree: string }> {
-	const command = `sh ${shQuote(options.launcher)}`;
-	const failures: string[] = [];
-	for (const worktree of [`path:${options.cwd}`, "active"]) {
-		const result = await run(
-			"forca",
-			["terminal", "create", "--worktree", worktree, "--title", options.title, "--command", command, "--json"],
-			{ timeoutMs: 20_000 },
-		);
-		const handle = result.code === 0 ? parseForcaHandle(result.stdout) : undefined;
-		if (handle) return { handle, worktree };
-		failures.push(`--worktree ${worktree}: ${runFailure(result)}`);
-	}
-	throw new Error(`forca terminal create failed (${failures.join("; ")}).`);
+	throw new Error(`Unknown backend "${choice}". Use ${BACKEND_CHOICES.join(", ")} (auto = headless).`);
 }
 
 function withoutKeys(env: NodeJS.ProcessEnv, keys: readonly string[]): NodeJS.ProcessEnv {
@@ -414,34 +353,6 @@ export async function createTmuxSession(
 		if (!/duplicate session/i.test(last)) break;
 	}
 	throw new Error(`tmux new-session failed: ${last}`);
-}
-
-/**
- * Pin a FORCA tab's title. `terminal create --title` only sets the tab's initial live title, which
- * FORCA replaces with the agent's terminal title or its synthetic agent status ("phi ready") once
- * phi runs; a rename sets the tab's custom title, which outranks both.
- */
-export async function renameForcaTerminal(
-	run: Runner,
-	handle: string,
-	title: string,
-): Promise<{ ok: boolean; detail?: string }> {
-	const result = await run("forca", ["terminal", "rename", "--terminal", handle, "--title", title, "--json"], {
-		timeoutMs: 10_000,
-	});
-	const json = parseJson(result.stdout) as { ok?: unknown } | undefined;
-	if (result.code === 0 && json?.ok !== false) return { ok: true };
-	return { ok: false, detail: runFailure(result) };
-}
-
-/** Close a thread's FORCA tab. */
-export async function closeForcaTerminal(run: Runner, handle: string): Promise<{ ok: boolean; detail?: string }> {
-	const result = await run("forca", ["terminal", "close", "--terminal", handle, "--tab", "--json"], {
-		timeoutMs: 20_000,
-	});
-	const json = parseJson(result.stdout) as { ok?: unknown } | undefined;
-	if (result.code === 0 && json?.ok !== false) return { ok: true };
-	return { ok: false, detail: runFailure(result) };
 }
 
 /**

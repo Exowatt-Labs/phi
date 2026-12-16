@@ -18,9 +18,25 @@ function isConnectionLoss(error: unknown): boolean {
 	return error instanceof HubControlError && error.code === "session_offline" && error.message === CONNECTION_CLOSED;
 }
 
+/** The first phi whose hub and sessions take `session.setServiceTier` (fast-mode control). */
+export const FAST_CONTROL_VERSION = "1.4.0-exo.49";
+
 /** Hub error with an actionable message for the model. */
 export function hubError(op: string, error: unknown): Error {
 	if (error instanceof HubControlError) {
+		if (op === "session.setServiceTier" && error.code === "bad_request") {
+			// An old hub does not know the control op; a new hub forwards it to a thread whose phi does not.
+			if (/unknown control op/i.test(error.message)) {
+				return new Error(
+					`The running phi remote hub predates fast-mode control (session.setServiceTier needs phi ${FAST_CONTROL_VERSION} or newer). Restart it on this phi with \`phi remote install\` (headless sessions it runs end), then try again.`,
+				);
+			}
+			if (/unknown op/i.test(error.message)) {
+				return new Error(
+					`This thread runs a phi that predates fast-mode control (needs phi ${FAST_CONTROL_VERSION} or newer). Close and resume it (resume restarts it on the hub's phi), then set fast mode again.`,
+				);
+			}
+		}
 		if (error.code === "bad_request" && /unknown control op/i.test(error.message)) {
 			return new Error(
 				`The running phi remote hub does not support "${op}" (it predates overseer control). It picks up this phi version when it restarts (phi remote stop, then phi remote start; headless sessions it runs end).`,

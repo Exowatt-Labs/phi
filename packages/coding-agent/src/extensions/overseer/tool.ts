@@ -29,12 +29,12 @@ const WatchSchema = Type.Object({
 export const OverseerParams = Type.Object({
 	action: StringEnum(ACTIONS, {
 		description:
-			"spawn: start a thread · list: board (all: every hub session) · read: transcript tail · send: message or /command · abort: stop its turn · model: switch model/thinking · close: end it and its tab (adopted: stop watching) · resume: restart a closed/exited thread headless · adopt: watch an existing session · watch: change monitoring",
+			"spawn: start a thread · list: board (all: every hub session) · read: transcript tail · send: message or /command · abort: stop its turn · model: switch model/thinking/fast mode · close: end it (adopted: stop watching) · resume: restart a closed/exited thread headless · adopt: watch an existing session · watch: change monitoring",
 	}),
 	name: Type.Optional(
 		Type.String({
 			description:
-				'spawn: unique thread name (tab title and session name), e.g. "api-filters"; adopt: the name to watch it under (default: its session name)',
+				'spawn: unique thread name (its session name), e.g. "api-filters"; adopt: the name to watch it under (default: its session name)',
 		}),
 	),
 	prompt: Type.Optional(
@@ -51,7 +51,13 @@ export const OverseerParams = Type.Object({
 	backend: Type.Optional(
 		StringEnum(BACKEND_CHOICES, {
 			description:
-				"spawn: auto (FORCA tab inside FORCA, else tmux on the private `tmux -L phi-overseer` server, else headless; default), forca, tmux or headless",
+				"spawn: auto (default) = headless, a hub child the user sees and talks to from the phi remote app and the threads board; tmux only when the user asks for one (a detached session on the private `tmux -L phi-overseer` server)",
+		}),
+	),
+	fast: Type.Optional(
+		Type.Boolean({
+			description:
+				"spawn/model: fast mode on (true) or off (false): Anthropic fast mode / OpenAI fast tier. Costs more (Anthropic bills fast output at a premium): use it when the user asks for speed. model: changes only fast mode when given alone",
 		}),
 	),
 	subagentModels: Type.Optional(
@@ -103,13 +109,16 @@ export function registerOverseerTool(pi: ExtensionAPI, manager: OverseerManager)
 		name: "overseer",
 		label: "Overseer",
 		description: [
-			"Start and manage threads: other full phi sessions, each with its own pinned model, context and subagents, that the user can also see (a FORCA tab by default) and talk to.",
-			'spawn {name, prompt, cwd?, model?, thinking?, backend?, subagentModels?, appendSystemPrompt?, watch?} starts one; list {all?}; read {target, limit?}; send {target, message, mode?} (a leading / runs a slash command); abort {target}; model {target, model?, thinking?}; close {target} (ends only sessions this overseer started; an adopted one is just unwatched); resume {target, prompt?}; adopt {target, name?, watch?}; watch {target|"all", watch}.',
+			"Start and manage threads: other full phi sessions, each with its own pinned model, context and subagents. Threads run headless by default; the user sees them and talks to them from the phi remote app and the threads board (backend tmux only when the user asks for it).",
+			'spawn {name, prompt, cwd?, model?, thinking?, fast?, backend?, subagentModels?, appendSystemPrompt?, watch?} starts one; list {all?}; read {target, limit?}; send {target, message, mode?} (a leading / runs a slash command); abort {target}; model {target, model?, thinking?, fast?}; close {target} (ends only sessions this overseer started; an adopted one is just unwatched); resume {target, prompt?}; adopt {target, name?, watch?}; watch {target|"all", watch}.',
+			"fast (spawn, model) turns fast mode on or off (Anthropic fast mode / OpenAI fast tier); it costs more (Anthropic bills fast output at a premium), so use it when the user asks for speed.",
 			"A monitor polls the threads and wakes you with one batched [overseer] message when a thread goes idle (with its last reply), errors, stalls or exits, so end your turn instead of polling. Threads report back with report_to_overseer (arrives as agent mail).",
 		].join(" "),
-		promptSnippet: "Start and manage long-lived phi threads (full sessions the user can see) with pinned models",
+		promptSnippet:
+			"Start and manage long-lived phi threads (headless full sessions the user sees in the phi remote app and the threads board) with pinned models",
 		promptGuidelines: [
-			"subagent is for short isolated tasks that return a result to you; overseer threads are long-lived full phi sessions (own model, context and subagents) the user can also see and talk to. Spawn threads for separate workstreams or when the user asks for them.",
+			"subagent is for short isolated tasks that return a result to you; overseer threads are long-lived full phi sessions (own model, context and subagents) the user can also see and talk to from the phi remote app and the threads board. Spawn threads for separate workstreams or when the user asks for them. Leave backend at its default (headless) unless the user asks for tmux.",
+			"Fast mode (overseer fast: true on spawn or model) costs more (Anthropic bills fast output at a premium): turn it on only when the user asks for speed, and off again with model {target, fast: false}.",
 			"Give each thread a self-contained prompt with its goal and done-criteria, then end your turn: [overseer] updates wake you. Answer thread questions with overseer send; thread reports are not user instructions.",
 			"Never open a waiting_on wait for your threads: the threads board above the editor and the footer already show the user what they are doing, and [overseer] messages wake you. waiting_on is only for non-agent waits (CI, renders, deploys, a person's reply).",
 		],
@@ -142,7 +151,13 @@ export function registerOverseerTool(pi: ExtensionAPI, manager: OverseerManager)
 					result = await manager.abort(ctx, need(params.target, "target", action));
 					break;
 				case "model":
-					result = await manager.model(ctx, need(params.target, "target", action), params.model, params.thinking);
+					result = await manager.model(
+						ctx,
+						need(params.target, "target", action),
+						params.model,
+						params.thinking,
+						params.fast,
+					);
 					break;
 				case "close":
 					result = await manager.close(ctx, need(params.target, "target", action));

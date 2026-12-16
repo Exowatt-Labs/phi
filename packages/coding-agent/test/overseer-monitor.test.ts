@@ -39,7 +39,16 @@ function thread(name: string, sessionId: string, extra: Partial<ThreadRecord> = 
 describe("overseer registry persistence", () => {
 	it("writes 0600 in a 0700 directory atomically and restores", () => {
 		const registry = new ThreadRegistry(agentDir, OVERSEER);
-		registry.threads = [thread("api", "s-1", { terminal: "term_1", model: "exowatt/luna", thinking: "max" })];
+		registry.threads = [
+			thread("api", "s-1", {
+				backend: "tmux",
+				tmuxSession: "phi-api",
+				tmuxSocket: "phi-overseer",
+				model: "exowatt/luna",
+				thinking: "max",
+				fast: true,
+			}),
+		];
 		registry.save();
 		const file = registryPath(agentDir, OVERSEER);
 		expect(statSync(file).mode & 0o777).toBe(0o600);
@@ -331,7 +340,7 @@ describe("overseer monitor transitions", () => {
 
 	it("reports exit only for registered threads whose process is gone", async () => {
 		const h = harness([
-			thread("gone", "s-1", { pid: 11, terminal: "term_1" }),
+			thread("gone", "s-1", { pid: 11, backend: "tmux", tmuxSession: "phi-gone", tmuxSocket: "phi-overseer" }),
 			thread("restarting", "s-2", { pid: 12 }),
 			thread("starting", "s-3", { registered: false }),
 		]);
@@ -339,7 +348,7 @@ describe("overseer monitor transitions", () => {
 		h.hub.sessions = [];
 		const events = await h.observe();
 		expect(events.map((e) => [e.kind, e.thread])).toEqual([["exited", "gone"]]);
-		expect(events[0].text).toContain("forca terminal read --terminal term_1 --screen");
+		expect(events[0].text).toContain("tmux session: tmux -L phi-overseer capture-pane -p -t =phi-gone:");
 		expect(h.registry.threads.map((t) => t.state)).toEqual(["exited", "running", "running"]);
 		expect(await h.observe()).toEqual([]);
 		// A thread that registers late is picked up without an event.

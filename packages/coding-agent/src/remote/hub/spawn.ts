@@ -12,7 +12,14 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isValidThinkingLevel } from "../../cli/args.ts";
-import { REMOTE_INLINE_ENV, type RemoteError, THREAD_ENV_KEYS, THREAD_ENV_PREFIXES } from "../protocol.ts";
+import {
+	REMOTE_INLINE_ENV,
+	REMOTE_SERVICE_TIERS,
+	type RemoteError,
+	type RemoteServiceTier,
+	THREAD_ENV_KEYS,
+	THREAD_ENV_PREFIXES,
+} from "../protocol.ts";
 import type { RotatingLog } from "./files.ts";
 import { attachNdjsonReader, ndjson } from "./ndjson.ts";
 
@@ -56,7 +63,7 @@ export function resolvePhiInvocation(
  * make a headless child look like that agent's nested subagent (its remote extension then stays
  * off and the spawn never registers) or pin its model.
  */
-const INHERITED_SESSION_ENV = [
+export const INHERITED_SESSION_ENV: readonly string[] = [
 	"PI_PROVIDER",
 	"PI_MODEL",
 	"PI_REASONING_LEVEL",
@@ -78,7 +85,11 @@ const INHERITED_SESSION_ENV = [
  * a thread must not make every session it starts look like a thread of that overseer. The control
  * wire's `session.spawn` / `session.resume` set them per child (`filterThreadEnv`).
  */
-const INHERITED_SESSION_ENV_PREFIXES = ["PI_SESSION_", "PI_SUBAGENT_", ...THREAD_ENV_PREFIXES];
+export const INHERITED_SESSION_ENV_PREFIXES: readonly string[] = [
+	"PI_SESSION_",
+	"PI_SUBAGENT_",
+	...THREAD_ENV_PREFIXES,
+];
 
 /**
  * `env` without inherited session metadata; `spawnId` set as `PHI_REMOTE_SPAWN_ID` when given.
@@ -132,6 +143,11 @@ export function isSafeModelArg(value: unknown): value is string {
 	);
 }
 
+/** `serviceTier` of `session.spawn` / `session.resume` / `session.setServiceTier`: `default` or `fast`. */
+export function isRemoteServiceTier(value: unknown): value is RemoteServiceTier {
+	return typeof value === "string" && (REMOTE_SERVICE_TIERS as readonly string[]).includes(value);
+}
+
 /** `session.spawn` `thinkingLevel`: one of phi's thinking levels (what `--thinking` accepts). */
 export function isSpawnThinkingLevel(value: unknown): value is string {
 	return typeof value === "string" && isValidThinkingLevel(value);
@@ -142,6 +158,8 @@ export interface SpawnModelOptions {
 	modelId?: string;
 	/** Passed as `--thinking`; the child clamps it to its model's supported levels. */
 	thinkingLevel?: string;
+	/** `fast` -> `--service-tier fast`; `default` (or anything else) -> no flag. */
+	serviceTier?: RemoteServiceTier;
 	/**
 	 * `session.resume`: continue this stored session file (`--session <file>`, same id, same file).
 	 * Must be an absolute path; anything else is dropped, never passed on.
@@ -171,13 +189,21 @@ function isArgText(value: unknown, max: number): value is string {
 }
 
 /**
- * Arguments for a headless child: the invocation plus `--mode rpc`, the optional model, the
- * optional thinking level, and (control wire) `--name` / `--append-system-prompt`. A thinking level
- * that is not one of phi's is dropped, never passed on.
+ * Arguments for a headless child: the invocation plus `--mode rpc`, then `buildSessionArgs`.
  */
 export function buildSpawnArgs(base: PhiInvocation, options: SpawnArgsOptions = {}): string[] {
-	const args = [...base.args, "--mode", "rpc"];
-	const { provider, modelId, thinkingLevel, sessionFile, sessionCwd, name, appendSystemPrompt } = options;
+	return [...base.args, "--mode", "rpc", ...buildSessionArgs(options)];
+}
+
+/**
+ * The session arguments every session the hub starts gets (headless child or FORCA tab): the stored
+ * session to resume, the optional model, the optional thinking level, `--name`, (control wire)
+ * `--append-system-prompt` and `--service-tier fast`. A thinking level that is not one of phi's is
+ * dropped, never passed on.
+ */
+export function buildSessionArgs(options: SpawnArgsOptions = {}): string[] {
+	const args: string[] = [];
+	const { provider, modelId, thinkingLevel, sessionFile, sessionCwd, name, appendSystemPrompt, serviceTier } = options;
 	if (sessionFile !== undefined && isAbsolute(sessionFile) && !sessionFile.startsWith("-")) {
 		args.push("--session", sessionFile);
 		if (sessionCwd !== undefined && isAbsolute(sessionCwd)) args.push("--session-cwd", sessionCwd);
@@ -188,6 +214,7 @@ export function buildSpawnArgs(base: PhiInvocation, options: SpawnArgsOptions = 
 	if (thinkingLevel !== undefined && isSpawnThinkingLevel(thinkingLevel)) args.push("--thinking", thinkingLevel);
 	if (isArgText(name, SPAWN_NAME_MAX)) args.push("--name", name.trim());
 	if (isArgText(appendSystemPrompt, SPAWN_SYSTEM_PROMPT_MAX)) args.push("--append-system-prompt", appendSystemPrompt);
+	if (serviceTier === "fast") args.push("--service-tier", "fast");
 	return args;
 }
 

@@ -9,7 +9,7 @@ import { Text } from "@earendil-works/pi-tui";
 import type { CustomMessage } from "../../core/messages.ts";
 import type { CustomEntry } from "../../core/session-manager.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
-import { oneLine } from "./format.ts";
+import { FAST_BADGE, oneLine } from "./format.ts";
 import type { OverseerEventDetails } from "./types.ts";
 
 interface CallArgs {
@@ -20,6 +20,7 @@ interface CallArgs {
 	message?: string;
 	model?: string;
 	backend?: string;
+	fast?: boolean;
 	all?: boolean;
 }
 
@@ -27,7 +28,8 @@ export function renderOverseerCall(args: CallArgs, theme: Theme): Text {
 	const title = theme.fg("toolTitle", theme.bold("overseer "));
 	const action = theme.fg("accent", args.action ?? "?");
 	const subject = args.name ?? args.target ?? (args.all ? "all" : "");
-	const extras = [args.model, args.backend && args.backend !== "auto" ? args.backend : undefined]
+	const fast = args.fast === true ? FAST_BADGE : args.fast === false ? "fast off" : undefined;
+	const extras = [args.model, fast, args.backend && args.backend !== "auto" ? args.backend : undefined]
 		.filter(Boolean)
 		.join(" · ");
 	let text = `${title}${action}${subject ? ` ${theme.fg("text", oneLine(subject, 40))}` : ""}${extras ? theme.fg("muted", `  ${extras}`) : ""}`;

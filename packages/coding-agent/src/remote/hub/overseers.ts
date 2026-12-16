@@ -26,18 +26,27 @@ import type {
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 /** Records kept per file. */
 const MAX_THREADS = 2000;
-const BACKENDS = new Set(["forca", "tmux", "headless", "external"]);
+/** Thread backends (the overseer's `ThreadBackend`). */
+type RegistryBackend = "headless" | "tmux" | "external";
+const BACKENDS = new Set<string>(["headless", "tmux", "external"]);
+/**
+ * The one legacy read: a record of the retired terminal-tab backend is an interactive session, shown
+ * as `external` (as the overseer itself loads it).
+ */
+const LEGACY_BACKENDS = new Map<string, RegistryBackend>([["forca", "external"]]);
 const STATES = new Set(["running", "exited", "closed"]);
 
 /** The registry fields the hub uses (a subset of the overseer's `ThreadRecord`). */
 export interface RegistryThread {
 	name: string;
 	sessionId: string;
-	backend: BoardThread["backend"];
+	backend: RegistryBackend;
 	adopted?: boolean;
 	cwd: string;
 	model?: string;
 	thinking?: string;
+	/** Fast mode as the overseer last set it (only `true` is kept). */
+	fast?: true;
 	state: BoardThread["state"];
 	createdAt: number;
 	lastStatus?: SessionStatus;
@@ -96,11 +105,12 @@ export function parseRegistryThread(value: unknown): RegistryThread | undefined 
 	if (!value || typeof value !== "object") return undefined;
 	const r = value as Record<string, unknown>;
 	const sessionId = typeof r.sessionId === "string" && r.sessionId.length <= 200 ? r.sessionId : "";
+	const backend = (typeof r.backend === "string" && LEGACY_BACKENDS.get(r.backend)) || r.backend;
 	if (
 		!sessionId ||
 		typeof r.name !== "string" ||
 		typeof r.cwd !== "string" ||
-		!BACKENDS.has(r.backend as string) ||
+		!BACKENDS.has(backend as string) ||
 		!STATES.has(r.state as string)
 	)
 		return undefined;
@@ -120,9 +130,10 @@ export function parseRegistryThread(value: unknown): RegistryThread | undefined 
 	const thread: RegistryThread = {
 		name: text(r.name, 200) ?? sessionId.slice(0, 8),
 		sessionId,
-		backend: r.backend as RegistryThread["backend"],
+		backend: backend as RegistryBackend,
 		...(r.adopted === true ? { adopted: true } : {}),
 		cwd: r.cwd,
+		...(r.fast === true ? { fast: true as const } : {}),
 		state: r.state as RegistryThread["state"],
 		createdAt: num(r.createdAt) ?? 0,
 	};
@@ -404,7 +415,7 @@ function activityLine(summary: SessionSummary): string | undefined {
 	return text(typeof activity.summary === "string" ? `${activity.tool} ${activity.summary}` : activity.tool, 200);
 }
 
-function backendOf(summary: SessionSummary): BoardThread["backend"] {
+function backendOf(summary: SessionSummary): RegistryBackend {
 	if (summary.kind === "headless") return "headless";
 	if (summary.tmux) return "tmux";
 	return "external";
@@ -463,6 +474,7 @@ export function boardThreads(
 			status: summary.status,
 			...(model ? { model } : {}),
 			...(summary.thinkingLevel ? { thinking: summary.thinkingLevel } : {}),
+			...(summary.fast === true ? { fast: true as const } : {}),
 			...(activity ? { activity } : {}),
 			...(lastText ? { lastText } : {}),
 			lastActivityAt: summary.lastActivityAt,
@@ -484,6 +496,7 @@ export function boardThreads(
 			cwd: thread.cwd,
 			...(thread.model ? { model: thread.model } : {}),
 			...(thread.thinking ? { thinking: thread.thinking } : {}),
+			...(thread.fast ? { fast: true as const } : {}),
 			state: thread.state,
 			live: false,
 			...(thread.lastText ? { lastText: thread.lastText } : {}),

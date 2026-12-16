@@ -69,6 +69,17 @@ export function table(header: string[], rows: string[][]): string[] {
 	return [render(header), ...rows.map(render)];
 }
 
+/** Fast mode on the board and in lists (it costs more: Anthropic bills fast output at a premium). */
+export const FAST_BADGE = "↯ fast";
+
+/** Fast mode for a thread: set by this overseer (record) or reported by the live session. */
+export function threadFast(
+	record: Pick<ThreadRecord, "fast">,
+	live: Pick<SessionSummary, "fast"> | undefined,
+): boolean {
+	return record.fast === true || live?.fast === true;
+}
+
 export type Health = "ok" | "starting" | "stalled" | "error" | "exited" | "closed" | "missing";
 
 /** Health of a thread given its live summary (undefined when the hub does not list it). */
@@ -131,7 +142,7 @@ export function formatBoard(
 			record.adopted ? `${where}*` : where,
 			summary ? summary.status : record.state === "running" ? "-" : record.state,
 			threadHealth(record, summary, now),
-			modelLabel(model, thinking),
+			`${modelLabel(model, thinking)}${threadFast(record, summary) ? ` ${FAST_BADGE}` : ""}`,
 			formatCost(summary?.usage?.costUsd ?? record.costUsd),
 			summary?.usage?.contextPercent !== undefined ? `${Math.round(summary.usage.contextPercent)}%` : "-",
 			formatAge(now - record.createdAt),
@@ -176,7 +187,7 @@ export function formatAllSessions(
 			ids.get(session.sessionId) ?? session.sessionId,
 			session.kind,
 			session.status,
-			session.model ? modelLabel(`${session.model.provider}/${session.model.id}`, session.thinkingLevel) : "-",
+			`${session.model ? modelLabel(`${session.model.provider}/${session.model.id}`, session.thinkingLevel) : "-"}${session.fast ? ` ${FAST_BADGE}` : ""}`,
 			formatAge(now - session.lastActivityAt),
 			oneLine(basename(session.cwd) || session.cwd, 24),
 			owner,

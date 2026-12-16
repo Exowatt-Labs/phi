@@ -142,6 +142,7 @@ describe("overseer spawn", () => {
 				PHI_SUBAGENT_MODEL_ALLOW: "exowatt/*",
 			},
 		});
+		expect(spawn).not.toHaveProperty("serviceTier");
 		expect(result.text.split("\n")[0]).toBe(
 			`Started thread "api" (${THREAD_ID}) · headless pid 777 · exowatt/luna:max · ${work}`,
 		);
@@ -173,7 +174,59 @@ describe("overseer spawn", () => {
 		});
 	});
 
-	it("spawns in a FORCA tab via a launcher and waits for the session to register", async () => {
+	it("auto spawns headless even inside a terminal app with its CLI and tmux on PATH", async () => {
+		const hub = new FakeHub();
+		hub.handlers["session.spawn"] = () => ({
+			sessionId: hub.ops("session.spawn").length === 1 ? THREAD_ID : OTHER_THREAD_ID,
+			cwd: work,
+			pid: 777,
+		});
+		const run = fakeRunner();
+		const m = await mount(hub, {
+			env: { PHI_CLIENT: "forca", TMUX: "/tmp/tmux-1000/default,1,0" },
+			which: (c) => `/bin/${c}`,
+			run,
+		});
+		for (const backend of [undefined, "auto"]) {
+			const name = `api-${backend ?? "none"}`;
+			const result = await m.call({ action: "spawn", name, prompt: "go", ...(backend ? { backend } : {}) });
+			expect(result.text.split("\n")[0]).toContain("· headless pid 777 ·");
+		}
+		expect(hub.ops("session.spawn")).toHaveLength(2);
+		// Nothing on the machine was asked or launched.
+		expect(run.calls).toEqual([]);
+		expect(stored().map((t) => t.backend)).toEqual(["headless", "headless"]);
+		expect(existsSync(join(agentDir, "overseer", "launch"))).toBe(false);
+	});
+
+	it("spawns a headless thread in fast mode and shows it on the board", async () => {
+		const hub = new FakeHub();
+		hub.handlers["session.spawn"] = () => ({ sessionId: THREAD_ID, cwd: work, pid: 777 });
+		const m = await mount(hub);
+		const result = await m.call({
+			action: "spawn",
+			name: "api",
+			prompt: "go",
+			model: "anthropic/claude-opus-5-5:high",
+			fast: true,
+		});
+		expect(hub.ops("session.spawn")[0]).toMatchObject({
+			provider: "anthropic",
+			modelId: "claude-opus-5-5",
+			serviceTier: "fast",
+		});
+		expect(result.text.split("\n")[0]).toBe(
+			`Started thread "api" (${THREAD_ID}) · headless pid 777 · anthropic/claude-opus-5-5:high · ↯ fast · ${work}`,
+		);
+		expect(stored()[0]).toMatchObject({ backend: "headless", fast: true });
+		hub.sessions = [summary({ sessionId: THREAD_ID, kind: "headless", overseer: MINE })];
+		const board = await m.call({ action: "list" });
+		expect(board.text.split("\n")[1]).toMatch(
+			/^api +0190bbbb +headless +idle +ok +anthropic\/claude-opus-5-5:high ↯ fast /,
+		);
+	});
+
+	it("spawns a tmux thread (asked for by name) via a launcher, in fast mode, and waits for it to register", async () => {
 		const hub = new FakeHub();
 		let lists = 0;
 		hub.handlers["sessions.list"] = () => {
@@ -187,83 +240,65 @@ describe("overseer spawn", () => {
 									status: "working",
 									lastActivityAt: 1_000_000,
 									overseer: { sessionId: OVERSEER, thread: "api" },
+									tmux: { session: "phi-api", socket: "phi-overseer" },
+									fast: true,
 								}),
 							]
 						: [],
 			};
 		};
-		const run = fakeRunner([
-			{
-				match: (c) => c.args[0] === "status",
-				result: { stdout: JSON.stringify({ ok: true, result: { runtime: { state: "ready" } } }) },
-			},
-			{
-				match: (c) => c.args[1] === "create",
-				result: { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: "term_api" } } }) },
-			},
-		]);
-		const m = await mount(hub, {
-			env: { PHI_CLIENT: "forca" },
-			which: (c) => (c === "forca" ? "/bin/forca" : undefined),
-			run,
-		});
+		const run = fakeRunner();
+		const m = await mount(hub, { which: (c) => (c === "tmux" ? "/bin/tmux" : undefined), run });
 		const result = await m.call({
 			action: "spawn",
 			name: "api",
 			prompt: "go",
 			model: "exowatt/luna",
 			thinking: "high",
+			backend: "tmux",
+			fast: true,
 		});
-		expect(result.text).toContain(`Started thread "api" (${THREAD_ID}) · forca tab term_api · exowatt/luna:high`);
+		expect(result.text).toContain(
+			`Started thread "api" (${THREAD_ID}) · tmux phi-api (attach: tmux -L phi-overseer attach -t =phi-api) · exowatt/luna:high · ↯ fast`,
+		);
 		const launcher = join(agentDir, "overseer", "launch", `${THREAD_ID}.sh`);
 		expect(statSync(launcher).mode & 0o777).toBe(0o700);
 		const script = readFileSync(launcher, "utf8");
 		expect(script).toContain(
-			`exec '/opt/phi/bin/phi' '--session-id' '${THREAD_ID}' '--model' 'exowatt/luna' '--thinking' 'high' '--name' 'api' --`,
+			`exec '/opt/phi/bin/phi' '--session-id' '${THREAD_ID}' '--model' 'exowatt/luna' '--thinking' 'high' '--service-tier' 'fast' '--name' 'api' --`,
 		);
 		expect(script).toContain(`export PHI_OVERSEER_SESSION_ID='${OVERSEER}'`);
-		const create = run.calls.find((c) => c.args[1] === "create")!;
-		expect(create.args).toEqual([
-			"terminal",
-			"create",
-			"--worktree",
-			`path:${realpathSync(work)}`,
-			"--title",
-			"api",
-			"--command",
+		expect(run.calls[0].args).toEqual([
+			"-L",
+			"phi-overseer",
+			"new-session",
+			"-d",
+			"-s",
+			"phi-api",
+			"-c",
+			realpathSync(work),
 			`sh '${launcher}'`,
-			"--json",
 		]);
-		// Once phi registered, the tab title is pinned (FORCA would show "phi ready" otherwise).
-		const rename = run.calls.filter((c) => c.args[1] === "rename");
-		expect(rename.map((c) => [c.command, ...c.args])).toEqual([
-			["forca", "terminal", "rename", "--terminal", "term_api", "--title", "api", "--json"],
-		]);
-		expect(run.calls.indexOf(rename[0])).toBeGreaterThan(run.calls.indexOf(create));
 		expect(stored()[0]).toMatchObject({
-			terminal: "term_api",
+			backend: "tmux",
+			tmuxSession: "phi-api",
+			tmuxSocket: "phi-overseer",
 			launcher,
+			fast: true,
 			registered: true,
 			lastStatus: "working",
-			backend: "forca",
 		});
 		expect(hub.ops("session.spawn")).toEqual([]);
 	});
 
-	it("reports a thread that never registers with its launcher and terminal, keeping the record", async () => {
+	it("reports a tmux thread that never registers with its launcher and session, keeping the record", async () => {
 		const hub = new FakeHub();
-		const run = fakeRunner([
-			{
-				match: (c) => c.args[1] === "create",
-				result: { stdout: JSON.stringify({ ok: true, result: { terminal: { handle: "term_x" } } }) },
-			},
-		]);
-		const m = await mount(hub, { which: (c) => (c === "forca" ? "/bin/forca" : undefined), run });
-		await expect(m.call({ action: "spawn", name: "slow", prompt: "go", backend: "forca" })).rejects.toThrow(
-			/did not register with the phi remote hub within 60 s\. FORCA terminal term_x: inspect with `forca terminal read --terminal term_x --screen`\. Launcher: .*\.sh\. The record is kept/,
+		const m = await mount(hub, { which: (c) => (c === "tmux" ? "/bin/tmux" : undefined) });
+		await expect(m.call({ action: "spawn", name: "slow", prompt: "go", backend: "tmux" })).rejects.toThrow(
+			/did not register with the phi remote hub within 60 s\. tmux session phi-slow: inspect with `tmux -L phi-overseer capture-pane -p -t =phi-slow:`\. Launcher: .*\.sh\. The record is kept/,
 		);
-		expect(stored()[0]).toMatchObject({ name: "slow", registered: false, state: "running", terminal: "term_x" });
-		await expect(m.call({ action: "spawn", name: "slow", prompt: "go", backend: "forca" })).rejects.toThrow(
+		expect(stored()[0]).toMatchObject({ name: "slow", registered: false, state: "running", tmuxSession: "phi-slow" });
+		await expect(m.call({ action: "spawn", name: "slow", prompt: "go", backend: "tmux" })).rejects.toThrow(
 			/already exists/,
 		);
 	});
@@ -274,7 +309,7 @@ describe("overseer spawn", () => {
 			{ match: (c) => c.args[2] === "has-session", result: { code: 1, stderr: "can't find session" } },
 		]);
 		const m = await mount(hub, { which: (c) => (c === "tmux" ? "/bin/tmux" : undefined), run });
-		await expect(m.call({ action: "spawn", name: "dead", prompt: "go" })).rejects.toThrow(
+		await expect(m.call({ action: "spawn", name: "dead", prompt: "go", backend: "tmux" })).rejects.toThrow(
 			/exited before registering: its tmux session phi-dead is gone/,
 		);
 		expect(run.calls[0].args.slice(0, 7)).toEqual([
@@ -396,7 +431,64 @@ describe("overseer thread control", () => {
 		await m.call({ action: "model", target: "api", thinking: "low" });
 		expect(hub.ops("session.setModel")).toHaveLength(1);
 		expect(hub.ops("session.setThinking")[1]).toMatchObject({ level: "low" });
-		await expect(m.call({ action: "model", target: "api" })).rejects.toThrow(/needs "model"/);
+		await expect(m.call({ action: "model", target: "api" })).rejects.toThrow(/needs "model".*"fast"/);
+	});
+
+	it("turns fast mode on and off with model {fast}, alone or after a model switch", async () => {
+		const { hub, m } = await withThreads([record("api", THREAD_ID)], [summary({ sessionId: THREAD_ID })]);
+		hub.handlers["session.setServiceTier"] = (op) => ({ serviceTier: op.tier, fastSupported: true });
+		const on = await m.call({ action: "model", target: "api", fast: true });
+		expect(hub.ops("session.setServiceTier")).toEqual([
+			{ op: "session.setServiceTier", sessionId: THREAD_ID, tier: "fast" },
+		]);
+		expect(hub.ops("session.setModel")).toEqual([]);
+		expect(hub.ops("session.setThinking")).toEqual([]);
+		expect(on.text).toContain("· ↯ fast (applies from its next turn).");
+		expect(on.details).toMatchObject({ fast: true, serviceTier: "fast", fastSupported: true });
+		expect(stored()[0].fast).toBe(true);
+		// The model switch goes first: fast mode depends on the model in effect.
+		const off = await m.call({ action: "model", target: "api", model: "anthropic/claude-opus-5-5", fast: false });
+		expect(hub.calls.map((c) => c.op).filter((op) => op.startsWith("session.set"))).toEqual([
+			"session.setServiceTier",
+			"session.setModel",
+			"session.setServiceTier",
+		]);
+		expect(hub.ops("session.setServiceTier")[1]).toMatchObject({ tier: "default" });
+		expect(off.text).toBe('"api" now runs anthropic/claude-opus-5-5 · fast mode off (applies from its next turn).');
+		expect(stored()[0]).not.toHaveProperty("fast");
+		// A tier the thread did not take is not recorded as fast.
+		hub.handlers["session.setServiceTier"] = () => ({ serviceTier: "default", fastSupported: false });
+		const refused = await m.call({ action: "model", target: "api", fast: true });
+		expect(refused.text).toContain("fast mode not on (the thread reports the default tier)");
+		expect(stored()[0]).not.toHaveProperty("fast");
+	});
+
+	it("explains a hub or thread too old for fast-mode control, and passes other hub errors on", async () => {
+		const { hub, m } = await withThreads([record("api", THREAD_ID)], [summary({ sessionId: THREAD_ID })]);
+		hub.handlers["session.setServiceTier"] = () => {
+			throw new HubControlError("bad_request", "unknown control op: session.setServiceTier");
+		};
+		await expect(m.call({ action: "model", target: "api", fast: true })).rejects.toThrow(
+			"The running phi remote hub predates fast-mode control (session.setServiceTier needs phi 1.4.0-exo.49 or newer). Restart it on this phi with `phi remote install` (headless sessions it runs end), then try again.",
+		);
+		hub.handlers["session.setServiceTier"] = () => {
+			throw new HubControlError("bad_request", "unknown op: setServiceTier");
+		};
+		await expect(m.call({ action: "model", target: "api", fast: true })).rejects.toThrow(
+			/This thread runs a phi that predates fast-mode control \(needs phi 1\.4\.0-exo\.49 or newer\)/,
+		);
+		hub.handlers["session.setServiceTier"] = () => {
+			throw new HubControlError("bad_request", "exowatt/luna has no fast mode");
+		};
+		await expect(m.call({ action: "model", target: "api", fast: true })).rejects.toThrow(
+			"hub session.setServiceTier: bad_request: exowatt/luna has no fast mode",
+		);
+		// A model switch that went through before the refusal stays recorded; fast does not.
+		await expect(
+			m.call({ action: "model", target: "api", model: "anthropic/claude-opus-5-5:high", fast: true }),
+		).rejects.toThrow(/has no fast mode/);
+		expect(stored()[0]).toMatchObject({ model: "anthropic/claude-opus-5-5", thinking: "high" });
+		expect(stored()[0]).not.toHaveProperty("fast");
 	});
 
 	it("keeps the label of the model a running turn started on when the model is switched", async () => {
@@ -419,16 +511,25 @@ describe("overseer thread control", () => {
 		]);
 	});
 
-	it("closes a FORCA thread: abort, ctl close with the overseer id, wait, close the tab", async () => {
-		const run = fakeRunner([
-			{ match: (c) => c.command === "forca", result: { stdout: JSON.stringify({ ok: true, result: {} }) } },
-		]);
+	it("loads a legacy terminal-tab record as external and closes it through the hub with the overseer id", async () => {
 		const launcher = join(agentDir, "overseer", "launch", `${THREAD_ID}.sh`);
-		const { hub, m } = await withThreads(
-			[record("api", THREAD_ID, { backend: "forca", terminal: "term_api", launcher })],
-			[summary({ sessionId: THREAD_ID, status: "working", lastActivityAt: 1_000_000, overseer: MINE })],
-			{ run },
+		mkdirSync(join(agentDir, "overseer", "launch"), { recursive: true });
+		writeFileSync(launcher, "#!/bin/sh\n");
+		// As written by an older overseer, before threads were always headless.
+		writeFileSync(
+			registryPath(agentDir, OVERSEER),
+			JSON.stringify({
+				version: 1,
+				overseerSessionId: OVERSEER,
+				threads: [{ ...record("api", THREAD_ID), backend: "forca", terminal: "term_api", launcher }],
+			}),
 		);
+		const run = fakeRunner();
+		const hub = new FakeHub();
+		hub.sessions = [summary({ sessionId: THREAD_ID, status: "working", lastActivityAt: 1_000_000, overseer: MINE })];
+		const m = await mount(hub, { run });
+		const board = await m.call({ action: "list" });
+		expect(board.text.split("\n")[1]).toMatch(/^api +0190bbbb +external +working /);
 		hub.handlers["session.close"] = () => {
 			hub.sessions = [];
 			return {};
@@ -439,24 +540,33 @@ describe("overseer thread control", () => {
 			"session.close",
 		]);
 		expect(hub.ops("session.close")[0]).toMatchObject({ sessionId: THREAD_ID, overseer: OVERSEER });
-		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
-			["forca", "terminal", "close", "--terminal", "term_api", "--tab", "--json"],
-		]);
+		expect(run.calls).toEqual([]);
 		expect(result.text).toBe(
-			`Closed "api": aborted its turn; session closed; FORCA tab term_api closed. Resume it later with overseer {action:"resume", target:"${THREAD_ID}"}.`,
+			`Closed "api": aborted its turn; session closed. Resume it later with overseer {action:"resume", target:"${THREAD_ID}"}.`,
 		);
-		expect(stored()[0]).toMatchObject({ state: "closed" });
-		// The launch files and the tab are gone: the record forgets them.
-		expect(stored()[0]).not.toHaveProperty("launcher");
-		expect(stored()[0]).not.toHaveProperty("terminal");
+		const closed = stored()[0];
+		expect(closed).toMatchObject({ state: "closed", backend: "external" });
+		expect(closed).not.toHaveProperty("terminal");
+		expect(closed).not.toHaveProperty("launcher");
+		expect(existsSync(launcher)).toBe(false);
 		expect(m.statuses.at(-1)).toBeUndefined();
 	});
 
-	it("keeps only a tab that could not be closed on the closed record", async () => {
-		const run = fakeRunner([{ match: (c) => c.command === "forca", result: { code: 1, stderr: "runtime offline" } }]);
+	it("keeps only a tmux session that could not be killed on the closed record", async () => {
+		const run = fakeRunner([
+			{ match: (c) => c.command === "tmux", result: { code: 1, stderr: "permission denied" } },
+		]);
 		const launcher = join(agentDir, "overseer", "launch", `${THREAD_ID}.sh`);
 		const { hub, m } = await withThreads(
-			[record("api", THREAD_ID, { backend: "forca", terminal: "term_api", launcher, turnModel: "x/y:low" })],
+			[
+				record("api", THREAD_ID, {
+					backend: "tmux",
+					tmuxSession: "phi-api",
+					tmuxSocket: "phi-overseer",
+					launcher,
+					turnModel: "x/y:low",
+				}),
+			],
 			[summary({ sessionId: THREAD_ID, overseer: MINE })],
 			{ run },
 		);
@@ -465,9 +575,9 @@ describe("overseer thread control", () => {
 			return {};
 		};
 		const result = await m.call({ action: "close", target: "api" });
-		expect(result.text).toContain("session closed; FORCA tab close failed: runtime offline");
+		expect(result.text).toContain("session closed; tmux kill failed: permission denied");
 		const closed = stored()[0];
-		expect(closed).toMatchObject({ state: "closed", terminal: "term_api" });
+		expect(closed).toMatchObject({ state: "closed", tmuxSession: "phi-api", tmuxSocket: "phi-overseer" });
 		expect(closed).not.toHaveProperty("launcher");
 		expect(closed).not.toHaveProperty("turnModel");
 	});
@@ -646,10 +756,8 @@ describe("overseer thread control", () => {
 		expect(none.text).not.toContain("hub");
 	});
 
-	it("resumes a closed thread headless with its env and model", async () => {
-		const run = fakeRunner([
-			{ match: (c) => c.command === "forca", result: { stdout: JSON.stringify({ ok: true, result: {} }) } },
-		]);
+	it("resumes a closed thread headless with its env, model and fast mode", async () => {
+		const run = fakeRunner();
 		const launch = join(agentDir, "overseer", "launch");
 		mkdirSync(launch, { recursive: true });
 		writeFileSync(join(launch, `${THREAD_ID}.sh`), "#!/bin/sh\n");
@@ -657,9 +765,10 @@ describe("overseer thread control", () => {
 			[
 				record("api", THREAD_ID, {
 					state: "closed",
-					backend: "forca",
-					terminal: "term_api",
+					backend: "tmux",
 					tmuxSession: "phi-api",
+					tmuxSocket: "phi-overseer",
+					fast: true,
 					launcher: join(launch, `${THREAD_ID}.sh`),
 					model: "exowatt/luna",
 					thinking: "max",
@@ -677,33 +786,32 @@ describe("overseer thread control", () => {
 			provider: "exowatt",
 			modelId: "luna",
 			thinkingLevel: "max",
+			serviceTier: "fast",
 			env: {
 				PHI_OVERSEER_SESSION_ID: OVERSEER,
 				PHI_OVERSEER_THREAD: "api",
 				PHI_SUBAGENT_MODEL_DEFAULT: "exowatt/luna:max",
 			},
 		});
-		expect(result.text).toContain(`Resumed "api" (${THREAD_ID}) headless (pid 99)`);
-		expect(result.text).toContain("its old FORCA tab term_api was closed");
-		// The old tab (unique handle) is closed once; a tmux name may be another thread's now: never killed.
-		expect(run.calls.map((c) => [c.command, ...c.args])).toEqual([
-			["forca", "terminal", "close", "--terminal", "term_api", "--tab", "--json"],
-		]);
+		expect(result.text).toContain(`Resumed "api" (${THREAD_ID}) headless (pid 99) · ↯ fast in /tmp.`);
+		// A tmux name may be another thread's now: never killed.
+		expect(run.calls).toEqual([]);
 		const resumed = stored()[0];
-		expect(resumed).toMatchObject({ state: "running", backend: "headless", pid: 99 });
-		expect(resumed.terminal).toBeUndefined();
+		expect(resumed).toMatchObject({ state: "running", backend: "headless", pid: 99, fast: true });
 		expect(resumed.tmuxSession).toBeUndefined();
+		expect(resumed.tmuxSocket).toBeUndefined();
 		expect(resumed.launcher).toBeUndefined();
 		expect(existsSync(join(launch, `${THREAD_ID}.sh`))).toBe(false);
 
 		// A later close acts on the headless session only: no stale tab or tmux kill.
 		hub.sessions = [summary({ sessionId: THREAD_ID, kind: "headless", overseer: MINE })];
 		const closed = await m.call({ action: "close", target: "api" });
-		expect(closed.text).not.toMatch(/FORCA|tmux/);
-		expect(run.calls).toHaveLength(1);
+		expect(closed.text).not.toMatch(/tmux/);
+		expect(run.calls).toEqual([]);
 		hub.sessions = [];
 		await m.call({ action: "resume", target: "api" });
-		expect(run.calls).toHaveLength(1);
+		expect(hub.ops("session.resume")[1]).toMatchObject({ serviceTier: "fast" });
+		expect(run.calls).toEqual([]);
 
 		hub.sessions = [summary({ sessionId: THREAD_ID })];
 		await expect(m.call({ action: "resume", target: "api" })).rejects.toThrow(/is live already/);

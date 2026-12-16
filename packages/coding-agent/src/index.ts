@@ -153,6 +153,7 @@ export type {
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
+	ServiceTierSelectEvent,
 	SessionBeforeAutoCompactEvent,
 	SessionBeforeCompactEvent,
 	SessionBeforeCompactResult,

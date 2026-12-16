@@ -285,22 +285,24 @@ directory: the allowed roots (`--allow-root`) apply to the phone only.
 | Op | Fields | Reply `data` |
 |---|---|---|
 | `sessions.list` | `subagents?` | `{ sessions }`, most recently active first. Subagent threads only with `subagents: true`. |
-| `session.spawn` | `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `name?`, `appendSystemPrompt?`, `env?` | `{ sessionId, cwd, pid? }`, once the new session has registered. |
+| `session.spawn` | `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `name?`, `appendSystemPrompt?`, `env?`, `serviceTier?` (`default`, `fast`) | `{ sessionId, cwd, pid? }`, once the new session has registered. |
 | `session.prompt` | `sessionId`, `text`, `mode?` (`auto`, `steer`, `followUp`; default `auto`) | `{}` once the session accepted it. |
 | `session.abort` | `sessionId` | `{}` |
 | `session.setModel` | `sessionId`, `provider`, `modelId` | `{}` |
 | `session.setThinking` | `sessionId`, `level` | `{}` |
+| `session.setServiceTier` | `sessionId`, `tier` (`default`, `fast`) | `{ serviceTier, fastSupported }`; `bad_request` for `fast` on a model without a fast tier. |
 | `session.snapshot` | `sessionId`, `limit?` (default 120, at most 500) | `{ items, hasMore, state, summary }`: the live transcript tail, the session's state and its summary. |
 | `session.history` | `sessionId`, `before` (an item id), `limit?` (default 120, at most 500) | `{ items, hasMore }`: live items before `before`. |
 | `session.transcript` | `sessionId`, `before?`, `limit?` (default 120, at most 500) | `{ items, hasMore }` of any stored session, live or not. |
-| `session.resume` | `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `env?` | `{ sessionId, cwd, pid?, cwdFallback? }`, once the session is live. |
+| `session.resume` | `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `env?`, `serviceTier?` | `{ sessionId, cwd, pid?, cwdFallback? }`, once the session is live. |
 | `session.close` | `sessionId`, `overseer?` | `{}` |
 | `overseer.board` | `sessionId` (the overseer) | `{ sessionId, name?, threads }`: its threads, registry and live merged, as the app's `overseer.board` ([remote-protocol.md](remote-protocol.md), "Overseers"). `not_found` for an unknown overseer, `internal` for an unreadable registry file. |
 
 The `status`, `pair.create`, `devices.list`, `devices.revoke`, `push.test` and `shutdown` ops of the
 `phi remote` commands use the same wire.
 
-**`session.spawn`** starts a headless `phi --mode rpc`, as a phone spawn does: the same executable,
+**`session.spawn`** always starts a headless `phi --mode rpc` (a phone spawn opens a FORCA tab instead
+when FORCA runs on the computer; [remote-protocol.md](remote-protocol.md)): the same executable,
 no shell, the model checked against the model registry, `thinkingLevel` passed as `--thinking`.
 `cwd` is absolute or `~/...`, must exist and be a directory, and has its symlinks resolved; the
 session runs in that real path, which the reply returns as `cwd`. `name` becomes `--name` (one line,

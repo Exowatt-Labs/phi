@@ -8,7 +8,7 @@
  *   environment alone, plus the time of the last `[overseer …]` message seen in this session.
  *
  * Gate: an interactive terminal context (`ctx.mode === "tui"`, `ctx.hasUI`) — any phi terminal,
- * with or without `PI_TUI_MODE`. RPC (FORCA's embedded chat, the phone, headless threads), print and
+ * with or without `PI_TUI_MODE`. RPC (an app's embedded chat, the phone, headless threads), print and
  * JSON modes never get either widget; they keep the footer status and `/threads` exactly as before.
  */
 
