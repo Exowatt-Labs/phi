@@ -90,6 +90,12 @@ Like Pi's icon it has no brand colour: fill `#F5F5F5` on dark backgrounds and `#
 ones. Where the background is unknown (favicon, Windows icon), the φ sits in a `#0F0F0F` rounded
 tile.
 
+### Licensing
+
+The φ mark was created by Collin Rijock at Exowatt and is licensed under
+Apache-2.0. The upstream `clankolas.png` artwork by Mario Zechner remains under
+its original MIT license; the notice is retained in `LICENSE-MIT`.
+
 In the terminal it is 5 cells × 3 lines of half blocks:
 
 ```
