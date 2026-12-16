@@ -232,6 +232,24 @@ describe("RPC contract with P3 Code", () => {
 		}
 	});
 
+	it("get_state carries leafId so P3 can resume without a full get_entries", async () => {
+		const host = await startHost();
+		try {
+			// Empty session: no leaf yet.
+			expect((await host.request({ type: "get_state" })).data.leafId).toBeNull();
+
+			host.send({ type: "prompt", message: "hello" });
+			await settled();
+
+			const state = (await host.request({ type: "get_state" })).data;
+			const entries = await host.request({ type: "get_entries" });
+			expect(typeof state.leafId).toBe("string");
+			expect(state.leafId).toBe(entries.data.leafId);
+		} finally {
+			await host.cleanup();
+		}
+	});
+
 	it("get_available_models lists provider, id, contextWindow, reasoning and phi's level/tier decorations", async () => {
 		const host = await startHost();
 		try {
