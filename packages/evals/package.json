@@ -2,6 +2,7 @@
 	"name": "@earendil-works/pi-evals",
 	"version": "1.4.0-exo.48",
 	"private": true,
+	"license": "Apache-2.0",
 	"type": "module",
 	"scripts": {
 		"clean": "shx rm -rf .eval",

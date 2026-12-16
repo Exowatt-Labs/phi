@@ -1,5 +1,11 @@
 # Development Rules
 
+## License
+
+The phi project is licensed under Apache-2.0. Preserve upstream Pi's MIT copyright and
+permission notice in `LICENSE-MIT`; `NOTICE` records the derivation. Do not change third-party
+license notices or historical upstream changelogs as part of license updates.
+
 ## Conversational Style
 
 - Keep answers short and concise

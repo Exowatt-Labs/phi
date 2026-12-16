@@ -9,6 +9,12 @@ somebody else's code. It is not.
 [earendil-works/pi](https://github.com/earendil-works/pi), it is the source of
 the binary the whole team installs, and we change it when it needs changing.
 
+### License
+
+The phi project is licensed under Apache-2.0. The upstream Pi copyright and permission
+notice remains in `LICENSE-MIT` and continues to apply to the portions taken from upstream;
+`NOTICE` records the derivation.
+
 The practical consequences, in order of how often they get forgotten:
 
 1. **A problem in phi's own behavior is a phi change.** If the transcript is too

@@ -1995,4 +1995,4 @@ Add an entry to `packages/ai/CHANGELOG.md` under `## [Unreleased]`:
 
 ## License
 
-MIT
+Apache-2.0

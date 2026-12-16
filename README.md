@@ -200,7 +200,7 @@ I regularly publish my own `pi-mono` work sessions here:
 
 ## License
 
-MIT
+Apache-2.0. See [NOTICE](NOTICE) for upstream attribution and [LICENSE-MIT](LICENSE-MIT) for the retained upstream notice.
 
 <p align="center">
   <a href="https://pi.dev">pi.dev</a> domain graciously donated by

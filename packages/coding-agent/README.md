@@ -95,4 +95,4 @@ Read [CONTRIBUTING.md](https://github.com/earendil-works/pi/blob/main/CONTRIBUTI
 
 ## License
 
-MIT
+Apache-2.0

@@ -164,7 +164,7 @@ stdenv.mkDerivation {
   meta = {
     description = packageJson.description;
     homepage = "https://pi.dev";
-    license = lib.licenses.mit;
+    license = lib.licenses.asl20;
     mainProgram = "pi";
     platforms = [
       "aarch64-darwin"

@@ -873,4 +873,4 @@ Benchmarks: `npm run bench:storage`, `npm run bench:storage:memory`, `npm run be
 
 ## License
 
-MIT
+Apache-2.0
