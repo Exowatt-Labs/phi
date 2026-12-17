@@ -1,6 +1,6 @@
 import { zstdDecompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { streamSimple } from "../src/api/openai-codex-responses.ts";
+import { resolveCodexServiceTier, streamSimple } from "../src/api/openai-codex-responses.ts";
 import type { Model, ServiceTier } from "../src/types.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
@@ -63,6 +63,23 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+describe("resolveCodexServiceTier", () => {
+	it.each([
+		["fast", "default", "fast"],
+		["fast", "auto", "fast"],
+		["fast", undefined, "fast"],
+		["fast", "priority", "fast"],
+		["priority", "default", "priority"],
+		["flex", "default", "flex"],
+		["fast", "flex", "flex"],
+		["default", "default", "default"],
+		[undefined, "default", "default"],
+		[undefined, undefined, undefined],
+	] as const)("request %s + echo %s resolves to %s", (request, echo, expected) => {
+		expect(resolveCodexServiceTier(echo, request)).toBe(expected);
+	});
+});
+
 describe("Codex Fast mode", () => {
 	it.each(["gpt-6-astra", "gpt-6.1-sol", "gpt-6-luna"])("forwards the simple Fast option for %s", async (id) => {
 		const { fetch, payloads } = captureFetch("fast");
@@ -102,8 +119,23 @@ describe("Codex Fast mode", () => {
 		expect(result.speed).toBe("fast");
 		expect(result.usage.cost.total).toBeCloseTo(0.004);
 	});
-	it("honors a provider downgrade to standard speed and price", async () => {
-		const { fetch, payloads } = captureFetch("default");
+	it.each(["default", "auto"])(
+		"trusts the request over Codex's %s echo (the backend never echoes priority)",
+		async (responseTier) => {
+			const { fetch, payloads } = captureFetch(responseTier);
+			const result = await streamSimple(model("gpt-6.3-astra"), context, {
+				apiKey,
+				transport: "sse",
+				fetch,
+				serviceTier: "fast",
+			}).result();
+			expect(payloads[0].service_tier).toBe("priority");
+			expect(result.speed).toBe("fast");
+			expect(result.usage.cost.total).toBeCloseTo(0.004);
+		},
+	);
+	it("honors an explicit different tier in the echo", async () => {
+		const { fetch } = captureFetch("flex");
 		const result = await streamSimple(model(), context, {
 			apiKey,
 			transport: "sse",
@@ -111,8 +143,13 @@ describe("Codex Fast mode", () => {
 			serviceTier: "fast",
 		}).result();
 		expect(result.speed).toBe("standard");
+		expect(result.usage.cost.total).toBeCloseTo(0.001);
+	});
+	it("bills a standard request at the standard rate without a speed claim", async () => {
+		const { fetch } = captureFetch("default");
+		const result = await streamSimple(model(), context, { apiKey, transport: "sse", fetch }).result();
+		expect(result.speed).toBeUndefined();
 		expect(result.usage.cost.total).toBeCloseTo(0.002);
-		expect(payloads[0].service_tier).toBe("priority");
 	});
 	it.each(["default", "flex", undefined] satisfies (ServiceTier | undefined)[])(
 		"preserves simple %s requests",
@@ -134,7 +171,7 @@ describe("Codex Fast mode", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("Fast mode is not available for your account");
 	});
-	it("forwards Fast through WebSocket response.create", async () => {
+	it.each(["fast", "default"])("forwards Fast through WebSocket response.create (echo %s)", async (echo) => {
 		const sent: Record<string, unknown>[] = [];
 		class Socket {
 			listeners = new Map<string, Set<(event: unknown) => void>>();
@@ -154,7 +191,7 @@ describe("Codex Fast mode", () => {
 			}
 			send(json: string) {
 				sent.push(JSON.parse(json) as Record<string, unknown>);
-				queueMicrotask(() => this.emit("message", { data: JSON.stringify(completion("fast")) }));
+				queueMicrotask(() => this.emit("message", { data: JSON.stringify(completion(echo)) }));
 			}
 			close() {}
 		}

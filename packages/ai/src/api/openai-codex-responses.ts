@@ -587,9 +587,10 @@ function buildRequestBody(
 	}
 
 	if (options?.serviceTier !== undefined) {
-		// The ChatGPT Codex endpoint uses the priority wire name for Fast mode.
-		// Keep the logical option unchanged so an explicit default response is
-		// still accounted for as a downgrade rather than a legacy priority echo.
+		// The ChatGPT Codex endpoint uses the priority wire name for Fast mode
+		// ("fast" is rejected with HTTP 400). Its response echo is not
+		// trustworthy (it reports "default" even when it served priority), so
+		// resolveCodexServiceTier() accounts the turn at the requested tier.
 		body.service_tier = options.serviceTier === "fast" ? "priority" : options.serviceTier;
 	}
 
@@ -652,14 +653,31 @@ function applyServiceTierPricing(
 	usage.cost.total = usage.cost.input + usage.cost.output + usage.cost.cacheRead + usage.cost.cacheWrite;
 }
 
-function resolveCodexServiceTier(
+/**
+ * Resolve the tier a Codex turn was actually served at.
+ *
+ * The ChatGPT Codex backend always echoes `service_tier: "default"` in
+ * `response.completed` (and `"auto"` while in progress), even when it applied
+ * the requested priority tier: the official Codex CLI sees the same echo, and
+ * priority turns measurably run faster. So a `default`/`auto`/missing echo for a
+ * non-default request means "served as requested". An unavailable tier is
+ * refused with an HTTP error instead, which stays an error. Only another
+ * explicit tier in the echo (e.g. `flex` for a fast request) overrides the
+ * request. This is Codex-only; the platform Responses API echo is trustworthy.
+ */
+export function resolveCodexServiceTier(
 	responseServiceTier: OpenAIResponsesServiceTier | undefined,
 	requestServiceTier: OpenAIResponsesServiceTier | undefined,
 ): OpenAIResponsesServiceTier | undefined {
 	if (requestServiceTier === "fast" && responseServiceTier === "priority") {
 		return "fast";
 	}
-	if (responseServiceTier === "default" && (requestServiceTier === "flex" || requestServiceTier === "priority")) {
+	if (
+		(responseServiceTier === undefined || responseServiceTier === "default" || responseServiceTier === "auto") &&
+		requestServiceTier !== undefined &&
+		requestServiceTier !== "default" &&
+		requestServiceTier !== "auto"
+	) {
 		return requestServiceTier;
 	}
 	return responseServiceTier ?? requestServiceTier;
