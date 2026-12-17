@@ -162,6 +162,80 @@ describe("subagent JSONL control channel", () => {
 	});
 });
 
+describe("subagent fast mode over the runner", () => {
+	const argvChild = fakeChild(
+		`${emit}process.stdin.resume();process.stdin.on('end',()=>process.exit(0));emit({type:'message_end',message:{role:'assistant',content:[{type:'text',text:JSON.stringify(process.argv.slice(1))}]}});emit({type:'agent_settled'});`,
+	);
+
+	it("passes --service-tier fast to the child only when fast is true", async () => {
+		const fast = makeRun();
+		await executeRun({
+			defaultCwd: process.cwd(),
+			run: fast,
+			groupUsage: newUsage(),
+			onChange() {},
+			modelArg: "openai-codex/gpt-6.3-astra",
+			fast: true,
+			invocation: argvChild,
+		});
+		expect(fast.status).toBe("done");
+		const fastArgs: string[] = JSON.parse(fast.finalText);
+		const tierAt = fastArgs.indexOf("--service-tier");
+		expect(tierAt).toBeGreaterThan(-1);
+		expect(fastArgs[tierAt + 1]).toBe("fast");
+		expect(fastArgs.indexOf("--model")).toBeLessThan(tierAt);
+		expect(fast.fast).toBe(true);
+
+		for (const value of [false, undefined]) {
+			const plain = makeRun();
+			await executeRun({
+				defaultCwd: process.cwd(),
+				run: plain,
+				groupUsage: newUsage(),
+				onChange() {},
+				modelArg: "openai-codex/gpt-6.3-astra",
+				fast: value,
+				invocation: argvChild,
+			});
+			expect(plain.status).toBe("done");
+			expect(JSON.parse(plain.finalText)).not.toContain("--service-tier");
+			expect(plain.fast).toBeUndefined();
+		}
+	});
+
+	it("writes set_fast_mode as one JSONL command and records the child's tier and served speed", async () => {
+		const run = makeRun();
+		let accepted: boolean | undefined;
+		await executeRun({
+			defaultCwd: process.cwd(),
+			run,
+			groupUsage: newUsage(),
+			onControlReady(handle) {
+				accepted = handle.send({ type: "set_fast_mode", enabled: true });
+			},
+			onChange() {},
+			invocation: fakeChild(`${emit}
+				process.stdin.setEncoding('utf8');let buffer='';process.stdin.on('data',chunk=>{buffer+=chunk;if(!buffer.endsWith('\\n'))return;const line=buffer.trim();emit({type:'service_tier_changed',tier:JSON.parse(line).enabled?'fast':'default'});emit({type:'agent_start'});emit({type:'message_end',message:{role:'assistant',speed:'fast',content:[{type:'text',text:line}]}});emit({type:'agent_settled'});});process.stdin.on('end',()=>process.exit(0));emit({type:'agent_start'});`),
+		});
+		expect(accepted).toBe(true);
+		expect(run.status).toBe("done");
+		expect(JSON.parse(run.finalText)).toEqual({ type: "set_fast_mode", enabled: true });
+		expect(run.fast).toBe(true);
+		expect(run.speed).toBe("fast");
+	}, 6_000);
+
+	it("shows the fast badge on the board row and status line, flagging a standard-speed downgrade", () => {
+		initTheme("dark");
+		const now = 1_000_000;
+		const run = makeRun({ status: "running", startedAt: now - 5000, modelLabel: "gpt-6.3-astra", fast: true });
+		expect(stripAnsi(buildRunRow(run, theme, now))).toContain("gpt-6.3-astra · ↯ fast");
+		expect(buildStatusText([run], now)).toContain("gpt-6.3-astra · ↯ fast");
+		run.speed = "standard";
+		expect(buildStatusText([run], now)).toContain("↯ fast (served standard)");
+		expect(stripAnsi(buildRunRow(makeRun({ status: "running", modelLabel: "x" }), theme, now))).not.toContain("fast");
+	});
+});
+
 describe("child message_parent tool", () => {
 	afterEach(() => vi.unstubAllEnvs());
 	type ChildTool = {

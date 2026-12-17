@@ -135,6 +135,13 @@ export interface SubagentRunSnapshot {
 	/** Short display label, e.g. "luna:max" or "opus-4-5". */
 	modelLabel?: string;
 	thinkingLevel?: string;
+	/**
+	 * Fast mode (the `/fast` service tier) asked of the child: set at spawn (`--service-tier fast`),
+	 * flipped live by action "fast", and confirmed by the child's `service_tier_changed` events.
+	 */
+	fast?: boolean;
+	/** Speed the provider reported for the child's latest response ("standard" in fast mode = downgraded). */
+	speed?: "standard" | "fast";
 	/** Context window of the resolved model, for ctx% display. */
 	contextWindow?: number;
 	cwd?: string;

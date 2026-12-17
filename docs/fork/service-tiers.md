@@ -32,7 +32,9 @@ Claude Code's `/fast`, with one deliberate difference: **it is session-scoped.**
 recorded in the session file (so `/resume`, `/fork`, and `/clone` keep it) but is never written
 to `settings.json`, so it cannot leak into the fresh `phi` processes the `subagent` tool spawns or
 into tomorrow's session. If you want fast mode always on, use `--service-tier fast` or
-`/settings → Service tier`; `/fast off` still wins over both for the current session.
+`/settings → Service tier`; `/fast off` still wins over both for the current session. Subagents
+get fast mode explicitly: `fast: true` on the `subagent` tool, or `action: "fast"` for a running
+child (see [Subagents](subagents.md#fast-mode)).
 
 The footer says what will actually happen:
 

@@ -6,7 +6,10 @@ import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 const fake = vi.hoisted(() => ({
 	commands: [] as unknown[],
 	finish: undefined as (() => void) | undefined,
+	finishers: [] as Array<() => void>,
 	run: undefined as SubagentRunSnapshot | undefined,
+	launches: [] as Array<{ name: string; fast: boolean | undefined; modelArg: string | undefined }>,
+	sent: [] as Array<{ name: string; command: unknown }>,
 }));
 
 vi.mock("../src/extensions/subagents/runner.ts", async (importOriginal) => {
@@ -15,17 +18,20 @@ vi.mock("../src/extensions/subagents/runner.ts", async (importOriginal) => {
 		...actual,
 		async executeRun(options: Parameters<typeof actual.executeRun>[0]) {
 			fake.run = options.run;
+			fake.launches.push({ name: options.run.name, fast: options.fast, modelArg: options.modelArg });
 			options.run.status = "running";
 			options.run.turnState = "mid-turn";
 			options.onControlReady?.({
 				send(command) {
 					fake.commands.push(command);
+					fake.sent.push({ name: options.run.name, command });
 					return true;
 				},
 			});
 			options.onChange();
 			await new Promise<void>((resolve) => {
 				fake.finish = resolve;
+				fake.finishers.push(resolve);
 			});
 			options.run.status = "done";
 			options.run.turnState = "idle-awaiting-close";
@@ -36,7 +42,32 @@ vi.mock("../src/extensions/subagents/runner.ts", async (importOriginal) => {
 
 import subagentsExtension from "../src/extensions/subagents/index.ts";
 
-function setup() {
+const FAST_MODELS = [
+	{
+		provider: "anthropic",
+		id: "claude-opus-5-5",
+		api: "anthropic-messages",
+		contextWindow: 1_000_000,
+		reasoning: true,
+	},
+	{
+		provider: "anthropic",
+		id: "claude-sonnet-5-5",
+		api: "anthropic-messages",
+		contextWindow: 1_000_000,
+		reasoning: true,
+	},
+	{
+		provider: "openai-codex",
+		id: "gpt-6.3-astra",
+		api: "openai-codex-responses",
+		baseUrl: "https://chatgpt.com/backend-api",
+		contextWindow: 400_000,
+		reasoning: true,
+	},
+];
+
+function setup(models: unknown[] = []) {
 	vi.stubEnv("PI_SUBAGENT_ID", "");
 	initTheme("dark");
 	let tool:
@@ -65,7 +96,7 @@ function setup() {
 		ui,
 		model: undefined,
 		thinkingLevel: undefined,
-		modelRegistry: { getAvailable: () => [] },
+		modelRegistry: { getAvailable: () => models },
 		sessionManager: { getSessionId: () => "parent", getBranch: () => [] },
 	};
 	const pi = {
@@ -88,10 +119,13 @@ function setup() {
 
 describe("subagent action:message", () => {
 	afterEach(() => {
-		fake.finish?.();
+		for (const finish of fake.finishers) finish();
+		fake.finishers.length = 0;
 		fake.finish = undefined;
 		fake.run = undefined;
 		fake.commands.length = 0;
+		fake.launches.length = 0;
+		fake.sent.length = 0;
 		vi.unstubAllEnvs();
 	});
 
@@ -146,6 +180,131 @@ describe("subagent action:message", () => {
 			const delivered = await execute({ action: "message", target: "worker", message: "Extra", mode: "follow_up" });
 			expect(delivered.content[0].text).toBe("delivered to worker (starts a new turn — it was idle)");
 			expect(fake.commands[0]).toEqual({ type: "follow_up", message: "[message from your parent agent] Extra" });
+		} finally {
+			shutdown();
+		}
+	});
+});
+
+describe("subagent fast mode", () => {
+	afterEach(() => {
+		for (const finish of fake.finishers) finish();
+		fake.finishers.length = 0;
+		fake.finish = undefined;
+		fake.run = undefined;
+		fake.commands.length = 0;
+		fake.launches.length = 0;
+		fake.sent.length = 0;
+		vi.unstubAllEnvs();
+	});
+
+	it("starts only the tasks that ask for it in fast mode; a top-level fast is the default", async () => {
+		const { tool, ctx, shutdown } = setup(FAST_MODELS);
+		let call = 0;
+		const execute = (params: Record<string, unknown>) =>
+			tool.execute(`fast-1-${++call}`, params, undefined, undefined, ctx);
+		try {
+			const single = await execute({
+				task: "work",
+				name: "solo",
+				model: "openai-codex/gpt-6.3-astra",
+				fast: true,
+				background: true,
+			});
+			expect(single.content[0].text).toContain("Launched 1 subagent");
+			await execute({
+				background: true,
+				fast: true,
+				tasks: [
+					{ task: "a", name: "a", model: "anthropic/claude-opus-5-5:high" },
+					{ task: "b", name: "b", model: "anthropic/claude-opus-5-5:high", fast: false },
+				],
+			});
+			await execute({ task: "plain", name: "plain", model: "anthropic/claude-opus-5-5", background: true });
+			await vi.waitFor(() => expect(fake.launches).toHaveLength(4));
+			const byName = Object.fromEntries(fake.launches.map((launch) => [launch.name, launch.fast]));
+			expect(byName).toEqual({ solo: true, a: true, b: false, plain: false });
+			const status = await execute({ action: "status" });
+			expect(status.content[0].text).toMatch(/solo \[running\] · gpt-6\.3-astra · ↯ fast/);
+			expect(status.content[0].text).not.toMatch(/plain \[running\][^\n]*fast/);
+		} finally {
+			shutdown();
+		}
+	});
+
+	it("refuses fast for a model without a fast tier before anything spawns", async () => {
+		const { tool, ctx, shutdown } = setup(FAST_MODELS);
+		try {
+			const result = await tool.execute(
+				"fast-2",
+				{ task: "work", model: "anthropic/claude-sonnet-5-5", fast: true, background: true },
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(result.content[0].text).toContain("anthropic/claude-sonnet-5-5 has no fast mode");
+			expect(fake.launches).toHaveLength(0);
+		} finally {
+			shutdown();
+		}
+	});
+
+	it('action:"fast" sends set_fast_mode to one run or to all, and validates its arguments', async () => {
+		const { tool, ctx, shutdown } = setup(FAST_MODELS);
+		const execute = (params: Record<string, unknown>) => tool.execute("fast-3", params, undefined, undefined, ctx);
+		try {
+			await execute({
+				background: true,
+				tasks: [
+					{ task: "a", name: "codex", model: "openai-codex/gpt-6.3-astra" },
+					{ task: "b", name: "sonnet", model: "anthropic/claude-sonnet-5-5" },
+				],
+			});
+			await vi.waitFor(() => expect(fake.launches).toHaveLength(2));
+
+			const missingValue = await execute({ action: "fast", target: "codex" });
+			expect(missingValue.content[0].text).toBe(
+				'action:"fast" requires "fast": true (fast mode on) or false (off).',
+			);
+			const missingTarget = await execute({ action: "fast", fast: true });
+			expect(missingTarget.content[0].text).toContain('or "all"');
+			expect(fake.sent).toHaveLength(0);
+
+			const on = await execute({ action: "fast", target: "codex", fast: true });
+			expect(on.content[0].text).toContain("Fast mode on for codex: applies from its next model request");
+			expect(fake.sent).toEqual([{ name: "codex", command: { type: "set_fast_mode", enabled: true } }]);
+
+			const refused = await execute({ action: "fast", target: "sonnet", fast: true });
+			expect(refused.content[0].text).toContain("Skipped: sonnet (anthropic/claude-sonnet-5-5 has no fast mode)");
+			expect(fake.sent).toHaveLength(1);
+
+			const allOff = await execute({ action: "fast", target: "all", fast: false });
+			expect(allOff.content[0].text).toContain("Fast mode off for codex, sonnet");
+			expect(fake.sent.slice(1)).toEqual([
+				{ name: "codex", command: { type: "set_fast_mode", enabled: false } },
+				{ name: "sonnet", command: { type: "set_fast_mode", enabled: false } },
+			]);
+
+			const allOn = await execute({ action: "fast", target: "ALL", fast: true });
+			expect(allOn.content[0].text).toContain("Fast mode on for codex:");
+			expect(allOn.content[0].text).toContain("Skipped: sonnet");
+			expect(fake.sent.at(-1)).toEqual({ name: "codex", command: { type: "set_fast_mode", enabled: true } });
+		} finally {
+			shutdown();
+		}
+	});
+
+	it('action:"fast" with target "all" and nothing running says so', async () => {
+		const { tool, ctx, shutdown } = setup(FAST_MODELS);
+		try {
+			const result = await tool.execute(
+				"fast-4",
+				{ action: "fast", target: "all", fast: true },
+				undefined,
+				undefined,
+				ctx,
+			);
+			expect(result.content[0].text).toContain("No subagents are running");
 		} finally {
 			shutdown();
 		}

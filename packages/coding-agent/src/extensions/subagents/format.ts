@@ -75,6 +75,18 @@ export function shortModelLabel(model: string | undefined, thinkingLevel?: strin
 	return base;
 }
 
+/** Same badge the overseer board uses for a thread in fast mode. */
+export const SUBAGENT_FAST_BADGE = "↯ fast";
+
+/**
+ * Fast-mode badge for a run (undefined at the standard tier). A fast run whose
+ * latest response came back at standard speed was downgraded by the provider.
+ */
+export function fastBadge(run: SubagentRunSnapshot): string | undefined {
+	if (!run.fast) return undefined;
+	return run.speed === "standard" ? `${SUBAGENT_FAST_BADGE} (served standard)` : SUBAGENT_FAST_BADGE;
+}
+
 function modelIdentifiersMatch(requested: string | undefined, served: string): boolean {
 	if (!requested) return false;
 	return requested === served || requested.endsWith(`/${served}`);

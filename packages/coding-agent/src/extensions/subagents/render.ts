@@ -11,11 +11,13 @@ import { getMarkdownTheme, type Theme } from "../../modes/interactive/theme/them
 import {
 	aggregateUsage,
 	contextPercent,
+	fastBadge,
 	formatCost,
 	formatDuration,
 	formatTokens,
 	formatUsageSummary,
 	runElapsedMs,
+	SUBAGENT_FAST_BADGE,
 	statusGlyph,
 	subagentDiagnostics,
 	truncateText,
@@ -58,6 +60,8 @@ export function buildRunRow(
 
 	const stats: string[] = [];
 	if (run.modelLabel || run.model) stats.push(run.modelLabel ?? (run.model as string));
+	const fast = fastBadge(run);
+	if (fast) stats.push(fast);
 	if (run.startedAt !== undefined) stats.push(formatDuration(runElapsedMs(run, now)));
 	if (run.usage.turns > 0) stats.push(`${run.usage.turns}t`);
 	if (run.usage.toolCalls > 0) stats.push(`⚒${run.usage.toolCalls}`);
@@ -152,22 +156,32 @@ export function fitSubagentLines(lines: string[], width: number): string[] {
 	return lines.map((line) => truncateToWidth(line, safeWidth, "…"));
 }
 
+interface SubagentCallTask {
+	agent?: string;
+	model?: string;
+	name?: string;
+	fast?: boolean;
+	task: string;
+}
+
 interface SubagentCallArgs {
-	action?: "run" | "status" | "kill" | "message";
+	action?: "run" | "status" | "kill" | "message" | "fast";
 	target?: string;
 	message?: string;
 	agent?: string;
 	model?: string;
 	name?: string;
+	fast?: boolean;
 	task?: string;
-	tasks?: { agent?: string; model?: string; name?: string; task: string }[];
-	chain?: { agent?: string; model?: string; name?: string; task: string }[];
+	tasks?: SubagentCallTask[];
+	chain?: SubagentCallTask[];
 	agentScope?: string;
 }
 
-function taskLabel(item: { agent?: string; model?: string; name?: string }, theme: Theme): string {
+function taskLabel(item: { agent?: string; model?: string; name?: string; fast?: boolean }, theme: Theme): string {
 	const label = item.name ?? item.agent ?? item.model;
-	return label ? theme.fg("accent", label) : theme.fg("muted", "(default model)");
+	const text = label ? theme.fg("accent", label) : theme.fg("muted", "(default model)");
+	return item.fast ? `${text} ${theme.fg("warning", SUBAGENT_FAST_BADGE)}` : text;
 }
 
 /** renderCall: what was requested, before/while it runs. */
@@ -176,11 +190,15 @@ export function renderSubagentCall(args: SubagentCallArgs, theme: Theme): Text {
 	const scope = args.agentScope && args.agentScope !== "user" ? theme.fg("muted", ` [${args.agentScope}]`) : "";
 	if (args.action && args.action !== "run") {
 		const target = args.target ? ` ${truncateText(args.target, 40)}` : "";
+		if (args.action === "fast") {
+			const state = args.fast === true ? "on" : args.fast === false ? "off" : "?";
+			return new Text(`${title}${theme.fg("accent", `fast ${state}`)}${theme.fg("muted", target)}`, 0, 0);
+		}
 		const preview = args.message ? `\n  ${theme.fg("dim", truncateText(args.message.replace(/\s+/g, " "), 72))}` : "";
 		return new Text(`${title}${theme.fg("accent", args.action)}${theme.fg("muted", target)}${preview}`, 0, 0);
 	}
 
-	const list = (items: { agent?: string; model?: string; name?: string; task: string }[], kind: string) => {
+	const list = (items: SubagentCallTask[], kind: string) => {
 		let text = title + theme.fg("accent", `${kind} (${items.length} task${items.length === 1 ? "" : "s"})`) + scope;
 		for (let i = 0; i < Math.min(items.length, 4); i++) {
 			const item = items[i];
@@ -197,8 +215,11 @@ export function renderSubagentCall(args: SubagentCallArgs, theme: Theme): Text {
 		return new Text(text, 0, 0);
 	};
 
-	if (args.chain && args.chain.length > 0) return list(args.chain, "chain");
-	if (args.tasks && args.tasks.length > 0) return list(args.tasks, "parallel");
+	// A top-level fast is the default for items without their own.
+	const withFastDefault = (items: SubagentCallTask[]) =>
+		items.map((item) => (item.fast === undefined && args.fast !== undefined ? { ...item, fast: args.fast } : item));
+	if (args.chain && args.chain.length > 0) return list(withFastDefault(args.chain), "chain");
+	if (args.tasks && args.tasks.length > 0) return list(withFastDefault(args.tasks), "parallel");
 
 	const preview = args.task ? truncateText(args.task.replace(/\s+/g, " ").trim(), 72) : "…";
 	const label = taskLabel(args, theme);
@@ -310,7 +331,10 @@ export function renderSubagentResult(
 	// Background launch receipt: the real results arrive as a message later.
 	if (details.background) {
 		const names = runs
-			.map((run) => (run.modelLabel && run.modelLabel !== run.name ? `${run.name} (${run.modelLabel})` : run.name))
+			.map((run) => {
+				const label = run.modelLabel && run.modelLabel !== run.name ? `${run.name} (${run.modelLabel})` : run.name;
+				return run.fast ? `${label} ${SUBAGENT_FAST_BADGE}` : label;
+			})
 			.join(", ");
 		const lines = [
 			`${theme.fg("accent", "◉")} ${theme.fg("accent", theme.bold("subagents"))} ${theme.fg(

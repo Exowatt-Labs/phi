@@ -102,7 +102,7 @@ Three modes, exactly one per call:
 
 | Mode | Shape | Behavior |
 |---|---|---|
-| single | `{ task, name?, agent?, model?, cwd?, timeoutSeconds? }` | One child, result is its final answer |
+| single | `{ task, name?, agent?, model?, cwd?, fast?, timeoutSeconds? }` | One child, result is its final answer |
 | parallel | `{ tasks: [...], concurrency? }` | Up to 24 tasks, default concurrency 6 (max 12) |
 | chain | `{ chain: [...] }` | Sequential; `{previous}` in a task is replaced with the prior step's output |
 
@@ -110,6 +110,20 @@ Two management verbs ride on the same tool, so the parent model never has to hun
 `ps`/`kill`: `{"action":"status"}` returns a plain-text live board (status, stall flags, idle
 time, usage, kill provenance), and `{"action":"kill","target":"<name|handle|runId>"}`
 terminates one run through the same session-scoped kill handles the `/subagents` viewer uses.
+
+### Fast mode
+
+`fast: true` starts a child in fast mode (`--service-tier fast`, the [`/fast` tier](service-tiers.md):
+Anthropic fast mode on Claude Opus, the OpenAI / Codex fast tier). It goes on a single task, on
+each `tasks[]` / `chain[]` item, or at the top level as the default for items without their own.
+A model without a fast tier is refused before anything spawns. While a child runs,
+`{"action":"fast","target":"<name|handle|runId|all>","fast":true|false}` sends
+`{"type":"set_fast_mode","enabled":...}` on its stdin control channel; the child calls
+`setFastMode` and the change applies from its next model request, including the next step of a
+turn in flight (a chain step that has not started takes the new value at spawn). Fast runs show
+`↯ fast` on the board and in `status` (`(served standard)` when the provider downgraded the last
+response). Anthropic bills fast output at a premium; the Codex fast tier is free on a ChatGPT
+subscription.
 
 Each task resolves its model in this order:
 

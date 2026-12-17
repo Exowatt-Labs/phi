@@ -32,6 +32,7 @@ import { Type } from "typebox";
 import { getAgentDir } from "../../config.ts";
 import { attributionChildEnv } from "../../core/attribution.ts";
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
+import { getFastTierKind } from "../../core/fast-tier.ts";
 import { resolveModelReference } from "../../core/model-resolver.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
@@ -42,6 +43,7 @@ import { SubagentDashboard } from "./dashboard.ts";
 import { SUBAGENT_FEED_CHANNEL, type SubagentFeedControl, type SubagentFeedEvent } from "./feed.ts";
 import {
 	aggregateUsage,
+	fastBadge,
 	formatDuration,
 	formatUsageSummary,
 	shortModelLabel,
@@ -113,6 +115,12 @@ const TaskItem = Type.Object({
 		Type.String({ description: 'Model override as "provider/modelId" with optional ":thinkingLevel" suffix' }),
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory for the subagent process" })),
+	fast: Type.Optional(
+		Type.Boolean({
+			description:
+				"Run this subagent in fast mode (Anthropic fast mode / OpenAI fast tier, like /fast). Overrides the top-level fast.",
+		}),
+	),
 	timeoutSeconds: Type.Optional(
 		Type.Number({
 			minimum: 0,
@@ -137,6 +145,12 @@ const SubagentParams = Type.Object({
 		}),
 	),
 	cwd: Type.Optional(Type.String({ description: "Working directory (single mode)" })),
+	fast: Type.Optional(
+		Type.Boolean({
+			description:
+				'Fast mode (Anthropic fast mode / OpenAI fast tier, like /fast). On a launch: start the subagent(s) in fast mode (single mode, and the default for tasks/chain items without their own "fast"). With action:"fast": true turns it on, false turns it off for the running target.',
+		}),
+	),
 	tasks: Type.Optional(Type.Array(TaskItem, { description: `Tasks to run in parallel (max ${MAX_PARALLEL_TASKS})` })),
 	chain: Type.Optional(
 		Type.Array(TaskItem, {
@@ -168,13 +182,16 @@ const SubagentParams = Type.Object({
 		}),
 	),
 	action: Type.Optional(
-		StringEnum(["run", "status", "kill", "message"] as const, {
+		StringEnum(["run", "status", "kill", "message", "fast"] as const, {
 			description:
-				'Manage subagents: "status" shows liveness and reports; "message" redirects a running child or answers its question; "kill" terminates one run. Default: "run".',
+				'Manage subagents: "status" shows liveness and reports; "message" redirects a running child or answers its question; "fast" turns a running child\'s fast mode on or off (with "fast": true|false); "kill" terminates one run. Default: "run".',
 		}),
 	),
 	target: Type.Optional(
-		Type.String({ description: 'For action:"kill" or "message" — the run, by name, handle, or runId.' }),
+		Type.String({
+			description:
+				'For action:"kill", "message" or "fast" — the run, by name, handle, or runId. action:"fast" also takes "all" (every running subagent of this session).',
+		}),
 	),
 	message: Type.Optional(Type.String({ description: 'For action:"message" — text to send to the running child.' })),
 	mode: Type.Optional(
@@ -190,6 +207,7 @@ interface TaskInput {
 	agent?: string;
 	model?: string;
 	cwd?: string;
+	fast?: boolean;
 	timeoutSeconds?: number;
 }
 
@@ -330,6 +348,7 @@ export function buildStatusText(runs: SubagentRunSnapshot[], now: number = Date.
 		const bits = [
 			`- ${run.name} [${run.status}${run.stalled ? ", STALLED" : ""}]`,
 			run.modelLabel ?? run.model,
+			fastBadge(run),
 			`up ${elapsed}`,
 			idle,
 			`${run.usage.turns} turns · ${run.usage.toolCalls} tools`,
@@ -443,6 +462,9 @@ function prepareRun(
 		run.contextWindow = parsed.model.contextWindow;
 		run.modelLabel = shortModelLabel(run.model, parsed.thinkingLevel);
 		if (!item.name && !agent) run.name = run.modelLabel ?? run.name;
+		const fastError = fastRefusal(item, run.model, parsed.model);
+		if (fastError) return fastError;
+		if (item.fast) run.fast = true;
 		return {
 			run,
 			modelArg: `${run.model}${suffix}`,
@@ -459,6 +481,9 @@ function prepareRun(
 		run.thinkingLevel = level;
 		run.contextWindow = ctx.model.contextWindow;
 		run.modelLabel = shortModelLabel(run.model, level);
+		const fastError = fastRefusal(item, run.model, ctx.model);
+		if (fastError) return fastError;
+		if (item.fast) run.fast = true;
 		return {
 			run,
 			modelArg: `${run.model}${level ? `:${level}` : ""}`,
@@ -468,7 +493,31 @@ function prepareRun(
 		};
 	}
 
+	// No model known here: the child's default decides whether fast mode exists.
+	if (item.fast) run.fast = true;
 	return { run, tools: agent?.tools, systemPrompt: agent?.systemPrompt };
+}
+
+/** Whether the run's model has a fast tier; true when its model is unknown here (the child decides). */
+function runSupportsFastMode(run: SubagentRunSnapshot, ctx: ExtensionContext): boolean {
+	if (!run.model) return true;
+	const model =
+		ctx.modelRegistry.getAvailable().find((candidate) => `${candidate.provider}/${candidate.id}` === run.model) ??
+		(ctx.model && `${ctx.model.provider}/${ctx.model.id}` === run.model ? ctx.model : undefined);
+	return model === undefined || getFastTierKind(model) !== undefined;
+}
+
+const NO_FAST_MODE_HINT =
+	"Fast mode exists for Anthropic Claude Opus fast mode and OpenAI / Codex service tiers. Drop fast or pick a model with a fast tier.";
+
+/** Why `fast: true` cannot apply to this model, or undefined when it can (or nothing asked for it). */
+function fastRefusal(
+	item: TaskInput,
+	model: string,
+	resolved: Parameters<typeof getFastTierKind>[0],
+): string | undefined {
+	if (!item.fast || getFastTierKind(resolved) !== undefined) return undefined;
+	return `${model} has no fast mode. ${NO_FAST_MODE_HINT}`;
 }
 
 interface GroupExecutionOptions {
@@ -510,6 +559,8 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 				defaultCwd: options.defaultCwd,
 				run: step.run,
 				modelArg: step.modelArg,
+				// Read at start, so action:"fast" on a not-yet-started chain step still applies.
+				fast: step.run.fast === true,
 				tools: step.tools,
 				systemPrompt: step.systemPrompt,
 				signal: options.signalFor(step.run),
@@ -743,6 +794,7 @@ const SUBAGENT_TOOL_DESCRIPTION = [
 	"A background run that stalls, goes over budget, or is killed wakes you once with a short watchdog note; each run of a background parallel group delivers its result as soon as it finishes.",
 	"On Linux each child runs in its own memory- and CPU-capped cgroup; a child whose process group hits its memory ceiling reports that in its result. Tasks that run tests or builds should still pin explicit worker caps (jest --maxWorkers=4, vitest --maxWorkers=4, pytest -n 4, make -j4) rather than the repo's bare `npm test`.",
 	'Manage in-flight runs with action:"status" (live board), action:"message" + target + message, and action:"kill" + target — never hunt subagent PIDs with ps/kill.',
+	'Fast mode (the /fast service tier: Anthropic fast mode on Claude Opus, the OpenAI / Codex fast tier): "fast": true starts a task in it (top-level fast is the default for tasks/chain items without their own); action:"fast" + target (or "all") + fast: true|false flips it for running children from their next model request. Anthropic bills fast output at a premium; the Codex fast tier is free on a ChatGPT subscription.',
 ].join(" ");
 
 export default function subagentsExtension(pi: ExtensionAPI): void {
@@ -874,6 +926,67 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		}
 	};
 
+	/**
+	 * action:"fast": flip fast mode on running children over their stdin control
+	 * channel (applied by the child from its next model request). A chain step that
+	 * has not started yet just takes the new value at spawn.
+	 */
+	const setRunsFastMode = (
+		runs: SubagentRunSnapshot[],
+		enabled: boolean,
+		ctx: ExtensionContext,
+	): AgentToolResult<SubagentToolDetails> => {
+		const result = (text: string, changed: SubagentRunSnapshot[]): AgentToolResult<SubagentToolDetails> => ({
+			content: [{ type: "text", text }],
+			details: {
+				mode: "single",
+				agentScope: "user",
+				projectAgentsDir: null,
+				runs: changed.map((run) => structuredClone(run)),
+			},
+		});
+		if (runs.length === 0) {
+			return result(
+				'No subagents are running; nothing to switch. Launch with "fast": true to start one in fast mode.',
+				[],
+			);
+		}
+		const state = enabled ? "on" : "off";
+		const switched: SubagentRunSnapshot[] = [];
+		const queued: SubagentRunSnapshot[] = [];
+		const skipped: string[] = [];
+		for (const run of runs) {
+			if (enabled && !runSupportsFastMode(run, ctx)) {
+				skipped.push(`${run.name} (${run.model} has no fast mode)`);
+				continue;
+			}
+			if (controlRegistry.get(run)?.send({ type: "set_fast_mode", enabled })) {
+				switched.push(run);
+			} else if (run.status === "pending") {
+				run.fast = enabled;
+				queued.push(run);
+			} else {
+				skipped.push(`${run.name} (not reachable: still starting or already exiting)`);
+			}
+		}
+		dashboard.update();
+		const parts: string[] = [];
+		if (switched.length > 0) {
+			parts.push(
+				`Fast mode ${state} for ${switched.map((run) => run.name).join(", ")}: applies from ${switched.length === 1 ? "its" : "each child's"} next model request, including the next step of a turn in flight.`,
+			);
+		}
+		if (queued.length > 0) {
+			parts.push(
+				`Fast mode ${state} for ${queued.map((run) => run.name).join(", ")} when it starts (not started yet).`,
+			);
+		}
+		if (switched.length === 0 && queued.length === 0) parts.push(`Fast mode not switched ${state}.`);
+		if (skipped.length > 0) parts.push(`Skipped: ${skipped.join("; ")}.`);
+		if (enabled && skipped.some((line) => line.includes("has no fast mode"))) parts.push(NO_FAST_MODE_HINT);
+		return result(parts.join(" "), [...switched, ...queued]);
+	};
+
 	pi.registerTool<typeof SubagentParams, SubagentToolDetails>({
 		name: "subagent",
 		label: "Subagent",
@@ -893,6 +1006,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			"Do not open a waiting_on wait for subagents: their live board and result delivery already cover them.",
 			"Never kill a subagent just because it is slow or quiet. First check {action:'status'} (last report, idle time), then message it. Kill only when the watchdog flags it wedged, it ignores messages for a long time, or its work is no longer needed.",
 			"When a subagent asks you a question ([subagent <name> asks]), answer promptly with action:'message' — it is waiting.",
+			"Subagent fast mode: fast:true on a task (or top-level for all tasks) starts it in fast mode; {action:'fast', target:<run>|'all', fast:true|false} flips running children from their next request. On Anthropic models it bills output at a premium, so use it when the user asks for speed; on openai-codex models it is free with the subscription.",
 		],
 		parameters: SubagentParams,
 
@@ -915,22 +1029,37 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					details: managementDetails(),
 				};
 			}
-			if (action === "kill" || action === "message") {
+			if (action === "kill" || action === "message" || action === "fast") {
 				const targetKey = params.target?.trim().toLowerCase();
 				if (!targetKey) {
 					return {
 						content: [
-							{ type: "text", text: `action:"${action}" requires "target": the run name, handle, or runId.` },
+							{
+								type: "text",
+								text: `action:"${action}" requires "target": the run name, handle, or runId${action === "fast" ? ', or "all"' : ""}.`,
+							},
+						],
+						details: managementDetails(),
+					};
+				}
+				const fastEnabled = params.fast;
+				if (action === "fast" && typeof fastEnabled !== "boolean") {
+					return {
+						content: [
+							{ type: "text", text: 'action:"fast" requires "fast": true (fast mode on) or false (off).' },
 						],
 						details: managementDetails(),
 					};
 				}
 				const active = dashboard.activeRuns().filter(isRunActive);
+				const names =
+					active.map((run) => `${run.name} (${run.handle ?? run.runId ?? run.id})`).join(", ") || "none";
+				if (action === "fast" && targetKey === "all") {
+					return setRunsFastMode(active, fastEnabled as boolean, ctx);
+				}
 				const matches = active.filter((run) =>
 					[run.name, run.handle, run.runId, run.id].some((key) => key?.toLowerCase() === targetKey),
 				);
-				const names =
-					active.map((run) => `${run.name} (${run.handle ?? run.runId ?? run.id})`).join(", ") || "none";
 				if (matches.length !== 1) {
 					const text =
 						matches.length > 1
@@ -939,6 +1068,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					return { content: [{ type: "text", text }], details: managementDetails() };
 				}
 				const match = matches[0];
+				if (action === "fast") return setRunsFastMode([match], fastEnabled as boolean, ctx);
 				if (action === "message") {
 					const message = params.message?.trim();
 					if (!message)
@@ -1026,10 +1156,16 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				);
 			}
 
+			// A top-level fast is the default for every task / chain step without its own
+			// (copied, never written into the recorded tool-call arguments).
+			const withFastDefault = (list: TaskInput[]): TaskInput[] =>
+				params.fast === undefined
+					? list
+					: list.map((item) => (item.fast === undefined ? { ...item, fast: params.fast } : item));
 			const items: TaskInput[] = hasChain
-				? (params.chain as TaskInput[])
+				? withFastDefault(params.chain as TaskInput[])
 				: hasTasks
-					? (params.tasks as TaskInput[])
+					? withFastDefault(params.tasks as TaskInput[])
 					: [
 							{
 								task: params.task as string,
@@ -1037,6 +1173,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 								agent: params.agent,
 								model: params.model,
 								cwd: params.cwd,
+								fast: params.fast,
 								timeoutSeconds: params.timeoutSeconds,
 							},
 						];

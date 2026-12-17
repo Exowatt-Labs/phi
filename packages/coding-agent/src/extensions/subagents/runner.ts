@@ -67,6 +67,8 @@ export const PARENT_MESSAGE_GRACE_MS = 2_000;
 export type SubagentControlCommand =
 	| { type: "steer" | "follow_up"; message: string }
 	| { type: "reply"; toolCallId: string; text: string }
+	/** Turn the child's fast mode (`/fast` service tier) on or off from its next LLM request. */
+	| { type: "set_fast_mode"; enabled: boolean }
 	| { type: "abort" };
 
 export interface SubagentRunControl {
@@ -80,6 +82,8 @@ export interface RunProcessOptions {
 	run: SubagentRunSnapshot;
 	/** `provider/modelId[:thinking]` passed to the child's --model. Undefined = child default. */
 	modelArg?: string;
+	/** Start the child in fast mode (`--service-tier fast`: Anthropic fast mode / OpenAI fast tier). */
+	fast?: boolean;
 	/** Tool names restriction for the child (--tools). */
 	tools?: string[];
 	/** Appended system prompt (from a named agent definition). */
@@ -291,6 +295,10 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 
 	const args: string[] = ["--mode", "json", "-p", "--no-session"];
 	if (options.modelArg) args.push("--model", options.modelArg);
+	if (options.fast) {
+		args.push("--service-tier", "fast");
+		run.fast = true;
+	}
 	if (options.tools && options.tools.length > 0) {
 		// Named agents may restrict tools, but every controlled child still needs
 		// its own message_parent channel to report progress or ask a question.
@@ -367,6 +375,11 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 			onChange();
 		}
 		switch (event.type) {
+			case "service_tier_changed":
+				// The child's own word on its tier (after a set_fast_mode command or a /fast in it).
+				run.fast = event.tier === "fast" || event.tier === "ultrafast";
+				onChange();
+				return;
 			case "agent_start":
 				run.turnState = "mid-turn";
 				onTurnStart?.();
@@ -491,6 +504,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 					accumulateUsage(groupUsage, usage);
 				}
 				if (!run.model && message.model) run.model = message.model;
+				if (message.speed === "fast" || message.speed === "standard") run.speed = message.speed;
 				if (!message.errorMessage && message.stopReason !== "error" && message.stopReason !== "aborted") {
 					const servedModel = safeModelMetadata(message.responseModel);
 					if (servedModel) run.servedModel = servedModel;
@@ -598,6 +612,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 					try {
 						proc.stdin.write(`${JSON.stringify(command)}\n`);
 						run.lastParentMessageAt = Date.now();
+						if (command.type === "set_fast_mode") run.fast = command.enabled;
 						if (command.type === "steer" || command.type === "follow_up") {
 							if (run.turnState === "idle-awaiting-close") run.turnState = "mid-turn";
 							clearCloseTimer();

@@ -244,6 +244,17 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 					}
 					return;
 				}
+				if (type === "set_fast_mode") {
+					if (!("enabled" in command) || typeof command.enabled !== "boolean") {
+						console.error("Invalid subagent control command (ignored)");
+						return;
+					}
+					// Request options read the tier per request, so this applies from the next
+					// LLM call, including the next step of an in-flight turn. A change emits
+					// service_tier_changed on the JSON stream, which the parent reads back.
+					session.setFastMode(command.enabled);
+					return;
+				}
 				if (type === "abort") {
 					void session.abort().catch(reportCommandError);
 					return;

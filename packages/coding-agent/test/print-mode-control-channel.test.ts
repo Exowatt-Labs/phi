@@ -46,6 +46,7 @@ function createRuntime() {
 		steer: vi.fn(async () => {}),
 		followUp: vi.fn(async () => {}),
 		abort: vi.fn(async () => {}),
+		setFastMode: vi.fn(),
 		waitForIdle: vi.fn(async () => {}),
 		reload: vi.fn(async () => {}),
 	};
@@ -186,6 +187,29 @@ describe("JSON print-mode child control channel", () => {
 		expect(session.followUp).not.toHaveBeenCalled();
 		input.end();
 		settle(1);
+		expect(await result).toBe(0);
+	});
+
+	it("applies set_fast_mode mid-turn without starting or queueing a prompt; rejects a non-boolean", async () => {
+		const input = new PassThrough();
+		const { runtime, session, settle } = createRuntime();
+		const warning = vi.spyOn(console, "error").mockImplementation(() => {});
+		const result = start(input, runtime);
+		await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(1));
+		input.write('{"type":"set_fast_mode","enabled":true}\n');
+		await vi.waitFor(() => expect(session.setFastMode).toHaveBeenCalledWith(true));
+		input.write('{"type":"set_fast_mode","enabled":"yes"}\n{"type":"set_fast_mode"}\n');
+		await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(2));
+		expect(warning).toHaveBeenCalledWith("Invalid subagent control command (ignored)");
+		settle(0);
+		await new Promise((resolve) => setImmediate(resolve));
+		input.write('{"type":"set_fast_mode","enabled":false}\n');
+		await vi.waitFor(() => expect(session.setFastMode).toHaveBeenLastCalledWith(false));
+		expect(session.setFastMode).toHaveBeenCalledTimes(2);
+		expect(session.prompt).toHaveBeenCalledTimes(1);
+		expect(session.steer).not.toHaveBeenCalled();
+		expect(session.followUp).not.toHaveBeenCalled();
+		input.end();
 		expect(await result).toBe(0);
 	});
 
