@@ -202,6 +202,11 @@ export interface ChildThreadsOptions {
 	recording: () => boolean;
 	/** The running / total counts changed (they are part of the parent's summary). */
 	onCountsChanged: () => void;
+	/**
+	 * Whether a run's model (`provider/id`) has a fast service tier. True when the model is unknown
+	 * here (the child decides, as the subagent tool's action "fast" does). Default: always true.
+	 */
+	fastSupported?: (model: string | undefined) => boolean;
 	now?: () => number;
 	guard?: (fn: () => void) => void;
 }
@@ -213,6 +218,7 @@ export class ChildThreads {
 	private readonly parentId: () => string | undefined;
 	private readonly recording: () => boolean;
 	private readonly onCountsChanged: () => void;
+	private readonly fastSupported: (model: string | undefined) => boolean;
 	private readonly now: () => number;
 	private readonly guard: (fn: () => void) => void;
 	private readonly throttle: KeyedThrottle;
@@ -227,6 +233,7 @@ export class ChildThreads {
 		this.parentId = options.parentId;
 		this.recording = options.recording;
 		this.onCountsChanged = options.onCountsChanged;
+		this.fastSupported = options.fastSupported ?? (() => true);
 		this.now = options.now ?? Date.now;
 		this.guard =
 			options.guard ??
@@ -417,6 +424,11 @@ export class ChildThreads {
 				this.pushState(child);
 				return;
 			}
+			case "service_tier_changed":
+				// The runner already set run.fast from it (the child's own word on its tier, after a
+				// set_fast_mode from the phone or the subagent tool's action "fast").
+				this.pushSummary(child);
+				return;
 			case "compaction_end": {
 				const result = isRecord(event.result) ? event.result : undefined;
 				if (typeof result?.summary === "string" && result.summary) {
@@ -833,6 +845,7 @@ export class ChildThreads {
 			status: status === "running" ? "working" : "idle",
 			...(model ? { model } : {}),
 			...(run.thinkingLevel ? { thinkingLevel: run.thinkingLevel } : {}),
+			...(run.fast ? { fast: true as const } : {}),
 			startedAt: child.startedAt,
 			lastActivityAt: child.lastActivityAt,
 			...(child.lastText ? { lastText: child.lastText } : {}),
@@ -937,6 +950,8 @@ export class ChildThreads {
 			case "abort":
 				if (!child.ended) child.control.kill("Killed from phi remote");
 				return { ok: true, data: {} };
+			case "setServiceTier":
+				return this.setServiceTier(child, args);
 			default:
 				return fail("bad_request", `${op} is not available on a subagent session`);
 		}
@@ -970,6 +985,32 @@ export class ChildThreads {
 		}
 		this.touch(child);
 		return { ok: true, data: {} };
+	}
+
+	/**
+	 * `setServiceTier`: fast mode on (`fast`) or off (`default`) for a running child, over its stdin
+	 * control channel exactly like the subagent tool's action "fast" (`set_fast_mode`), from the
+	 * child's next model request. The runner records it on the run at once (`run.fast`), so the
+	 * summary pushed here already shows it; the child confirms with `service_tier_changed`.
+	 */
+	private setServiceTier(child: Child, args: Record<string, unknown>): ChildReply {
+		const tier = args.tier;
+		if (tier !== "default" && tier !== "fast") return fail("bad_request", "tier must be default or fast");
+		if (child.ended) return fail("bad_request", "subagent finished");
+		const model = child.run.model;
+		const fastSupported = this.fastSupported(model);
+		if (tier === "fast" && !fastSupported) {
+			return fail("bad_request", `model ${model ?? "of the subagent"} has no fast mode`);
+		}
+		if (!child.control.send({ type: "set_fast_mode", enabled: tier === "fast" })) {
+			const running = child.run.status === "running" || child.run.status === "pending";
+			return fail(
+				"bad_request",
+				running ? "the subagent is not accepting commands yet; try again" : "subagent finished",
+			);
+		}
+		this.pushSummary(child);
+		return { ok: true, data: { serviceTier: tier, fastSupported } };
 	}
 }
 

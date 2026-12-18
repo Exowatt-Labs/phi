@@ -72,12 +72,15 @@ export function table(header: string[], rows: string[][]): string[] {
 /** Fast mode on the board and in lists (it costs more: Anthropic bills fast output at a premium). */
 export const FAST_BADGE = "↯ fast";
 
-/** Fast mode for a thread: set by this overseer (record) or reported by the live session. */
+/**
+ * Fast mode for a thread: what the live session reports when it is live (fast mode may have been
+ * turned off from the phone, not through this overseer), else the record as this overseer set it.
+ */
 export function threadFast(
 	record: Pick<ThreadRecord, "fast">,
 	live: Pick<SessionSummary, "fast"> | undefined,
 ): boolean {
-	return record.fast === true || live?.fast === true;
+	return live ? live.fast === true : record.fast === true;
 }
 
 export type Health = "ok" | "starting" | "stalled" | "error" | "exited" | "closed" | "missing";

@@ -474,11 +474,14 @@ export function boardThreads(
 			status: summary.status,
 			...(model ? { model } : {}),
 			...(summary.thinkingLevel ? { thinking: summary.thinkingLevel } : {}),
-			...(summary.fast === true ? { fast: true as const } : {}),
 			...(activity ? { activity } : {}),
 			...(lastText ? { lastText } : {}),
 			lastActivityAt: summary.lastActivityAt,
 		};
+		// Fast mode: the live session's word wins (fast mode turned off from the phone, not through
+		// the overseer, leaves the registry record saying fast); the record is the fallback when not live.
+		delete merged.fast;
+		if (summary.fast === true) merged.fast = true;
 		// A live summary without an error means the error is gone.
 		delete merged.lastError;
 		if (summary.lastError) merged.lastError = summary.lastError;

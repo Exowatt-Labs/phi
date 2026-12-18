@@ -245,8 +245,8 @@ after updating phi. See [Draft sync](remote-protocol.md#draft-sync-v1-addition) 
 
 When a session runs the `subagent` tool, each subagent shows up in the app as a thread of its own
 under that session. You can read its transcript while it works and after it finishes, steer it
-(a prompt is delivered after its current tool call, or after its turn with follow-up), and abort
-it. The session itself serves these threads from the subagents' output, so it does not matter
+(a prompt is delivered after its current tool call, or after its turn with follow-up), turn its
+fast mode on or off, and abort it. The session itself serves these threads from the subagents' output, so it does not matter
 whether they run in the background. They stay listed until the session ends or is replaced, at most
 50 per session; the oldest finished ones go first. Subagent threads never send a push, and the app
 sees them only if it says it supports them. See

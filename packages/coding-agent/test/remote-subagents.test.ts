@@ -49,6 +49,8 @@ interface BridgeSetup {
 	env?: NodeJS.ProcessEnv;
 	execRunner?: ExecRunner;
 	sessionId?: () => string;
+	/** The model registry's models (`fastSupported` looks a run's model up there). */
+	models?: { provider: string; id: string; api: string }[];
 }
 
 function makeBridge(setup: BridgeSetup = {}) {
@@ -77,7 +79,11 @@ function makeBridge(setup: BridgeSetup = {}) {
 		abort: vi.fn(),
 		shutdown: vi.fn(),
 		getContextUsage: () => undefined,
-		modelRegistry: { getAvailable: () => [], find: () => undefined },
+		modelRegistry: {
+			getAvailable: () => setup.models ?? [],
+			find: (provider: string, id: string) =>
+				(setup.models ?? []).find((model) => model.provider === provider && model.id === id),
+		},
 	} as unknown as ExtensionContext;
 	const bridge = new SessionBridge({
 		pi,
@@ -142,12 +148,24 @@ function fakeControl() {
 	};
 }
 
+/** A control channel that records `set_fast_mode` on the run at once, as the runner's does. */
+function runnerControl(run: SubagentRunSnapshot) {
+	const control = fakeControl();
+	const send = control.control.send;
+	control.control.send = (command) => {
+		const sent = send(command);
+		if (sent && command.type === "set_fast_mode") run.fast = command.enabled;
+		return sent;
+	};
+	return control;
+}
+
 function start(
 	bridge: SessionBridge,
 	run: SubagentRunSnapshot,
 	extra: Partial<Extract<SubagentFeedEvent, { type: "start" }>> = {},
 ) {
-	const control = fakeControl();
+	const control = runnerControl(run);
 	bridge.onSubagentFeed({
 		type: "start",
 		run,
@@ -460,6 +478,99 @@ describe("subagent child sessions (session side)", () => {
 		failed.status = "failed";
 		bridge.onSubagentFeed({ type: "end", run: failed });
 		expect(childUpserts(link, childId(failed)).at(-1).session.subagent.status).toBe("failed");
+	});
+
+	it("carries fast mode on the child's summary and re-sends it when the child's tier changes", () => {
+		vi.useFakeTimers({ now: 20_000 });
+		const { bridge, link } = makeBridge();
+		bridge.onConnected();
+		const fast = makeRun({ fast: true });
+		start(bridge, fast);
+		const standard = makeRun();
+		start(bridge, standard);
+		expect(childUpserts(link, childId(fast))[0].session.fast).toBe(true);
+		expect(childUpserts(link, childId(standard))[0].session).not.toHaveProperty("fast");
+
+		// The subagent tool's action "fast" turned it off: the runner set run.fast from the child's
+		// service_tier_changed before the feed passes the event on.
+		vi.advanceTimersByTime(1_000);
+		fast.fast = false;
+		emit(bridge, fast, { type: "service_tier_changed", tier: "default" });
+		const off = childUpserts(link, childId(fast)).at(-1).session;
+		expect(off).not.toHaveProperty("fast");
+		expect(off.lastActivityAt).toBe(20_000); // a tier change is not activity
+
+		vi.advanceTimersByTime(1_000);
+		standard.fast = true;
+		emit(bridge, standard, { type: "service_tier_changed", tier: "fast" });
+		expect(childUpserts(link, childId(standard)).at(-1).session.fast).toBe(true);
+	});
+
+	it("turns a running child's fast mode on and off from the phone over its control channel", async () => {
+		const { bridge, link } = makeBridge({
+			models: [
+				{ provider: "anthropic", id: "claude-opus-5-5", api: "anthropic-messages" },
+				{ provider: "anthropic", id: "claude-haiku-4-5", api: "anthropic-messages" },
+			],
+		});
+		bridge.onConnected();
+		const run = makeRun({ model: "anthropic/claude-opus-5-5" });
+		const control = start(bridge, run);
+		const id = childId(run);
+
+		expect(await request(bridge, link, id, "setServiceTier", { tier: "fast" })).toMatchObject({
+			ok: true,
+			data: { serviceTier: "fast", fastSupported: true },
+		});
+		expect(control.sent).toEqual([{ type: "set_fast_mode", enabled: true }]);
+		await vi.waitFor(() => expect(childUpserts(link, id).at(-1).session.fast).toBe(true));
+
+		expect(await request(bridge, link, id, "setServiceTier", { tier: "default" })).toMatchObject({
+			ok: true,
+			data: { serviceTier: "default", fastSupported: true },
+		});
+		expect(control.sent.at(-1)).toEqual({ type: "set_fast_mode", enabled: false });
+		await vi.waitFor(() => expect(childUpserts(link, id).at(-1).session).not.toHaveProperty("fast"));
+
+		expect(await request(bridge, link, id, "setServiceTier", { tier: "turbo" })).toMatchObject({
+			ok: false,
+			error: { code: "bad_request", message: "tier must be default or fast" },
+		});
+
+		// A model without a fast tier: `fast` is refused before anything is sent; `default` still works.
+		const haiku = makeRun({ model: "anthropic/claude-haiku-4-5" });
+		const haikuControl = start(bridge, haiku);
+		expect(await request(bridge, link, childId(haiku), "setServiceTier", { tier: "fast" })).toMatchObject({
+			ok: false,
+			error: { code: "bad_request", message: "model anthropic/claude-haiku-4-5 has no fast mode" },
+		});
+		expect(haikuControl.sent).toEqual([]);
+		expect(await request(bridge, link, childId(haiku), "setServiceTier", { tier: "default" })).toMatchObject({
+			ok: true,
+			data: { serviceTier: "default", fastSupported: false },
+		});
+
+		// A model this session does not know: the child decides, as the subagent tool's action "fast" does.
+		const unknown = makeRun({ model: "exowatt/luna" });
+		const unknownControl = start(bridge, unknown);
+		expect(await request(bridge, link, childId(unknown), "setServiceTier", { tier: "fast" })).toMatchObject({
+			ok: true,
+			data: { serviceTier: "fast", fastSupported: true },
+		});
+		expect(unknownControl.sent).toEqual([{ type: "set_fast_mode", enabled: true }]);
+
+		// Not reachable yet (still starting), then finished.
+		control.close();
+		expect(await request(bridge, link, id, "setServiceTier", { tier: "fast" })).toMatchObject({
+			ok: false,
+			error: { code: "bad_request", message: "the subagent is not accepting commands yet; try again" },
+		});
+		run.status = "done";
+		bridge.onSubagentFeed({ type: "end", run });
+		expect(await request(bridge, link, id, "setServiceTier", { tier: "fast" })).toMatchObject({
+			ok: false,
+			error: { code: "bad_request", message: "subagent finished" },
+		});
 	});
 
 	it("keeps at most MAX_CHILDREN children, evicting the oldest finished one first", () => {

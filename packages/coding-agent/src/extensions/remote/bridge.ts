@@ -330,6 +330,7 @@ export class SessionBridge {
 			parentId: () => this.registeredId,
 			recording: () => this.hadConnection || this.link.connected,
 			onCountsChanged: () => this.pushSummary(),
+			fastSupported: (model) => this.modelHasFastTier(model),
 			now: this.now,
 			guard: (fn) => this.guard(fn),
 		});
@@ -1463,6 +1464,28 @@ export class SessionBridge {
 		pi.setServiceTier(tier);
 		this.pushSummary();
 		return { serviceTier: pi.getServiceTier(), fastSupported };
+	}
+
+	/**
+	 * Whether a subagent run's model (`provider/id`) has a fast tier. True when it is unknown here: the
+	 * child decides, as the subagent tool's action "fast" does.
+	 */
+	private modelHasFastTier(reference: string | undefined): boolean {
+		if (!reference) return true;
+		const current = this.ctx.model;
+		let model = current && `${current.provider}/${current.id}` === reference ? current : undefined;
+		try {
+			const slash = reference.indexOf("/");
+			if (!model && slash > 0) {
+				model = this.ctx.modelRegistry.find(reference.slice(0, slash), reference.slice(slash + 1));
+			}
+			model ??= this.ctx.modelRegistry
+				.getAvailable()
+				.find((candidate) => `${candidate.provider}/${candidate.id}` === reference);
+		} catch {
+			// unknown here
+		}
+		return model === undefined || getFastTierKind(model) !== undefined;
 	}
 
 	/** The session asks for a fast tier (`fast`, or an explicit `ultrafast`). */

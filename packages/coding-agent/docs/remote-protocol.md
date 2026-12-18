@@ -253,9 +253,11 @@ stays unclosable (`forbidden`).
   session, recorded in that session like `/fast`. Reply:
   `ack { re, ok: true, serviceTier: string, fastSupported: boolean }` (the tier now in effect, and
   whether the current model has a fast tier). `tier` not `default` / `fast` → `bad_request`; `fast` on
-  a model without a fast tier → `bad_request` ("model <provider>/<id> has no fast mode"); a subagent
-  session → `bad_request`. The control wire's `session.setServiceTier { sessionId, tier }` replies
-  with the same `{ serviceTier, fastSupported }`.
+  a model without a fast tier → `bad_request` ("model <provider>/<id> has no fast mode"). On a
+  subagent session it flips the run's fast mode (see
+  [Requests on a subagent session](#requests-on-a-subagent-session); hubs and parent sessions before
+  1.4.0-exo.53 answer `bad_request` "… is not available on a subagent session"). The control wire's
+  `session.setServiceTier { sessionId, tier }` replies with the same `{ serviceTier, fastSupported }`.
 - `SessionSummary.fast: true` (set by the session) while it asks for a fast tier (`fast`, or an
   explicit `ultrafast`); absent at the standard tier. A change pushes a `session.upsert`.
 
@@ -446,6 +448,9 @@ type SessionSummary = {
   id is known), `thinkingLevel`, `activity`, `lastText`, `usage` (`costUsd`, `contextPercent`),
   `startedAt` and `lastActivityAt` are filled like any session's. `pid` is the child process's
   (the parent's until the child has started).
+- `fast: true` while the run is in fast mode (started with the `subagent` tool's `fast`, or turned on
+  by its `action: "fast"` or `session.setServiceTier`); absent otherwise. A change re-sends the
+  summary (`session.upsert`). Since 1.4.0-exo.53.
   `commandsVersion` and `subagents` are never set on a subagent session.
 - Retention: listed until the parent session ends or is replaced; at most 50 per parent, the
   oldest finished one is removed first (then the oldest).
@@ -458,6 +463,7 @@ type SessionSummary = {
 | `session.subscribe`, `session.history` | As for any session: snapshot then live `item.upsert` / `state` events, same item kinds, ids and throttles. |
 | `session.prompt` | Running: delivered to the run through its control channel; `auto` and `steer` steer it (after its current tool call), `followUp` queues it after its current turn; a run waiting on a question (`message_parent`) gets the text as the answer. `ack ok:true` = written to the run. Finished: `ack ok:false bad_request "subagent finished"`. `images` → `bad_request`. |
 | `session.abort` | Kills the run (as the tool's kill action does); `ack ok:true`, also when it has already finished. |
+| `session.setServiceTier` | Running: fast mode on (`fast`) or off (`default`) through the run's control channel, exactly like the `subagent` tool's `action: "fast"` (`set_fast_mode`), from the child's next model request. `ack { ok: true, serviceTier, fastSupported }` like any session (`fastSupported` is `true` when the parent does not know the run's model: the child decides). `fast` on a model without a fast tier → `bad_request` "model <provider>/<id> has no fast mode"; a run still starting → `bad_request` "the subagent is not accepting commands yet; try again"; finished → `bad_request` "subagent finished". The summary's `fast` follows. Since 1.4.0-exo.53 (hub and parent session). |
 | `session.close`, `models.list`, `session.setModel`, `session.setThinking`, `commands.list` | `bad_request` (in the request's failure shape, clarification 2). |
 
 - No push notification is ever sent for a subagent session.
@@ -721,7 +727,7 @@ type BoardThread = {
   name: string; sessionId: string;
   backend: "tmux" | "headless" | "external"; adopted?: boolean;
   cwd: string; model?: string; thinking?: string;            // model = "provider/id"
-  fast?: true;                                               // fast mode: registry record or live summary
+  fast?: true;                                               // fast mode: live summary when live, else registry record
   state: "running" | "exited" | "closed";                    // registry state
   live: boolean;                                             // registered with the hub right now
   status?: "working" | "idle";                               // live summary status when live

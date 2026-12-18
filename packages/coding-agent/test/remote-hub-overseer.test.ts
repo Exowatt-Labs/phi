@@ -436,6 +436,32 @@ describe("overseer.board", () => {
 		expect(after.threads[0].lastError).toBe("old error");
 	});
 
+	it("takes fast mode from the live summary when the thread is live, else from the registry", async () => {
+		// The overseer started it fast; fast mode was then turned off from the phone (not through the
+		// overseer), so the record still says fast while the live session does not.
+		writeRegistry(O, [record("t-f", "fasty", { fast: true })]);
+		await startHub();
+		const { app } = await connectApp();
+		await connectSession(summary(O, { name: "Overseer · fast" }));
+		const thread = await connectSession(summary("t-f", { kind: "headless", ...threadOf("fasty") }));
+		const off = await request(app, { t: "overseer.board", sessionId: O });
+		expect(off.threads[0]).toMatchObject({ name: "fasty", live: true });
+		expect(off.threads[0].fast).toBeUndefined();
+
+		// Turned on again: the live summary says so.
+		thread.send({ t: "upsert", session: summary("t-f", { kind: "headless", fast: true, ...threadOf("fasty") }) });
+		await vi.waitFor(async () => {
+			const on = await request(app, { t: "overseer.board", sessionId: O });
+			expect(on.threads[0].fast).toBe(true);
+		});
+
+		// Not live: the registry record is the fallback.
+		thread.close();
+		await upsertFor(app, O, (s) => s.threadCounts?.exited === 1);
+		const gone = await request(app, { t: "overseer.board", sessionId: O });
+		expect(gone.threads[0]).toMatchObject({ name: "fasty", live: false, fast: true });
+	});
+
 	it("shows a thread closed in the registry as closed, and refreshes the file on request", async () => {
 		writeRegistry(O, [record("t-1", "one"), record("t-2", "two", { createdAt: 2000 })]);
 		await startHub({ overseerPollMs: 60_000 });

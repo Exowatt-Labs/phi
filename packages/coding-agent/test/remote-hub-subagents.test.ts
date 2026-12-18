@@ -230,6 +230,63 @@ describe("hub: subagent sessions", () => {
 		expect((await s.nextReq("abort")).sessionId).toBeUndefined();
 	});
 
+	it("routes session.setServiceTier to the parent naming the child (app and control wire); fast rides on its summary", async () => {
+		const app = await pairedApp(["subagents"]);
+		const s = await session();
+		await s.register(summary("p1"));
+		s.send({ t: "child.upsert", session: child("p1", "r1", { fast: true }) });
+		const up = await app.messages.next((m) => m.t === "session.upsert" && m.session.sessionId === "p1~sa~r1");
+		expect(up.session.fast).toBe(true);
+
+		app.send({ t: "session.setServiceTier", id: "off", sessionId: "p1~sa~r1", tier: "default" });
+		const off = await s.nextReq("setServiceTier");
+		expect(off).toMatchObject({ sessionId: "p1~sa~r1", args: { tier: "default" } });
+		s.reply(off.id, { serviceTier: "default", fastSupported: true });
+		expect(await app.messages.next((m) => m.re === "off")).toEqual({
+			t: "ack",
+			re: "off",
+			ok: true,
+			serviceTier: "default",
+			fastSupported: true,
+		});
+		// The parent's summary update without `fast` reaches the app as such.
+		s.send({ t: "child.upsert", session: child("p1", "r1") });
+		const cleared = await app.messages.next(
+			(m) => m.t === "session.upsert" && m.session.sessionId === "p1~sa~r1" && m.session.fast === undefined,
+		);
+		expect(cleared.session).not.toHaveProperty("fast");
+
+		// The parent's refusal (a model without a fast tier) passes through; a bad tier never reaches it.
+		app.send({ t: "session.setServiceTier", id: "no", sessionId: "p1~sa~r1", tier: "fast" });
+		const no = await s.nextReq("setServiceTier");
+		s.send({
+			t: "reply",
+			re: no.id,
+			ok: false,
+			error: { code: "bad_request", message: "model anthropic/claude-haiku-4-5 has no fast mode" },
+		});
+		expect(await app.messages.next((m) => m.re === "no")).toEqual({
+			t: "ack",
+			re: "no",
+			ok: false,
+			error: { code: "bad_request", message: "model anthropic/claude-haiku-4-5 has no fast mode" },
+		});
+		app.send({ t: "session.setServiceTier", id: "bad", sessionId: "p1~sa~r1", tier: "turbo" });
+		expect(await app.messages.next((m) => m.re === "bad")).toMatchObject({
+			ok: false,
+			error: { code: "bad_request", message: "tier must be default or fast" },
+		});
+
+		const ctl = await ControlClient.connect();
+		cleanups.push(() => ctl.close());
+		const pending = ctl.request({ op: "session.setServiceTier", sessionId: "p1~sa~r1", tier: "fast" });
+		const on = await s.nextReq("setServiceTier");
+		expect(on).toMatchObject({ sessionId: "p1~sa~r1", args: { tier: "fast" } });
+		s.reply(on.id, { serviceTier: "fast", fastSupported: true });
+		expect(await pending).toEqual({ serviceTier: "fast", fastSupported: true });
+		expect(s.messages.pending((m) => m.t === "req")).toEqual([]);
+	});
+
 	it("never pushes for a subagent session", async () => {
 		const app = await pairedApp(["subagents"]);
 		app.send({

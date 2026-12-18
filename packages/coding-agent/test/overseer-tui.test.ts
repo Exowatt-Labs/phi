@@ -226,16 +226,22 @@ describe("overseer TUI board: lines", () => {
 		expect(lintNote).toContain("headless*");
 	});
 
-	it("shows fast mode on the stats line, from the record or the live session", () => {
+	it("shows fast mode on the stats line: the live session's word, else the record", () => {
 		const { records, live } = sampleBoard();
-		records[1].fast = true; // docs: set by the overseer
-		live.set(ids.lint, { ...(live.get(ids.lint) as SessionSummary), fast: true }); // lint: reported live
+		live.set(ids.docs, { ...(live.get(ids.docs) as SessionSummary), fast: true }); // docs: reported live
+		// lint: the overseer started it fast, then it was turned off from the phone (not through the
+		// overseer), so the record still says fast and the live session does not.
+		records[2].fast = true;
 		const views = buildThreadViews(records, live, NOW);
-		expect(views.map((view) => view.fast)).toEqual([undefined, true, true]);
+		expect(views.map((view) => view.fast)).toEqual([undefined, true, undefined]);
+		// Not live: the record is the fallback.
+		const offline = new Map(live);
+		offline.delete(ids.lint);
+		expect(buildThreadViews(records, offline, NOW)[2].fast).toBe(true);
 		const lines = plain(buildOverseerBoardLines(views, theme, 110, NOW));
 		expect(lines[1]).not.toContain("fast");
 		expect(lines[3]).toContain("exowatt/luna:max · ↯ fast · ctx 21%");
-		expect(lines[5]).toContain("↯ fast");
+		expect(lines[5]).not.toContain("↯ fast");
 		// It outlasts context and cost (and then the quiet clock) on a narrow terminal.
 		const narrow = plain(buildOverseerBoardLines(views, theme, 60, NOW));
 		expect(narrow[3]).toContain("luna:max · ↯ fast · quiet 3m");

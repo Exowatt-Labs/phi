@@ -122,7 +122,10 @@ A model without a fast tier is refused before anything spawns. While a child run
 `setFastMode` and the change applies from its next model request, including the next step of a
 turn in flight (a chain step that has not started takes the new value at spawn). Fast runs show
 `↯ fast` on the board and in `status` (`(served standard)` when the provider downgraded the last
-response). Anthropic bills fast output at a premium; the Codex fast tier is free on a ChatGPT
+response). The phi iPhone app sees it too (`fast: true` on the subagent thread's summary) and can
+turn it on or off for a running child (`session.setServiceTier`, sent as the same
+`set_fast_mode`); see [remote-protocol.md](https://github.com/Exowatt-Labs/phi/blob/main/packages/coding-agent/docs/remote-protocol.md#requests-on-a-subagent-session).
+Anthropic bills fast output at a premium; the Codex fast tier is free on a ChatGPT
 subscription.
 
 Each task resolves its model in this order:

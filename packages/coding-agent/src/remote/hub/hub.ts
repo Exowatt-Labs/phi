@@ -482,7 +482,10 @@ const SPAWN_GRACE_PER_PENDING_MS = 1000;
 const FORCA_CLOSE_WAIT_MS = 5000;
 /** A FORCA session's connection closed: its process is checked after this long (gone = forgotten). */
 const FORCA_EXIT_CHECK_MS = 3000;
-/** Requests a subagent session does not take. */
+/**
+ * Requests a subagent session does not take. `session.setServiceTier` goes to the parent, which
+ * flips the run's fast mode over its control channel (extensions/remote/subagents.ts).
+ */
 const SUBAGENT_UNSUPPORTED = new Set([
 	"session.close",
 	"session.draft",
@@ -493,7 +496,6 @@ const SUBAGENT_UNSUPPORTED = new Set([
 	"models.list",
 	"session.setModel",
 	"session.setThinking",
-	"session.setServiceTier",
 	"commands.list",
 ]);
 /** `commands.list`: at most this many entries, each description one line of ≤ 160 chars. */

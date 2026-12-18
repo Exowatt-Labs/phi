@@ -219,11 +219,16 @@ describe("overseer spawn", () => {
 			`Started thread "api" (${THREAD_ID}) · headless pid 777 · anthropic/claude-opus-5-5:high · ↯ fast · ${work}`,
 		);
 		expect(stored()[0]).toMatchObject({ backend: "headless", fast: true });
-		hub.sessions = [summary({ sessionId: THREAD_ID, kind: "headless", overseer: MINE })];
+		hub.sessions = [summary({ sessionId: THREAD_ID, kind: "headless", overseer: MINE, fast: true })];
 		const board = await m.call({ action: "list" });
 		expect(board.text.split("\n")[1]).toMatch(
 			/^api +0190bbbb +headless +idle +ok +anthropic\/claude-opus-5-5:high ↯ fast /,
 		);
+		// Turned off from the phone (not through this overseer): the live session's word wins.
+		hub.sessions = [summary({ sessionId: THREAD_ID, kind: "headless", overseer: MINE })];
+		const off = await m.call({ action: "list" });
+		expect(off.text.split("\n")[1]).toMatch(/^api +0190bbbb +headless +idle +ok +anthropic\/claude-opus-5-5:high /);
+		expect(off.text.split("\n")[1]).not.toContain("↯ fast");
 	});
 
 	it("spawns a tmux thread (asked for by name) via a launcher, in fast mode, and waits for it to register", async () => {

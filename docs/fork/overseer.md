@@ -142,8 +142,10 @@ reply (`{ serviceTier, fastSupported }`) sets the record's `fast`; `resume` asks
 again (`serviceTier` on ctl `session.resume`). A model without a fast tier fails with the
 hub's error text. A hub older than phi 1.4.0-exo.49 answers `unknown control op`: the tool
 says so and asks for a restart with `phi remote install`; a thread running an older phi is
-closed and resumed first. `list`, the board and `/threads` show `↯ fast` when the record or
-the live `SessionSummary.fast` says so.
+closed and resumed first. `list`, the board and `/threads` show `↯ fast` when the live
+`SessionSummary.fast` says so, and from the record only while the thread is not live (fast mode
+turned off from the phone leaves the record saying fast). The phone's threads board
+(`overseer.board`) follows the same rule.
 
 Fast mode costs more: Anthropic bills fast output at a premium. Use it when the user asks for
 speed, and turn it off again when that work is done. Which models have a fast tier and what it
