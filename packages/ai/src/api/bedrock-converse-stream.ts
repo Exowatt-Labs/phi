@@ -73,7 +73,7 @@ import {
 	clampMaxTokensToContext,
 	clampReasoning,
 } from "./simple-options.ts";
-import { splitErrorToolResultImages, transformMessages } from "./transform-messages.ts";
+import { splitErrorToolResultImages, splitToolResultImages, transformMessages } from "./transform-messages.ts";
 
 export type BedrockThinkingDisplay = "summarized" | "omitted";
 
@@ -876,6 +876,28 @@ function isAnthropicClaudeModel(model: Model<"bedrock-converse-stream">): boolea
 }
 
 /**
+ * Check if the model is an OpenAI GPT model on Bedrock. These accept images in user messages but
+ * reject an image inside a `toolResult` with "This model doesn't support the image field for user
+ * messages". Checks the model name too, for application inference profiles.
+ */
+function isOpenAIModel(model: Model<"bedrock-converse-stream">): boolean {
+	return getModelMatchCandidates(model.id, model.name).some((s) => s.includes("openai") || s.includes("gpt-"));
+}
+
+/**
+ * Split the images out of a tool result when the model rejects them there: any result for OpenAI GPT
+ * models, error results for Claude (#10794). Other models keep them in place.
+ */
+function splitToolResultImagesFor(
+	model: Model<"bedrock-converse-stream">,
+	msg: ToolResultMessage,
+): ReturnType<typeof splitToolResultImages> {
+	if (isOpenAIModel(model)) return splitToolResultImages(msg);
+	if (isAnthropicClaudeModel(model)) return splitErrorToolResultImages(msg);
+	return undefined;
+}
+
+/**
  * Check if the model supports prompt caching.
  * Supported: Claude 3.5 Haiku, Claude 3.7 Sonnet, Claude 4.x models, Claude 5 models
  *
@@ -1108,13 +1130,14 @@ function convertMessages(
 				// Collect all consecutive toolResult messages into a single user message
 				// Bedrock requires all tool results to be in one message
 				const toolResults: ContentBlock[] = [];
-				// Claude rejects error tool results that contain anything but text, so for Claude their
-				// images follow all tool results of the turn (#10794). Other models keep them in place.
-				const errorImages: ContentBlock[] = [];
+				// Claude rejects error tool results that contain anything but text (#10794), and OpenAI
+				// GPT models reject images in any tool result, so those images follow all tool results of
+				// the turn in the same user message. Other models keep them in place.
+				const movedImages: ContentBlock[] = [];
 				let j = i;
 				while (j < transformedMessages.length && transformedMessages[j].role === "toolResult") {
 					const toolMsg = transformedMessages[j] as ToolResultMessage;
-					const split = isAnthropicClaudeModel(model) ? splitErrorToolResultImages(toolMsg) : undefined;
+					const split = splitToolResultImagesFor(model, toolMsg);
 					toolResults.push({
 						toolResult: {
 							toolUseId: toolMsg.toolCallId,
@@ -1123,7 +1146,7 @@ function convertMessages(
 						},
 					});
 					if (split) {
-						errorImages.push(
+						movedImages.push(
 							{ text: split.caption },
 							...split.images.map((image) => ({ image: createImageBlock(image.mimeType, image.data) })),
 						);
@@ -1134,7 +1157,7 @@ function convertMessages(
 				// Skip the messages we've already processed
 				i = j - 1;
 
-				result.push({ role: ConversationRole.USER, content: [...toolResults, ...errorImages] });
+				result.push({ role: ConversationRole.USER, content: [...toolResults, ...movedImages] });
 				break;
 			}
 			default:

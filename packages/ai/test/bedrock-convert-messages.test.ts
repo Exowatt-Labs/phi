@@ -81,6 +81,13 @@ const novaModel: Model<"bedrock-converse-stream"> = {
 	compat: undefined,
 };
 
+const openAIModel: Model<"bedrock-converse-stream"> = {
+	...baseModel,
+	id: "us.openai.gpt-6.3-astra",
+	name: "GPT-6.3 Astra (US)",
+	compat: undefined,
+};
+
 async function capturePayload(context: Context, model = baseModel): Promise<unknown> {
 	let capturedPayload: unknown;
 	const s = streamBedrock(model, normalizeContext(context), {
@@ -387,6 +394,113 @@ describe("bedrock convertMessages skips unknown content types", () => {
 		expect(content[1].toolResult.content).toEqual([{ image: expect.objectContaining({ format: "png" }) }]);
 		expect(content[2]).toEqual({ text: "Images from the error result of tool call call-1 (codemode):" });
 		expect(content[3]).toEqual({ image: expect.objectContaining({ format: "png" }) });
+	});
+
+	// OpenAI GPT models on Bedrock reject any image inside a toolResult ("This model doesn't support
+	// the image field for user messages") but accept images in the user message itself.
+	it("moves images of every tool result after the tool results for OpenAI models", async () => {
+		const messages: Message[] = [
+			{
+				role: "user",
+				content: [
+					{ type: "text", text: "Look at these" },
+					{ type: "image", data: "UUUU", mimeType: "image/jpeg" },
+				],
+				timestamp: Date.now(),
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [
+					{ type: "text", text: "Read image file [image/png]" },
+					{ type: "image", data: "AAAA", mimeType: "image/png" },
+				],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-2",
+				toolName: "bash",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+			{
+				role: "toolResult",
+				toolCallId: "call-3",
+				toolName: "codemode",
+				content: [{ type: "image", data: "BBBB", mimeType: "image/webp" }],
+				isError: true,
+				timestamp: Date.now(),
+			},
+		];
+		const payload = (await capturePayload({ messages }, openAIModel)) as {
+			messages: Array<{ role: string; content: Array<Record<string, any>> }>;
+		};
+		// User message images stay in place.
+		expect(payload.messages[0].content).toEqual([
+			{ text: "Look at these" },
+			{ image: expect.objectContaining({ format: "jpeg" }) },
+		]);
+		const content = payload.messages[1].content;
+		expect(content).toEqual([
+			{
+				toolResult: {
+					toolUseId: "call-1",
+					content: [{ text: "Read image file [image/png]" }, { text: "(image attached after the tool results)" }],
+					status: "success",
+				},
+			},
+			{ toolResult: { toolUseId: "call-2", content: [{ text: "ok" }], status: "success" } },
+			{
+				toolResult: {
+					toolUseId: "call-3",
+					content: [{ text: "(image attached after the tool results)" }],
+					status: "error",
+				},
+			},
+			{ text: "Images from the result of tool call call-1 (read):" },
+			{ image: expect.objectContaining({ format: "png" }) },
+			{ text: "Images from the error result of tool call call-3 (codemode):" },
+			{ image: expect.objectContaining({ format: "webp" }) },
+		]);
+		for (const block of content.slice(0, 3)) {
+			expect(JSON.stringify(block.toolResult.content)).not.toContain('image":');
+		}
+	});
+
+	it("detects OpenAI models on application inference profiles by name", async () => {
+		const profileModel: Model<"bedrock-converse-stream"> = {
+			...openAIModel,
+			id: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+			name: "openai.gpt-6.3-astra",
+		};
+		const messages: Message[] = [
+			{
+				role: "toolResult",
+				toolCallId: "call-1",
+				toolName: "read",
+				content: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
+				isError: false,
+				timestamp: Date.now(),
+			},
+		];
+		const payload = (await capturePayload({ messages }, profileModel)) as {
+			messages: Array<{ role: string; content: Array<Record<string, any>> }>;
+		};
+		expect(payload.messages[0].content).toEqual([
+			{
+				toolResult: {
+					toolUseId: "call-1",
+					content: [{ text: "(image attached after the tool results)" }],
+					status: "success",
+				},
+			},
+			{ text: "Images from the result of tool call call-1 (read):" },
+			{ image: expect.objectContaining({ format: "png" }) },
+		]);
 	});
 
 	it("keeps images in error tool results for non-Claude models", async () => {
