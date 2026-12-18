@@ -1,7 +1,7 @@
 {
 	"name": "pi-extension-gondolin",
 	"private": true,
-	"version": "1.4.0-exo.52",
+	"version": "1.4.0-exo.53",
 	"type": "module",
 	"scripts": {
 		"clean": "echo 'nothing to clean'",
