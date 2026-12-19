@@ -278,4 +278,19 @@ describe("background messages and queue removal", () => {
 		expect(agent.hasQueuedMessages()).toBe(false);
 		expect(agent.peekQueuedMessages()).toEqual([]);
 	});
+
+	it("clearAllQueues(keep) leaves the messages keep accepts in both queues", () => {
+		const agent = new Agent({ streamFn: noProvider });
+		const agentSteer = user("agent steer");
+		const agentFollow = user("agent follow");
+		agent.steer(agentSteer, { background: true });
+		agent.steer(user("user steer"));
+		agent.followUp(agentFollow, { background: true });
+		agent.followUp(user("user follow"));
+		agent.clearAllQueues((message) => message === agentSteer || message === agentFollow);
+		expect(agent.hasQueuedForegroundMessages()).toBe(false);
+		expect(agent.peekQueuedMessages()).toEqual([agentSteer]);
+		agent.clearSteeringQueue();
+		expect(agent.peekQueuedMessages()).toEqual([agentFollow]);
+	});
 });

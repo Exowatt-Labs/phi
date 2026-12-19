@@ -152,6 +152,8 @@ Response:
 
 To implement interactive Esc behavior, send `clear_queue` before `abort`, then restore the returned text in the client editor. Messages left queued after `abort` are delivered with the next `prompt`.
 
+phi: only the user's own input is cleared and returned. Agent-to-agent messages (see [agent_message](#agent_message)) and text an older sender queued with an agent prefix (`[remote-overseer] `, `[message from your parent agent] `, ...) stay queued for the model; the prefixed texts stay listed in `queue_update`, so clients should hide them.
+
 ### new_session
 
 Start a fresh session. Can be canceled by a `session_before_switch` extension event handler.

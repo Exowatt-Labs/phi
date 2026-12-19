@@ -476,6 +476,27 @@ pi.sendMessage({
 }, { triggerTurn: true, deliverAs: "steer" });
 ```
 
+### Agent-to-agent messages (agent channel)
+
+phi: a message from another agent (a parent, an overseer, a peer session) goes to the model but never to the user. Send it with `customType: "agent-channel"` (`AGENT_CHANNEL_MESSAGE_TYPE` in `core/agent-channel.ts`); the built-in agent traffic types (`agent_mail`, `overseer_event`, `subagent_message`, `subagent-results`, `subagent-stall-note`, `subagent-lost`, `subagent-compaction-note`) behave the same way:
+
+```typescript
+pi.sendMessage({
+  customType: "agent-channel",
+  content: "Thread t1 finished: tests pass",
+  display: false,
+  details: { from: "overseer" },
+}, { triggerTurn: true, deliverAs: "steer" });
+```
+
+- `display` is forced to `false`, and the TUI does not draw these types even from an older session that stored them with `display: true`. `details` and the `message_start`/`message_end` events are unchanged, so hosts can still read them.
+- While a run is active the message is queued as background input: the user's queued steers and follow-ups are always delivered first, queued agent messages never interrupt a step (Send now), and they never appear in the user's queue lists (`queue_update`). When the session is idle, `triggerTurn` starts a run.
+- If the user steers during a run that agent traffic started, the steer interrupts the current step at once.
+- Clearing the user's queue (TUI dequeue or Esc, RPC `clear_queue`) returns only the user's input; queued agent messages stay queued for the model.
+- Older senders delivered agent traffic as user prompts with a machine-made prefix (`[remote-overseer] `, `[overseer <name> (<id>)]`, `[message from agent "…"`, `[message from your parent agent] `). Those texts are queued as background input too, and the TUI hides them from the chat and the queue (`isAgentChannelText`).
+
+Over RPC, the [`agent_message`](rpc-commands.md#agent_message) command sends the same message.
+
 ### Extension aborts and host aborts
 
 `ctx.abort()` aborts the current provider call but lets the run continue with messages the extension queues afterwards, for example a re-issue note sent with `pi.sendMessage(..., { deliverAs: "steer" })`. In the interactive TUI it also moves user-queued messages back to the editor.

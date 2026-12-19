@@ -75,7 +75,7 @@ import { collectImageAttachmentsFromText, hasImagePathCandidates } from "../util
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
-import { isAgentChannelCustomType, isAgentChannelText } from "./agent-channel.ts";
+import { isAgentChannelCustomType, isAgentChannelText, isAgentTrafficMessage } from "./agent-channel.ts";
 import { agentSessionRegistry } from "./agent-session-registry.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
@@ -3253,14 +3253,13 @@ export class AgentSession {
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.steer({
-			role: "user",
-			content,
-			timestamp: Date.now(),
-		});
-		// phi agent channel: in a run agent traffic started, the user's steer goes in now (Send now
-		// semantics) instead of waiting for the agent's current step.
-		if (this._runStartedByAgent && !isAgentChannelText(text)) this.interruptStep();
+		// phi agent channel: agent traffic an older sender delivered as a user prompt waits behind the
+		// user's input like any agent message (it stays listed for hosts that already hide it).
+		const agentText = isAgentChannelText(text);
+		this.agent.steer({ role: "user", content, timestamp: Date.now() }, { background: agentText });
+		// In a run agent traffic started, the user's steer goes in now (Send now semantics) instead of
+		// waiting for the agent's current step.
+		if (this._runStartedByAgent && !agentText) this.interruptStep();
 	}
 
 	/**
@@ -3273,7 +3272,7 @@ export class AgentSession {
 		if (images) {
 			content.push(...images);
 		}
-		this.agent.followUp({ role: "user", content, timestamp: Date.now() });
+		this.agent.followUp({ role: "user", content, timestamp: Date.now() }, { background: isAgentChannelText(text) });
 	}
 
 	/**
@@ -3490,11 +3489,15 @@ export class AgentSession {
 	 * @returns Object with steering and followUp arrays
 	 */
 	clearQueue(): { steering: string[]; followUp: string[] } {
-		const steering = [...this._steeringMessages];
-		const followUp = [...this._followUpMessages];
-		this._steeringMessages = [];
-		this._followUpMessages = [];
-		this.agent.clearAllQueues();
+		// phi agent channel: only the user's own input is cleared and handed back. Queued agent traffic
+		// (agent-channel custom messages, legacy agent-prefixed text) stays queued for the model: a
+		// user's clear must neither drop it nor put it into their editor.
+		const isUserText = (text: string) => !isAgentChannelText(text);
+		const steering = this._steeringMessages.filter(isUserText);
+		const followUp = this._followUpMessages.filter(isUserText);
+		this._steeringMessages = this._steeringMessages.filter(isAgentChannelText);
+		this._followUpMessages = this._followUpMessages.filter(isAgentChannelText);
+		this.agent.clearAllQueues(isAgentTrafficMessage);
 		this._emitQueueUpdate();
 		return { steering, followUp };
 	}
@@ -3532,7 +3535,7 @@ export class AgentSession {
 		return (
 			runSignal !== undefined &&
 			!runSignal.aborted &&
-			this._steeringMessages.length > 0 &&
+			this._steeringMessages.some((text) => !isAgentChannelText(text)) &&
 			!this.agent.hasQueuedForegroundSteeringMessages()
 		);
 	}

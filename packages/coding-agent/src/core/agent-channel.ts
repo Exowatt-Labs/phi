@@ -19,6 +19,8 @@
  *   prefix. `isAgentChannelText` recognises those so transcripts and queues can hide them too.
  */
 
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+
 /** customType of a message delivered over the agent channel by phi remote (`session.message`) or RPC (`agent_message`). */
 export const AGENT_CHANNEL_MESSAGE_TYPE = "agent-channel";
 
@@ -63,4 +65,17 @@ const LEGACY_AGENT_TEXT = [
 export function isAgentChannelText(text: string): boolean {
 	const head = text.trimStart().slice(0, 400);
 	return LEGACY_AGENT_TEXT.some((pattern) => pattern.test(head));
+}
+
+/**
+ * Whether a message is agent traffic: an agent-channel custom message, or a user message whose text
+ * an older sender made (`isAgentChannelText`).
+ */
+export function isAgentTrafficMessage(message: AgentMessage): boolean {
+	if (message.role === "custom") return isAgentChannelCustomType(message.customType);
+	if (message.role !== "user") return false;
+	const { content } = message;
+	const text =
+		typeof content === "string" ? content : content.map((part) => (part.type === "text" ? part.text : "")).join("");
+	return isAgentChannelText(text);
 }

@@ -416,8 +416,16 @@ export class Agent {
 		this.followUpQueue.clear();
 	}
 
-	/** Remove all queued steering and follow-up messages. */
-	clearAllQueues(): void {
+	/**
+	 * Remove all queued steering and follow-up messages. phi: messages `keep` accepts stay queued (a
+	 * host keeps agent-to-agent traffic when the user clears their own queued input).
+	 */
+	clearAllQueues(keep?: (message: AgentMessage) => boolean): void {
+		if (keep) {
+			this.removeQueuedMessages((message) => !keep(message));
+			this.carriedStepInterrupt = false;
+			return;
+		}
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();
 	}

@@ -263,6 +263,83 @@ describe("AgentSession agent channel", () => {
 		expect(getToolResult(harness, "userwork").isError).toBe(false);
 	});
 
+	it("queues legacy agent-text input behind the user's, and Send now ignores it alone", async () => {
+		const wait = waitTool();
+		const harness = await createHarness({ tools: [wait.tool], settings: { steeringMode: "one-at-a-time" } });
+		harnesses.push(harness);
+		const requests: Context[] = [];
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}, { id: "w1" }), { stopReason: "toolUse" }),
+			(context) => {
+				requests.push(structuredClone(context));
+				return fauxAssistantMessage("for the user");
+			},
+			(context) => {
+				requests.push(structuredClone(context));
+				return fauxAssistantMessage("for the agents");
+			},
+		]);
+
+		const run = harness.session.prompt("start");
+		await wait.started;
+		// An older sender's agent traffic, delivered as user steers.
+		await harness.session.steer("[message from your parent agent] check the tests");
+		await harness.session.steer("[remote-overseer] 2 remote thread updates");
+		expect(harness.session.interruptStep()).toBe(false);
+		await harness.session.steer("user steer");
+		wait.release();
+		await run;
+
+		expect(getToolResult(harness, "wait").isError).toBe(false);
+		expect(newUserTexts(requests, 0).slice(-1)).toEqual(["user steer"]);
+		expect(newUserTexts(requests, 1)).toEqual([
+			"[message from your parent agent] check the tests",
+			"[remote-overseer] 2 remote thread updates",
+		]);
+		expect(harness.session.getSteeringMessages()).toEqual([]);
+	});
+
+	it("clearQueue hands back only the user's input and keeps agent traffic queued for the model", async () => {
+		const wait = waitTool();
+		const harness = await createHarness({ tools: [wait.tool] });
+		harnesses.push(harness);
+		const requests: Context[] = [];
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("wait", {}, { id: "w1" }), { stopReason: "toolUse" }),
+			(context) => {
+				requests.push(structuredClone(context));
+				return fauxAssistantMessage("done");
+			},
+			(context) => {
+				requests.push(structuredClone(context));
+				return fauxAssistantMessage("follow-up done");
+			},
+		]);
+
+		const run = harness.session.prompt("start");
+		await wait.started;
+		await harness.session.sendCustomMessage(agentMessage("agent update"), { deliverAs: "steer", triggerTurn: true });
+		await harness.session.followUp("[remote-overseer] 1 remote thread update");
+		await harness.session.steer("user steer");
+		await harness.session.followUp("user later");
+		await harness.session.sendCustomMessage({ customType: "my-note", content: "extension note", display: true });
+
+		expect(harness.session.clearQueue()).toEqual({ steering: ["user steer"], followUp: ["user later"] });
+		// The legacy text stays listed (hosts hide it); nothing of the user's is left.
+		expect(harness.session.getSteeringMessages()).toEqual([]);
+		expect(harness.session.getFollowUpMessages()).toEqual(["[remote-overseer] 1 remote thread update"]);
+		wait.release();
+		await run;
+
+		expect(requests).toHaveLength(2);
+		const delivered = userTexts(requests[1]);
+		expect(delivered).toContain("agent update");
+		expect(delivered).toContain("[remote-overseer] 1 remote thread update");
+		expect(delivered).not.toContain("user steer");
+		expect(delivered).not.toContain("user later");
+		expect(delivered).not.toContain("extension note");
+	});
+
 	it("treats a run started by a legacy agent-text prompt as agent traffic", async () => {
 		const wait = waitTool();
 		const harness = await createHarness({ tools: [wait.tool] });
