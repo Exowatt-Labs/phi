@@ -341,7 +341,8 @@ describe("phi remote session extension", () => {
 
 	it("keeps the final reply of a run that compacted mid-run and then answered a follow-up", async () => {
 		// Session 01a19e0c: tool work, a threshold compaction before the next model call, the final
-		// reply, then a displayed custom message (subagent results) that triggered one more reply.
+		// reply, then a custom message (subagent results) that triggered one more reply. Subagent
+		// results are agent-channel traffic: hidden on the phone even when stored with display: true.
 		await hub.listen();
 		const resyncs = new Set<string>();
 		let resets = 0;
@@ -409,7 +410,6 @@ describe("phi remote session extension", () => {
 			"tool:bash",
 			"note:compaction",
 			"assistant:Breakdown: Sarah Jr. is fine.",
-			"note:subagent-results",
 			"assistant:That message is just the screenshot helper.",
 		];
 		const snapshot = await hub.request("snapshot", {});
@@ -451,6 +451,50 @@ describe("phi remote session extension", () => {
 			["assistant", "steered reply"],
 		]);
 		expect(harness.faux.callCount).toBe(2);
+	});
+
+	it("agentMessage reaches the model as a hidden custom message: no user item, no queue entry", async () => {
+		await hub.listen();
+		const h = await startSession(["first reply", "reply to the overseer"]);
+		harness = h;
+		await waitFor(() => hub.frames.find((frame) => frame.t === "register"));
+		await h.session.prompt("start");
+		await h.session.waitForIdle();
+
+		const text = "[overseer boss (0190aaaa)]\nwhat is the status?";
+		const reply = await hub.request("agentMessage", { text, mode: "steer", from: "overseer boss (0190aaaa)" });
+		expect(reply).toMatchObject({ ok: true, data: {} });
+		await waitFor(() => h.faux.callCount === 2);
+		await h.session.waitForIdle();
+		// It started a turn as a custom message (phi's convertToLlm hands custom messages to the model as
+		// user-role content; this harness's bare Agent drops them, so only the stored entry is checked).
+		const stored = h.sessionManager
+			.getBranch()
+			.find((entry) => entry.type === "custom_message" && entry.customType === "agent-channel");
+		expect(stored).toMatchObject({ content: text, display: false, details: { from: "overseer boss (0190aaaa)" } });
+
+		await waitFor(() =>
+			hub.upserts().some((item) => item.kind === "assistant" && item.text === "reply to the overseer"),
+		);
+		const snapshot = await hub.request("snapshot");
+		expect(snapshot.data.items.map((item: TranscriptItem) => [item.kind, "text" in item ? item.text : ""])).toEqual([
+			["user", "start"],
+			["assistant", "first reply"],
+			["assistant", "reply to the overseer"],
+		]);
+		expect(hub.upserts().some((item) => "text" in item && item.text?.includes("what is the status?"))).toBe(false);
+		const queues = hub.frames.filter((f) => f.t === "event" && f.event.type === "state" && f.event.state.queue);
+		for (const frame of queues) expect(frame.event.state.queue).toEqual([]);
+
+		// An older sender's framed prompt (no clientId) takes the same channel.
+		const legacy = await hub.request("prompt", { text: "[remote-overseer] thread api idle", mode: "followUp" });
+		expect(legacy).toMatchObject({ ok: true });
+		await waitFor(() => h.faux.callCount === 3);
+		await h.session.waitForIdle();
+		const users = h.sessionManager
+			.getBranch()
+			.filter((entry) => entry.type === "message" && entry.message.role === "user");
+		expect(users).toHaveLength(1);
 	});
 
 	it("answers models / setModel / setThinking / abort / close and rejects bad requests", async () => {
