@@ -14,6 +14,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Component, TUI } from "@earendil-works/pi-tui";
+import { AGENT_CHANNEL_MESSAGE_TYPE } from "../../core/agent-channel.ts";
 import type { ExtensionContext, ExtensionUIContext } from "../../core/extensions/types.ts";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
 import type { SessionSummary } from "../../remote/protocol.ts";
@@ -167,10 +168,19 @@ export class OverseerBoardWidget {
 	}
 }
 
-/** Plain text of a user message (string or text blocks). */
+/**
+ * Plain text (string or text blocks) of a user message, or of an agent-channel custom message (how a
+ * current overseer's `send` arrives: hub `session.message`).
+ */
 function userText(message: AgentMessage): string | undefined {
-	if (!message || (message as { role?: string }).role !== "user") return undefined;
-	const content = (message as { content?: unknown }).content;
+	const role = (message as { role?: string } | undefined)?.role;
+	if (role === "custom") {
+		if ((message as { customType?: unknown }).customType !== AGENT_CHANNEL_MESSAGE_TYPE) return undefined;
+	} else if (role !== "user") return undefined;
+	return firstText((message as { content?: unknown }).content);
+}
+
+function firstText(content: unknown): string | undefined {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return undefined;
 	const first = content.find(
@@ -182,7 +192,10 @@ function userText(message: AgentMessage): string | undefined {
 
 /** A message the overseer sent with `send` (its first line is `[overseer <name> (<id>)]`). */
 export function isOverseerMessage(message: AgentMessage): boolean {
-	const text = userText(message);
+	return isOverseerText(userText(message));
+}
+
+function isOverseerText(text: string | undefined): boolean {
 	return text !== undefined && /^\s*\[overseer[\s\]]/.test(text);
 }
 
@@ -263,6 +276,14 @@ export class ThreadBannerWidget {
 				if (entry.type === "message" && isOverseerMessage(entry.message)) {
 					const parsed = Date.parse(entry.timestamp);
 					return messageTime(entry.message, Number.isFinite(parsed) ? parsed : this.now());
+				}
+				if (
+					entry.type === "custom_message" &&
+					entry.customType === AGENT_CHANNEL_MESSAGE_TYPE &&
+					isOverseerText(firstText(entry.content))
+				) {
+					const parsed = Date.parse(entry.timestamp);
+					return Number.isFinite(parsed) ? parsed : this.now();
 				}
 			}
 		} catch {

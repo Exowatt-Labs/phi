@@ -350,6 +350,17 @@ describe("overseer TUI: thread banner", () => {
 		).toBe(true);
 		expect(isOverseerMessage({ role: "user", content: "[overseers] no", timestamp: 1 } as never)).toBe(false);
 		expect(isOverseerMessage({ role: "assistant", content: [], timestamp: 1 } as never)).toBe(false);
+		// A current overseer's send arrives over the agent channel (hub session.message).
+		const custom = (customType: string) =>
+			({
+				role: "custom",
+				customType,
+				content: "[overseer boss (0190aaaa)]\ndo it",
+				display: false,
+				timestamp: 1,
+			}) as never;
+		expect(isOverseerMessage(custom("agent-channel"))).toBe(true);
+		expect(isOverseerMessage(custom("agent_mail"))).toBe(false);
 	});
 });
 
@@ -473,6 +484,48 @@ describe("overseer TUI: gating", () => {
 		expect(stripAnsi(component.render(100)[0])).toContain("last message 09:05");
 		banner.observe({ role: "user", content: "plain user text", timestamp: at + MIN } as never);
 		expect(banner.lastMessageAt).toBe(at);
+		banner.observe({
+			role: "custom",
+			customType: "agent-channel",
+			content: "[overseer boss (0190aaaa)]\nand then",
+			display: false,
+			timestamp: at + 2 * MIN,
+		} as never);
+		expect(banner.lastMessageAt).toBe(at + 2 * MIN);
+	});
+
+	it("finds the last overseer message in history, also an agent-channel entry", () => {
+		const { ui } = fakeUi();
+		const at = Date.parse("2026-12-19T15:00:00.000Z");
+		const branch = [
+			{
+				type: "message",
+				timestamp: new Date(at).toISOString(),
+				message: { role: "user", content: "[overseer boss (0190aaaa)]\nold", timestamp: at },
+			},
+			{
+				type: "custom_message",
+				timestamp: new Date(at + MIN).toISOString(),
+				customType: "agent-channel",
+				content: "[overseer boss (0190aaaa)]\nnew",
+				display: false,
+			},
+			{
+				type: "custom_message",
+				timestamp: new Date(at + 2 * MIN).toISOString(),
+				customType: "agent_mail",
+				content: "[overseer boss (0190aaaa)]\nmail",
+				display: false,
+			},
+		];
+		const banner = new ThreadBannerWidget(
+			{ overseerSessionId: OVERSEER },
+			{ PI_TUI_MODE: "1" },
+			() => NOW,
+			() => undefined,
+		);
+		banner.attach({ ...fakeCtx(ui), sessionManager: { getBranch: () => branch } } as unknown as ExtensionContext);
+		expect(banner.lastMessageAt).toBe(at + MIN);
 	});
 });
 
