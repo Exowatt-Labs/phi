@@ -71,7 +71,7 @@ describe("subagent JSONL control channel", () => {
 		expect(JSON.parse(run.finalText)).toContain("bash,message_parent");
 	});
 
-	it("sends steer/follow_up JSONL, allows a new turn while idle, then grants 2 s before EOF", async () => {
+	it("sends agent_message JSONL, allows a new turn while idle, then grants 2 s before EOF", async () => {
 		const run = makeRun();
 		let control: SubagentRunControl | undefined;
 		let sentFollowUp = false;
@@ -82,13 +82,23 @@ describe("subagent JSONL control channel", () => {
 			groupUsage: newUsage(),
 			onControlReady(handle) {
 				control = handle;
-				expect(handle.send({ type: "steer", message: "[message from your parent agent] focus" })).toBe(true);
+				expect(
+					handle.send({
+						type: "agent_message",
+						message: "[message from your parent agent] focus",
+						deliverAs: "steer",
+					}),
+				).toBe(true);
 			},
 			onChange() {
 				if (run.turnState === "idle-awaiting-close" && !sentFollowUp) {
 					sentFollowUp = true;
 					expect(
-						control?.send({ type: "follow_up", message: "[message from your parent agent] then report" }),
+						control?.send({
+							type: "agent_message",
+							message: "[message from your parent agent] then report",
+							deliverAs: "followUp",
+						}),
 					).toBe(true);
 				}
 			},
@@ -97,8 +107,8 @@ describe("subagent JSONL control channel", () => {
 		});
 		expect(run.status).toBe("done");
 		expect(JSON.parse(run.finalText)).toEqual([
-			{ type: "steer", message: "[message from your parent agent] focus" },
-			{ type: "follow_up", message: "[message from your parent agent] then report" },
+			{ type: "agent_message", message: "[message from your parent agent] focus", deliverAs: "steer" },
+			{ type: "agent_message", message: "[message from your parent agent] then report", deliverAs: "followUp" },
 		]);
 		expect(Date.now() - started).toBeGreaterThanOrEqual(PARENT_MESSAGE_GRACE_MS - 50);
 		expect(control?.send({ type: "steer", message: "too late" })).toBe(false);
@@ -338,6 +348,9 @@ describe("parent child-message presentation and liveness", () => {
 		expect(sendMessage.mock.calls[0][0].content).toContain("Answer with subagent");
 		expect(sendMessage.mock.calls[0][0].content).toContain("times out in 10 min");
 		expect(sendMessage.mock.calls[0][1]).toEqual({ deliverAs: "steer", triggerTurn: true });
+		// Hidden from the user; P3 Code still reads the details.
+		expect(sendMessage.mock.calls[0][0].display).toBe(false);
+		expect(sendMessage.mock.calls[0][0].details).toMatchObject({ toolCallId: "ask-1", name: run.name });
 	});
 
 	it("shows report, question age, idle-awaiting-close, and a compact asking badge", () => {

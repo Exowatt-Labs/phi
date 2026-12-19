@@ -24,7 +24,10 @@ function deferred() {
 }
 
 function createRuntime() {
-	let listener: (event: FakeEvent) => void = () => {};
+	const listeners = new Set<(event: FakeEvent) => void>();
+	const listener = (event: FakeEvent) => {
+		for (const callback of [...listeners]) callback(event);
+	};
 	const turns: Array<ReturnType<typeof deferred>> = [];
 	const session = {
 		isStreaming: false,
@@ -33,8 +36,10 @@ function createRuntime() {
 		agent: { subscribe: vi.fn(() => () => {}) },
 		bindExtensions: vi.fn(async () => {}),
 		subscribe: vi.fn((callback: (event: FakeEvent) => void) => {
-			listener = callback;
-			return () => {};
+			listeners.add(callback);
+			return () => {
+				listeners.delete(callback);
+			};
 		}),
 		prompt: vi.fn(() => {
 			const turn = deferred();
@@ -45,6 +50,7 @@ function createRuntime() {
 		}),
 		steer: vi.fn(async () => {}),
 		followUp: vi.fn(async () => {}),
+		sendCustomMessage: vi.fn(async () => {}),
 		abort: vi.fn(async () => {}),
 		setFastMode: vi.fn(),
 		waitForIdle: vi.fn(async () => {}),
@@ -61,7 +67,7 @@ function createRuntime() {
 		if (error) turns[index].reject(error);
 		else turns[index].resolve();
 	};
-	return { session, runtime, settle };
+	return { session, runtime, settle, listener };
 }
 
 function start(input: PassThrough, runtime: ReturnType<typeof createRuntime>["runtime"], enabled = true) {
@@ -115,6 +121,70 @@ describe("JSON print-mode child control channel", () => {
 		expect(output.lines.filter((line) => line.includes("agent_start"))).toHaveLength(2);
 		expect(output.lines.filter((line) => line.includes("agent_settled"))).toHaveLength(2);
 		expect(runtime.dispose).toHaveBeenCalledOnce();
+	});
+
+	// phi agent channel (2026-12-19): a parent's message is a hidden agent-channel message, not a user prompt.
+	it("delivers agent_message as a hidden agent-channel custom message, queued or starting a turn", async () => {
+		const input = new PassThrough();
+		const { runtime, session, settle } = createRuntime();
+		const warning = vi.spyOn(console, "error").mockImplementation(() => {});
+		const result = start(input, runtime);
+		await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(1));
+		input.write('{"type":"agent_message","message":"[message from your parent agent] focus","deliverAs":"steer"}\n');
+		input.write('{"type":"agent_message","message":"then report","deliverAs":"followUp"}\n');
+		input.write('{"type":"agent_message","message":"bad","deliverAs":"nextTurn"}\n{"type":"agent_message"}\n');
+		await vi.waitFor(() => expect(session.sendCustomMessage).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(warning).toHaveBeenCalledTimes(2));
+		expect(session.sendCustomMessage).toHaveBeenNthCalledWith(
+			1,
+			{
+				customType: "agent-channel",
+				content: "[message from your parent agent] focus",
+				display: false,
+				details: { from: "parent" },
+			},
+			{ deliverAs: "steer", triggerTurn: true },
+		);
+		expect(session.sendCustomMessage).toHaveBeenNthCalledWith(
+			2,
+			expect.objectContaining({ customType: "agent-channel", content: "then report", display: false }),
+			{ deliverAs: "followUp", triggerTurn: true },
+		);
+		settle(0);
+		await new Promise((resolve) => setImmediate(resolve));
+		// Idle: the session starts the turn itself (triggerTurn); no user prompt.
+		input.write('{"type":"agent_message","message":"wake up"}\n');
+		await vi.waitFor(() => expect(session.sendCustomMessage).toHaveBeenCalledTimes(3));
+		expect(session.sendCustomMessage).toHaveBeenLastCalledWith(
+			expect.objectContaining({ content: "wake up", display: false }),
+			{ deliverAs: "steer", triggerTurn: true },
+		);
+		expect(session.prompt).toHaveBeenCalledTimes(1);
+		expect(session.steer).not.toHaveBeenCalled();
+		expect(session.followUp).not.toHaveBeenCalled();
+		input.end();
+		expect(await result).toBe(0);
+	});
+
+	it("holds an agent_message that arrives while a prompt is in preflight until its run starts", async () => {
+		const input = new PassThrough();
+		const { runtime, session, listener } = createRuntime();
+		// The initial prompt has not started its run yet (input handlers, auth checks).
+		const preflight = deferred();
+		session.prompt.mockImplementationOnce(() => preflight.promise);
+		const result = start(input, runtime);
+		await vi.waitFor(() => expect(session.prompt).toHaveBeenCalledTimes(1));
+		input.write('{"type":"agent_message","message":"early"}\n');
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(session.sendCustomMessage).not.toHaveBeenCalled();
+		session.isStreaming = true;
+		listener({ type: "agent_start" });
+		await vi.waitFor(() => expect(session.sendCustomMessage).toHaveBeenCalledOnce());
+		session.isStreaming = false;
+		listener({ type: "agent_settled" });
+		preflight.resolve();
+		input.end();
+		expect(await result).toBe(0);
 	});
 
 	it("resolves a waiting message_parent reply without ending the active tool", async () => {

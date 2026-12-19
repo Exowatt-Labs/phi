@@ -8,6 +8,7 @@
 
 import { createInterface } from "node:readline";
 import type { AssistantMessage, ImageContent } from "@earendil-works/pi-ai";
+import { AGENT_CHANNEL_MESSAGE_TYPE } from "../core/agent-channel.ts";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
 import { flushRawStdout, waitForRawStdoutBackpressure, writeRawStdout } from "../core/output-guard.ts";
 import {
@@ -175,6 +176,17 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		// initial prompt: a parent must be able to answer message_parent mid-tool.
 		let inputClosed: Promise<void> | undefined;
 		const runningPrompts = new Set<Promise<void>>();
+		const untilRunStartsOrPromptsEnd = (prompts: Promise<void>[]): Promise<void> =>
+			new Promise<void>((resolve) => {
+				const done = () => {
+					unsubscribeRunStart();
+					resolve();
+				};
+				const unsubscribeRunStart = session.subscribe((event) => {
+					if (event.type === "agent_start") done();
+				});
+				void Promise.allSettled(prompts).then(done);
+			});
 		if (controlEnabled) {
 			openSubagentControlChannel();
 			controlInput = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -227,6 +239,34 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 						runningPrompts.add(turn);
 						void turn.catch(reportCommandError).finally(() => runningPrompts.delete(turn));
 					}
+					return;
+				}
+				if (type === "agent_message") {
+					// The parent's message: an agent-channel custom message (hidden, behind this child's own
+					// queued input), never a user message. Starts a turn when idle.
+					const deliverAs = "deliverAs" in command ? command.deliverAs : undefined;
+					if (
+						!("message" in command) ||
+						typeof command.message !== "string" ||
+						(deliverAs !== undefined && deliverAs !== "steer" && deliverAs !== "followUp")
+					) {
+						console.error("Invalid subagent control command (ignored)");
+						return;
+					}
+					const content = command.message;
+					const deliver = () =>
+						session.sendCustomMessage(
+							{ customType: AGENT_CHANNEL_MESSAGE_TYPE, content, display: false, details: { from: "parent" } },
+							{ deliverAs: deliverAs ?? "steer", triggerTurn: true },
+						);
+					// A prompt still in preflight has not started its run: deliver into that run once it
+					// starts (or after the prompt, if it started none) instead of starting a competing run.
+					const turn =
+						session.isStreaming || runningPrompts.size === 0
+							? deliver()
+							: untilRunStartsOrPromptsEnd([...runningPrompts]).then(deliver);
+					runningPrompts.add(turn);
+					void turn.catch(reportCommandError).finally(() => runningPrompts.delete(turn));
 					return;
 				}
 				if (type === "reply") {

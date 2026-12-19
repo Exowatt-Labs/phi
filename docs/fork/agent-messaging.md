@@ -18,7 +18,9 @@ Use the existing `subagent` tool with a live run's name (shown by
 `mode` defaults to `"steer"`: the instruction lands after the child's current tool call
 or response. `"mode":"follow_up"` waits until the current turn ends. If the child is
 idle but still alive, either mode starts a new turn. The child sees
-`[message from your parent agent]` before the text, not a user message. If the child
+`[message from your parent agent]` before the text, delivered as a hidden
+`agent-channel` custom message, not a user message: it waits behind the child's own
+queued input and never shows up in a user surface. If the child
 is awaiting a `message_parent` question/blocker reply, the same call **answers that
 question** rather than steering a new turn:
 
@@ -110,14 +112,21 @@ it no longer treats piped stdin as part of the initial task. One JSON object
 per line:
 
 ```json
-{"type":"steer","message":"Check the new constraint."}
-{"type":"follow_up","message":"Include a concise summary when finished."}
+{"type":"agent_message","message":"[message from your parent agent] Check the new constraint.","deliverAs":"steer"}
+{"type":"agent_message","message":"[message from your parent agent] Include a summary.","deliverAs":"followUp"}
+{"type":"steer","message":"[message from the user via phi remote] Check the new constraint."}
+{"type":"follow_up","message":"[message from the user via phi remote] Include a summary."}
 {"type":"reply","toolCallId":"<pending message_parent call ID>","text":"Use schema B."}
+{"type":"set_fast_mode","enabled":true}
 {"type":"abort"}
 ```
 
-Steer queues behind the current tool/response; follow-up queues behind the turn;
-either prompts a fresh turn when idle. `reply` resolves the matching pending
+`agent_message` is how the parent agent talks to its child: an `agent-channel` custom
+message with `display: false` (the same as the RPC `agent_message` command),
+queued behind the child's own steers and follow-ups and never interrupting a step.
+`steer`/`follow_up` remain for a user's own message to the child (phi remote) and become
+user messages there. Steer queues behind the current tool/response; follow-up queues
+behind the turn; each of them prompts a fresh turn when idle. `reply` resolves the matching pending
 `message_parent` wait, not a new model turn. Malformed commands and unknown reply
 IDs are ignored with a stderr warning. After the initial task, the process remains
 alive while stdin is open. The runner normally closes stdin after `agent_settled`

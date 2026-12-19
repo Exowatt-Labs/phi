@@ -66,7 +66,13 @@ export const DEFAULT_SHUTDOWN_GRACE_MS = 20_000;
 export const PARENT_MESSAGE_GRACE_MS = 2_000;
 
 export type SubagentControlCommand =
+	/** The user's own message to the child (phi remote): a user message there. */
 	| { type: "steer" | "follow_up"; message: string }
+	/**
+	 * A parent's message to the child: an agent-channel custom message there (hidden, queued behind
+	 * the child's own input, starts a turn when the child is idle), never a user message.
+	 */
+	| { type: "agent_message"; message: string; deliverAs: "steer" | "followUp" }
 	| { type: "reply"; toolCallId: string; text: string }
 	/** Turn the child's fast mode (`/fast` service tier) on or off from its next LLM request. */
 	| { type: "set_fast_mode"; enabled: boolean }
@@ -615,7 +621,7 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 						proc.stdin.write(`${JSON.stringify(command)}\n`);
 						run.lastParentMessageAt = Date.now();
 						if (command.type === "set_fast_mode") run.fast = command.enabled;
-						if (command.type === "steer" || command.type === "follow_up") {
+						if (command.type === "agent_message" || command.type === "steer" || command.type === "follow_up") {
 							if (run.turnState === "idle-awaiting-close") run.turnState = "mid-turn";
 							clearCloseTimer();
 						}

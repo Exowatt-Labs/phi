@@ -780,11 +780,13 @@ export function deliverChildMessage(
 	const reply = JSON.stringify({ action: "message", target: run.handle ?? run.name, message: "..." });
 	const minutes = question.timeoutSeconds / 60;
 	const wait = Number.isInteger(minutes) ? String(minutes) : minutes.toFixed(1);
+	// Agent-channel traffic (core/agent-channel.ts): hidden from the user like every subagent note
+	// below; hosts that draw subagent cards (P3 Code) read `details` of the message events.
 	pi.sendMessage<SubagentMessageDetails>(
 		{
 			customType: SUBAGENT_MESSAGE_TYPE,
 			content: `[subagent ${run.name} asks] ${report.message}\nAnswer with subagent ${reply}. It is waiting (times out in ${wait} min).`,
-			display: true,
+			display: false,
 			details: { ...question, name: run.name, runId: run.runId ?? run.id },
 		},
 		{ deliverAs: "steer", triggerTurn: true },
@@ -887,7 +889,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 		pi.sendMessage<SubagentLostMessageDetails>({
 			customType: SUBAGENT_LOST_MESSAGE_TYPE,
 			content,
-			display: true,
+			display: false,
 			details: lost,
 		});
 	});
@@ -917,7 +919,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			{
 				customType: SUBAGENT_COMPACTION_NOTE_MESSAGE_TYPE,
 				content,
-				display: true,
+				display: false,
 				details: { names },
 			},
 			{ deliverAs: "steer" },
@@ -1097,9 +1099,14 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					const wrapped = `[message from your parent agent] ${message}`;
 					const question = match.pendingQuestion;
 					const wasIdle = match.turnState === "idle-awaiting-close";
+					// Not a user message in the child: an agent-channel message (hidden, behind its user input).
 					const sent = question
 						? control.send({ type: "reply", toolCallId: question.toolCallId, text: wrapped })
-						: control.send({ type: params.mode ?? "steer", message: wrapped });
+						: control.send({
+								type: "agent_message",
+								message: wrapped,
+								deliverAs: params.mode === "follow_up" ? "followUp" : "steer",
+							});
 					let text: string;
 					if (!sent)
 						text = `Subagent "${match.name}" is no longer running (channel closed). Live runs: ${names}. Launch a new run if needed.`;
@@ -1284,7 +1291,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 							{
 								customType: SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
 								content: wake,
-								display: true,
+								display: false,
 								ephemeral: true,
 								details: { name: run.name, verdict: noteVerdict, runId: run.runId ?? run.id },
 							},
@@ -1302,7 +1309,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					pi.sendMessage<SubagentStallNoteDetails>({
 						customType: SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
 						content,
-						display: true,
+						display: false,
 						ephemeral: true,
 						details: { name: run.name, verdict: noteVerdict },
 					});
@@ -1409,7 +1416,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 						{
 							customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
 							content: finishedRunResultText(run, finished, runs.length, stillRunning),
-							display: true,
+							display: false,
 							details: {
 								mode,
 								runs: [structuredClone(run)],
@@ -1440,7 +1447,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 						{
 							customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
 							content: `${header}\n\n${text}`,
-							display: true,
+							display: false,
 							details,
 						},
 						{ deliverAs: "followUp", triggerTurn: true },

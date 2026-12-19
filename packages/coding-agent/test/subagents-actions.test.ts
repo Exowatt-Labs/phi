@@ -137,9 +137,11 @@ describe("subagent action:message", () => {
 			expect(launch.content[0].text).toContain("Launched 1 subagent");
 			const delivered = await execute({ action: "message", target: "worker", message: "Focus on tests" });
 			expect(delivered.content[0].text).toBe("delivered to worker (lands after its current tool call)");
+			// An agent-channel message in the child, not a user message (phi agent channel, 2026-12-19).
 			expect(fake.commands[0]).toEqual({
-				type: "steer",
+				type: "agent_message",
 				message: "[message from your parent agent] Focus on tests",
+				deliverAs: "steer",
 			});
 
 			if (!fake.run) throw new Error("mock run missing");
@@ -179,7 +181,11 @@ describe("subagent action:message", () => {
 			fake.run.turnState = "idle-awaiting-close";
 			const delivered = await execute({ action: "message", target: "worker", message: "Extra", mode: "follow_up" });
 			expect(delivered.content[0].text).toBe("delivered to worker (starts a new turn — it was idle)");
-			expect(fake.commands[0]).toEqual({ type: "follow_up", message: "[message from your parent agent] Extra" });
+			expect(fake.commands[0]).toEqual({
+				type: "agent_message",
+				message: "[message from your parent agent] Extra",
+				deliverAs: "followUp",
+			});
 		} finally {
 			shutdown();
 		}

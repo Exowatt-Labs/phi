@@ -57,7 +57,7 @@ vi.mock("../src/extensions/subagents/runner.ts", async (importOriginal) => {
 import subagentsExtension from "../src/extensions/subagents/index.ts";
 
 interface SentMessage {
-	message: { customType: string; content: string; details?: unknown; ephemeral?: boolean };
+	message: { customType: string; content: string; details?: unknown; ephemeral?: boolean; display?: boolean };
 	options?: { deliverAs?: string; triggerTurn?: boolean };
 }
 
@@ -139,6 +139,8 @@ describe("background group delivery", () => {
 			const early = sent[0];
 			expect(early.message.customType).toBe(SUBAGENT_RESULTS_MESSAGE_TYPE);
 			expect(early.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+			// Agent-channel traffic: hidden from the user, details kept for hosts (phi agent channel, 2026-12-19).
+			expect(early.message.display).toBe(false);
 			expect(early.message.content).toContain("fast: 1 of 2 finished; still running: slow");
 			expect(early.message.content).toContain("### [fast] completed");
 			expect(early.message.content).toContain("FAST-RESULT-BODY");
@@ -223,6 +225,7 @@ describe("watchdog parent wake-up", () => {
 			for (const wake of wakes) {
 				expect(wake.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
 				expect(wake.message.ephemeral).toBe(true);
+				expect(wake.message.display).toBe(false);
 				expect(wake.message.content).toContain('"db-setup"');
 				expect(wake.message.content).toMatch(/Elapsed \d/);
 				expect(wake.message.content).toContain("last activity: bash: $ createdb -h localhost dbname");
@@ -249,6 +252,7 @@ describe("watchdog parent wake-up", () => {
 			options.onStall?.(options.run, { kind: "hard-cap-kill", elapsedMs: 1, capMs: 1, inTool: false });
 			expect(sent).toHaveLength(1);
 			expect(sent[0].options).toBeUndefined();
+			expect(sent[0].message.display).toBe(false);
 			finish("failed", "killed");
 			await pending;
 		} finally {
