@@ -1735,6 +1735,19 @@ export class Hub {
 				return;
 			}
 			case "session.prompt": {
+				// Not live (its process ended: T3 Code released it, a reboot, a crash) but stored here:
+				// the prompt resumes it. The app may still show it live (it missed session.remove while
+				// in the background), and mail can arrive after the session ended.
+				const promptSid = str(f.sessionId);
+				if (promptSid && !this.sessions.has(promptSid)) {
+					void this.promptStored(client, id, f, promptSid).catch((error) =>
+						this.fail(client, t, id, {
+							code: "internal",
+							message: error instanceof Error ? error.message : String(error),
+						}),
+					);
+					return;
+				}
 				const sid = this.requireSession(client, t, id, f);
 				if (!sid) return;
 				const text = typeof f.text === "string" ? f.text : undefined;
@@ -2901,6 +2914,65 @@ export class Hub {
 			`resuming session ${sid} pid=${child.pid ?? "?"} in ${cwd}${fallback ? ` (recorded ${session.cwd || "no folder"})` : ""}`,
 		);
 		return undefined;
+	}
+
+	/**
+	 * `session.prompt` for a session that is not live. A stored one is resumed like `session.resume`
+	 * (one process; concurrent resumes join), then gets this prompt as a live session would (mode,
+	 * images, clientId); the ack waits for both. Anything else stays `not_found`.
+	 */
+	private async promptStored(client: AppClient, re: string, f: Record<string, unknown>, sid: string): Promise<void> {
+		const t = "session.prompt";
+		const text = typeof f.text === "string" ? f.text : undefined;
+		const images = parseImages(f.images);
+		const mode: PromptMode | undefined =
+			f.mode === undefined
+				? "auto"
+				: f.mode === "auto" || f.mode === "steer" || f.mode === "followUp"
+					? f.mode
+					: undefined;
+		if (text === undefined || images === null || mode === undefined) {
+			this.fail(client, t, re, { code: "bad_request", message: "invalid prompt" });
+			return;
+		}
+		if (!this.resumes.has(sid) && !(await this.history.lookup(sid))) {
+			this.fail(client, t, re, { code: "not_found", message: `no live session ${sid}` });
+			return;
+		}
+		const clientId =
+			typeof f.clientId === "string" && f.clientId.length > 0 && f.clientId.length <= 200 ? f.clientId : undefined;
+		// Same once-only rule as a live prompt: a mailed copy of it is not run again.
+		if (clientId && client.peer.logKey !== MAIL_PEER_KEY) {
+			if (this.relay?.mailSeen(clientId)) {
+				this.sendAck(client, re);
+				return;
+			}
+			this.noteLivePrompt(clientId, sid);
+		}
+		this.log(`prompt for session ${sid}, which is not running: resuming it`);
+		const args = {
+			text,
+			mode,
+			...(images && images.length > 0 ? { images } : {}),
+			...(clientId ? { clientId } : {}),
+		};
+		await this.resume(
+			{ sessionId: sid },
+			(error) => {
+				if (error) {
+					this.fail(client, t, re, error);
+					return;
+				}
+				this.forward(client, t, re, sid, { op: "prompt", args }, (data) => {
+					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
+					if (d.queued === true && typeof d.queueId === "string") {
+						this.send(client, { t: "ack", re, ok: true, queued: true, queueId: d.queueId });
+					} else this.sendAck(client, re);
+				});
+			},
+			false,
+			client.features.has(REMOTE_FEATURE_INLINE),
+		);
 	}
 
 	/** Send prompts to a session in order, mode `auto` (failures are logged; the request was acked). */

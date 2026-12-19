@@ -202,7 +202,9 @@ Open one to read its transcript. Resume it and phi continues that same session, 
 its whole context: the hub runs `phi --mode rpc --session <file>` (as a headless session), and the
 session keeps its id and keeps writing to the same file, so `phi --resume` in a terminal shows it
 too. If the session is already running (in a terminal or as a headless session), resume just opens
-it; no second process starts. Every listed session can be resumed: the allowed roots
+it; no second process starts. A message sent to a session whose process has ended resumes it the
+same way, so a thread the app still shows as running never fails with "no longer running". Every
+listed session can be resumed: the allowed roots
 (`--allow-root` above) only limit new sessions started from the phone. If a session's folder no
 longer exists (a removed worktree, a `/tmp` folder, a path from another machine), it resumes in
 the same path under this machine's home if that exists (`/Users/<you>/X` -> `$HOME/X`), else in
@@ -516,8 +518,9 @@ the number of `FAIL`s.
   login service's or the shell's environment.
 - **A prompt sent from the phone while the computer slept did not run.** `hub.log` has a `mail`
   line per item with its outcome: `expired` (it waited longer than the app allows), `bad_token`
-  (the phone's pairing is gone), `session_offline` (the session it was for has ended; resume it from
-  the phone), `interrupted` (the hub stopped while running it).
+  (the phone's pairing is gone), `session_offline` (this computer has no such session; a stored
+  session that ended is resumed by the prompt instead), `interrupted` (the hub stopped while running
+  it).
 - **A session is missing from the app.** Sessions connect when the hub's socket exists. Sessions
   started before the hub connect on their own after a short delay. Subagents appear as threads under
   the session that launched them, and only in app versions that support them.
