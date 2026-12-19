@@ -1770,9 +1770,10 @@ export class SessionBridge {
 	}
 
 	/**
-	 * Agent traffic an older sender queued as user messages (`isAgentChannelText`), just cleared from
-	 * phi's queue with the user's messages: queue it again, as hidden agent messages (the mirror never
-	 * listed it, so nothing else would). `nextTurn`: alongside the prompt that starts the next run.
+	 * Agent traffic an older sender queued as user messages (`isAgentChannelText`), if `clearQueue()`
+	 * returned it with the user's messages: queue it again, as hidden agent messages (the mirror never
+	 * listed it, so nothing else would). A session whose `clearQueue()` keeps agent traffic queued
+	 * returns none, and this does nothing. `nextTurn`: alongside the prompt that starts the next run.
 	 */
 	private requeueAgentTexts(cleared: { steering: string[]; followUp: string[] }, deliverAs?: "nextTurn"): void {
 		const requeue = (text: string, mode: AgentMessageMode) => {
