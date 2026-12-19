@@ -173,7 +173,8 @@ describe("built-in agent mail", () => {
 			{
 				message: {
 					customType: "agent_mail",
-					display: true,
+					// Agent-channel traffic: hidden from the user (phi agent channel, 2026-12-19).
+					display: false,
 					content: `[message from agent "one" (${first}) in /tmp/work/one — another phi session, not the user]\nplease pause\nReply with agent_message {"to":"${first}","message":"..."} if a reply is needed.`,
 					details: { from: { id: first, name: "one", cwd: "/tmp/work/one" }, replyTo: undefined },
 				},
@@ -270,6 +271,51 @@ describe("built-in agent mail", () => {
 			thread: { name: 42, kind: "done" },
 		});
 		expect(bad).toEqual({ status: "denied", reason: "invalid envelope" });
+	});
+
+	// phi agent channel (2026-12-19): optional deliverAs / replyHint envelope fields.
+	it("honors an envelope's deliverAs and replyHint, and refuses invalid ones", async () => {
+		const receiver = await mount("lead", "cafecafe-0000-4000-8000-000000000000");
+		const sender = await startMember("cafecafe", "peer", () => {});
+		await fire(receiver.extension, "agent_start", receiver.context);
+		const receipt = await sender.send("lead", "done with the parser", {
+			deliverAs: "followUp",
+			replyHint: 'Reply with ro send peer "..." if a reply is needed.',
+		});
+		expect(receipt.status).toBe("delivered");
+		expect(receipt.text).toContain("queued after its current turn");
+		const delivered = receiver.sent[0];
+		expect(delivered.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+		expect(delivered.message.display).toBe(false);
+		expect((delivered.message.content as string).split("\n")).toEqual([
+			`[message from agent "peer" (${sender.record.id}) in /tmp/work/peer — another phi session, not the user]`,
+			"done with the parser",
+			'Reply with ro send peer "..." if a reply is needed.',
+		]);
+		// A thread report's own hint also yields to replyHint; deliverAs defaults to steer.
+		await sender.send("lead", "report", { thread: { name: "peer", kind: "done" }, replyHint: "No reply needed." });
+		expect(receiver.sent[1].options).toEqual({ deliverAs: "steer", triggerTurn: true });
+		expect((receiver.sent[1].message.content as string).split("\n").at(-1)).toBe("No reply needed.");
+
+		await expect(sender.send("lead", "x", { replyHint: "h".repeat(501) })).rejects.toThrow("replyHint exceeds 500");
+		await expect(sender.send("lead", "x", { deliverAs: "later" as unknown as "steer" })).rejects.toThrow(
+			"deliverAs must be",
+		);
+		const socket = JSON.parse(readFileSync(join(agentDir, "mail", "cafecafe.json"), "utf8")).socket;
+		const from = { id: sender.record.id, name: sender.record.name, cwd: sender.record.cwd };
+		expect(await rawRequest(socket, { v: 1, from, message: "x", deliverAs: "nextTurn" })).toEqual({
+			status: "denied",
+			reason: "invalid envelope",
+		});
+		expect(await rawRequest(socket, { v: 1, from, message: "x", replyHint: "h".repeat(501) })).toEqual({
+			status: "denied",
+			reason: "invalid envelope",
+		});
+		expect(await rawRequest(socket, { v: 1, from, message: "x", replyHint: 7 })).toEqual({
+			status: "denied",
+			reason: "invalid envelope",
+		});
+		expect(receiver.sent).toHaveLength(2);
 	});
 
 	it("rejects unknown and ambiguous names and prefixes, with candidate ids", async () => {

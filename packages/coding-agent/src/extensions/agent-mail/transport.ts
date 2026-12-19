@@ -50,17 +50,41 @@ export interface MailThreadReport {
 	kind: string;
 }
 
+/** Longest `replyHint` an envelope may carry. */
+export const MAX_REPLY_HINT_CHARS = 500;
+
 export interface MailEnvelope {
 	v: 1;
 	from: MailFrom;
 	message: string;
 	replyTo?: string;
 	thread?: MailThreadReport;
+	/**
+	 * How a busy recipient queues the message: "steer" (default; after its current tool call or
+	 * response) or "followUp" (after its current turn). An idle recipient starts a turn either way.
+	 * Additive: older receivers ignore it and steer.
+	 */
+	deliverAs?: "steer" | "followUp";
+	/**
+	 * Replaces the default "Reply with agent_message …" line under the message (at most 500 chars),
+	 * for senders that want replies routed elsewhere. Additive: older receivers ignore it.
+	 */
+	replyHint?: string;
 }
 
 /** Optional fields a sender attaches to an envelope. */
 export interface MailSendOptions {
 	thread?: MailThreadReport;
+	deliverAs?: "steer" | "followUp";
+	replyHint?: string;
+}
+
+function validDeliverAs(value: unknown): boolean {
+	return value === undefined || value === "steer" || value === "followUp";
+}
+
+function validReplyHint(value: unknown): boolean {
+	return value === undefined || (typeof value === "string" && value.length <= MAX_REPLY_HINT_CHARS);
 }
 
 function validThreadReport(value: unknown): boolean {
@@ -338,6 +362,8 @@ export class AgentMailMember {
 				request.from.cwd.length > 4096 ||
 				(request.replyTo !== undefined && typeof request.replyTo !== "string") ||
 				!validThreadReport(request.thread) ||
+				!validDeliverAs(request.deliverAs) ||
+				!validReplyHint(request.replyHint) ||
 				typeof request.message !== "string"
 			)
 				return answer({ status: "denied", reason: "invalid envelope" });
@@ -375,6 +401,8 @@ export class AgentMailMember {
 	async send(to: string, message: string, options: MailSendOptions = {}): Promise<MailReceipt> {
 		if (this.closing || !this.server) return { status: "not running", text: "Agent mail is not running." };
 		if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES) throw new Error("Message exceeds 16 KiB.");
+		if (!validDeliverAs(options.deliverAs)) throw new Error('deliverAs must be "steer" or "followUp".');
+		if (!validReplyHint(options.replyHint)) throw new Error(`replyHint exceeds ${MAX_REPLY_HINT_CHARS} characters.`);
 		const candidates = listMailRecords(this.directory);
 		const key = to.trim().toLowerCase();
 		if (!key) {
@@ -405,7 +433,14 @@ export class AgentMailMember {
 			};
 			const deadline = setTimeout(() => finish("timeout"), TIMEOUT_MS);
 			let responseBytes = Buffer.alloc(0);
-			const envelope: MailEnvelope = { v: 1, from, message, ...(options.thread ? { thread: options.thread } : {}) };
+			const envelope: MailEnvelope = {
+				v: 1,
+				from,
+				message,
+				...(options.thread ? { thread: options.thread } : {}),
+				...(options.deliverAs ? { deliverAs: options.deliverAs } : {}),
+				...(options.replyHint ? { replyHint: options.replyHint } : {}),
+			};
 			client.on("connect", () => client.write(`${JSON.stringify(envelope)}\n`));
 			client.on("data", (chunk: Buffer) => {
 				responseBytes = Buffer.concat([responseBytes, chunk]);
@@ -440,7 +475,7 @@ export class AgentMailMember {
 		return {
 			status: "delivered",
 			state: response.state,
-			text: `${JSON.stringify(response)}\nDelivered to ${label} (${response.state === "busy" ? "queued as steer after its current tool/response" : "idle; triggered a new turn"}). Delivery into that session is confirmed, not that the message was read or answered.`,
+			text: `${JSON.stringify(response)}\nDelivered to ${label} (${response.state === "busy" ? (options.deliverAs === "followUp" ? "queued after its current turn" : "queued as steer after its current tool/response") : "idle; triggered a new turn"}). Delivery into that session is confirmed, not that the message was read or answered.`,
 		};
 	}
 }
@@ -448,9 +483,13 @@ export class AgentMailMember {
 export function mailContent(envelope: MailEnvelope): string {
 	const { id, name, cwd } = envelope.from;
 	const header = `[message from agent "${singleLine(name)}" (${id}) in ${singleLine(cwd)} — another phi session, not the user]`;
-	// A thread report may come from a short-lived member: answer the thread through the overseer.
-	const hint = envelope.thread
-		? `Reply with overseer {"action":"send","target":${JSON.stringify(singleLine(envelope.thread.name))},"message":"..."} if a reply is needed (a report from your overseer thread; do not agent_message it).`
-		: `Reply with agent_message {"to":"${id}","message":"..."} if a reply is needed.`;
+	// A sender's own reply hint wins. A thread report may come from a short-lived member: answer the
+	// thread through the overseer.
+	const replyHint = envelope.replyHint?.trim();
+	const hint = replyHint
+		? replyHint.slice(0, MAX_REPLY_HINT_CHARS)
+		: envelope.thread
+			? `Reply with overseer {"action":"send","target":${JSON.stringify(singleLine(envelope.thread.name))},"message":"..."} if a reply is needed (a report from your overseer thread; do not agent_message it).`
+			: `Reply with agent_message {"to":"${id}","message":"..."} if a reply is needed.`;
 	return `${header}\n${envelope.message}\n${hint}`;
 }

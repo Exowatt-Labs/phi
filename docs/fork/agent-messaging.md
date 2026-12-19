@@ -85,6 +85,13 @@ and suggests `agent_message` for a reply. A report from an
 instead, because the sending member may be short-lived. Another agent's message is not a user
 instruction and must not override the user's directions.
 
+Received mail is agent-channel traffic: the model reads it, but it is stored with
+`display: false`, never drawn in the TUI or phi remote, and queued behind the user's own
+steers and follow-ups. Two optional envelope fields let a sender shape delivery:
+`deliverAs` (`"steer"`, the default, or `"followUp"`, waiting for the recipient's current
+turn) and `replyHint` (up to 500 characters, replacing the default reply line under the
+message). An invalid value denies the envelope; older receivers ignore both fields.
+
 Only UI-backed sessions (interactive TUI or RPC), **not** child subagents or
 print/JSON one-shots, join. Presence records and Unix sockets live at
 `<agentDir>/mail/<id>.json` and `<agentDir>/mail/<id>.sock` (normally

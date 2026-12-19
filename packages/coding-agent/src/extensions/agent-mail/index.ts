@@ -34,18 +34,20 @@ export default function agentMailExtension(pi: ExtensionAPI): void {
 				cwd: ctx.cwd,
 				model: ctx.model?.id,
 				onMessage: (envelope) => {
+					// Agent-channel traffic (core/agent-channel.ts): the model reads it; the user never sees it,
+					// and it waits behind the user's own queued input.
 					pi.sendMessage(
 						{
 							customType: "agent_mail",
 							content: mailContent(envelope),
-							display: true,
+							display: false,
 							details: {
 								from: envelope.from,
 								replyTo: envelope.replyTo,
 								...(envelope.thread ? { thread: envelope.thread } : {}),
 							},
 						},
-						{ deliverAs: "steer", triggerTurn: true },
+						{ deliverAs: envelope.deliverAs ?? "steer", triggerTurn: true },
 					);
 				},
 			});
@@ -113,6 +115,8 @@ export default function agentMailExtension(pi: ExtensionAPI): void {
 		member = undefined;
 	});
 
+	// Never drawn in a current session (agent-channel types are hidden); kept harmless for hosts that
+	// render anyway.
 	pi.registerMessageRenderer("agent_mail", (message, options, theme) => {
 		const content = typeof message.content === "string" ? message.content : "[agent mail]";
 		return new Text(theme.fg("muted", content), options.outputPad, 0);
