@@ -18,6 +18,7 @@
 
 import { resolve } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { isAgentChannelCustomType, isAgentChannelText } from "../../core/agent-channel.ts";
 import type {
 	LiveState,
 	RemoteError,
@@ -446,6 +447,12 @@ export class ChildThreads {
 		if (message.role === "user") {
 			const ts = typeof message.timestamp === "number" ? message.timestamp : this.now();
 			const { text, images } = contentParts(message.content);
+			// The parent's own messages to its child (`[message from your parent agent] …`) are agent
+			// traffic, not the user's: never shown.
+			if (isAgentChannelText(text)) {
+				this.touch(child);
+				return;
+			}
 			// The child's first prompt is the task (already listed as `u:task`).
 			const first = !child.sawFirstUser && !text.startsWith(REMOTE_MESSAGE_PREFIX);
 			child.sawFirstUser = true;
@@ -552,7 +559,11 @@ export class ChildThreads {
 			this.finishTool(child, tool);
 			return;
 		}
-		if (message.role === "custom" && message.display === true) {
+		if (
+			message.role === "custom" &&
+			message.display === true &&
+			!isAgentChannelCustomType(typeof message.customType === "string" ? message.customType : undefined)
+		) {
 			const { text, images } = contentParts(message.content);
 			const body = images > 0 ? `${text}${text ? "\n" : ""}[${images} image${images === 1 ? "" : "s"}]` : text;
 			this.addNote(child, typeof message.customType === "string" ? message.customType : undefined, body);

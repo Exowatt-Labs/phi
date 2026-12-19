@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, readFile } from "node:fs/promises";
 import { basename } from "node:path";
 import type { Api, AssistantMessage, Context, Model, SimpleStreamOptions } from "@earendil-works/pi-ai";
+import { isAgentChannelText } from "../../core/agent-channel.ts";
 import { CURRENT_SESSION_VERSION } from "../../core/session-manager.ts";
 import type {
 	SessionOp,
@@ -244,10 +245,11 @@ function cleanText(text: string, max: number): string {
 	return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
 }
 
-/** User / assistant texts of live transcript items, oldest first. */
+/** User / assistant texts of live transcript items, oldest first; agent traffic (`isAgentChannelText`) skipped. */
 export function itemMessages(items: readonly TranscriptItem[]): ExcerptMessage[] {
 	const messages: ExcerptMessage[] = [];
 	for (const item of items) {
+		if (item.kind === "user" && isAgentChannelText(item.text)) continue;
 		if ((item.kind === "user" || item.kind === "assistant") && item.text.trim()) {
 			messages.push({ role: item.kind, text: item.text });
 		}

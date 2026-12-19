@@ -28,6 +28,8 @@ import { connect as connectIpc, createServer as createIpcServer, type Socket } f
 import { homedir, type NetworkInterfaceInfo } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { getAgentDir, getSessionsDir, VERSION } from "../../config.ts";
+import { isAgentChannelText } from "../../core/agent-channel.ts";
+import { isAgentChannelItem } from "../../extensions/remote/transcript.ts";
 import {
 	headlessLogPath,
 	hubIdPath,
@@ -39,6 +41,7 @@ import {
 	transfersJsonPath,
 } from "../paths.ts";
 import {
+	AGENT_MESSAGE_FROM_MAX,
 	type CommandInfo,
 	type ControlToHub,
 	type CtlSessionsData,
@@ -505,6 +508,8 @@ const FORCA_EXIT_CHECK_MS = 3000;
  * flips the run's fast mode over its control channel (extensions/remote/subagents.ts).
  */
 const SUBAGENT_UNSUPPORTED = new Set([
+	// Agent messages reach a session's model over its own agent channel; a subagent run has none.
+	"session.message",
 	"session.close",
 	"session.draft",
 	"session.transfer",
@@ -1723,7 +1728,7 @@ export class Hub {
 						t: "session.history",
 						re: id,
 						sessionId: sid,
-						items: Array.isArray(d?.items) ? d.items : [],
+						items: visibleItems(d?.items),
 						hasMore: d?.hasMore === true,
 					});
 				});
@@ -2196,7 +2201,7 @@ export class Hub {
 				t: "session.snapshot",
 				re,
 				sessionId: sid,
-				items: Array.isArray(d.items) ? (d.items as never[]) : [],
+				items: visibleItems(d.items) as never[],
 				hasMore: d.hasMore === true,
 				state: state as never,
 			});
@@ -2701,7 +2706,7 @@ export class Hub {
 		}
 		const reply = (items: unknown, hasMore: unknown) => ({
 			sessionId: sid,
-			items: Array.isArray(items) ? (items as TranscriptItem[]) : [],
+			items: visibleItems(items),
 			hasMore: hasMore === true,
 		});
 		if (this.liveSession(sid)) {
@@ -3927,6 +3932,9 @@ export class Hub {
 				this.noteQuestions(entry);
 			}
 			this.setStatus(entry, status);
+		} else if (event.type === "item.upsert" && isObject(event.item) && isAgentChannelItem(event.item)) {
+			// Agent traffic as an older session renders it (another agent's prompt as a user item).
+			return;
 		} else if (event.type === "item.upsert" && isObject(event.item) && event.item.kind === "assistant") {
 			const item = event.item as Record<string, unknown>;
 			entry.lastAssistant = { text: str(item.text) ?? "", error: str(item.error) };
@@ -4320,6 +4328,7 @@ export class Hub {
 				case "sessions.list":
 				case "session.spawn":
 				case "session.prompt":
+				case "session.message":
 				case "session.abort":
 				case "session.setModel":
 				case "session.setThinking":
@@ -4409,6 +4418,20 @@ export class Hub {
 				if (transferring) return reply.fail(transferring);
 				return forward({ op: "prompt", args: { text, mode } }, () => reply.ok({}));
 			}
+			case "session.message": {
+				// Agent-to-agent: the session's model gets it as a hidden custom message, never as user input.
+				const text = f.text;
+				const mode = f.mode === undefined || f.mode === null || f.mode === "auto" ? "steer" : f.mode;
+				if (typeof text !== "string" || !text.trim()) return bad("text is required");
+				if (mode !== "steer" && mode !== "followUp") return bad("mode must be auto, steer or followUp");
+				if (f.from !== undefined && f.from !== null && typeof f.from !== "string") {
+					return bad("from must be a string");
+				}
+				const from = typeof f.from === "string" ? oneLine(f.from, AGENT_MESSAGE_FROM_MAX) : "";
+				const transferring = this.transferBlock(sid);
+				if (transferring) return reply.fail(transferring);
+				return forward({ op: "agentMessage", args: { text, mode, ...(from ? { from } : {}) } }, () => reply.ok({}));
+			}
 			case "session.abort":
 				if (entry.status === "working") entry.abortRequested = true;
 				return forward({ op: "abort", args: {} }, () => reply.ok({}));
@@ -4436,7 +4459,7 @@ export class Hub {
 					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
 					const current = this.sessions.get(sid) ?? entry;
 					const snapshot: CtlSnapshotData = {
-						items: Array.isArray(d.items) ? (d.items as TranscriptItem[]) : [],
+						items: visibleItems(d.items),
 						hasMore: d.hasMore === true,
 						state: isObject(d.state)
 							? (d.state as unknown as CtlSnapshotData["state"])
@@ -4456,7 +4479,7 @@ export class Hub {
 				if (limit === null) return bad("limit must be a number >= 1");
 				return forward({ op: "history", args: { before, limit } }, (data) => {
 					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
-					reply.ok({ items: Array.isArray(d.items) ? d.items : [], hasMore: d.hasMore === true });
+					reply.ok({ items: visibleItems(d.items), hasMore: d.hasMore === true });
 				});
 			}
 			case "session.close":
@@ -4895,7 +4918,20 @@ export function sanitizeQuestions(value: unknown): PendingQuestion[] | undefined
 	return out;
 }
 
-/** `SessionSummary.queue` from a session: well-formed entries only, text capped; undefined when not an array. */
+/**
+ * A session's transcript items without agent-to-agent traffic (`isAgentChannelItem`). A current
+ * session never sends any; one from before the agent channel shows another agent's prompts as user
+ * items and agent-channel custom messages as notes.
+ */
+function visibleItems(items: unknown): TranscriptItem[] {
+	if (!Array.isArray(items)) return [];
+	return (items as TranscriptItem[]).filter((item) => !isObject(item) || !isAgentChannelItem(item));
+}
+
+/**
+ * `SessionSummary.queue` from a session: well-formed entries only, text capped; undefined when not an
+ * array. Agent traffic an older session lists as queued user messages (`isAgentChannelText`) is dropped.
+ */
 export function sanitizeQueue(value: unknown): QueuedMessage[] | undefined {
 	if (!Array.isArray(value)) return undefined;
 	const out: QueuedMessage[] = [];
@@ -4905,7 +4941,7 @@ export function sanitizeQueue(value: unknown): QueuedMessage[] | undefined {
 		const id = str(raw.id);
 		const text = typeof raw.text === "string" ? raw.text : undefined;
 		const mode = raw.mode === "steer" || raw.mode === "followUp" ? raw.mode : undefined;
-		if (!id || text === undefined || !mode) continue;
+		if (!id || text === undefined || !mode || isAgentChannelText(text)) continue;
 		out.push({
 			id,
 			text: text.length > QUEUE_TEXT_MAX ? `${text.slice(0, QUEUE_TEXT_MAX)}…` : text,

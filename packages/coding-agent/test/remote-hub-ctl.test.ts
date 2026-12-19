@@ -438,6 +438,109 @@ describe("ctl requests forwarded to a live session", () => {
 		expect(await steer).toEqual({});
 	});
 
+	it("session.message forwards agentMessage (auto/default = steer, from one line); old sessions answer unknown op", async () => {
+		await startHub();
+		const ctl = await control();
+		const session = await connectSession();
+		await session.register(summary("s1", { status: "working" }));
+
+		const sent = ctl.request({
+			op: "session.message",
+			sessionId: "s1",
+			text: "status?",
+			from: "overseer boss\n(0190aaaa)",
+		});
+		const req = await session.nextReq("agentMessage");
+		expect(req.args).toEqual({ text: "status?", mode: "steer", from: "overseer boss (0190aaaa)" });
+		expect(req).not.toHaveProperty("sessionId");
+		session.reply(req.id, {});
+		expect(await sent).toEqual({});
+
+		const auto = ctl.request({ op: "session.message", sessionId: "s1", text: "a", mode: "auto" });
+		const autoReq = await session.nextReq("agentMessage");
+		expect(autoReq.args).toEqual({ text: "a", mode: "steer" });
+		session.reply(autoReq.id, {});
+		await auto;
+
+		const later = ctl.request({ op: "session.message", sessionId: "s1", text: "b", mode: "followUp" });
+		const laterReq = await session.nextReq("agentMessage");
+		expect(laterReq.args).toEqual({ text: "b", mode: "followUp" });
+		// A session from before the agent channel: its error passes through for the caller's fallback.
+		session.send({
+			t: "reply",
+			re: laterReq.id,
+			ok: false,
+			error: { code: "bad_request", message: "unknown op: agentMessage" },
+		});
+		expect(await failure(later)).toEqual({ code: "bad_request", message: "unknown op: agentMessage" });
+	});
+
+	it("session.message refuses bad arguments, subagent threads and transfers without forwarding", async () => {
+		await startHub();
+		const ctl = await control();
+		const session = await connectSession();
+		await session.register(summary("s1"));
+		session.send({ t: "child.upsert", session: child("s1", "r1") });
+		await vi.waitFor(() => expect(hub!.status().sessions).toHaveLength(2));
+		const cases: [Record<string, unknown>, string, string][] = [
+			[{ op: "session.message", sessionId: "nope", text: "hi" }, "not_found", "no live session nope"],
+			[{ op: "session.message", text: "hi" }, "bad_request", "sessionId is required"],
+			[{ op: "session.message", sessionId: "s1" }, "bad_request", "text is required"],
+			[{ op: "session.message", sessionId: "s1", text: " \n " }, "bad_request", "text is required"],
+			[{ op: "session.message", sessionId: "s1", text: "hi", mode: "now" }, "bad_request", "mode must be"],
+			[{ op: "session.message", sessionId: "s1", text: "hi", from: 7 }, "bad_request", "from must be a string"],
+			[{ op: "session.message", sessionId: "s1~sa~r1", text: "hi" }, "bad_request", "subagent"],
+		];
+		for (const [op, code, message] of cases) {
+			const error = await failure(ctl.request(op as never));
+			expect(error.code).toBe(code);
+			expect(error.message).toContain(message);
+		}
+		await sleep(50);
+		expect(session.messages.pending((m) => m.t === "req")).toEqual([]);
+	});
+
+	it("drops agent traffic an older session still renders from snapshots, history and its queue", async () => {
+		await startHub();
+		const ctl = await control();
+		const session = await connectSession();
+		const legacy = "[overseer boss (0190aaaa)]\nrun the tests";
+		await session.register(
+			summary("s1", {
+				queue: [
+					{ id: "q1", text: "mine", mode: "steer", ts: 1 },
+					{ id: "q2", text: "[remote-overseer] thread a idle", mode: "followUp", ts: 2 },
+				],
+			}),
+		);
+		const listed = await ctl.request<CtlSessionsData>({ op: "sessions.list" });
+		expect(listed.sessions[0].queue?.map((entry) => entry.id)).toEqual(["q1"]);
+
+		const items = [
+			{ id: "u:1", ts: 1, kind: "user", text: "hello" },
+			{ id: "u:2", ts: 2, kind: "user", text: legacy },
+			{ id: "e:3", ts: 3, kind: "note", label: "agent_mail", text: "mail" },
+			{ id: "e:4", ts: 4, kind: "note", label: "compaction", text: "summary" },
+			{ id: "a:5", ts: 5, kind: "assistant", text: "done" },
+		];
+		const visible = ["u:1", "e:4", "a:5"];
+		const snapshot = ctl.request<CtlSnapshotData>({ op: "session.snapshot", sessionId: "s1" });
+		session.reply((await session.nextReq("snapshot")).id, { items, hasMore: false, state: { status: "idle" } });
+		expect((await snapshot).items.map((item) => item.id)).toEqual(visible);
+
+		const history = ctl.request<{ items: { id: string }[] }>({
+			op: "session.history",
+			sessionId: "s1",
+			before: "u:9",
+		});
+		session.reply((await session.nextReq("history")).id, { items, hasMore: false });
+		expect((await history).items.map((item) => item.id)).toEqual(visible);
+
+		const transcript = ctl.request<{ items: { id: string }[] }>({ op: "session.transcript", sessionId: "s1" });
+		session.reply((await session.nextReq("snapshot")).id, { items, hasMore: false, state: { status: "idle" } });
+		expect((await transcript).items.map((item) => item.id)).toEqual(visible);
+	});
+
 	it("snapshot replies with items, hasMore, state and the session's summary", async () => {
 		await startHub();
 		const ctl = await control();

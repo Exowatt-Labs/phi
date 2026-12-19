@@ -10,6 +10,7 @@
 
 import { HubControlError } from "../../remote/hub/control.ts";
 import type { HubControlOp } from "../../remote/hub/frames.ts";
+import type { PromptMode } from "../../remote/protocol.ts";
 import type { CtlClientLike, OverseerDeps } from "./types.ts";
 
 const CONNECTION_CLOSED = "hub connection closed";
@@ -20,6 +21,18 @@ function isConnectionLoss(error: unknown): boolean {
 
 /** The first phi whose hub and sessions take `session.setServiceTier` (fast-mode control). */
 export const FAST_CONTROL_VERSION = "1.4.0-exo.49";
+
+/**
+ * A hub that does not know the control op (`unknown control op: …`) or a session that does not know
+ * the session op it was forwarded (`unknown op: …`): nothing ran.
+ */
+export function isUnknownOp(error: unknown): boolean {
+	return (
+		error instanceof HubControlError &&
+		error.code === "bad_request" &&
+		/^unknown (control )?op\b/i.test(error.message)
+	);
+}
 
 /** Hub error with an actionable message for the model. */
 export function hubError(op: string, error: unknown): Error {
@@ -113,6 +126,48 @@ export class HubConnection {
 				if (!isConnectionLoss(error) || attempt > 0) throw hubError(op.op, error);
 				this.drop(client);
 			}
+		}
+	}
+
+	/**
+	 * An agent message to a session (ctl `session.message`): its model gets `text` as a hidden custom
+	 * message, never as user input. A hub or session from before the agent channel answers `bad_request`
+	 * "unknown control op" / "unknown op" and delivered nothing, so the same text then goes as
+	 * `session.prompt` (`mode` as given; a current session still routes framed agent text over its agent
+	 * channel). Own connection; the fallback is the only retry. Returns which op delivered it.
+	 */
+	async message(
+		op: { sessionId: string; text: string; mode: PromptMode; from?: string },
+		timeoutMs = 15_000,
+	): Promise<"session.message" | "session.prompt"> {
+		const client = await this.open(true);
+		try {
+			try {
+				await client.request(
+					{
+						op: "session.message",
+						sessionId: op.sessionId,
+						text: op.text,
+						mode: op.mode === "followUp" ? "followUp" : "steer",
+						...(op.from ? { from: op.from } : {}),
+					},
+					timeoutMs,
+				);
+				return "session.message";
+			} catch (error) {
+				if (!isUnknownOp(error)) throw hubError("session.message", error);
+			}
+			try {
+				await client.request(
+					{ op: "session.prompt", sessionId: op.sessionId, text: op.text, mode: op.mode },
+					timeoutMs,
+				);
+				return "session.prompt";
+			} catch (error) {
+				throw hubError("session.prompt", error);
+			}
+		} finally {
+			client.close();
 		}
 	}
 

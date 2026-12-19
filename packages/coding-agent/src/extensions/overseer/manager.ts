@@ -349,7 +349,9 @@ export class OverseerManager {
 	private wake(events: OverseerEvent[]): void {
 		if (events.length === 0) return;
 		this.pi.sendMessage<OverseerEventDetails>(
-			{ customType: OVERSEER_EVENT_TYPE, content: formatEvents(events), display: true, details: { events } },
+			// Agent channel: the overseer's model is woken, the user's chat never shows it (core hides the
+			// type anyway; display:false says so here).
+			{ customType: OVERSEER_EVENT_TYPE, content: formatEvents(events), display: false, details: { events } },
 			{ deliverAs: "followUp", triggerTurn: true },
 		);
 	}
@@ -777,8 +779,25 @@ export class OverseerManager {
 				`"${record.name}" has exited. Resume it with overseer {action:"resume", target:"${record.name}", prompt} (the prompt is delivered on resume).`,
 			);
 		}
-		const text = frameSend(message, this.overseerName(ctx), ctx.sessionManager.getSessionId());
-		await this.hub.call({ op: "session.prompt", sessionId: record.sessionId, text, mode }, 20_000);
+		const overseerName = this.overseerName(ctx);
+		const overseerId = ctx.sessionManager.getSessionId();
+		const text = frameSend(message, overseerName, overseerId);
+		if (text.startsWith("/")) {
+			// A slash command runs in the thread as if typed there: the prompt path.
+			await this.hub.call({ op: "session.prompt", sessionId: record.sessionId, text, mode }, 20_000);
+		} else {
+			// Agent channel: the thread's model gets it, its user never sees it in the chat or the queue,
+			// and it waits behind anything they send (older hubs/threads: session.prompt, see ctl.ts).
+			await this.hub.message(
+				{
+					sessionId: record.sessionId,
+					text,
+					mode,
+					from: `overseer ${oneLine(overseerName, 80)} (${overseerId.slice(0, 8)})`,
+				},
+				20_000,
+			);
+		}
 		if (!text.startsWith("/")) {
 			// Its reply arrives as an [overseer] idle update.
 			record.awaitingReplySince = this.deps.now();

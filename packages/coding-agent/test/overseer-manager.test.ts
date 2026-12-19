@@ -399,22 +399,57 @@ describe("overseer thread control", () => {
 		return { hub, m };
 	}
 
-	it("sends framed messages, slash commands raw, with the requested mode", async () => {
+	it("sends framed messages over the agent channel, slash commands raw as prompts, with the requested mode", async () => {
 		const { hub, m } = await withThreads([record("api", THREAD_ID)], [summary({ sessionId: THREAD_ID })]);
 		const sent = await m.call({ action: "send", target: "api", message: "Use v2 of the schema.\nThen rerun." });
-		expect(hub.ops("session.prompt")[0]).toMatchObject({
-			sessionId: THREAD_ID,
-			text: "[overseer boss (0190aaaa)]\nUse v2 of the schema.\nThen rerun.",
-			mode: "auto",
-		});
+		// auto -> steer: an agent message waits behind the user's own messages either way.
+		expect(hub.ops("session.message")).toEqual([
+			{
+				op: "session.message",
+				sessionId: THREAD_ID,
+				text: "[overseer boss (0190aaaa)]\nUse v2 of the schema.\nThen rerun.",
+				mode: "steer",
+				from: "overseer boss (0190aaaa)",
+			},
+		]);
+		expect(hub.ops("session.prompt")).toEqual([]);
 		expect(sent.text).toContain("Its reply arrives as an [overseer] update");
 		expect(stored()[0].awaitingReplySince).toBeDefined();
+		await m.call({ action: "send", target: "api", message: "after your turn", mode: "followUp" });
+		expect(hub.ops("session.message")[1]).toMatchObject({ mode: "followUp" });
 		await m.call({ action: "send", target: "0190bbbb", message: "/compact keep decisions", mode: "followUp" });
-		expect(hub.ops("session.prompt")[1]).toMatchObject({ text: "/compact keep decisions", mode: "followUp" });
+		expect(hub.ops("session.prompt")[0]).toMatchObject({ text: "/compact keep decisions", mode: "followUp" });
+		expect(hub.ops("session.message")).toHaveLength(2);
 		await expect(m.call({ action: "send", target: "nobody", message: "hi" })).rejects.toThrow(
 			/No thread "nobody"\. Known: api/,
 		);
 		await expect(m.call({ action: "send", target: "api" })).rejects.toThrow(/needs "message"/);
+	});
+
+	it("falls back to session.prompt when the hub or the thread predates the agent channel", async () => {
+		for (const unknown of ["unknown control op: session.message", "unknown op: agentMessage"]) {
+			const { hub, m } = await withThreads([record("api", THREAD_ID)], [summary({ sessionId: THREAD_ID })]);
+			hub.handlers["session.message"] = () => {
+				throw new HubControlError("bad_request", unknown);
+			};
+			await m.call({ action: "send", target: "api", message: "hello" });
+			expect(hub.ops("session.message")).toHaveLength(1);
+			expect(hub.ops("session.prompt")).toEqual([
+				{ op: "session.prompt", sessionId: THREAD_ID, text: "[overseer boss (0190aaaa)]\nhello", mode: "auto" },
+			]);
+			expect(stored()[0].awaitingReplySince).toBeDefined();
+		}
+	});
+
+	it("does not fall back on other session.message errors", async () => {
+		const { hub, m } = await withThreads([record("api", THREAD_ID)], [summary({ sessionId: THREAD_ID })]);
+		hub.handlers["session.message"] = () => {
+			throw new HubControlError("busy", "session is being transferred");
+		};
+		await expect(m.call({ action: "send", target: "api", message: "hello" })).rejects.toThrow(
+			/hub session\.message: busy: session is being transferred/,
+		);
+		expect(hub.ops("session.prompt")).toEqual([]);
 	});
 
 	it("refuses to send to an exited thread and points at resume", async () => {
@@ -927,7 +962,8 @@ describe("overseer thread control", () => {
 		expect(m.sent).toHaveLength(1);
 		const message = m.sent[0];
 		expect(message.options).toEqual({ deliverAs: "followUp", triggerTurn: true });
-		expect(message.message).toMatchObject({ customType: OVERSEER_EVENT_TYPE, display: true });
+		// Agent channel: wakes the overseer's model, never shown in its user's chat.
+		expect(message.message).toMatchObject({ customType: OVERSEER_EVENT_TYPE, display: false });
 		const content = String(message.message.content);
 		expect(content.split("\n")[0]).toBe("[overseer] 2 thread updates");
 		expect(content).toContain("── web · exited");

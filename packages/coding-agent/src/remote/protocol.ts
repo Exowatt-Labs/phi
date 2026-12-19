@@ -872,6 +872,16 @@ export interface PromptImage {
 
 export type PromptMode = "auto" | "steer" | "followUp";
 
+/**
+ * How an agent message (`session.message` / the `agentMessage` session op) is delivered to a working
+ * session: `steer` after its current step, `followUp` after its current turn. An idle session starts a
+ * turn either way.
+ */
+export type AgentMessageMode = "steer" | "followUp";
+
+/** Longest `from` label of an agent message (one line). */
+export const AGENT_MESSAGE_FROM_MAX = 200;
+
 /** `busy`: the session is working, or being transferred (`session.transfer`, `session.prompt`). */
 export type RemoteErrorCode = "not_found" | "bad_request" | "session_offline" | "forbidden" | "internal" | "busy";
 
@@ -892,6 +902,13 @@ export type SessionOp =
 	| { op: "snapshot"; args: { limit?: number } }
 	| { op: "history"; args: { before: string; limit?: number } }
 	| { op: "prompt"; args: { text: string; images?: PromptImage[]; mode?: PromptMode; clientId?: string } }
+	/**
+	 * Agent-to-agent message (ctl `session.message`): delivered to the session's model as a hidden
+	 * custom message (`AGENT_CHANNEL_MESSAGE_TYPE`, `display: false`, `details.from`), never as user
+	 * input: not in the transcript, not in the queue. An older session answers `bad_request`
+	 * "unknown op: agentMessage".
+	 */
+	| { op: "agentMessage"; args: { text: string; mode: AgentMessageMode; from?: string } }
 	/** Ctrl+Enter: take the queue, abort the turn, send the queued messages as one prompt. */
 	| { op: "sendNow"; args: Record<string, never> }
 	| { op: "unqueue"; args: { queueId: string } }
@@ -1010,6 +1027,16 @@ export type CtlSessionOp =
 	  }
 	/** -> {} once the session accepted it. A text starting with `/` runs as a slash command. */
 	| { op: "session.prompt"; sessionId: string; text: string; mode?: PromptMode }
+	/**
+	 * Agent-to-agent message (an overseer, `ro`, any agent): the session's model gets `text` as a hidden
+	 * custom message, never as user input, so the user never sees it in the transcript or the queue and
+	 * it never delays what they send. `mode` defaults to `steer` (`auto` is `steer`); `from` is a short
+	 * label of the sender (one line, at most AGENT_MESSAGE_FROM_MAX chars), kept as `details.from`.
+	 * -> {} once the session accepted it. An older hub answers `bad_request` "unknown control op:
+	 * session.message", an older session `bad_request` "unknown op: agentMessage": fall back to
+	 * `session.prompt` then.
+	 */
+	| { op: "session.message"; sessionId: string; text: string; mode?: PromptMode; from?: string }
 	| { op: "session.abort"; sessionId: string }
 	| { op: "session.setModel"; sessionId: string; provider: string; modelId: string }
 	| { op: "session.setThinking"; sessionId: string; level: string }

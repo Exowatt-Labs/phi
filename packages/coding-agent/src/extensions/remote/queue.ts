@@ -10,6 +10,7 @@
  * Pure: no session or hub access, so every transition is unit-testable.
  */
 
+import { isAgentChannelText } from "../../core/agent-channel.ts";
 import type { PromptImage, QueuedMessage } from "../../remote/protocol.ts";
 import { typedUserText } from "./transcript.ts";
 
@@ -123,9 +124,15 @@ export class QueueMirror {
 		);
 	}
 
-	/** A `queue_update`. Returns whether the visible queue changed and whether something was removed. */
-	update(steering: readonly string[], followUp: readonly string[]): { changed: boolean; removed: number } {
+	/**
+	 * A `queue_update`. Returns whether the visible queue changed and whether something was removed.
+	 * Agent traffic an older sender queued as a user message (`isAgentChannelText`) is not the user's:
+	 * it is never mirrored, so it never shows on the phone, never gets a queue id and never pairs.
+	 */
+	update(allSteering: readonly string[], allFollowUp: readonly string[]): { changed: boolean; removed: number } {
 		this.prune();
+		const steering = allSteering.filter((text) => !isAgentChannelText(text));
+		const followUp = allFollowUp.filter((text) => !isAgentChannelText(text));
 		const before = this.entries.map((e) => e.id).join(",");
 		const next: (Entry | { text: string; mode: Mode })[] = [];
 		let removed = 0;
@@ -180,6 +187,8 @@ export class QueueMirror {
 	 */
 	deliver(text: string): Delivery | undefined {
 		this.prune();
+		// Agent traffic delivers no queued entry and no app prompt (it is never mirrored).
+		if (isAgentChannelText(text)) return undefined;
 		if (this.sending && this.sending.text === text) {
 			const { entries } = this.sending;
 			this.sending = undefined;
