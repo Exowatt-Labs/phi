@@ -18,6 +18,7 @@ import type { Dirent } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { isAgentChannelText } from "../../core/agent-channel.ts";
 import {
 	CURRENT_SESSION_VERSION,
 	type FileEntry,
@@ -323,8 +324,10 @@ class SessionScan implements LineSink {
 				const message = entry.message as { role?: unknown; content?: unknown } | undefined;
 				if (!message || typeof message !== "object") return;
 				if (message.role === "user") {
-					this.messageCount++;
 					const raw = contentParts(message.content).text;
+					// Agent traffic an older sender delivered as a user prompt: not the user's, never listed.
+					if (isAgentChannelText(raw)) return;
+					this.messageCount++;
 					const command = invokedCommand(raw);
 					if (command && this.invocations.length < MAX_INVOCATIONS_PER_FILE) {
 						const ts = (entry as { timestamp?: unknown }).timestamp;

@@ -22,6 +22,7 @@
 
 import { isStepInterrupt, isStepInterruptedToolResult } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import { isAgentChannelCustomType, isAgentChannelText } from "../../core/agent-channel.ts";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import type {
 	InlineDisplayFrame,
@@ -525,9 +526,11 @@ export function isAbortErrorText(text: string): boolean {
 	);
 }
 
-/** First non-empty line of a user message, ≤60 chars. */
+/** First non-empty line of a user message, ≤60 chars; undefined for agent traffic (`isAgentChannelText`). */
 export function promptLine(content: unknown): string | undefined {
-	const text = typedUserText(contentParts(content).text);
+	const raw = contentParts(content).text;
+	if (isAgentChannelText(raw)) return undefined;
+	const text = typedUserText(raw);
 	const line = text
 		.split("\n")
 		.map((part) => part.trim())
@@ -645,6 +648,8 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 			const message = entry.message;
 			switch (message.role) {
 				case "user":
+					// Agent traffic an older sender delivered as a user prompt is not part of the conversation.
+					if (isAgentChannelText(contentParts(message.content).text)) return [];
 					return [
 						isFiniteTs(message.timestamp)
 							? userItem(message)
@@ -681,7 +686,8 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 					return [note(id, ts, "bash", bashText(message))];
 				}
 				case "custom":
-					return message.display
+					// Agent-to-agent messages are hidden whatever `display` an older session stored.
+					return message.display && !isAgentChannelCustomType(message.customType)
 						? [
 								note(
 									itemIds.entry(entry.id),
@@ -704,7 +710,7 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 			}
 		}
 		case "custom_message":
-			return entry.display
+			return entry.display && !isAgentChannelCustomType(entry.customType)
 				? [
 						note(
 							itemIds.entry(entry.id),
@@ -739,6 +745,18 @@ export function entryItems(entry: SessionEntry, context: EntryMapContext): Trans
 		default:
 			return [];
 	}
+}
+
+/**
+ * Agent-to-agent traffic rendered by a session from before the agent channel: a user item whose text
+ * an older sender made (`isAgentChannelText`), or a note of an agent-channel custom message (a note's
+ * label is its custom type). The hub drops these from what such a session sends, so the phone never
+ * shows them.
+ */
+export function isAgentChannelItem(item: { kind?: unknown; text?: unknown; label?: unknown }): boolean {
+	if (item.kind === "user") return typeof item.text === "string" && isAgentChannelText(item.text);
+	if (item.kind === "note") return typeof item.label === "string" && isAgentChannelCustomType(item.label);
+	return false;
 }
 
 export interface WalkOptions {

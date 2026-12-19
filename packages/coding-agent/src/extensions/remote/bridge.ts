@@ -16,6 +16,7 @@
 import { basename } from "node:path";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
+import { AGENT_CHANNEL_MESSAGE_TYPE, isAgentChannelText } from "../../core/agent-channel.ts";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../core/extensions/types.ts";
 import { getFastTierKind } from "../../core/fast-tier.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
@@ -23,6 +24,8 @@ import { type RemoteQuestions, remoteQuestions } from "../../core/remote-questio
 import type { SessionEntry } from "../../core/session-manager.ts";
 import type { SlashCommandInfo } from "../../core/slash-commands.ts";
 import {
+	AGENT_MESSAGE_FROM_MAX,
+	type AgentMessageMode,
 	type CommandInfo,
 	DRAFT_MAX_CHARS,
 	type DraftResult,
@@ -204,7 +207,10 @@ export function overseerFromEnv(env: NodeJS.ProcessEnv): OverseerLink | undefine
 export interface BridgeOptions {
 	pi: Pick<ExtensionAPI, "sendUserMessage" | "setModel" | "setThinkingLevel" | "getThinkingLevel" | "getSessionName"> &
 		Partial<
-			Pick<ExtensionAPI, "getCommands" | "getSettings" | "setSessionName" | "getServiceTier" | "setServiceTier">
+			Pick<
+				ExtensionAPI,
+				"getCommands" | "getSettings" | "setSessionName" | "getServiceTier" | "setServiceTier" | "sendMessage"
+			>
 		>;
 	ctx: ExtensionContext;
 	link: LinkLike;
@@ -617,7 +623,14 @@ export class SessionBridge {
 		if (message.role === "user") {
 			const user = message as { content: unknown; timestamp: number };
 			if (typeof user.timestamp !== "number") return;
-			const delivery = this.queueSupported() ? this.queue.deliver(contentParts(user.content).text) : undefined;
+			const text = contentParts(user.content).text;
+			// Agent traffic an older sender delivered as a user prompt: not part of the conversation, never
+			// shown, never paired with a queued entry or an app prompt (the model has it all the same).
+			if (isAgentChannelText(text)) {
+				this.touch();
+				return;
+			}
+			const delivery = this.queueSupported() ? this.queue.deliver(text) : undefined;
 			const record: LiveRecord = {
 				kind: "user",
 				id: itemIds.user(user.timestamp),
@@ -1386,6 +1399,8 @@ export class SessionBridge {
 				return this.history(args);
 			case "prompt":
 				return this.prompt(args);
+			case "agentMessage":
+				return this.agentMessage(args);
 			case "abort":
 				// Idle: a no-op. Working: the aborted message_end / tool results (and agent_settled for
 				// anything cut off) mark the streaming item `error: "aborted"` and running tools `error`.
@@ -1573,6 +1588,12 @@ export class SessionBridge {
 			typeof args.clientId === "string" && args.clientId.length > 0 && args.clientId.length <= 200
 				? args.clientId
 				: undefined;
+		// Agent traffic from an older sender (an old `ro`, an old overseer, a hub that only forwards
+		// `session.prompt`): text only, no app clientId, with a machine-made prefix. It goes over the agent
+		// channel instead of becoming the user's message. The phone's own prompts always carry a clientId.
+		if (images.length === 0 && !clientId && isAgentChannelText(text) && this.pi.sendMessage) {
+			return this.deliverAgentMessage(text, mode === "followUp" ? "followUp" : "steer", undefined);
+		}
 		// `/name args`: what typing it in the terminal does (see commands.ts for the two differences).
 		const route = resolveSlash(text, this.slashCommands(), this.commandOptions());
 		if (route?.kind === "refused") {
@@ -1623,6 +1644,40 @@ export class SessionBridge {
 		return queued && queueId ? { queued: true, queueId } : {};
 	}
 
+	/**
+	 * `agentMessage` op (ctl `session.message`): another agent's message for this session's model. It
+	 * reaches the model as a hidden custom message (`AGENT_CHANNEL_MESSAGE_TYPE`), never as user input:
+	 * no user item, no queue entry, no Send now. A working session gets it after its current step
+	 * (`steer`) or turn (`followUp`), behind anything the user queued; an idle one starts a turn.
+	 */
+	private agentMessage(args: Record<string, unknown>): Record<string, never> {
+		const text = args.text;
+		if (typeof text !== "string" || !text.trim()) throw new OpError("bad_request", "text is required");
+		const mode = args.mode === undefined || args.mode === null || args.mode === "auto" ? "steer" : args.mode;
+		if (mode !== "steer" && mode !== "followUp") {
+			throw new OpError("bad_request", "mode must be auto, steer or followUp");
+		}
+		let from: string | undefined;
+		if (args.from !== undefined && args.from !== null) {
+			if (typeof args.from !== "string") throw new OpError("bad_request", "from must be a string");
+			from = oneLine(args.from, AGENT_MESSAGE_FROM_MAX) || undefined;
+		}
+		return this.deliverAgentMessage(text, mode, from);
+	}
+
+	private deliverAgentMessage(text: string, mode: AgentMessageMode, from: string | undefined): Record<string, never> {
+		const sendMessage = this.pi.sendMessage;
+		if (!sendMessage) throw new OpError("bad_request", "this session cannot take agent messages");
+		if (!this.ctx.model) throw new OpError("bad_request", "no model selected in this session");
+		// Not through the queue mirror: this is not user input, so nothing on the phone waits for it.
+		sendMessage(
+			{ customType: AGENT_CHANNEL_MESSAGE_TYPE, content: text, display: false, details: from ? { from } : {} },
+			{ deliverAs: mode, triggerTurn: true },
+		);
+		this.touch();
+		return {};
+	}
+
 	/** The agent is running (a prompt sent now is queued). */
 	private isBusy(): boolean {
 		try {
@@ -1646,15 +1701,19 @@ export class SessionBridge {
 		const clearQueue = this.ctx.clearQueue;
 		if (!this.queueSupported() || !clearQueue) throw new OpError("bad_request", "this session has no message queue");
 		if (!this.isBusy()) return { sent: 0 };
-		const steering = this.ctx.getQueuedMessages?.().steering.length ?? 0;
+		// Only the user's own steers count: agent traffic never makes Send now interrupt a step.
+		const steering = this.ctx.getQueuedMessages?.().steering.filter((text) => !isAgentChannelText(text)).length ?? 0;
 		if (steering > 0 && this.ctx.interruptStep?.() === true) {
 			this.touch();
 			return { sent: steering, interrupted: true };
 		}
 		const taken = this.queue.takeAll();
 		const cleared = clearQueue();
-		const texts = [...cleared.steering, ...cleared.followUp].filter((text) => text.trim());
+		const texts = [...cleared.steering, ...cleared.followUp].filter(
+			(text) => text.trim() && !isAgentChannelText(text),
+		);
 		if (texts.length === 0 && taken.images.length === 0) {
+			this.requeueAgentTexts(cleared);
 			this.queue.cancelSending();
 			this.pushQueue();
 			return { sent: 0 };
@@ -1673,6 +1732,8 @@ export class SessionBridge {
 							),
 						]
 					: combined;
+			// Queued agent traffic rides along with the user's prompt, hidden, instead of inside it.
+			this.requeueAgentTexts(cleared, "nextTurn");
 			this.pi.sendUserMessage(content, { deliverAs: "steer" });
 		} catch (error) {
 			this.queue.cancelSending();
@@ -1690,7 +1751,8 @@ export class SessionBridge {
 		const queueId = typeof args.queueId === "string" ? args.queueId : "";
 		if (!queueId || !this.queue.get(queueId)) throw new OpError("not_found", `no queued message ${queueId}`);
 		const rest = this.queue.without(queueId);
-		clearQueue();
+		const cleared = clearQueue();
+		this.requeueAgentTexts(cleared);
 		for (const entry of rest) {
 			const content: string | (TextContent | ImageContent)[] =
 				entry.images && entry.images.length > 0
@@ -1705,6 +1767,27 @@ export class SessionBridge {
 		}
 		this.pushQueue();
 		return {};
+	}
+
+	/**
+	 * Agent traffic an older sender queued as user messages (`isAgentChannelText`), just cleared from
+	 * phi's queue with the user's messages: queue it again, as hidden agent messages (the mirror never
+	 * listed it, so nothing else would). `nextTurn`: alongside the prompt that starts the next run.
+	 */
+	private requeueAgentTexts(cleared: { steering: string[]; followUp: string[] }, deliverAs?: "nextTurn"): void {
+		const requeue = (text: string, mode: AgentMessageMode) => {
+			if (!isAgentChannelText(text)) return;
+			if (!this.pi.sendMessage) {
+				this.pi.sendUserMessage(text, { deliverAs: mode });
+				return;
+			}
+			this.pi.sendMessage(
+				{ customType: AGENT_CHANNEL_MESSAGE_TYPE, content: text, display: false, details: {} },
+				{ deliverAs: deliverAs ?? mode, triggerTurn: deliverAs === undefined },
+			);
+		};
+		for (const text of cleared.steering) requeue(text, "steer");
+		for (const text of cleared.followUp) requeue(text, "followUp");
 	}
 
 	private async waitForIdle(timeoutMs: number): Promise<void> {
