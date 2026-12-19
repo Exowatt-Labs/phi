@@ -616,6 +616,12 @@ type PastSession = {
    a session file that can no longer be read -> `internal` (the child exits); a second
    concurrent resume of the same session joins the first (all ack with the same id, `cwd` and
    `cwdFallback`; one process).
+   A `session.prompt` (app or relay mail) for a session that is not live but is stored on this
+   machine resumes it the same way (joining a resume in progress), then delivers the prompt with
+   its `mode`, `images` and `clientId`; the `ack` comes once the session took it. An app that
+   still shows a session live after its process ended (it missed `session.remove` while in the
+   background, or T3 Code released an idle thread) can therefore keep sending to it. Only a
+   session this machine does not have answers `not_found`.
 5. **Cost.** The hub keeps an index (cached by path + size + mtime, refreshed incrementally,
    warmed at hub start) so `sessions.past` answers in well under 500 ms once warm on a machine
    with ~2,500 session files / 2 GB. While cold it answers with what it has and `indexing: true`.

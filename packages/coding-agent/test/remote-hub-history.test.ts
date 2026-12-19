@@ -726,3 +726,64 @@ describe("session.resume", () => {
 		expect(await app.messages.next((m) => m.re === "d3", 10_000)).toMatchObject({ ok: false });
 	});
 });
+
+describe("session.prompt on a session that is not running", () => {
+	it("resumes a stored session and delivers the prompt once it is live", async () => {
+		const s = storeSession(join(home, "project"), "released");
+		await startResumeHub();
+		const { app } = await connectApp();
+		const ack = await request(
+			app,
+			{ t: "session.prompt", sessionId: s.id, text: "Continue", clientId: "c-1" },
+			10_000,
+		);
+		expect(ack).toMatchObject({ t: "ack", ok: true });
+		const spawns = spawnLog();
+		expect(spawns).toHaveLength(1);
+		expect(spawns[0].argv.slice(2, 4)).toEqual(["--session", s.path]);
+		await app.messages.next((m) => m.t === "session.upsert" && m.session.name === "prompts:Continue", 5000);
+		// Live now: the next prompt goes straight to it.
+		expect(await request(app, { t: "session.prompt", sessionId: s.id, text: "more" })).toMatchObject({ ok: true });
+		expect(spawnLog()).toHaveLength(1);
+	});
+
+	it("resumes a session whose process went away while the app still had it open", async () => {
+		const s = storeSession(join(home, "project"), "went away");
+		await startResumeHub();
+		const live = await connectSession();
+		await live.register(summary(s.id, { cwd: join(home, "project") }));
+		const { app } = await connectApp();
+		live.close();
+		await app.messages.next((m) => m.t === "session.remove" && m.sessionId === s.id, 5000);
+		const ack = await request(app, { t: "session.prompt", sessionId: s.id, text: "still there?" }, 10_000);
+		expect(ack).toMatchObject({ ok: true });
+		expect(spawnLog()).toHaveLength(1);
+		await app.messages.next((m) => m.t === "session.upsert" && m.session.name === "prompts:still there?", 5000);
+	});
+
+	it("joins a resume in progress: one process, both messages delivered", async () => {
+		const s = storeSession(join(home, "project"), "joined");
+		vi.stubEnv("FAKE_REGISTER_DELAY_MS", "300");
+		await startResumeHub();
+		const { app } = await connectApp();
+		app.send({ t: "session.resume", id: "r1", sessionId: s.id, prompt: "first" });
+		app.send({ t: "session.prompt", id: "p1", sessionId: s.id, text: "second" });
+		expect(await app.messages.next((m) => m.re === "r1", 10_000)).toMatchObject({ ok: true, sessionId: s.id });
+		expect(await app.messages.next((m) => m.re === "p1", 10_000)).toMatchObject({ ok: true });
+		expect(spawnLog()).toHaveLength(1);
+		await app.messages.next(
+			(m) => m.t === "session.upsert" && /first/.test(m.session.name) && /second/.test(m.session.name),
+			5000,
+		);
+	});
+
+	it("still answers not_found for a session this computer does not have", async () => {
+		await startResumeHub();
+		const { app } = await connectApp();
+		expect(await request(app, { t: "session.prompt", sessionId: "nope", text: "x" })).toMatchObject({
+			ok: false,
+			error: { code: "not_found", message: "no live session nope" },
+		});
+		expect(spawnLog()).toEqual([]);
+	});
+});
