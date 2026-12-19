@@ -855,6 +855,7 @@ Send one control op to the running hub over hub.sock and print the reply data as
   phi remote ctl '{"op":"sessions.list"}'
   phi remote ctl '{"op":"session.snapshot","sessionId":"<id>","limit":20}'
   phi remote ctl '{"op":"session.spawn","cwd":"~/src/app","prompt":"run the tests"}'
+  phi remote ctl '{"op":"session.message","sessionId":"<id>","text":"status?","from":"build-bot"}'
 
 Ops and replies: docs/remote.md, "Local control for agents (overseer)".`;
 

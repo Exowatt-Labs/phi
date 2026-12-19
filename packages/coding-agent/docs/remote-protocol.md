@@ -934,6 +934,32 @@ and keeps the summary in step with `state` events.
   the queue went back into the editor) disappears after at most 1 s.
 - `session.prompt` while the session is being transferred fails with `busy` (see "Transfer").
 
+## Agent channel (v1 addition)
+
+Agents talk to a session too: an overseer to its threads, `ro`, agent mail between sessions,
+subagents to their parent. That traffic reaches the session's model as a hidden custom message
+(`customType` `agent-channel`, `agent_mail`, `overseer_event`, `subagent_message`,
+`subagent-results`, ... — `AGENT_CHANNEL_CUSTOM_TYPES` in `src/core/agent-channel.ts`), never as
+the user's prompt. The app sees none of it and needs no change:
+
+- No `user` item, no `note` item, no `queue` entry, no title, preview or search text, live or
+  stored, whatever `display` an older session stored it with.
+- Older phi versions and older `ro` sent agent traffic as user prompts with a machine-made header
+  (`[overseer <name> (<8 hex>)]`, `[remote-overseer]`, `[message from agent "…" (…) in … — another
+  phi session, not the user]`, `[message from your parent agent]`). Those are hidden too: the
+  session drops them from its items, queue and summary, and the hub drops them from what an older
+  session sends (`item.upsert`, snapshots, `session.history`, `session.transcript`, `queue`).
+- A `session.prompt` whose text has such a header, with no `images` and no `clientId`, is delivered
+  over the agent channel instead (`followUp` stays a follow-up, anything else steers). The app's
+  own prompts always carry a `clientId`, so they never take this path.
+- Agents use the control wire's `session.message` ([remote.md](remote.md), "Local control for
+  agents"), which the hub forwards to the session as op `agentMessage { text, mode, from? }`. It is
+  not an app frame and is never mailed.
+- What stays a prompt: the app's `session.prompt` and mailed frames (the user's own input); slash
+  commands, since only a prompt runs one (smart rename's `/name`, an overseer's `/compact`); and the
+  `prompt` of `session.spawn` / `session.resume`, which is the thread's task, its first user message,
+  meant to be read in its transcript.
+
 ## Questions (v1 addition)
 
 Additive to protocol v1. Sessions and hubs after phi 1.4.0-exo.42 implement it. When the agent

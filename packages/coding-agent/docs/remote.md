@@ -287,6 +287,7 @@ directory: the allowed roots (`--allow-root`) apply to the phone only.
 | `sessions.list` | `subagents?` | `{ sessions }`, most recently active first. Subagent threads only with `subagents: true`. |
 | `session.spawn` | `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `name?`, `appendSystemPrompt?`, `env?`, `serviceTier?` (`default`, `fast`) | `{ sessionId, cwd, pid? }`, once the new session has registered. |
 | `session.prompt` | `sessionId`, `text`, `mode?` (`auto`, `steer`, `followUp`; default `auto`) | `{}` once the session accepted it. |
+| `session.message` | `sessionId`, `text`, `mode?` (`steer`, `followUp`; `auto` and the default are `steer`), `from?` (one line, at most 200 characters) | `{}` once the session accepted it. Agent to agent: hidden from the session's user. |
 | `session.abort` | `sessionId` | `{}` |
 | `session.setModel` | `sessionId`, `provider`, `modelId` | `{}` |
 | `session.setThinking` | `sessionId`, `level` | `{}` |
@@ -327,6 +328,21 @@ child: a hub started from inside a thread would otherwise make every session it 
 command (see [Slash commands](#slash-commands)). `auto` steers a working session and starts a turn
 in an idle one; `followUp` holds it until a working session's current turn ends.
 
+**`session.message`** is for agents talking to a session (the overseer's `send`, `ro`, any
+script acting as an agent). The session's model gets `text` as a hidden custom message
+(`customType` `agent-channel`, `details.from` = `from`), never as user input: the user does not see
+it in the terminal, the phone's transcript or the message queue, it never makes Send now fire, and
+it waits behind anything the user queued. `steer` delivers it after the current step of a working
+session, `followUp` after its current turn; an idle session starts a turn either way. Text is not
+run as a slash command (use `session.prompt` for that). Like `session.prompt` it needs non-empty
+`text` and a live session, and fails with `busy` while the session is being transferred. A subagent
+thread does not take it (`bad_request`). A hub older than this phi answers `bad_request` `unknown
+control op: session.message`, a session older than this phi `bad_request` `unknown op:
+agentMessage`; nothing was delivered then, so a caller falls back to `session.prompt` (the overseer
+does). Agent text an older sender still sends as `session.prompt`, headed `[overseer …]`,
+`[remote-overseer]` and the like, is recognised by the session and delivered the same hidden way;
+see [Agent channel](remote-protocol.md#agent-channel-v1-addition) in the protocol.
+
 **`session.resume`** works as from the phone (see [Past sessions and resume](#past-sessions-and-resume)).
 A live session replies at once, gets the prompt, and starts no process; `env` is then ignored.
 Any other stored session is continued by a headless `phi --mode rpc --session <file>`, and the reply
@@ -366,6 +382,7 @@ phi remote ctl '{"op":"sessions.list"}'
 phi remote ctl '{"op":"session.spawn","cwd":"~/src/app","name":"tests","prompt":"Run the tests and fix failures"}'
 phi remote ctl '{"op":"session.snapshot","sessionId":"<id>","limit":20}'
 echo '{"op":"session.prompt","sessionId":"<id>","text":"/compact"}' | ssh box phi remote ctl -
+phi remote ctl '{"op":"session.message","sessionId":"<id>","text":"status?","from":"build-bot"}'
 ```
 
 ## Push notifications

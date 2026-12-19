@@ -106,16 +106,26 @@ current tool, the last error or the last reply. Closed threads are counted, not 
 
 ### Sending
 
-`send` maps to ctl `session.prompt`. A message that starts with `/` (after leading
-whitespace) goes raw, so slash commands work exactly as from the phone: `/compact
+A message that starts with `/` (after leading whitespace) goes raw over ctl
+`session.prompt`, so slash commands work exactly as from the phone: `/compact
 [instructions]`, `/model`, `/thinking`, `/name`, extension commands, `/skill:<name> args`
 and prompt templates. Built-ins that need a terminal are refused. Avoid `/new`: it replaces
-the thread's session and its ID. Any other message gets a first line
-`[overseer <overseer name> (<first 8 chars of its session ID>)]`.
+the thread's session and its ID.
 
-`mode` is `auto` (default: steer a working thread, start a turn in an idle one), `steer`
-(after the current tool call or response) or `followUp` (after the current turn). The
-reply arrives as an `idle` event.
+Any other message gets a first line
+`[overseer <overseer name> (<first 8 chars of its session ID>)]` and goes over the agent
+channel, ctl `session.message` (`from` = `overseer <name> (<8 chars>)`): the thread's model
+gets it as a hidden custom message, never as its user's prompt. Someone watching the thread in
+its terminal or on the phone does not see it in the chat or the message queue, and it does not
+trigger Send now. A hub or thread older than the agent channel answers `unknown control op` /
+`unknown op`; nothing was delivered, so `send` retries once with `session.prompt`. A current
+thread behind an older hub still takes that framed prompt over its agent channel; only an older
+thread shows it as a user message, as before. Any other error is reported as is.
+
+`mode` is `auto` (default), `steer` (after the current tool call or response; an idle thread
+starts a turn) or `followUp` (after the current turn). Over the agent channel `auto` is
+`steer`; it waits behind anything the thread's user queued. The reply arrives as an `idle`
+event.
 
 ### Closing
 
@@ -217,9 +227,11 @@ thread transitions:
 | `heartbeat` | a board digest every `heartbeatMinutes` (smallest across threads; opt-in) while any thread is working |
 
 Events within ~3 s are coalesced into **one** custom message (`customType:
-"overseer_event"`, delivered as a follow-up with `triggerTurn: true`; the latest event per
-thread and kind wins), so the overseer can end its turn and be woken when something needs
-it. Its content:
+"overseer_event"`, `display: false`, delivered as a follow-up with `triggerTurn: true`; the
+latest event per thread and kind wins), so the overseer can end its turn and be woken when
+something needs it. It is agent-channel traffic: the overseer's model reads it, the overseer's
+user does not see it in the chat or on the phone (the board widget and `/threads` show thread
+state). Its content:
 
 ```text
 [overseer] 2 thread updates
@@ -403,6 +415,7 @@ missing or extra argument prints usage and exits 2. It waits 90 s for `session.s
 phi remote ctl '{"op":"sessions.list"}'
 phi remote ctl '{"op":"session.spawn","cwd":"/home/me/repo","name":"lint","provider":"anthropic","modelId":"claude-opus-5-5","thinkingLevel":"high","env":{"PHI_SUBAGENT_MODEL_DEFAULT":"exowatt/luna:max"},"prompt":"Fix lint errors in src/."}'
 phi remote ctl '{"op":"session.prompt","sessionId":"<id>","text":"/compact","mode":"auto"}'
+phi remote ctl '{"op":"session.message","sessionId":"<id>","text":"status?","from":"build-bot"}'
 phi remote ctl '{"op":"session.close","sessionId":"<id>"}'   # headless; interactive needs "overseer"
 ```
 
@@ -411,6 +424,7 @@ phi remote ctl '{"op":"session.close","sessionId":"<id>"}'   # headless; interac
 | `sessions.list` | `subagents?` | `{ sessions: SessionSummary[] }` |
 | `session.spawn` | `cwd`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `name?`, `appendSystemPrompt?`, `env?`, `serviceTier?` | `{ sessionId, cwd, pid? }` |
 | `session.prompt` | `sessionId`, `text`, `mode?` | `{}` once accepted; `/…` runs as a slash command |
+| `session.message` | `sessionId`, `text`, `mode?` (`auto` = `steer`), `from?` | `{}` once accepted; hidden agent message, never a command |
 | `session.abort` | `sessionId` | `{}` |
 | `session.setModel` | `sessionId`, `provider`, `modelId` | `{}` |
 | `session.setThinking` | `sessionId`, `level` | `{}` |
