@@ -1,9 +1,10 @@
+import { STEP_INTERRUPTED_MESSAGE } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { TuiMouseEvent } from "@earendil-works/pi-tui";
 import { describe, expect, test } from "vitest";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { UserMessageComponent } from "../src/modes/interactive/components/user-message.ts";
-import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -12,7 +13,7 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 
 function createAssistantMessage(
 	content: AssistantMessage["content"],
-	overrides: Partial<Pick<AssistantMessage, "stopReason">> = {},
+	overrides: Partial<Pick<AssistantMessage, "stopReason" | "errorMessage">> = {},
 ): AssistantMessage {
 	return {
 		role: "assistant",
@@ -29,6 +30,7 @@ function createAssistantMessage(
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: overrides.stopReason ?? "stop",
+		...(overrides.errorMessage !== undefined ? { errorMessage: overrides.errorMessage } : {}),
 		timestamp: Date.now(),
 	};
 }
@@ -273,5 +275,38 @@ describe("AssistantMessageComponent", () => {
 		const unpaddedComponent = new UserMessageComponent("hello", undefined, 0);
 		const unpaddedLines = unpaddedComponent.render(40).map((line) => stripAnsi(line));
 		expect(unpaddedLines.some((line) => line.startsWith("hello"))).toBe(true);
+	});
+
+	test("shows a reply cut off by a step interrupt with a muted label, not as aborted", () => {
+		initTheme("dark");
+
+		const component = new AssistantMessageComponent(
+			createAssistantMessage([{ type: "text", text: "partial answer" }], {
+				stopReason: "aborted",
+				errorMessage: STEP_INTERRUPTED_MESSAGE,
+			}),
+		);
+		const raw = component.render(80).join("\n");
+		const plain = stripAnsi(raw);
+
+		expect(plain).toContain("partial answer");
+		expect(plain).toContain("Interrupted: you sent a message");
+		expect(plain).not.toContain("Operation aborted");
+		expect(plain).not.toContain(STEP_INTERRUPTED_MESSAGE);
+		expect(raw).toContain(theme.fg("muted", "Interrupted: you sent a message"));
+		expect(raw).not.toContain(theme.fg("error", "Interrupted: you sent a message"));
+	});
+
+	test("still shows a run abort as aborted in the error color", () => {
+		initTheme("dark");
+
+		const component = new AssistantMessageComponent(
+			createAssistantMessage([{ type: "text", text: "partial answer" }], { stopReason: "aborted" }),
+		);
+		const raw = component.render(80).join("\n");
+
+		expect(stripAnsi(raw)).toContain("Operation aborted");
+		expect(stripAnsi(raw)).not.toContain("Interrupted");
+		expect(raw).toContain(theme.fg("error", "Operation aborted"));
 	});
 });

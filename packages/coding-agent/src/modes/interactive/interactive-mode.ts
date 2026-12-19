@@ -7,7 +7,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { type AgentMessage, isStepInterrupt, type ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
 	type AuthEvent,
 	type AuthPrompt,
@@ -536,6 +536,8 @@ export class InteractiveMode {
 
 	// Tool execution tracking: toolCallId -> component
 	private pendingTools = new Map<string, ToolExecutionComponent>();
+	/** Tool calls the streaming assistant message has shown so far (rows created from its partials). */
+	private streamedToolCallIds = new Set<string>();
 
 	// Tool output expansion state
 	private toolOutputExpanded = false;
@@ -3745,6 +3747,7 @@ export class InteractiveMode {
 						this.getMarkdownTransformers(),
 					);
 					this.streamingMessage = event.message;
+					this.streamedToolCallIds.clear();
 					this.chatContainer.addChild(this.streamingComponent);
 					this.streamingComponent.updateContent(this.streamingMessage, true);
 					this.ui.requestRender();
@@ -3758,6 +3761,7 @@ export class InteractiveMode {
 
 					for (const content of this.streamingMessage.content) {
 						if (content.type === "toolCall") {
+							this.streamedToolCallIds.add(content.id);
 							if (!this.pendingTools.has(content.id)) {
 								const component = new ToolExecutionComponent(
 									content.name,
@@ -3793,8 +3797,22 @@ export class InteractiveMode {
 				if (event.message.role === "user") break;
 				if (this.streamingComponent && event.message.role === "assistant") {
 					this.streamingMessage = event.message;
+					// Rows of tool calls that streamed but are not in the final message never run (a step
+					// interrupt drops the cut-off reply's tool calls): remove them, as a rebuild never shows them.
+					const finalToolCallIds = new Set(
+						this.streamingMessage.content.flatMap((content) => (content.type === "toolCall" ? [content.id] : [])),
+					);
+					for (const toolCallId of this.streamedToolCallIds) {
+						const component = this.pendingTools.get(toolCallId);
+						if (!component || finalToolCallIds.has(toolCallId)) continue;
+						this.chatContainer.removeChild(component);
+						this.pendingTools.delete(toolCallId);
+					}
+					this.streamedToolCallIds.clear();
+					const stepInterrupted = isStepInterrupt(this.streamingMessage);
 					let errorMessage: string | undefined;
-					if (this.streamingMessage.stopReason === "aborted") {
+					// A step interrupt (Send now) keeps the message's own marker: the reply shows a muted label.
+					if (this.streamingMessage.stopReason === "aborted" && !stepInterrupted) {
 						const retryAttempt = this.session.retryAttempt;
 						errorMessage =
 							retryAttempt > 0
@@ -3804,7 +3822,14 @@ export class InteractiveMode {
 					}
 					this.streamingComponent.updateContent(this.streamingMessage, false);
 
-					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
+					// After a step interrupt the run goes on with the user's message: nothing failed, so other
+					// rows are left alone and no error or notice is shown.
+					if (stepInterrupted) {
+						// Nothing else to close.
+					} else if (
+						this.streamingMessage.stopReason === "aborted" ||
+						this.streamingMessage.stopReason === "error"
+					) {
 						if (!errorMessage) {
 							errorMessage = this.streamingMessage.errorMessage || "Error";
 						}
@@ -5267,13 +5292,16 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Send now (Ctrl+Enter): stop the current turn and send the queued messages plus the editor
+	 * Send now (Ctrl+Enter). The editor text is queued as a steering message (like Enter while
+	 * streaming), then only the current step is interrupted: the run goes on with every queued
+	 * steering message right away, and follow-ups stay queued. With follow-ups only (or when the
+	 * step cannot be interrupted) it stops the turn and sends the queued messages plus the editor
 	 * text as one new prompt. When idle or compacting, and for slash and bash commands, it acts
 	 * like Enter.
 	 */
 	private async handleSendNow(): Promise<void> {
 		if (this.sendNowAbortPending) return;
-		const editorText = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
+		let editorText = (this.editor.getExpandedText?.() ?? this.editor.getText()).trim();
 
 		if (
 			!this.session.isStreaming ||
@@ -5288,6 +5316,28 @@ export class InteractiveMode {
 			return;
 		}
 
+		// Messages queued during a compaction are not in the session's queues: the abort path sends them.
+		if (this.compactionQueuedMessages.length === 0 && (editorText || this.session.getSteeringMessages().length > 0)) {
+			if (editorText) {
+				const typed = editorText;
+				editorText = "";
+				this.editor.addToHistory?.(typed);
+				this.editor.setText("");
+				await this.session.prompt(typed, { streamingBehavior: "steer" });
+				// The run ended meanwhile: the steer was delivered or started its own turn.
+				if (!this.session.isStreaming) {
+					this.updatePendingMessagesDisplay();
+					this.ui.requestRender();
+					return;
+				}
+			}
+			const interrupted = this.session.interruptStep();
+			this.updatePendingMessagesDisplay();
+			this.ui.requestRender();
+			// Not interrupted and nothing left to steer: the loop already took the steers.
+			if (interrupted || this.session.getSteeringMessages().length === 0) return;
+		}
+
 		// Take the queue first so the abort has nothing to hand back to the editor.
 		const { steering, followUp } = this.clearAllQueues();
 		const combined = [...steering, ...followUp, editorText].filter((text) => text.trim()).join("\n\n");
@@ -5298,7 +5348,7 @@ export class InteractiveMode {
 
 		this.sendNowAbortPending = true;
 		this.editor.setText("");
-		this.editor.addToHistory?.(editorText);
+		if (editorText) this.editor.addToHistory?.(editorText);
 		this.updatePendingMessagesDisplay();
 		this.ui.requestRender();
 		try {

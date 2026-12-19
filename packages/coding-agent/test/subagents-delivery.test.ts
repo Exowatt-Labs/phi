@@ -1,10 +1,14 @@
+import { createStepInterruptReason } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "../src/core/extensions/types.ts";
+import type { SessionEntry } from "../src/core/session-manager.ts";
+import { findOrphanedBackgroundRuns } from "../src/extensions/subagents/index.ts";
 import type { RunProcessOptions } from "../src/extensions/subagents/runner.ts";
 import {
 	SUBAGENT_RESULTS_MESSAGE_TYPE,
 	SUBAGENT_STALL_NOTE_MESSAGE_TYPE,
 	type SubagentResultsMessageDetails,
+	type SubagentToolDetails,
 } from "../src/extensions/subagents/types.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.ts";
 
@@ -23,6 +27,17 @@ vi.mock("../src/extensions/subagents/runner.ts", async (importOriginal) => {
 			options.run.turnState = "mid-turn";
 			options.onChange();
 			await new Promise<void>((resolve) => {
+				// Like the real runner: an aborted signal kills the child.
+				options.signal?.addEventListener(
+					"abort",
+					() => {
+						options.run.status = "aborted";
+						options.run.activity = "aborted";
+						options.run.endedAt = Date.now();
+						resolve();
+					},
+					{ once: true },
+				);
 				fake.runs.set(options.run.name, {
 					options,
 					finish(status, text) {
@@ -54,10 +69,10 @@ function setup() {
 				execute(
 					id: string,
 					params: Record<string, unknown>,
-					signal: undefined,
+					signal: AbortSignal | undefined,
 					onUpdate: undefined,
 					ctx: unknown,
-				): Promise<{ content: { text: string }[] }>;
+				): Promise<{ content: { text: string }[]; details?: SubagentToolDetails; isError?: boolean }>;
 		  }
 		| undefined;
 	const listeners = new Map<string, (_event: unknown, ctx?: unknown) => void>();
@@ -90,8 +105,8 @@ function setup() {
 	subagentsExtension(pi);
 	if (!tool) throw new Error("subagent tool did not register");
 	const registered = tool;
-	const execute = (params: Record<string, unknown>) =>
-		registered.execute("group-1", params, undefined, undefined, ctx);
+	const execute = (params: Record<string, unknown>, signal?: AbortSignal) =>
+		registered.execute("group-1", params, signal, undefined, ctx);
 	return { execute, sent, shutdown: () => listeners.get("session_shutdown")?.({}) };
 }
 
@@ -236,6 +251,175 @@ describe("watchdog parent wake-up", () => {
 			expect(sent[0].options).toBeUndefined();
 			finish("failed", "killed");
 			await pending;
+		} finally {
+			shutdown();
+		}
+	});
+});
+
+describe("Send now on a blocking call", () => {
+	// The parent's tool batch is cut by a step interrupt (Agent.interruptStep()).
+	function stepInterrupt(controller: AbortController): void {
+		controller.abort(createStepInterruptReason());
+	}
+
+	function asSessionEntries(
+		result: { content: { text: string }[]; details?: SubagentToolDetails },
+		results: SentMessage[],
+	): SessionEntry[] {
+		const toolResult = {
+			type: "message",
+			id: "tool",
+			parentId: null,
+			timestamp: "",
+			message: {
+				role: "toolResult",
+				toolCallId: "group-1",
+				toolName: "subagent",
+				content: result.content,
+				isError: false,
+				timestamp: 0,
+				details: result.details,
+			},
+		};
+		const delivered = results.map((entry, i) => ({
+			type: "custom_message",
+			id: `custom-${i}`,
+			parentId: null,
+			timestamp: "",
+			customType: entry.message.customType,
+			content: entry.message.content,
+			display: true,
+			details: entry.message.details,
+		}));
+		return [toolResult, ...delivered] as unknown as SessionEntry[];
+	}
+
+	it("moves a single run to the background and delivers its result later", async () => {
+		const { execute, sent, shutdown } = setup();
+		try {
+			const controller = new AbortController();
+			const pending = execute({ task: "long work", name: "long", background: false }, controller.signal);
+			await vi.waitFor(() => expect(fake.runs.size).toBe(1));
+
+			stepInterrupt(controller);
+			const result = await pending;
+			expect(result.isError).toBeUndefined();
+			expect(result.content[0].text).toContain("Moved 1 subagent to the background (single mode)");
+			expect(result.content[0].text).toContain("delivered automatically as a follow-up message");
+			expect(result.details?.background).toBe(true);
+			expect(result.details?.detached).toBe(true);
+			const { run } = fakeRun("long").options;
+			expect(run.status).toBe("running");
+			// Until the results arrive, a restart would report the run lost, like a background launch.
+			expect(findOrphanedBackgroundRuns(asSessionEntries(result, sent)).names).toEqual(["long"]);
+
+			fakeRun("long").finish("done", "LONG-RESULT-BODY");
+			await vi.waitFor(() => expect(sent).toHaveLength(1));
+			expect(sent[0].message.customType).toBe(SUBAGENT_RESULTS_MESSAGE_TYPE);
+			expect(sent[0].options).toEqual({ deliverAs: "followUp", triggerTurn: true });
+			expect(sent[0].message.content).toContain("LONG-RESULT-BODY");
+			expect(findOrphanedBackgroundRuns(asSessionEntries(result, sent)).runIds).toEqual([]);
+		} finally {
+			shutdown();
+		}
+	});
+
+	it("still kills a blocking run on a run abort", async () => {
+		const { execute, sent, shutdown } = setup();
+		try {
+			const controller = new AbortController();
+			const pending = execute({ task: "long work", name: "long", background: false }, controller.signal);
+			await vi.waitFor(() => expect(fake.runs.size).toBe(1));
+
+			controller.abort();
+			const result = await pending;
+			expect(fakeRun("long").options.run.status).toBe("aborted");
+			expect(result.details?.background).toBeUndefined();
+			expect(result.content[0].text).toContain("Subagent aborted");
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			expect(sent).toHaveLength(0);
+		} finally {
+			shutdown();
+		}
+	});
+
+	it("moves a parallel group to the background and delivers each run as it finishes", async () => {
+		const { execute, sent, shutdown } = setup();
+		try {
+			const controller = new AbortController();
+			const pending = execute(
+				{
+					background: false,
+					tasks: [
+						{ task: "quick work", name: "quick" },
+						{ task: "fast work", name: "fast" },
+						{ task: "slow work", name: "slow" },
+					],
+				},
+				controller.signal,
+			);
+			await vi.waitFor(() => expect(fake.runs.size).toBe(3));
+			fakeRun("quick").finish("done", "QUICK-RESULT-BODY");
+			// Let the group record quick as settled while the call still blocks.
+			await new Promise((resolve) => setTimeout(resolve, 0));
+
+			stepInterrupt(controller);
+			const result = await pending;
+			expect(result.content[0].text).toContain("Moved 3 subagents to the background (parallel mode)");
+			expect(result.content[0].text).toContain("1 of 3 already finished");
+			expect(result.details?.background).toBe(true);
+			expect(fakeRun("fast").options.run.status).toBe("running");
+			expect(fakeRun("slow").options.run.status).toBe("running");
+
+			fakeRun("fast").finish("done", "FAST-RESULT-BODY");
+			await vi.waitFor(() => expect(sent).toHaveLength(1));
+			expect(sent[0].message.content).toContain("fast: 2 of 3 finished; still running: slow");
+			expect(sent[0].message.content).toContain("FAST-RESULT-BODY");
+
+			fakeRun("slow").finish("done", "SLOW-RESULT-BODY");
+			await vi.waitFor(() => expect(sent).toHaveLength(2));
+			const closing = sent[1].message;
+			expect(closing.content).toContain("Parallel: 3/3 succeeded");
+			// The run that finished before Send now comes with the closing message.
+			expect(closing.content).toContain("QUICK-RESULT-BODY");
+			expect(closing.content).toContain("SLOW-RESULT-BODY");
+			expect(closing.content).not.toContain("FAST-RESULT-BODY");
+			expect(findOrphanedBackgroundRuns(asSessionEntries(result, sent)).runIds).toEqual([]);
+		} finally {
+			shutdown();
+		}
+	});
+
+	it("moves a chain to the background: the current and remaining steps keep going", async () => {
+		const { execute, sent, shutdown } = setup();
+		try {
+			const controller = new AbortController();
+			const pending = execute(
+				{
+					background: false,
+					chain: [
+						{ task: "draft", name: "draft" },
+						{ task: "review {previous}", name: "review" },
+					],
+				},
+				controller.signal,
+			);
+			await vi.waitFor(() => expect(fake.runs.size).toBe(1));
+
+			stepInterrupt(controller);
+			const result = await pending;
+			expect(result.content[0].text).toContain("Moved 2 subagents to the background (chain mode)");
+			expect(result.content[0].text).toContain("remaining steps run after it");
+			expect(fakeRun("draft").options.run.status).toBe("running");
+
+			fakeRun("draft").finish("done", "DRAFT-TEXT");
+			await vi.waitFor(() => expect(fake.runs.size).toBe(2));
+			expect(fakeRun("review").options.run.task).toBe("review DRAFT-TEXT");
+			expect(sent).toHaveLength(0);
+			fakeRun("review").finish("done", "REVIEW-RESULT-BODY");
+			await vi.waitFor(() => expect(sent).toHaveLength(1));
+			expect(sent[0].message.content).toContain("REVIEW-RESULT-BODY");
 		} finally {
 			shutdown();
 		}

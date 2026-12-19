@@ -3,8 +3,10 @@ import {
 	type AssistantMessage,
 	getCurrentSystemMessage,
 	type ImageContent,
+	isStepInterruptedAssistantMessage,
 	type Message,
 	type SystemMessage,
+	stepInterruptedReplayText,
 	type TextContent,
 	type ToolResultMessage,
 	type Usage,
@@ -490,6 +492,12 @@ export function sessionEntryToContextMessages(entry: SessionEntry): AgentMessage
 		// Provider adapters already omit errored/aborted assistant turns. Apply
 		// the same rule at the persisted-session boundary so resume, compaction,
 		// side questions, and custom providers never see partial orphan tool calls.
+		// phi: a reply a step interrupt cut off keeps its text, as provider adapters replay it, so the
+		// user's next message can still refer to it after a resume.
+		if (message.role === "assistant" && isStepInterruptedAssistantMessage(message)) {
+			const text = stepInterruptedReplayText(message);
+			return text ? [{ ...message, content: text }] : [];
+		}
 		if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) {
 			return [];
 		}

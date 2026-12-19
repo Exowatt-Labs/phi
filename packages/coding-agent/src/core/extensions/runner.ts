@@ -409,6 +409,7 @@ export class ExtensionRunner {
 	private hasPendingMessagesFn: () => boolean = () => false;
 	private getQueuedMessagesFn: ExtensionContextActions["getQueuedMessages"];
 	private clearQueueFn: ExtensionContextActions["clearQueue"];
+	private interruptStepFn: ExtensionContextActions["interruptStep"];
 	private getContextUsageFn: () => ContextUsage | undefined = () => undefined;
 	private getCompactionSettingsFn!: () => CompactionSettings;
 	private newContextFn: NonNullable<ExtensionContextActions["newContext"]> = () => {};
@@ -498,6 +499,7 @@ export class ExtensionRunner {
 		this.hasPendingMessagesFn = contextActions.hasPendingMessages;
 		this.getQueuedMessagesFn = contextActions.getQueuedMessages;
 		this.clearQueueFn = contextActions.clearQueue;
+		this.interruptStepFn = contextActions.interruptStep;
 		this.shutdownHandler = contextActions.shutdown;
 		this.getContextUsageFn = contextActions.getContextUsage;
 		this.getCompactionSettingsFn = contextActions.getCompactionSettings;
@@ -1064,6 +1066,10 @@ export class ExtensionRunner {
 			clearQueue: () => {
 				runner.assertActive();
 				return runner.clearQueueFn?.() ?? { steering: [], followUp: [] };
+			},
+			interruptStep: () => {
+				runner.assertActive();
+				return runner.interruptStepFn?.() ?? false;
 			},
 			shutdown: () => {
 				runner.assertActive();

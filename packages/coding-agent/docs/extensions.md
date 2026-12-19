@@ -252,6 +252,8 @@ Throw from `execute()` to produce a failed tool result.
 Returning an object does not mark it as an error.
 Return `terminate: true` only when the agent should skip its automatic follow-up after every completed tool in that batch agrees to terminate.
 
+Honor the `signal` passed to `execute()`: stop the work and throw when it aborts. The agent waits for every running call to settle before the next request, so a tool that ignores its signal holds up Esc and Send now until it returns. A call that returns normally after Send now keeps its result, since its work is done; a call that throws or returns `isError: true` after it gets the interrupted result described under [`ctx.interruptStep()`](#ctxinterruptstep). Send now aborts with a reason for which `isStepInterruptReason(signal.reason)` (from `@earendil-works/pi-agent-core`) is true, so a tool can tell it from Esc.
+
 Use sequential execution when tools share mutable in-memory state.
 File-mutating tools should wrap the complete read-modify-write operation with `withFileMutationQueue()`.
 Truncate large model-facing results and tell the model where to read the complete output.
@@ -480,7 +482,31 @@ pi.sendMessage({
 
 A host abort (Esc in the TUI, RPC `abort`, SDK `session.abort()`, or an extension's `ctx.abort({ host: true })`) stops the run active when it lands: no automatic retry, model fallback, or queued-message continuation starts. Queued messages stay queued for the next prompt by default. Pass `discardOnHostAbort: true` to `pi.sendMessage()` for a message that must not outlive the cancelled run, such as a retry instruction. Such a message is dropped whether it is still queued, queued while the abort settles, or already taken by the loop but not yet sent with a provider request. A `triggerTurn` custom message sent from `agent_settled` of a host-aborted run waits for the next prompt instead of starting a run; a user message sent from `agent_settled` starts a new run, which the earlier abort does not cancel.
 
-An extension that relays the user's own cancel, such as the built-in remote bridge's phone abort and send-now, calls `ctx.abort({ host: true })`. It behaves exactly like Esc: it cancels a retry backoff without falling back to another model, aborts an in-flight compaction, and in the TUI moves queued messages back to the editor.
+An extension that relays the user's own cancel, such as the built-in remote bridge's phone abort, calls `ctx.abort({ host: true })`. It behaves exactly like Esc: it cancels a retry backoff without falling back to another model, aborts an in-flight compaction, and in the TUI moves queued messages back to the editor.
+
+### ctx.interruptStep()
+
+`ctx.interruptStep()` interrupts the current step (assistant stream or tool batch) so queued steering messages are delivered now, within the same run. Returns false and does nothing when nothing is steering-queued. It is what Send now uses: the user's queued message reaches the model without ending the run.
+
+Example: bash is running `sleep 120` when the user queues "use the staging DB instead" and sends it now. The extension calls:
+
+```typescript
+if (ctx.getQueuedMessages?.().steering.length) ctx.interruptStep?.();
+```
+
+The bash call ends with an error result that starts with `Interrupted: the user sent a message`, followed by a blank line and its partial output. The next request carries that result and then the steering message, and the model answers in the same run: one `agent_end`, and `agent_settled` reports `aborted: false`.
+
+- **During a tool batch.** Every tool call gets a result. Calls that finished keep their real results. Running calls see their `signal` abort, and the loop waits for each to settle: a tool that ignores its signal holds the interrupt until it returns. A running call that then throws or returns an error gets the interrupted error result; one that returns normally keeps its result. Calls that had not started do not run and get the interrupted error result. `tool_execution_end` fires for each call, and `tool_result` handlers run for the calls that started. A fresh-context or checkpoint request from a call that completed still applies.
+- **During the assistant stream.** The partial message is kept as cut off (stop reason `"aborted"`, `errorMessage` `Interrupted: the user sent a message`) with its tool calls dropped, so no tool runs and no tool call is left without a result. Its `turn_end` outcome is `"aborted"`; the run then continues. The model sees the text of the cut-off reply (not its thinking or tool calls), ending in `[cut off: the user sent a message]`, so the steering message can refer to it. A reply cut off by Esc is still left out.
+- **Between steps.** Nothing is aborted; the steering messages go into the next request.
+- **Steering unqueued before delivery.** If the steering messages are removed before the loop takes them, the step ends as it would have: the model answers the tool results, and a cut-off reply ends the run like a finished one (queued follow-ups still run).
+- **Provider errors.** A request that fails while the interrupt lands keeps its error handling (retry or model fallback); the steering messages go into the next request.
+- **Already taken.** It returns true without aborting anything when the loop has already taken the steering messages for its next request (they are listed in the queue until their user message starts).
+- **Telling it apart from an abort.** A cut-off reply has the same stop reason as a user abort, so check `isStepInterrupt(message)` and, for tool results, `isStepInterruptedToolResult(result)`, both exported from `@earendil-works/pi-agent-core` next to `STEP_INTERRUPTED_MESSAGE`. A `message_end` with stop reason `"aborted"` does not mean the run ended; wait for `agent_end` or `agent_settled`.
+- Every queued steering message is delivered at once, even with `steeringMode: "one-at-a-time"`. Follow-up messages stay queued.
+- A batch whose results ask to terminate, or a `turn_end` handler that ends the run, does not end it while the interrupt's steering is pending.
+
+It also returns false while no run is active, during compaction, during a retry backoff or `agent_before_settle`, after a host abort, and once the run is finishing. When it returns false, a queued steering message is still delivered at the next step boundary as usual. Hosts without a message queue do not provide it, so call it as `ctx.interruptStep?.()`.
 
 ### Commands without arguments
 

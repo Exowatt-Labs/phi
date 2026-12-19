@@ -332,6 +332,16 @@ interface SessionEntry {
 	pushTimer?: NodeJS.Timeout;
 	/** An app aborted the current run; the coming working → idle must not push. */
 	abortRequested?: boolean;
+	/**
+	 * App `session.sendNow` requests forwarded while working and not answered yet. Only the reply
+	 * says whether the run was aborted and resent (old path) or went on (step interrupt, nothing
+	 * queued, error), so a working → idle that lands meanwhile is held until then (`settleSendNow`).
+	 */
+	sendNowInFlight?: number;
+	/** A working → idle arrived while a send now was in flight; its push waits for the reply. */
+	sendNowIdleHeld?: boolean;
+	/** One of the in-flight send nows aborted the run to resend: the held idle is that abort's. */
+	sendNowAborted?: boolean;
 	/** Question ids this session has asked (pushed once each; see `notifyQuestions`). */
 	askedIds?: Set<string>;
 	questionTimer?: NodeJS.Timeout;
@@ -1778,11 +1788,30 @@ export class Hub {
 					this.fail(client, t, id, transferring);
 					return;
 				}
+				// Abort + resend (old path) must not push on the brief idle between the two runs; a step
+				// interrupt, an empty queue or an error leaves the run's real end to push. Only the reply
+				// tells which, and the brief idle can reach the hub before it, so an idle that lands while
+				// the request is in flight is held until the reply (`setStatus`, `settleSendNow`). An idle
+				// the session's state throttle coalesced away never arrives; nothing outlives the reply.
 				const entry = this.sessions.get(sid);
-				if (entry && entry.status === "working") entry.abortRequested = true;
-				this.forward(client, t, id, sid, { op: "sendNow", args: {} }, (data) => {
+				const tracked = entry !== undefined && entry.status === "working" && entry.summary.kind !== "subagent";
+				if (tracked) entry.sendNowInFlight = (entry.sendNowInFlight ?? 0) + 1;
+				this.requestSession(sid, { op: "sendNow", args: {} }, (error, data) => {
 					const d = (isObject(data) ? data : {}) as Record<string, unknown>;
-					this.send(client, { t: "ack", re: id, ok: true, sent: typeof d.sent === "number" ? d.sent : 0 });
+					const sent = typeof d.sent === "number" ? d.sent : 0;
+					const interrupted = d.interrupted === true;
+					if (tracked) this.settleSendNow(entry, !error && sent > 0 && !interrupted);
+					if (error) {
+						this.fail(client, t, id, error);
+						return;
+					}
+					this.send(client, {
+						t: "ack",
+						re: id,
+						ok: true,
+						sent,
+						...(interrupted ? { interrupted: true as const } : {}),
+					});
 				});
 				return;
 			}
@@ -4129,7 +4158,13 @@ export class Hub {
 		if (status === "working") {
 			if (entry.pushTimer) clearTimeout(entry.pushTimer);
 			entry.pushTimer = undefined;
-			if (previous !== "working") entry.abortRequested = false;
+			if (previous !== "working") {
+				entry.abortRequested = false;
+				// Working again: a held idle would have been debounced away anyway, and an earlier
+				// send now's abort says nothing about this run's end.
+				entry.sendNowIdleHeld = false;
+				entry.sendNowAborted = false;
+			}
 			return;
 		}
 		if (previous !== "working") return;
@@ -4138,8 +4173,35 @@ export class Hub {
 			entry.abortRequested = false;
 			return;
 		}
-		// Debounced: a session that immediately starts working again (queued follow-up, /loop)
-		// should not buzz the phone, and the final assistant item may land just after the state.
+		if ((entry.sendNowInFlight ?? 0) > 0) {
+			// The send now reply decides (`settleSendNow`).
+			entry.sendNowIdleHeld = true;
+			return;
+		}
+		this.schedulePush(entry);
+	}
+
+	/**
+	 * One in-flight `session.sendNow` answered (`aborted`: it aborted the run to resend the queue).
+	 * Once none is left, an idle held meanwhile is dropped if it was such an abort's, else it pushes
+	 * as it would have (the run really ended).
+	 */
+	private settleSendNow(entry: SessionEntry, aborted: boolean): void {
+		entry.sendNowInFlight = Math.max(0, (entry.sendNowInFlight ?? 0) - 1);
+		if (aborted) entry.sendNowAborted = true;
+		if (entry.sendNowInFlight > 0) return;
+		const held = entry.sendNowIdleHeld === true && entry.sendNowAborted !== true;
+		entry.sendNowIdleHeld = false;
+		entry.sendNowAborted = false;
+		if (held && entry.status === "idle" && this.sessions.get(entry.summary.sessionId) === entry) {
+			this.schedulePush(entry);
+		}
+	}
+
+	private schedulePush(entry: SessionEntry): void {
+		// Debounced: a session that immediately starts working again (queued follow-up, /loop, the
+		// resend of a send now whose brief idle landed after its reply) should not buzz the phone, and
+		// the final assistant item may land just after the state.
 		if (entry.pushTimer) clearTimeout(entry.pushTimer);
 		entry.pushTimer = setTimeout(() => {
 			entry.pushTimer = undefined;

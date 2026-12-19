@@ -8,6 +8,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 } from "../types.ts";
+import { isStepInterruptedAssistantMessage, stepInterruptedReplayText } from "../utils/step-interrupt.ts";
 
 const NON_VISION_USER_IMAGE_PLACEHOLDER = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER = "(tool image omitted: model does not support images)";
@@ -128,6 +129,12 @@ export function transformMessages<TApi extends Api>(
 		// Assistant messages need transformation check
 		if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
+			// phi: a reply cut off by a step interrupt (the user sent a message) is replayed as the text it
+			// had, marked as cut off, so the user's message can refer to it. Only text: its thinking, tool
+			// calls and signatures are incomplete. Without text it is skipped below like any aborted turn.
+			if (isStepInterruptedAssistantMessage(assistantMsg)) {
+				return { ...assistantMsg, content: stepInterruptedReplayText(assistantMsg, { marker: true }) ?? [] };
+			}
 			const isSameModel =
 				assistantMsg.provider === model.provider &&
 				assistantMsg.api === model.api &&
@@ -227,8 +234,10 @@ export function transformMessages<TApi extends Api>(
 			// - May have partial content (reasoning without message, incomplete tool calls)
 			// - Replaying them can cause API errors (e.g., OpenAI "reasoning without following item")
 			// - The model should retry from the last valid state
+			// phi: except the text of a reply a step interrupt cut off (reduced to text in the first pass).
 			const assistantMsg = msg as AssistantMessage;
-			if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+			const replaysCutOffText = isStepInterruptedAssistantMessage(assistantMsg) && assistantMsg.content.length > 0;
+			if ((assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") && !replaysCutOffText) {
 				continue;
 			}
 

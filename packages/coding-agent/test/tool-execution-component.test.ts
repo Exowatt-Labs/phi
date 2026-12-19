@@ -1,4 +1,5 @@
 import { join, resolve } from "node:path";
+import { STEP_INTERRUPTED_MESSAGE } from "@earendil-works/pi-agent-core";
 import { resetCapabilitiesCache, setCapabilities, Text, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
@@ -724,4 +725,72 @@ describe("ToolExecutionComponent parity", () => {
 			expect(collapsed.indexOf(":120-329")).toBeLessThan(collapsed.indexOf("to expand"));
 		});
 	}
+
+	describe("step interrupt (Send now) results", () => {
+		const bgPrefix = (bg: "toolPendingBg" | "toolErrorBg") => theme.bg(bg, "X").split("X")[0];
+
+		test("a bash call stopped by a step interrupt reads as interrupted, on the neutral background", () => {
+			const component = new ToolExecutionComponent(
+				"bash",
+				"tool-bash-interrupted",
+				{ command: "sleep 120" },
+				{},
+				createBashToolDefinition(process.cwd(), { exposeSessionEnvironment: false }),
+				createFakeTui(),
+				process.cwd(),
+			);
+			component.markExecutionStarted();
+			component.updateResult({
+				content: [{ type: "text", text: `${STEP_INTERRUPTED_MESSAGE}\n\nstep one done\n\nCommand aborted` }],
+				isError: true,
+			});
+			const raw = component.render(120).join("\n");
+			const plain = stripAnsi(raw);
+
+			expect(plain).toContain("step one done");
+			expect(plain).toContain("Interrupted: you sent a message");
+			// The model's wording is replaced by the label, not shown twice.
+			expect(plain).not.toContain(STEP_INTERRUPTED_MESSAGE);
+			expect(raw).toContain(theme.fg("muted", "Interrupted: you sent a message"));
+			expect(raw).toContain(bgPrefix("toolPendingBg"));
+			expect(raw).not.toContain(bgPrefix("toolErrorBg"));
+		});
+
+		test("a call a step interrupt kept from starting shows only the label (tool without renderers)", () => {
+			const component = new ToolExecutionComponent(
+				"custom_tool",
+				"tool-custom-interrupted",
+				{ value: 1 },
+				{},
+				undefined,
+				createFakeTui(),
+				process.cwd(),
+			);
+			component.updateResult({ content: [{ type: "text", text: STEP_INTERRUPTED_MESSAGE }], isError: true });
+			const raw = component.render(120).join("\n");
+			const plain = stripAnsi(raw);
+
+			expect(plain).toContain("Interrupted: you sent a message");
+			expect(plain).not.toContain(STEP_INTERRUPTED_MESSAGE);
+			expect(raw).not.toContain(bgPrefix("toolErrorBg"));
+		});
+
+		test("an ordinary tool error keeps the error background and no interrupt label", () => {
+			const component = new ToolExecutionComponent(
+				"custom_tool",
+				"tool-custom-error",
+				{ value: 1 },
+				{},
+				undefined,
+				createFakeTui(),
+				process.cwd(),
+			);
+			component.updateResult({ content: [{ type: "text", text: "Operation aborted" }], isError: true });
+			const raw = component.render(120).join("\n");
+
+			expect(stripAnsi(raw)).toContain("Operation aborted");
+			expect(stripAnsi(raw)).not.toContain("Interrupted");
+			expect(raw).toContain(bgPrefix("toolErrorBg"));
+		});
+	});
 });

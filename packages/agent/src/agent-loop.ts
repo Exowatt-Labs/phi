@@ -18,6 +18,7 @@ import {
 	toToolDeclaration,
 	validateToolArguments,
 } from "@earendil-works/pi-ai";
+import { isStepInterrupt, isStepInterruptedToolResult, STEP_INTERRUPTED_MESSAGE } from "./step-interrupt.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AgentContext,
@@ -186,8 +187,30 @@ async function runLoop(
 	let lastCompletedTurn: PrepareNextTurnContext | undefined;
 	let consecutiveTruncatedToolCallResponses = 0;
 	let explicitContinuation = false;
+	// phi: step interrupts. `stepSignal` is the current step's signal; without a controller it is the run signal.
+	const stepInterrupt = initialConfig.stepInterrupt;
+	let stepSignal = signal;
+	const stepInterrupted = () => stepInterrupt !== undefined && stepSignal?.aborted === true && !signal?.aborted;
+	// The first poll after an interrupt delivers every queued steering message.
+	const pollSteering = async (): Promise<AgentMessage[]> => {
+		const all = stepInterrupt?.takeRequest() === true;
+		return (await (all ? config.getSteeringMessages?.({ all }) : config.getSteeringMessages?.())) || [];
+	};
+	// Steering an interrupt asked for while the run was ending is delivered in this run.
+	const takeInterruptSteering = async (): Promise<AgentMessage[]> => {
+		if (!stepInterrupt) return [];
+		while (!stepInterrupt.tryClose()) {
+			const messages = await pollSteering();
+			if (messages.length > 0) return messages;
+		}
+		return [];
+	};
+	const endRun = async () => {
+		stepInterrupt?.close();
+		await emit({ type: "agent_end", messages: newMessages });
+	};
 	// Check for steering messages at start (user may have typed while waiting)
-	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let pendingMessages: AgentMessage[] = await pollSteering();
 
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
@@ -214,49 +237,77 @@ async function runLoop(
 				}
 				// Preparation can be long-running (for example, compaction). Pick up steering
 				// queued while it ran. Only poll again if the earlier poll returned nothing;
-				// otherwise one-at-a-time mode would deliver two messages in this turn.
-				if (pendingMessages.length === 0) {
-					pendingMessages = (await config.getSteeringMessages?.()) || [];
+				// otherwise one-at-a-time mode would deliver two messages in this turn. An
+				// interrupt that landed meanwhile asks for everything queued.
+				if (pendingMessages.length === 0 || stepInterrupt?.requested) {
+					pendingMessages = [...pendingMessages, ...(await pollSteering())];
 				}
 				await emit({ type: "turn_start" });
 			}
 
-			// Process prepared and queued messages before the next assistant response.
-			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
-				await emit({ type: "message_start", message });
-				await emit({ type: "message_end", message });
-				currentContext.messages.push(message);
-				newMessages.push(message);
-			}
+			let incomingMessages = [...preparedMessages, ...pendingMessages];
 			pendingMessages = [];
+			let message: AssistantMessage | undefined;
+			while (!message) {
+				// phi: steering an interrupt asked for between steps goes into this request.
+				if (stepInterrupt?.requested) incomingMessages.push(...(await pollSteering()));
 
-			const requestUpdate = await config.prepareRequest?.(
-				{
-					context: currentContext,
-					model: config.model,
-					thinkingLevel: config.reasoning ?? "off",
-				},
-				signal,
-			);
-			if (requestUpdate) {
-				currentContext = requestUpdate.context ?? currentContext;
-				config = {
-					...config,
-					model: requestUpdate.model ?? config.model,
-					reasoning:
-						requestUpdate.thinkingLevel === undefined
-							? config.reasoning
-							: requestUpdate.thinkingLevel === "off"
-								? undefined
-								: requestUpdate.thinkingLevel,
-				};
+				// Process prepared and queued messages before the next assistant response.
+				for (const incoming of declareToolChanges(currentContext, incomingMessages)) {
+					await emit({ type: "message_start", message: incoming });
+					await emit({ type: "message_end", message: incoming });
+					currentContext.messages.push(incoming);
+					newMessages.push(incoming);
+				}
+				incomingMessages = [];
+
+				const requestUpdate = await config.prepareRequest?.(
+					{
+						context: currentContext,
+						model: config.model,
+						thinkingLevel: config.reasoning ?? "off",
+					},
+					signal,
+				);
+				if (requestUpdate) {
+					currentContext = requestUpdate.context ?? currentContext;
+					config = {
+						...config,
+						model: requestUpdate.model ?? config.model,
+						reasoning:
+							requestUpdate.thinkingLevel === undefined
+								? config.reasoning
+								: requestUpdate.thinkingLevel === "off"
+									? undefined
+									: requestUpdate.thinkingLevel,
+					};
+				}
+
+				// Stream assistant response. The step starts right before dispatch; an interrupt that is
+				// still pending then sends its steering through the preparation above first.
+				message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction, {
+					begin: () => {
+						if (!stepInterrupt) return signal;
+						if (stepInterrupt.requested && !signal?.aborted) return false;
+						stepSignal = stepInterrupt.beginStep(signal);
+						return stepSignal;
+					},
+					finalize: (finalMessage) =>
+						stepInterrupted() && (finalMessage.stopReason === "aborted" || finalMessage.stopReason === "error")
+							? interruptedAssistantMessage(finalMessage)
+							: finalMessage,
+				});
 			}
-
-			// Stream assistant response
-			const message = await streamAssistantResponse(currentContext, config, signal, emit, streamFunction);
 			newMessages.push(message);
 
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				// phi: only a stream the step interrupt cut off goes on. A provider error keeps its error path
+				// (the run ends; the host retries or falls back) even when an interrupt landed after the
+				// error came back: the agent carries that request over to the next run.
+				const interrupted = isStepInterrupt(message) && !signal?.aborted;
+				// A failed or aborted request ends the run: later interrupts are refused, not held.
+				if (interrupted) stepInterrupt?.endStep();
+				else stepInterrupt?.close();
 				lastCompletedTurn = {
 					message,
 					toolResults: [],
@@ -265,7 +316,16 @@ async function runLoop(
 				};
 				await config.finishTurn?.(lastCompletedTurn, signal);
 				await emit({ type: "turn_end", message, toolResults: [] });
-				await emit({ type: "agent_end", messages: newMessages });
+				// phi: a stream cut off by a step interrupt goes on with the steering that asked for it. When
+				// that steering was unqueued meanwhile, the step ends like a reply without tool calls: queued
+				// follow-ups still run, and the run ends normally when nothing is queued.
+				if (interrupted && !signal?.aborted) {
+					pendingMessages = await pollSteering();
+					hasMoreToolCalls = false;
+					explicitContinuation = false;
+					continue;
+				}
+				await endRun();
 				return;
 			}
 
@@ -290,7 +350,7 @@ async function runLoop(
 							emit,
 							consecutiveTruncatedToolCallResponses >= MAX_CONSECUTIVE_TRUNCATED_TOOL_CALLS,
 						)
-					: await executeToolCalls(currentContext, message, config, signal, emit);
+					: await executeToolCalls(currentContext, message, config, { run: signal, step: stepSignal }, emit);
 				toolResults.push(...executedToolBatch.messages);
 				newContext = executedToolBatch.newContext;
 				compaction = executedToolBatch.compaction;
@@ -301,6 +361,7 @@ async function runLoop(
 					newMessages.push(result);
 				}
 			}
+			stepInterrupt?.endStep();
 
 			lastCompletedTurn = {
 				message,
@@ -314,14 +375,21 @@ async function runLoop(
 			await emit({ type: "turn_end", message, toolResults });
 
 			// phi: a tool result that asked for a fresh context window or a compaction must reach
-			// prepareNextTurn, so the run continues even when the turn would otherwise end.
+			// prepareNextTurn, so the run continues even when the turn would otherwise end. So does
+			// steering a step interrupt asked for.
 			if (decision?.action === "end" && !newContext && !compaction) {
-				await emit({ type: "agent_end", messages: newMessages });
-				return;
+				pendingMessages = signal?.aborted ? [] : await takeInterruptSteering();
+				if (pendingMessages.length === 0) {
+					await endRun();
+					return;
+				}
+				hasMoreToolCalls = false;
+				explicitContinuation = false;
+				continue;
 			}
 
 			explicitContinuation = decision?.action === "continue";
-			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			pendingMessages = await pollSteering();
 			if (hasMoreToolCalls || pendingMessages.length > 0) {
 				explicitContinuation = false;
 			}
@@ -342,11 +410,28 @@ async function runLoop(
 			continue;
 		}
 
+		// phi: an interrupt that landed while the run was ending delivers its steering in this run.
+		pendingMessages = signal?.aborted ? [] : await takeInterruptSteering();
+		if (pendingMessages.length > 0) continue;
+
 		// No more messages, exit
 		break;
 	}
 
-	await emit({ type: "agent_end", messages: newMessages });
+	await endRun();
+}
+
+/**
+ * A stream cut off by a step interrupt. Tool calls are dropped so the partial can never replay as
+ * a tool_use without a result.
+ */
+function interruptedAssistantMessage(message: AssistantMessage): AssistantMessage {
+	return {
+		...message,
+		content: message.content.filter((part) => part.type !== "toolCall"),
+		stopReason: "aborted",
+		errorMessage: STEP_INTERRUPTED_MESSAGE,
+	};
 }
 
 /**
@@ -403,21 +488,31 @@ function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: T
 	};
 }
 
+/** phi: how {@link streamAssistantResponse} starts its step and shapes its final message. */
+type StreamStep = {
+	/** Called right before dispatch: the step's signal, or false to skip this stream (an interrupt is pending). */
+	begin(): AbortSignal | undefined | false;
+	/** Applied to the final message before it is stored and emitted. */
+	finalize(message: AssistantMessage): AssistantMessage;
+};
+
 /**
  * Stream an assistant response from the LLM.
  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
+ * Returns undefined, having emitted nothing, when `step.begin()` declines to dispatch.
  */
 async function streamAssistantResponse(
 	context: AgentContext,
 	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
+	runSignal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFunction: StreamFn,
-): Promise<AssistantMessage> {
+	step: StreamStep,
+): Promise<AssistantMessage | undefined> {
 	// Apply context transform if configured (AgentMessage[] → AgentMessage[])
 	let messages = context.messages;
 	if (config.transformContext) {
-		messages = await config.transformContext(messages, signal);
+		messages = await config.transformContext(messages, runSignal);
 	}
 
 	// Convert to LLM-compatible messages (AgentMessage[] → Message[])
@@ -429,6 +524,8 @@ async function streamAssistantResponse(
 	const resolvedApiKey =
 		(config.getApiKey ? await config.getApiKey(config.model.provider) : undefined) || config.apiKey;
 
+	const signal = step.begin();
+	if (signal === false) return undefined;
 	config.onProviderDispatch?.(llmContext, signal);
 	const response = await streamFunction(config.model, llmContext, {
 		...config,
@@ -437,7 +534,8 @@ async function streamAssistantResponse(
 		signal,
 	});
 	// Record the requested level, whichever stream function answered.
-	const result = async () => Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" });
+	const result = async () =>
+		step.finalize(Object.assign(await response.result(), { thinkingLevel: config.reasoning ?? "off" }));
 
 	let partialMessage: AssistantMessage | null = null;
 	let addedPartial = false;
@@ -535,20 +633,34 @@ async function failToolCallsFromTruncatedMessage(
 }
 
 /**
+ * Signals of a tool batch. `step` is aborted by a step interrupt or a run abort, `run` only by a run
+ * abort; they are the same signal when the loop has no step interrupt controller.
+ */
+type BatchSignals = {
+	run: AbortSignal | undefined;
+	step: AbortSignal | undefined;
+};
+
+/** Whether a step interrupt, not a run abort, has cut the batch off. */
+function isStepInterrupted(signals: BatchSignals): boolean {
+	return signals.step !== signals.run && signals.step?.aborted === true && !signals.run?.aborted;
+}
+
+/**
  * Execute tool calls from an assistant message.
  */
 async function executeToolCalls(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
 	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
+	signals: BatchSignals,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
 	// Resolve before selecting the execution mode. A resolver may return a tool
 	// whose mode must serialize the whole batch, even though it is not in the
 	// provider-visible tool list yet.
-	const resolvedTools = await resolveToolCalls(currentContext, toolCalls, config, signal);
+	const resolvedTools = await resolveToolCalls(currentContext, toolCalls, config, signals.step);
 	const hasSequentialToolCall = resolvedTools.some((resolved) => resolved.tool?.executionMode === "sequential");
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
 		return executeToolCallsSequential(
@@ -557,11 +669,11 @@ async function executeToolCalls(
 			toolCalls,
 			resolvedTools,
 			config,
-			signal,
+			signals,
 			emit,
 		);
 	}
-	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, resolvedTools, config, signal, emit);
+	return executeToolCallsParallel(currentContext, assistantMessage, toolCalls, resolvedTools, config, signals, emit);
 }
 
 type ExecutedToolCallBatch = {
@@ -577,7 +689,7 @@ async function executeToolCallsSequential(
 	toolCalls: AgentToolCall[],
 	resolvedTools: ResolvedToolCall[],
 	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
+	signals: BatchSignals,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
@@ -591,31 +703,39 @@ async function executeToolCallsSequential(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(
-			currentContext,
-			assistantMessage,
-			toolCall,
-			resolvedTools[i]!,
-			config,
-			signal,
-		);
 		let finalized: FinalizedToolCallOutcome;
-		if (preparation.kind === "immediate") {
-			finalized = {
-				toolCall,
-				result: preparation.result,
-				isError: preparation.isError,
-			};
+		if (isStepInterrupted(signals)) {
+			// phi: a step interrupt landed before this call started, so it does not run.
+			finalized = createInterruptedOutcome(toolCall);
 		} else {
-			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
-			finalized = await finalizeExecutedToolCall(
+			const preparation = await prepareToolCall(
 				currentContext,
 				assistantMessage,
-				preparation,
-				executed,
+				toolCall,
+				resolvedTools[i]!,
 				config,
-				signal,
+				signals.step,
 			);
+			if (preparation.kind === "immediate") {
+				finalized =
+					preparation.aborted && isStepInterrupted(signals)
+						? createInterruptedOutcome(toolCall)
+						: { toolCall, result: preparation.result, isError: preparation.isError };
+			} else {
+				const executed = await executePreparedToolCall(
+					preparation,
+					signals.step,
+					emitToolExecutionUpdate(toolCall, emit),
+				);
+				finalized = await finalizeExecutedToolCall(
+					currentContext,
+					assistantMessage,
+					preparation,
+					interruptExecutedToolCall(executed, signals),
+					config,
+					signals.run,
+				);
+			}
 		}
 
 		await emitToolExecutionEnd(finalized, emit);
@@ -624,7 +744,7 @@ async function executeToolCallsSequential(
 		finalizedCalls.push(finalized);
 		messages.push(toolResultMessage);
 
-		if (signal?.aborted) {
+		if (signals.run?.aborted) {
 			break;
 		}
 	}
@@ -632,8 +752,8 @@ async function executeToolCallsSequential(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(finalizedCalls),
-		newContext: getNewContextRequest(finalizedCalls, toolCalls.length, signal),
-		compaction: getCompactionRequest(finalizedCalls, toolCalls.length, signal),
+		newContext: getBatchRequest(finalizedCalls, toolCalls.length, signals, (result) => result.newContext),
+		compaction: getBatchRequest(finalizedCalls, toolCalls.length, signals, (result) => result.compaction),
 	};
 }
 
@@ -643,7 +763,7 @@ async function executeToolCallsParallel(
 	toolCalls: AgentToolCall[],
 	resolvedTools: ResolvedToolCall[],
 	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
+	signals: BatchSignals,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: FinalizedToolCallEntry[] = [];
@@ -656,51 +776,60 @@ async function executeToolCallsParallel(
 			args: toolCall.arguments,
 		});
 
+		if (isStepInterrupted(signals)) {
+			// phi: a step interrupt landed before this call started, so it does not run.
+			const finalized = createInterruptedOutcome(toolCall);
+			await emitToolExecutionEnd(finalized, emit);
+			finalizedCalls.push(finalized);
+			continue;
+		}
+
 		const preparation = await prepareToolCall(
 			currentContext,
 			assistantMessage,
 			toolCall,
 			resolvedTools[i]!,
 			config,
-			signal,
+			signals.step,
 		);
 		if (preparation.kind === "immediate") {
-			const finalized = {
-				toolCall,
-				result: preparation.result,
-				isError: preparation.isError,
-			} satisfies FinalizedToolCallOutcome;
+			const finalized: FinalizedToolCallOutcome =
+				preparation.aborted && isStepInterrupted(signals)
+					? createInterruptedOutcome(toolCall)
+					: { toolCall, result: preparation.result, isError: preparation.isError };
 			await emitToolExecutionEnd(finalized, emit);
 			finalizedCalls.push(finalized);
-			if (signal?.aborted) {
+			if (signals.run?.aborted) {
 				break;
 			}
 			continue;
 		}
 
 		finalizedCalls.push(async () => {
-			if (signal?.aborted) {
-				const finalized = {
-					toolCall,
-					result: createErrorToolResult("Operation aborted"),
-					isError: true,
-				} satisfies FinalizedToolCallOutcome;
+			if (signals.step?.aborted) {
+				const finalized: FinalizedToolCallOutcome = isStepInterrupted(signals)
+					? createInterruptedOutcome(toolCall)
+					: { toolCall, result: createErrorToolResult("Operation aborted"), isError: true };
 				await emitToolExecutionEnd(finalized, emit);
 				return finalized;
 			}
-			const executed = await executePreparedToolCall(preparation, signal, emitToolExecutionUpdate(toolCall, emit));
+			const executed = await executePreparedToolCall(
+				preparation,
+				signals.step,
+				emitToolExecutionUpdate(toolCall, emit),
+			);
 			const finalized = await finalizeExecutedToolCall(
 				currentContext,
 				assistantMessage,
 				preparation,
-				executed,
+				interruptExecutedToolCall(executed, signals),
 				config,
-				signal,
+				signals.run,
 			);
 			await emitToolExecutionEnd(finalized, emit);
 			return finalized;
 		});
-		if (signal?.aborted) {
+		if (signals.run?.aborted) {
 			break;
 		}
 	}
@@ -718,8 +847,43 @@ async function executeToolCallsParallel(
 	return {
 		messages,
 		terminate: shouldTerminateToolBatch(orderedFinalizedCalls),
-		newContext: getNewContextRequest(orderedFinalizedCalls, toolCalls.length, signal),
-		compaction: getCompactionRequest(orderedFinalizedCalls, toolCalls.length, signal),
+		newContext: getBatchRequest(orderedFinalizedCalls, toolCalls.length, signals, (result) => result.newContext),
+		compaction: getBatchRequest(orderedFinalizedCalls, toolCalls.length, signals, (result) => result.compaction),
+	};
+}
+
+/** The result of a call a step interrupt kept from starting. */
+function createInterruptedOutcome(toolCall: AgentToolCall): FinalizedToolCallOutcome {
+	return { toolCall, result: createInterruptedToolResult(), isError: true };
+}
+
+/**
+ * A call that failed (threw or returned an error result) after a step interrupt landed, normally
+ * because it saw the abort: an error result that keeps its output. A call that returned normally keeps
+ * its result unchanged, even when it ignored the signal and finished after the interrupt: its work is
+ * done, and labelling it interrupted could make the model redo a side effect.
+ */
+function interruptExecutedToolCall(executed: ExecutedToolCallOutcome, signals: BatchSignals): ExecutedToolCallOutcome {
+	if (!executed.aborted || !executed.isError || !isStepInterrupted(signals)) return executed;
+	return { ...executed, result: createInterruptedToolResult(executed.result), isError: true };
+}
+
+/**
+ * `STEP_INTERRUPTED_MESSAGE`, then a blank line and the call's own text output when it has any.
+ * Other content (images) and details are kept.
+ */
+function createInterruptedToolResult(output?: AgentToolResult<any>): AgentToolResult<any> {
+	// Untyped tools (JS extensions) can return results without content.
+	const content = output?.content ?? [];
+	const first = content[0];
+	const text =
+		first?.type === "text" && first.text.trim()
+			? `${STEP_INTERRUPTED_MESSAGE}\n\n${first.text}`
+			: STEP_INTERRUPTED_MESSAGE;
+	return {
+		content: [{ type: "text", text }, ...(first?.type === "text" ? content.slice(1) : content)],
+		details: output?.details ?? {},
+		...(output?.usage ? { usage: output.usage } : {}),
 	};
 }
 
@@ -739,12 +903,16 @@ type ImmediateToolCallOutcome = {
 	kind: "immediate";
 	result: AgentToolResult<any>;
 	isError: boolean;
+	/** The call was refused because its signal was aborted. */
+	aborted?: boolean;
 };
 
 type ExecutedToolCallOutcome = {
 	result: AgentToolResult<any>;
 	isError: boolean;
 	durationMs: number;
+	/** The signal was aborted when `execute()` settled. */
+	aborted: boolean;
 };
 
 type FinalizedToolCallOutcome = AgentToolCallOutcome;
@@ -760,34 +928,32 @@ function shouldTerminateToolBatch(finalizedCalls: FinalizedToolCallOutcome[]): b
 	return finalizedCalls.length > 0 && finalizedCalls.every((finalized) => finalized.result.terminate === true);
 }
 
-function getNewContextRequest(
+/**
+ * The first new-context or compaction request (`pick`) of a batch whose calls all completed without
+ * error. A step interrupt fails only the calls it cut off: the requests of the calls that completed
+ * still apply (a `new_context` that already returned success is not lost to Send now). A run abort
+ * drops them.
+ */
+function getBatchRequest<T>(
 	finalizedCalls: FinalizedToolCallOutcome[],
 	expectedCount: number,
-	signal: AbortSignal | undefined,
-): NewContextRequest | undefined {
-	if (
-		signal?.aborted ||
-		finalizedCalls.length !== expectedCount ||
-		finalizedCalls.some((finalized) => finalized.isError)
-	) {
-		return undefined;
+	signals: BatchSignals,
+	pick: (result: AgentToolResult<any>) => T | undefined,
+): T | undefined {
+	if (signals.run?.aborted || finalizedCalls.length !== expectedCount) return undefined;
+	// The step signal is aborted only by a run abort (handled above) or a step interrupt.
+	const completed = isStepInterrupted(signals)
+		? finalizedCalls.filter(
+				(finalized) =>
+					!isStepInterruptedToolResult({ isError: finalized.isError, content: finalized.result.content }),
+			)
+		: finalizedCalls;
+	if (completed.some((finalized) => finalized.isError)) return undefined;
+	for (const finalized of completed) {
+		const request = pick(finalized.result);
+		if (request) return request;
 	}
-	return finalizedCalls.find((finalized) => finalized.result.newContext)?.result.newContext;
-}
-
-function getCompactionRequest(
-	finalizedCalls: FinalizedToolCallOutcome[],
-	expectedCount: number,
-	signal: AbortSignal | undefined,
-): CompactionRequest | undefined {
-	if (
-		signal?.aborted ||
-		finalizedCalls.length !== expectedCount ||
-		finalizedCalls.some((finalized) => finalized.isError)
-	) {
-		return undefined;
-	}
-	return finalizedCalls.find((finalized) => finalized.result.compaction)?.result.compaction;
+	return undefined;
 }
 
 function prepareToolCallArguments(tool: AgentTool<any>, toolCall: AgentToolCall): AgentToolCall {
@@ -864,6 +1030,7 @@ async function prepareToolCall(
 					kind: "immediate",
 					result: createErrorToolResult("Operation aborted"),
 					isError: true,
+					aborted: true,
 				};
 			}
 			if (beforeResult?.block) {
@@ -883,6 +1050,7 @@ async function prepareToolCall(
 				kind: "immediate",
 				result: createErrorToolResult("Operation aborted"),
 				isError: true,
+				aborted: true,
 			};
 		}
 		return {
@@ -966,17 +1134,20 @@ async function executePreparedToolCall(
 			},
 		);
 		const durationMs = elapsed();
+		const aborted = signal?.aborted === true;
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
-		return { result, isError: result.isError === true, durationMs };
+		return { result, isError: result.isError === true, durationMs, aborted };
 	} catch (error) {
 		const durationMs = elapsed();
+		const aborted = signal?.aborted === true;
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
 		return {
 			result: createErrorToolResult(error instanceof Error ? error.message : String(error)),
 			isError: true,
 			durationMs,
+			aborted,
 		};
 	} finally {
 		acceptingUpdates = false;

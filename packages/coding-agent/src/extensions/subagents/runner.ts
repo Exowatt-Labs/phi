@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isStepInterrupt } from "@earendil-works/pi-agent-core";
 import type { Message, Usage } from "@earendil-works/pi-ai";
 import { SUBAGENT_CONTROL_ENV } from "../../core/subagent-control.ts";
 import { describeToolCall, subagentDiagnostics, truncateText } from "./format.ts";
@@ -510,7 +511,8 @@ export async function executeRun(options: RunProcessOptions): Promise<void> {
 					if (servedModel) run.servedModel = servedModel;
 				}
 				if (message.stopReason) run.stopReason = message.stopReason;
-				if (message.errorMessage) run.errorMessage = message.errorMessage;
+				// A step interrupt (Send now) is not the run's error: the run went on with the user's message.
+				if (message.errorMessage && !isStepInterrupt(message)) run.errorMessage = message.errorMessage;
 				for (const part of message.content) {
 					if (part.type === "text" && part.text.trim()) {
 						pushTimeline(run, { kind: "text", text: truncateText(part.text.trim(), MAX_TEXT_SNIPPET_CHARS) });

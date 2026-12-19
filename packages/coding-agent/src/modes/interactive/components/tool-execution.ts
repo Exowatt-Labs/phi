@@ -1,3 +1,4 @@
+import { isStepInterruptedToolResult } from "@earendil-works/pi-agent-core";
 import {
 	Box,
 	type Component,
@@ -24,6 +25,7 @@ import {
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
+import { STEP_INTERRUPT_LABEL, withoutStepInterruptPrefix } from "./step-interrupt.ts";
 import { truncateToVisualLines } from "./visual-truncate.ts";
 
 export interface ToolExecutionOptions {
@@ -71,6 +73,8 @@ export class ToolExecutionComponent extends Container {
 		durationMs?: number;
 	};
 	private hideComponent = false;
+	/** The result is one a step interrupt (Send now) produced: shown calm, with `STEP_INTERRUPT_LABEL`. */
+	private interrupted = false;
 
 	constructor(
 		toolName: string,
@@ -257,7 +261,12 @@ export class ToolExecutionComponent extends Container {
 		},
 		isPartial = false,
 	): void {
-		this.result = result;
+		// The model reads the interrupt line and an error; the row shows the call's own output, not as a
+		// failure, and the label instead.
+		this.interrupted = !isPartial && isStepInterruptedToolResult(result);
+		this.result = this.interrupted
+			? { ...result, content: withoutStepInterruptPrefix(result.content), isError: false }
+			: result;
 		this.isPartial = isPartial;
 		this.updateDisplay();
 	}
@@ -338,11 +347,13 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private updateDisplay(): void {
-		const bgFn = this.isPartial
-			? (text: string) => theme.bg("toolPendingBg", text)
-			: this.result?.isError
-				? (text: string) => theme.bg("toolErrorBg", text)
-				: (text: string) => theme.bg("toolSuccessBg", text);
+		// An interrupted call did not fail: it keeps the neutral background instead of the error one.
+		const bgFn =
+			this.isPartial || this.interrupted
+				? (text: string) => theme.bg("toolPendingBg", text)
+				: this.result?.isError
+					? (text: string) => theme.bg("toolErrorBg", text)
+					: (text: string) => theme.bg("toolSuccessBg", text);
 
 		let hasContent = false;
 		this.hideComponent = false;
@@ -404,6 +415,12 @@ export class ToolExecutionComponent extends Container {
 						}
 					}
 				}
+			}
+			if (this.interrupted) {
+				// The default shell's box pads its children; a self-rendered row is not padded.
+				const pad = renderContainer instanceof Box ? 0 : this.outputPad;
+				renderContainer.addChild(new Text(`\n${theme.fg("muted", STEP_INTERRUPT_LABEL)}`, pad, 0));
+				hasContent = true;
 			}
 		} else {
 			this.contentText.setCustomBgFn(bgFn);
@@ -477,6 +494,9 @@ export class ToolExecutionComponent extends Container {
 		const output = this.getTextOutput();
 		if (output) {
 			text += `\n${output}`;
+		}
+		if (this.interrupted) {
+			text += `\n\n${theme.fg("muted", STEP_INTERRUPT_LABEL)}`;
 		}
 		return text;
 	}

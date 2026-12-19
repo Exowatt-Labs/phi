@@ -15,6 +15,11 @@
  * back by a slow sibling), once for single and chain launches. Non-interactive
  * modes (json/print) block as before.
  *
+ * A blocking call (background:false) dies with a run abort (Escape) of its
+ * parent, but a step interrupt (Send now) moves it to the background instead:
+ * the call returns at once saying so, and the results arrive as messages like
+ * a background launch's.
+ *
  * Background runs live and die with this process. At session start the
  * extension reconciles the transcript: a launch receipt whose results never
  * arrived means those runs died with a previous process (restart, crash,
@@ -26,6 +31,7 @@
  * the parent session's model.
  */
 
+import { isStepInterruptReason } from "@earendil-works/pi-agent-core";
 import { StringEnum, type Usage, uuidv7 } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -171,7 +177,7 @@ const SubagentParams = Type.Object({
 	background: Type.Optional(
 		Type.Boolean({
 			description:
-				"Run in the background (default in interactive sessions): the tool returns immediately and results are delivered as a message when the subagents finish. Set false to block until they are done.",
+				"Run in the background (default in interactive sessions): the tool returns immediately and results are delivered as a message when the subagents finish. Set false to block until they are done; if the user sends a message meanwhile (Send now), a blocking call moves to the background instead of being killed.",
 		}),
 	),
 	timeoutSeconds: Type.Optional(
@@ -536,7 +542,8 @@ interface GroupExecutionOptions {
 	/** Per-child cgroup isolation, resolved once per launch (see isolation.ts). */
 	isolation: ChildIsolationConfig;
 	onStall: (run: SubagentRunSnapshot, verdict: WatchdogVerdict | { kind: "recovered" }) => void;
-	parentListening: boolean;
+	/** Read when each run spawns: a blocking group moved to the background answers questions from then on. */
+	parentListening: () => boolean;
 	onControlReady: (run: SubagentRunSnapshot, control: SubagentRunControl) => void;
 	onRunFinished: (run: SubagentRunSnapshot) => void;
 	onChildMessage: (run: SubagentRunSnapshot, report: SubagentReport) => void;
@@ -570,7 +577,7 @@ async function executeGroup(options: GroupExecutionOptions): Promise<string> {
 				onStall: options.onStall,
 				onChange,
 				groupUsage,
-				parentListening: options.parentListening,
+				parentListening: options.parentListening(),
 				onControlReady: (control) => options.onControlReady(step.run, control),
 				onChildMessage: options.onChildMessage,
 				onEvent: onChildEvent ? (event) => onChildEvent(step.run, event) : undefined,
@@ -1235,6 +1242,9 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			// children finish, so those always block.
 			const canBackground = ctx.hasUI;
 			const background = canBackground && (params.background ?? true);
+			// A blocking call that Send now moved to the background (see the blocking path below).
+			let detached = false;
+			const inBackground = () => background || detached;
 			const launchGeneration = sessionGeneration;
 
 			const parentNotified = new Map<SubagentRunSnapshot, Set<ParentWakeCondition>>();
@@ -1261,7 +1271,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				// flags stay in the TUI. A blocking parent is still inside this tool call
 				// and gets the outcome in its result, so it is never woken.
 				const condition = parentWakeCondition(verdict);
-				if (background && condition) {
+				if (inBackground() && condition) {
 					if (launchGeneration !== sessionGeneration) return;
 					const seen = parentNotified.get(run) ?? new Set<ParentWakeCondition>();
 					parentNotified.set(run, seen);
@@ -1324,17 +1334,15 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			const concurrency = params.concurrency ?? DEFAULT_CONCURRENCY;
 
 			// Per-run kill handles: the /subagents viewer can abort one agent
-			// without touching the rest; blocking mode also honors the turn signal.
+			// without touching the rest. Blocking mode aborts them on a run abort of
+			// the parent (see the blocking path below), never on a step interrupt.
 			const controllers = new Map<SubagentRunSnapshot, AbortController>();
 			for (const step of prepared) {
 				const controller = new AbortController();
 				controllers.set(step.run, controller);
 				killRegistry.set(step.run, controller);
 			}
-			const signalFor = (run: SubagentRunSnapshot): AbortSignal => {
-				const own = (controllers.get(run) as AbortController).signal;
-				return background || !signal ? own : AbortSignal.any([signal, own]);
-			};
+			const signalFor = (run: SubagentRunSnapshot): AbortSignal => (controllers.get(run) as AbortController).signal;
 			const releaseKillHandles = () => {
 				for (const step of prepared) {
 					killRegistry.delete(step.run);
@@ -1345,7 +1353,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				controlRegistry.set(run, control);
 			};
 			const onChildMessage = (run: SubagentRunSnapshot, report: SubagentReport) => {
-				deliverChildMessage(pi, run, report, background);
+				deliverChildMessage(pi, run, report, inBackground());
 			};
 
 			// Live feed for other built-ins (phi remote shows each run as a child thread).
@@ -1375,7 +1383,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 					toolCallId,
 					index,
 					mode,
-					background,
+					background: inBackground(),
 					...(items[index]?.name ? { taskName: items[index].name } : {}),
 					control: feedControl(run),
 				});
@@ -1384,118 +1392,130 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 
 			dashboard.register(toolCallId, mode, runs);
 
-			if (background) {
-				// Fire-and-forget: the group keeps running after this tool returns.
-				// Results come back as subagent-results messages (follow-up turns). In
-				// a parallel group each run is delivered the moment it finishes while
-				// siblings are still running, so one straggler never withholds the
-				// rest; the closing message carries only what was not delivered yet.
-				const deliveredEarly = new Set<SubagentRunSnapshot>();
-				const deliverFinishedRun = (run: SubagentRunSnapshot): void => {
-					if (mode !== "parallel" || runs.length < 2 || launchGeneration !== sessionGeneration) return;
-					const stillRunning = runs.filter((other) => other !== run && isRunActive(other)).map((r) => r.name);
-					if (stillRunning.length === 0) return; // the closing group message carries it
-					const finished = runs.length - stillRunning.length;
-					try {
-						pi.sendMessage<SubagentResultsMessageDetails>(
-							{
-								customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
-								content: finishedRunResultText(run, finished, runs.length, stillRunning),
-								display: true,
-								details: {
-									mode,
-									runs: [structuredClone(run)],
-									group: { size: runs.length, finished, stillRunning },
-								},
+			// Background delivery, shared by background launches and blocking calls
+			// moved to the background by Send now. Results come back as
+			// subagent-results messages (follow-up turns). In a parallel group each run
+			// is delivered the moment it finishes while siblings are still running, so
+			// one straggler never withholds the rest; the closing message carries only
+			// what was not delivered yet.
+			const deliveredEarly = new Set<SubagentRunSnapshot>();
+			const deliverFinishedRun = (run: SubagentRunSnapshot): void => {
+				if (mode !== "parallel" || runs.length < 2 || launchGeneration !== sessionGeneration) return;
+				const stillRunning = runs.filter((other) => other !== run && isRunActive(other)).map((r) => r.name);
+				if (stillRunning.length === 0) return; // the closing group message carries it
+				const finished = runs.length - stillRunning.length;
+				try {
+					pi.sendMessage<SubagentResultsMessageDetails>(
+						{
+							customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
+							content: finishedRunResultText(run, finished, runs.length, stillRunning),
+							display: true,
+							details: {
+								mode,
+								runs: [structuredClone(run)],
+								group: { size: runs.length, finished, stillRunning },
 							},
-							{ deliverAs: "followUp", triggerTurn: true },
-						);
-						deliveredEarly.add(run);
-					} catch {
-						// Session tearing down; the closing message still includes this run.
-					}
-				};
-				void (async () => {
-					let text: string;
-					try {
-						text = await executeGroup({
-							mode,
-							prepared,
-							runs,
-							concurrency,
-							defaultCwd: ctx.cwd,
-							parentSessionId: ctx.sessionManager.getSessionId(),
-							groupId: toolCallId,
-							parentListening: background,
-							onControlReady,
-							onRunStart,
-							onChildEvent,
-							onRunFinished: (run) => {
-								controlRegistry.delete(run);
-								emitFeed({ type: "end", run });
-								deliverFinishedRun(run);
-							},
-							delivered: deliveredEarly,
-							onChildMessage,
-							watchdog,
-							isolation,
-							onStall,
-							onSpawn: (run) =>
-								pi.emitSubagentSpawn({
-									type: "subagent_spawn",
-									runId: run.runId ?? run.id,
-									handle: run.handle ?? run.name,
-									name: run.name,
-									toolCallId,
-									env: {},
-								}) ?? Promise.resolve({}),
-							signalFor,
-							onChange: () => dashboard.update(),
-							groupUsage,
-						});
-					} catch (error) {
-						text = `Subagent group failed: ${error instanceof Error ? error.message : String(error)}`;
-					} finally {
-						releaseKillHandles();
-						dashboard.complete(toolCallId);
-					}
-					const summary = formatUsageSummary(aggregateUsage(runs));
-					const header = `[subagent results — ${mode}, ${runs.length} agent${runs.length === 1 ? "" : "s"}${summary ? ` · ${summary}` : ""}]`;
-					const deliveredEarlier = runs.filter((run) => deliveredEarly.has(run)).map((run) => run.name);
-					const details: SubagentResultsMessageDetails =
-						deliveredEarlier.length === 0
-							? { mode, runs }
-							: {
-									mode,
-									runs: runs.filter((run) => !deliveredEarly.has(run)),
-									group: { size: runs.length, finished: runs.length, stillRunning: [], deliveredEarlier },
-								};
-					try {
-						pi.sendMessage<SubagentResultsMessageDetails>(
-							{
-								customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
-								content: `${header}\n\n${text}`,
-								display: true,
-								details,
-							},
-							{ deliverAs: "followUp", triggerTurn: true },
-						);
-					} catch {
-						// Session already torn down (shutdown killed the group); nothing to deliver to.
-					}
-				})();
-
-				const names = runs
+						},
+						{ deliverAs: "followUp", triggerTurn: true },
+					);
+					deliveredEarly.add(run);
+				} catch {
+					// Session tearing down; the closing message still includes this run.
+				}
+			};
+			const deliverGroupResults = (text: string): void => {
+				const summary = formatUsageSummary(aggregateUsage(runs));
+				const header = `[subagent results — ${mode}, ${runs.length} agent${runs.length === 1 ? "" : "s"}${summary ? ` · ${summary}` : ""}]`;
+				const deliveredEarlier = runs.filter((run) => deliveredEarly.has(run)).map((run) => run.name);
+				const details: SubagentResultsMessageDetails =
+					deliveredEarlier.length === 0
+						? { mode, runs }
+						: {
+								mode,
+								runs: runs.filter((run) => !deliveredEarly.has(run)),
+								group: { size: runs.length, finished: runs.length, stillRunning: [], deliveredEarlier },
+							};
+				try {
+					pi.sendMessage<SubagentResultsMessageDetails>(
+						{
+							customType: SUBAGENT_RESULTS_MESSAGE_TYPE,
+							content: `${header}\n\n${text}`,
+							display: true,
+							details,
+						},
+						{ deliverAs: "followUp", triggerTurn: true },
+					);
+				} catch {
+					// Session already torn down (shutdown killed the group); nothing to deliver to.
+				}
+			};
+			const groupFailureText = (error: unknown): string =>
+				`Subagent group failed: ${error instanceof Error ? error.message : String(error)}`;
+			const runNames = () =>
+				runs
 					.map((run) =>
 						run.modelLabel && run.modelLabel !== run.name ? `${run.name} (${run.modelLabel})` : run.name,
 					)
 					.join(", ");
+			const startGroup = (onChange: () => void): Promise<string> =>
+				executeGroup({
+					mode,
+					prepared,
+					runs,
+					concurrency,
+					defaultCwd: ctx.cwd,
+					parentSessionId: ctx.sessionManager.getSessionId(),
+					groupId: toolCallId,
+					parentListening: inBackground,
+					onControlReady,
+					onRunStart,
+					onChildEvent,
+					onRunFinished: (run) => {
+						controlRegistry.delete(run);
+						emitFeed({ type: "end", run });
+						if (inBackground()) deliverFinishedRun(run);
+					},
+					delivered: deliveredEarly,
+					onChildMessage,
+					watchdog,
+					isolation,
+					onStall,
+					onSpawn: (run) =>
+						pi.emitSubagentSpawn({
+							type: "subagent_spawn",
+							runId: run.runId ?? run.id,
+							handle: run.handle ?? run.name,
+							name: run.name,
+							toolCallId,
+							env: {},
+						}) ?? Promise.resolve({}),
+					signalFor,
+					onChange,
+					groupUsage,
+				});
+			/** Deliver the group's results as a message when it settles, then release its handles. */
+			const deliverWhenSettled = (group: Promise<string>): void => {
+				void group
+					.then(
+						(text) => text,
+						(error: unknown) => groupFailureText(error),
+					)
+					.then((text) => {
+						releaseKillHandles();
+						dashboard.complete(toolCallId);
+						deliverGroupResults(text);
+					});
+			};
+
+			if (background) {
+				// Fire-and-forget: the group keeps running after this tool returns.
+				deliverWhenSettled(startGroup(() => dashboard.update()));
 				return {
 					content: [
 						{
 							type: "text",
 							text: [
-								`Launched ${runs.length} subagent${runs.length === 1 ? "" : "s"} in the background (${mode} mode): ${names}.`,
+								`Launched ${runs.length} subagent${runs.length === 1 ? "" : "s"} in the background (${mode} mode): ${runNames()}.`,
 								mode === "parallel" && runs.length > 1
 									? "Each result is delivered automatically as a follow-up message the moment that subagent finishes — do not poll or wait for them."
 									: "Their results will be delivered automatically as a follow-up message when they finish — do not poll or wait for them.",
@@ -1513,7 +1533,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			let updateTimer: ReturnType<typeof setTimeout> | undefined;
 			let lastUpdateAt = 0;
 			const emitTranscriptUpdate = () => {
-				if (!onUpdate) return;
+				if (!onUpdate || detached) return;
 				lastUpdateAt = Date.now();
 				const running = runs.filter(isRunActive).length;
 				const done = runs.length - running;
@@ -1524,7 +1544,7 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 			};
 			const onChange = () => {
 				dashboard.update();
-				if (!onUpdate) return;
+				if (!onUpdate || detached) return;
 				const elapsed = Date.now() - lastUpdateAt;
 				if (elapsed >= UPDATE_THROTTLE_MS) {
 					emitTranscriptUpdate();
@@ -1536,49 +1556,69 @@ export default function subagentsExtension(pi: ExtensionAPI): void {
 				}
 			};
 
+			// The parent's signal aborts in two ways. A run abort (Escape) kills the
+			// group, as it always has. A step interrupt (Send now: the user sent a
+			// message and the parent's tool batch must end now) must not throw away
+			// possibly long subagent work: the group keeps running, this call returns
+			// a normal result saying so, and the results arrive as messages exactly
+			// like a background launch's. Needs a session loop that outlives this call
+			// (the same condition as background launches); without one, it is killed.
+			const DETACHED = Symbol("detached");
+			let resolveDetach: (() => void) | undefined;
+			const detachRequested = new Promise<typeof DETACHED>((resolve) => {
+				resolveDetach = () => resolve(DETACHED);
+			});
+			const onParentAbort = () => {
+				if (!signal) return;
+				if (canBackground && isStepInterruptReason(signal.reason) && runs.some(isRunActive)) {
+					detached = true;
+					resolveDetach?.();
+					return;
+				}
+				for (const controller of controllers.values()) controller.abort(signal.reason);
+			};
+
+			const group = startGroup(onChange);
+			if (signal?.aborted) onParentAbort();
+			else signal?.addEventListener("abort", onParentAbort, { once: true });
 			try {
-				const text = await executeGroup({
-					mode,
-					prepared,
-					runs,
-					concurrency,
-					defaultCwd: ctx.cwd,
-					parentSessionId: ctx.sessionManager.getSessionId(),
-					groupId: toolCallId,
-					parentListening: background,
-					onControlReady,
-					onRunStart,
-					onChildEvent,
-					onRunFinished: (run) => {
-						controlRegistry.delete(run);
-						emitFeed({ type: "end", run });
-					},
-					onChildMessage,
-					watchdog,
-					isolation,
-					onStall,
-					onSpawn: (run) =>
-						pi.emitSubagentSpawn({
-							type: "subagent_spawn",
-							runId: run.runId ?? run.id,
-							handle: run.handle ?? run.name,
-							name: run.name,
-							toolCallId,
-							env: {},
-						}),
-					signalFor,
-					onChange,
-					groupUsage,
-				});
+				const outcome = await Promise.race([group, detachRequested]);
+				if (outcome !== DETACHED) {
+					// Settled before a step interrupt could move it: an ordinary result.
+					detached = false;
+					return {
+						content: [{ type: "text", text: outcome }],
+						details: makeDetails(runs),
+						usage: groupUsage,
+					};
+				}
+				deliverWhenSettled(group);
+				const finished = runs.filter((run) => !isRunActive(run)).length;
+				const lines = [
+					`Moved ${runs.length} subagent${runs.length === 1 ? "" : "s"} to the background (${mode} mode) because the user sent a message: ${runNames()}.`,
+					mode === "chain"
+						? "The chain keeps going: the current step keeps running and the remaining steps run after it."
+						: `${runs.length === 1 ? "It keeps" : "They keep"} running.`,
+					finished > 0 ? `${finished} of ${runs.length} already finished; their results come with the rest.` : "",
+					mode === "parallel" && runs.length > 1
+						? "Each result is delivered automatically as a follow-up message the moment that subagent finishes — do not poll, wait for, or re-launch them."
+						: "Their results will be delivered automatically as a follow-up message when they finish — do not poll, wait for, or re-launch them.",
+					"Answer the user's message now.",
+				];
 				return {
-					content: [{ type: "text", text }],
-					details: makeDetails(runs),
-					usage: groupUsage,
+					content: [{ type: "text", text: lines.filter(Boolean).join(" ") }],
+					// Snapshot, marked background: the restart recovery scan and the
+					// renderer treat it exactly like a background launch receipt.
+					details: { ...makeDetails(structuredClone(runs)), background: true, detached: true },
 				};
 			} finally {
+				signal?.removeEventListener("abort", onParentAbort);
 				if (updateTimer) clearTimeout(updateTimer);
-				releaseKillHandles();
-				dashboard.complete(toolCallId);
+				updateTimer = undefined;
+				if (!detached) {
+					releaseKillHandles();
+					dashboard.complete(toolCallId);
+				}
 			}
 		},
 

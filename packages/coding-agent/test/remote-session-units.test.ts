@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { STEP_INTERRUPTED_MESSAGE } from "@earendil-works/pi-agent-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "../src/core/extensions/types.ts";
 import type { SessionEntry } from "../src/core/session-manager.ts";
@@ -253,6 +254,123 @@ describe("session bridge", () => {
 		expect(upsertsFor(link, "a:8000").at(-1)!.frame.event.item).toMatchObject({ error: "aborted" });
 		expect(upsertsFor(link, "a:8000").at(-1)!.frame.event.item).not.toHaveProperty("streaming");
 		expect(upsertsFor(link, "t:7000:c9").at(-1)!.frame.event.item).toMatchObject({ status: "error" });
+	});
+
+	it("marks a step interrupt (Send now) as interrupted, not aborted, and leaves no tool running", () => {
+		const { bridge, link } = makeBridge();
+		bridge.onConnected();
+		bridge.onAgentStart();
+		// Interrupted during a tool batch: the running call gets an interrupt result.
+		bridge.onMessageEnd({
+			...assistant("", { stopReason: "toolUse", timestamp: 7000 }),
+			content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "sleep 120" } }],
+		});
+		bridge.onToolStart("c1", "bash", { command: "sleep 120" });
+		const interruptedResult = {
+			content: [{ type: "text", text: `${STEP_INTERRUPTED_MESSAGE}\n\nhalf done\n\nCommand aborted` }],
+			details: {},
+		};
+		bridge.onToolEnd("c1", interruptedResult, true);
+		bridge.onMessageEnd({
+			role: "toolResult",
+			toolCallId: "c1",
+			toolName: "bash",
+			isError: true,
+			timestamp: 7500,
+			...interruptedResult,
+		});
+		const tool = upsertsFor(link, "t:7000:c1").at(-1)!.frame.event.item;
+		expect(tool).toMatchObject({ status: "error", interrupted: true });
+		expect(tool.output.startsWith(STEP_INTERRUPTED_MESSAGE)).toBe(true);
+
+		// Interrupted while streaming a reply that had started a tool call: the call is dropped.
+		bridge.onMessageStart(assistant("Next I", { timestamp: 8000 }));
+		bridge.onMessageUpdate({
+			...assistant("Next I", { timestamp: 8000 }),
+			content: [
+				{ type: "text", text: "Next I" },
+				{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "ls" } },
+			],
+		});
+		bridge.onMessageEnd(
+			assistant("Next I", { stopReason: "aborted", errorMessage: STEP_INTERRUPTED_MESSAGE, timestamp: 8000 }),
+		);
+		const reply = upsertsFor(link, "a:8000").at(-1)!.frame.event.item;
+		expect(reply).toMatchObject({ kind: "assistant", text: "Next I", interrupted: true });
+		expect(reply).not.toHaveProperty("error");
+		expect(reply).not.toHaveProperty("streaming");
+		expect(upsertsFor(link, "t:8000:c2")).toHaveLength(0);
+
+		// The run goes on and ends normally: nothing is re-marked as aborted.
+		bridge.onMessageEnd(assistant("answer", { stopReason: "stop", timestamp: 9000 }));
+		bridge.onAgentSettled();
+		expect(upsertsFor(link, "a:8000").at(-1)!.frame.event.item).not.toHaveProperty("error");
+		expect(upsertsFor(link, "t:7000:c1").at(-1)!.frame.event.item).toMatchObject({ interrupted: true });
+	});
+
+	it("maps persisted step-interrupted messages to interrupted items (snapshots, history, stored sessions)", () => {
+		const reply = {
+			type: "message",
+			id: "e1",
+			parentId: null,
+			timestamp: new Date(8000).toISOString(),
+			message: assistant("Next I", {
+				stopReason: "aborted",
+				errorMessage: STEP_INTERRUPTED_MESSAGE,
+				timestamp: 8000,
+			}),
+		} as unknown as SessionEntry;
+		expect(entryItems(reply, { resultFor: () => undefined, orphanStatus: "error" })).toEqual([
+			expect.objectContaining({ id: "a:8000", kind: "assistant", text: "Next I", interrupted: true }),
+		]);
+		expect(entryItems(reply, { resultFor: () => undefined, orphanStatus: "error" })[0]).not.toHaveProperty("error");
+
+		const aborted = {
+			...reply,
+			message: assistant("Next I", { stopReason: "aborted", timestamp: 8000 }),
+		} as unknown as SessionEntry;
+		const abortedItem = entryItems(aborted, { resultFor: () => undefined, orphanStatus: "error" })[0];
+		expect(abortedItem).toMatchObject({ error: "aborted" });
+		expect(abortedItem).not.toHaveProperty("interrupted");
+
+		const call = {
+			type: "message",
+			id: "e2",
+			parentId: null,
+			timestamp: new Date(7000).toISOString(),
+			message: {
+				...assistant("", { stopReason: "toolUse", timestamp: 7000 }),
+				content: [
+					{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "sleep 120" } },
+					{ type: "toolCall", id: "c2", name: "bash", arguments: { command: "false" } },
+				],
+			},
+		} as unknown as SessionEntry;
+		const results: Record<string, unknown> = {
+			c1: {
+				role: "toolResult",
+				toolCallId: "c1",
+				toolName: "bash",
+				isError: true,
+				timestamp: 7500,
+				content: [{ type: "text", text: STEP_INTERRUPTED_MESSAGE }],
+			},
+			c2: {
+				role: "toolResult",
+				toolCallId: "c2",
+				toolName: "bash",
+				isError: true,
+				timestamp: 7500,
+				content: [{ type: "text", text: "exit 1" }],
+			},
+		};
+		const [, interruptedTool, failedTool] = entryItems(call, {
+			resultFor: (id) => results[id] as never,
+			orphanStatus: "error",
+		});
+		expect(interruptedTool).toMatchObject({ status: "error", interrupted: true, output: STEP_INTERRUPTED_MESSAGE });
+		expect(failedTool).toMatchObject({ status: "error", output: "exit 1" });
+		expect(failedTool).not.toHaveProperty("interrupted");
 	});
 
 	it("emits nothing while disconnected", () => {

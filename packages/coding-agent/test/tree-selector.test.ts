@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
+import { STEP_INTERRUPTED_MESSAGE } from "@earendil-works/pi-agent-core";
 import { setKeybindings, visibleWidth } from "@earendil-works/pi-tui";
 import { beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
@@ -773,6 +774,36 @@ describe("TreeSelectorComponent", () => {
 
 			selector.handleInput(DOWN); // user-3a → asst-3a (not user-3b)
 			expect(list.getSelectedNode()?.entry.id).toBe("asst-3a");
+		});
+	});
+
+	describe("TreeSelectorComponent cut-off replies", () => {
+		test("labels an empty reply cut off by Send now as interrupted and a run abort as aborted", () => {
+			const cutOff = (id: string, parentId: string, errorMessage?: string): SessionMessageEntry => {
+				const entry = assistantMessage(id, parentId, "");
+				if (entry.message.role !== "assistant") throw new Error("expected an assistant entry");
+				entry.message.content = [];
+				entry.message.stopReason = "aborted";
+				if (errorMessage) entry.message.errorMessage = errorMessage;
+				return entry;
+			};
+			const tree = buildTree([
+				userMessage("user-1", null, "first"),
+				cutOff("asst-1", "user-1", STEP_INTERRUPTED_MESSAGE),
+				userMessage("user-2", "asst-1", "second"),
+				cutOff("asst-2", "user-2"),
+				userMessage("user-3", "asst-2", "third"),
+			]);
+			const selector = new TreeSelectorComponent(
+				tree,
+				"user-3",
+				24,
+				() => {},
+				() => {},
+			);
+			const rendered = selector.getTreeList().render(200).map(stripVTControlCharacters).join("\n");
+			expect(rendered).toContain("assistant: (interrupted)");
+			expect(rendered).toContain("assistant: (aborted)");
 		});
 	});
 });

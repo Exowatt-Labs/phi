@@ -29,7 +29,14 @@ back up from there:
   the rest of the group.
 - Single and chain launches deliver once, when they settle (a chain's steps feed each other).
 
-- Pass `background: false` on the tool call to get the old blocking behavior.
+- Pass `background: false` on the tool call to get the old blocking behavior. Escape (a run
+  abort) kills a blocking group, but **Send now does not**: it interrupts only the parent's
+  current step, and a blocking call it lands on moves to the background instead of dying. The
+  call returns at once with a receipt (`details.background` and `details.detached` set) telling
+  the model the runs keep going, and their results arrive as `subagent-results` messages like a
+  background launch's (per run for a parallel group; a chain's current step and the steps after
+  it keep running). Children spawned before the move still see their parent as blocked, so
+  their `message_parent` questions return "proceed with your best judgment".
 - Non-interactive modes (`--mode json`, `-p`/print) always block — the process would exit
   before the children finished otherwise. Nested subagents therefore block, which is what a
   fan-out step wants anyway.

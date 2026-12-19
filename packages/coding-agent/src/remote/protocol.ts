@@ -783,6 +783,11 @@ export type TranscriptItem =
 			model?: string;
 			streaming?: boolean;
 			error?: string;
+			/**
+			 * Cut off by a step interrupt (Send now): the run went on with the user's message. Has no
+			 * `error`; the partial text stays. Additive.
+			 */
+			interrupted?: true;
 	  }
 	| {
 			id: string;
@@ -795,6 +800,11 @@ export type TranscriptItem =
 			/** JSON, truncated to ~4 KB. */
 			args?: unknown;
 			status: "running" | "ok" | "error";
+			/**
+			 * With `status: "error"`: a step interrupt (Send now) stopped the call or kept it from
+			 * starting; `output` starts with "Interrupted: the user sent a message". Additive.
+			 */
+			interrupted?: true;
 			/** Text, truncated to ~8 KB (head + tail). */
 			output?: string;
 			outputTruncated?: boolean;
@@ -925,7 +935,7 @@ export type SessionOpReplyData =
 	| ModelsPayload // models
 	| { commands: CommandInfo[] } // commands
 	| { queued: true; queueId: string } // prompt that was queued
-	| { sent: number } // sendNow
+	| { sent: number; interrupted?: true } // sendNow (interrupted: step interrupt, the run goes on)
 	| DraftResult // draft
 	| ServiceTierData // setServiceTier
 	| { name: string } // setName

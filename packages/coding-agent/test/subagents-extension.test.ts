@@ -1,3 +1,4 @@
+import { STEP_INTERRUPTED_MESSAGE } from "@earendil-works/pi-agent-core";
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager.ts";
@@ -480,6 +481,26 @@ describe("subagents recovery diagnostics", () => {
 
 		expect(run.servedModel).toBeUndefined();
 		expect(subagentDiagnostics(run)).toContain("fallback requested/model → fallback/model");
+	});
+
+	it("does not keep a child's step interrupt (Send now) as the run's error", async () => {
+		const interrupted = {
+			...assistantMessage(),
+			content: [{ type: "text", text: "half" }],
+			stopReason: "aborted",
+			errorMessage: STEP_INTERRUPTED_MESSAGE,
+		};
+		const run = await executeFakeRun([
+			{ type: "agent_start" },
+			{ type: "message_end", message: interrupted },
+			{ type: "message_end", message: assistantMessage() },
+			{ type: "agent_end", messages: [] },
+		]);
+
+		expect(run.status).toBe("done");
+		expect(run.stopReason).toBe("stop");
+		expect(run.errorMessage).toBeUndefined();
+		expect(runOutputForModel(run)).not.toContain(STEP_INTERRUPTED_MESSAGE);
 	});
 
 	it("does not copy raw retry or fallback error text into diagnostics", () => {

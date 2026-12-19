@@ -20,6 +20,7 @@
  * builders, which is what keeps live upserts byte-identical to the persisted rendering.
  */
 
+import { isStepInterrupt, isStepInterruptedToolResult } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { SessionEntry } from "../../core/session-manager.ts";
 import type {
@@ -400,6 +401,9 @@ export function toolItem(call: ToolCallInfo, assistantTs: number, state: ToolSta
 		summary: toolSummary(call.name, call.arguments),
 		...(args !== undefined ? { args } : {}),
 		status: state.status,
+		...(state.status === "error" && isStepInterruptedToolResult({ isError: true, content: state.content })
+			? { interrupted: true as const }
+			: {}),
 		...toolOutput(state.content),
 		...questionnaireField(call.name, state),
 		...inlineField(call.name, state),
@@ -473,9 +477,11 @@ export function assistantItem(message: AssistantMessage, streaming: boolean, id?
 			thinking.push(part.thinking);
 	}
 	const thinkingText = thinking.join("\n\n");
+	// A step interrupt (Send now) is not an abort: the run went on with the user's message.
+	const interrupted = !streaming && isStepInterrupt(message);
 	let error: string | undefined;
 	if (!streaming && message.stopReason === "error") error = message.errorMessage || "Error";
-	else if (!streaming && message.stopReason === "aborted") error = "aborted";
+	else if (!streaming && message.stopReason === "aborted" && !interrupted) error = "aborted";
 	return {
 		id: id ?? itemIds.assistant(message.timestamp),
 		ts: message.timestamp,
@@ -485,6 +491,7 @@ export function assistantItem(message: AssistantMessage, streaming: boolean, id?
 		...(message.model ? { model: message.model } : {}),
 		...(streaming ? { streaming: true } : {}),
 		...(error ? { error } : {}),
+		...(interrupted ? { interrupted: true as const } : {}),
 	};
 }
 

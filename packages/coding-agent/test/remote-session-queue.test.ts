@@ -69,6 +69,22 @@ describe("queue mirror", () => {
 		expect(mirror.list()).toEqual([]);
 	});
 
+	it("two steers delivered together are each named on their user item and leave the queue", () => {
+		const mirror = new QueueMirror({ interactive: false });
+		mirror.expect({ text: "a", mode: "steer", clientId: "c-a", queued: true });
+		mirror.expect({ text: "b", mode: "steer", clientId: "c-b", queued: true });
+		mirror.expect({ text: "f", mode: "followUp", queued: true });
+		mirror.update(["a", "b"], ["f"]);
+		// Both leave at once (one queue_update), then their messages start back-to-back.
+		expect(mirror.update([], ["f"])).toEqual({ changed: true, removed: 2 });
+		expect(mirror.list().map((e) => e.id)).toEqual(["q1", "q2", "q3"]);
+		expect(mirror.deliver("a")).toEqual({ queueIds: ["q1"], clientIds: ["c-a"] });
+		expect(mirror.pendingRemovals).toBe(1);
+		expect(mirror.deliver("b")).toEqual({ queueIds: ["q2"], clientIds: ["c-b"] });
+		expect(mirror.pendingRemovals).toBe(0);
+		expect(mirror.list().map((e) => e.id)).toEqual(["q3"]);
+	});
+
 	it("unqueue keeps the other entries (same ids) while they are queued again", () => {
 		const mirror = new QueueMirror({ interactive: true });
 		mirror.update(["a", "b", "c"], []);
@@ -100,8 +116,11 @@ function fakeLink(): LinkLike & { sent: Frame[] } {
 	};
 }
 
-/** A session that queues like AgentSession and drives the bridge's extension events. */
-function makeSession() {
+/**
+ * A session that queues like AgentSession and drives the bridge's extension events.
+ * `interruptStep`: what `ctx.interruptStep()` returns (absent: the context has no such action).
+ */
+function makeSession(options: { interruptStep?: () => boolean } = {}) {
 	const link = fakeLink();
 	let busy = false;
 	let steering: string[] = [];
@@ -155,6 +174,7 @@ function makeSession() {
 			announce();
 			return out;
 		},
+		...(options.interruptStep ? { interruptStep: vi.fn(options.interruptStep) } : {}),
 		shutdown: vi.fn(),
 		getContextUsage: () => undefined,
 		modelRegistry: { getAvailable: () => [], find: () => undefined },
@@ -172,6 +192,14 @@ function makeSession() {
 			if (text === undefined) throw new Error("nothing queued");
 			announce();
 			startUser(text);
+		},
+		/** The step was interrupted: the agent takes every steering message, one after another. */
+		deliverAllSteers() {
+			while (steering.length > 0) {
+				const text = steering.shift() as string;
+				announce();
+				startUser(text);
+			}
 		},
 		/** A message typed in the terminal while the agent works. */
 		typeInTerminal(text: string) {
@@ -278,7 +306,7 @@ describe("session bridge: queued messages", () => {
 		expectNoGapNoDuplicate(s.link);
 	});
 
-	it("send now takes the queue, aborts and sends it as one prompt naming every queued id", async () => {
+	it("send now without a step interrupt takes the queue, aborts and sends it as one prompt naming every queued id", async () => {
 		const s = makeSession();
 		await request(s.bridge, s.link, "prompt", { text: "work" });
 		await request(s.bridge, s.link, "prompt", { text: "one", clientId: "c-1" });
@@ -295,6 +323,59 @@ describe("session bridge: queued messages", () => {
 		});
 		const last = s.link.sent.filter((f) => f.t === "event" && f.event.type === "state").at(-1);
 		expect(last.event.state.queue).toEqual([]);
+		expectNoGapNoDuplicate(s.link);
+	});
+
+	it("send now with steers queued interrupts the step: no abort, no resend, each steer tagged", async () => {
+		const s = makeSession({ interruptStep: () => true });
+		await request(s.bridge, s.link, "prompt", { text: "work" });
+		await request(s.bridge, s.link, "prompt", { text: "one", clientId: "c-1" });
+		s.typeInTerminal("two");
+		await request(s.bridge, s.link, "prompt", { text: "later", mode: "followUp", clientId: "c-3" });
+		const sends = s.pi.sendUserMessage.mock.calls.length;
+		const reply = await request(s.bridge, s.link, "sendNow");
+		expect(reply).toMatchObject({ ok: true, data: { sent: 2, interrupted: true } });
+		expect(s.ctx.interruptStep).toHaveBeenCalledTimes(1);
+		expect(s.ctx.abort).not.toHaveBeenCalled();
+		expect(s.pi.sendUserMessage).toHaveBeenCalledTimes(sends);
+		// Nothing taken out of phi's queue: the agent loop delivers the steers itself.
+		expect(s.ctx.getQueuedMessages!()).toEqual({ steering: ["one", "two"], followUp: ["later"] });
+		s.deliverAllSteers();
+		const users = s.link.sent.filter((f) => f.t === "event" && f.event.item?.kind === "user").slice(-2);
+		expect(users.map((f) => f.event.item)).toMatchObject([
+			{ text: "one", queueIds: ["q1"], clientIds: ["c-1"] },
+			{ text: "two", queueIds: ["q2"] },
+		]);
+		const last = s.link.sent.filter((f) => f.t === "event" && f.event.type === "state").at(-1);
+		expect(last.event.state.queue.map((e: { id: string; mode: string }) => [e.id, e.mode])).toEqual([
+			["q3", "followUp"],
+		]);
+		expectNoGapNoDuplicate(s.link);
+	});
+
+	it("send now with follow-ups only keeps the abort and resend path", async () => {
+		const s = makeSession({ interruptStep: () => true });
+		await request(s.bridge, s.link, "prompt", { text: "work" });
+		await request(s.bridge, s.link, "prompt", { text: "next", mode: "followUp", clientId: "c-1" });
+		const reply = await request(s.bridge, s.link, "sendNow");
+		expect(reply.data).toEqual({ sent: 1 });
+		expect(s.ctx.interruptStep).not.toHaveBeenCalled();
+		expect(s.ctx.abort).toHaveBeenCalledExactlyOnceWith({ host: true });
+		expect(s.pi.sendUserMessage).toHaveBeenLastCalledWith("next", { deliverAs: "steer" });
+		const userItem = s.link.sent.filter((f) => f.t === "event" && f.event.item?.kind === "user").at(-1);
+		expect(userItem.event.item).toMatchObject({ text: "next", queueIds: ["q1"], clientIds: ["c-1"] });
+		expectNoGapNoDuplicate(s.link);
+	});
+
+	it("send now falls back to abort and resend when the step interrupt is refused", async () => {
+		const s = makeSession({ interruptStep: () => false });
+		await request(s.bridge, s.link, "prompt", { text: "work" });
+		await request(s.bridge, s.link, "prompt", { text: "one", clientId: "c-1" });
+		const reply = await request(s.bridge, s.link, "sendNow");
+		expect(reply.data).toEqual({ sent: 1 });
+		expect(s.ctx.interruptStep).toHaveBeenCalledTimes(1);
+		expect(s.ctx.abort).toHaveBeenCalledExactlyOnceWith({ host: true });
+		expect(s.pi.sendUserMessage).toHaveBeenLastCalledWith("one", { deliverAs: "steer" });
 		expectNoGapNoDuplicate(s.link);
 	});
 

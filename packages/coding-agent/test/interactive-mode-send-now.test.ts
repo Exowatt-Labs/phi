@@ -37,6 +37,9 @@ interface FakeMode {
 		steering: string[];
 		followUp: string[];
 		clearQueue(): { steering: string[]; followUp: string[] };
+		getSteeringMessages(): readonly string[];
+		prompt: ReturnType<typeof vi.fn>;
+		interruptStep: ReturnType<typeof vi.fn>;
 		abort: ReturnType<typeof vi.fn>;
 	};
 	ui: { requestRender: ReturnType<typeof vi.fn> };
@@ -54,6 +57,8 @@ function createFakeMode(options: {
 	steering?: string[];
 	followUp?: string[];
 	abort?: () => Promise<void>;
+	/** What `interruptStep()` returns; default: like AgentSession (true when steering is queued). */
+	interruptStep?: (steering: string[]) => boolean;
 }): FakeMode {
 	const fake: FakeMode = {
 		sendNowAbortPending: false,
@@ -88,6 +93,16 @@ function createFakeMode(options: {
 				this.followUp = [];
 				return queued;
 			},
+			getSteeringMessages() {
+				return this.steering;
+			},
+			prompt: vi.fn(async function (this: FakeMode["session"], text: string, opts?: { streamingBehavior?: string }) {
+				if (opts?.streamingBehavior === "followUp") this.followUp.push(text);
+				else this.steering.push(text);
+			}),
+			interruptStep: vi.fn(function (this: FakeMode["session"]) {
+				return options.interruptStep ? options.interruptStep(this.steering) : this.steering.length > 0;
+			}),
 			abort: vi.fn(options.abort ?? (async () => {})),
 		},
 		ui: { requestRender: vi.fn() },
@@ -158,12 +173,114 @@ describe("send now key matching", () => {
 });
 
 describe("InteractiveMode send now", () => {
-	it("clears the queue, waits for the abort, then sends queued and typed text as one prompt", async () => {
-		const abort = deferred();
+	it("queues the typed text as a steer and interrupts the current step, without aborting", async () => {
 		const fake = createFakeMode({
 			text: "  use the other file  ",
 			steering: ["stop editing a.ts"],
 			followUp: ["then run the tests"],
+		});
+		const received: string[] = [];
+		fake.onInputCallback = (text) => received.push(text);
+
+		await handleSendNow.call(fake);
+
+		expect(fake.session.prompt).toHaveBeenCalledExactlyOnceWith("use the other file", { streamingBehavior: "steer" });
+		expect(fake.session.interruptStep).toHaveBeenCalledTimes(1);
+		expect(fake.session.abort).not.toHaveBeenCalled();
+		// The loop delivers the steers; follow-ups stay queued.
+		expect(fake.session.steering).toEqual(["stop editing a.ts", "use the other file"]);
+		expect(fake.session.followUp).toEqual(["then run the tests"]);
+		expect(fake.editor.text).toBe("");
+		expect(fake.editor.history).toEqual(["use the other file"]);
+		expect(fake.updatePendingMessagesDisplay).toHaveBeenCalled();
+		expect(received).toEqual([]);
+		expect(fake.pendingUserInputs).toEqual([]);
+		expect(fake.sendNowAbortPending).toBe(false);
+	});
+
+	it("interrupts the step for queued steers when the editor is empty", async () => {
+		const fake = createFakeMode({ steering: ["queued only"], text: "" });
+
+		await handleSendNow.call(fake);
+
+		expect(fake.session.prompt).not.toHaveBeenCalled();
+		expect(fake.session.interruptStep).toHaveBeenCalledTimes(1);
+		expect(fake.session.abort).not.toHaveBeenCalled();
+		expect(fake.session.steering).toEqual(["queued only"]);
+		expect(fake.editor.history).toEqual([]);
+	});
+
+	it("stops after queueing when the run ended meanwhile", async () => {
+		const fake = createFakeMode({ text: "late" });
+		fake.session.prompt.mockImplementationOnce(async () => {
+			fake.session.isStreaming = false;
+		});
+
+		await handleSendNow.call(fake);
+
+		expect(fake.session.interruptStep).not.toHaveBeenCalled();
+		expect(fake.session.abort).not.toHaveBeenCalled();
+		expect(fake.pendingUserInputs).toEqual([]);
+	});
+
+	it("does not abort when the steers were taken by the loop before the interrupt", async () => {
+		// The real lag: the agent loop already drained its steering queue (the steer is being delivered
+		// as the next user message), but the session's mirror (`getSteeringMessages()`) still lists it
+		// until the message_start of that user message clears it. AgentSession.interruptStep() returns
+		// true in that state (the steer is on its way), so the TUI must neither abort nor resend.
+		const agentQueue: string[] = [];
+		const fake = createFakeMode({
+			text: "go",
+			followUp: ["later"],
+			interruptStep: (mirror) => mirror.length > 0 || agentQueue.length > 0,
+		});
+		fake.session.prompt.mockImplementationOnce(async function (this: FakeMode["session"], text: string) {
+			this.steering.push(text);
+			agentQueue.push(text);
+			// The loop takes it at once; the mirror lags.
+			agentQueue.length = 0;
+		});
+		const clearQueue = vi.spyOn(fake.session, "clearQueue");
+		const received: string[] = [];
+		fake.onInputCallback = (text) => received.push(text);
+
+		await handleSendNow.call(fake);
+
+		expect(agentQueue).toEqual([]);
+		expect(fake.session.getSteeringMessages()).toEqual(["go"]);
+		expect(fake.session.interruptStep).toHaveBeenCalledTimes(1);
+		expect(fake.session.interruptStep).toHaveReturnedWith(true);
+		expect(fake.session.abort).not.toHaveBeenCalled();
+		expect(clearQueue).not.toHaveBeenCalled();
+		expect(fake.session.followUp).toEqual(["later"]);
+		expect(received).toEqual([]);
+		expect(fake.pendingUserInputs).toEqual([]);
+		expect(fake.sendNowAbortPending).toBe(false);
+		expect(fake.editor.history).toEqual(["go"]);
+	});
+
+	it("falls back to abort and resend when the step cannot be interrupted", async () => {
+		const fake = createFakeMode({
+			text: "typed",
+			steering: ["steer"],
+			followUp: ["follow"],
+			interruptStep: () => false,
+		});
+
+		await handleSendNow.call(fake);
+
+		expect(fake.session.interruptStep).toHaveBeenCalledTimes(1);
+		expect(fake.session.abort).toHaveBeenCalledTimes(1);
+		expect(fake.session.steering).toEqual([]);
+		expect(fake.session.followUp).toEqual([]);
+		expect(fake.editor.history).toEqual(["typed"]);
+		expect(fake.pendingUserInputs).toEqual(["steer\n\ntyped\n\nfollow"]);
+	});
+
+	it("with follow-ups only, clears the queue, waits for the abort, then sends them as one prompt", async () => {
+		const abort = deferred();
+		const fake = createFakeMode({
+			followUp: ["then run the tests", "and lint"],
 			abort: () => abort.promise,
 		});
 		const received: string[] = [];
@@ -175,11 +292,10 @@ describe("InteractiveMode send now", () => {
 		const pending = handleSendNow.call(fake);
 		await Promise.resolve();
 
+		expect(fake.session.interruptStep).not.toHaveBeenCalled();
 		expect(fake.session.abort).toHaveBeenCalledTimes(1);
 		expect(fake.session.steering).toEqual([]);
 		expect(fake.session.followUp).toEqual([]);
-		expect(fake.editor.text).toBe("");
-		expect(fake.editor.history).toEqual(["use the other file"]);
 		expect(fake.updatePendingMessagesDisplay).toHaveBeenCalled();
 		expect(received).toEqual([]);
 		expect(fake.sendNowAbortPending).toBe(true);
@@ -187,16 +303,15 @@ describe("InteractiveMode send now", () => {
 		abort.resolve();
 		await pending;
 
-		expect(received).toEqual(["stop editing a.ts\n\nthen run the tests\n\nuse the other file"]);
+		expect(received).toEqual(["then run the tests\n\nand lint"]);
 		expect(fake.flushPendingBashComponents).toHaveBeenCalled();
 		expect(fake.editor.onSubmit).not.toHaveBeenCalled();
-		expect(fake.editor.text).toBe("");
-		expect(fake.editor.history).toEqual(["use the other file"]);
+		expect(fake.editor.history).toEqual([]);
 		expect(fake.sendNowAbortPending).toBe(false);
 	});
 
 	it("hands the prompt to the main loop when it is still finishing the aborted prompt", async () => {
-		const fake = createFakeMode({ steering: ["queued only"], text: "" });
+		const fake = createFakeMode({ followUp: ["queued only"], text: "" });
 
 		await handleSendNow.call(fake);
 
@@ -205,12 +320,13 @@ describe("InteractiveMode send now", () => {
 		await expect(fake.getUserInput()).resolves.toBe("queued only");
 	});
 
-	it("sends compaction-queued messages too", async () => {
+	it("sends compaction-queued messages too (abort and resend)", async () => {
 		const fake = createFakeMode({ steering: ["first"], text: "now" });
 		fake.compactionQueuedMessages = [{ text: "after compaction", mode: "followUp" }];
 
 		await handleSendNow.call(fake);
 
+		expect(fake.session.interruptStep).not.toHaveBeenCalled();
 		expect(fake.compactionQueuedMessages).toEqual([]);
 		expect(fake.pendingUserInputs).toEqual(["first\n\nafter compaction\n\nnow"]);
 	});
@@ -221,6 +337,7 @@ describe("InteractiveMode send now", () => {
 		await handleSendNow.call(fake);
 
 		expect(fake.session.abort).not.toHaveBeenCalled();
+		expect(fake.session.interruptStep).not.toHaveBeenCalled();
 		expect(fake.editor.onSubmit).toHaveBeenCalledWith("hello");
 		expect(fake.editor.text).toBe("");
 		expect(fake.pendingUserInputs).toEqual([]);
@@ -232,6 +349,7 @@ describe("InteractiveMode send now", () => {
 		await handleSendNow.call(fake);
 
 		expect(fake.session.abort).not.toHaveBeenCalled();
+		expect(fake.session.interruptStep).not.toHaveBeenCalled();
 		expect(fake.editor.onSubmit).toHaveBeenCalledWith("hello");
 		expect(fake.session.steering).toEqual(["queued"]);
 	});
@@ -253,6 +371,7 @@ describe("InteractiveMode send now", () => {
 			await handleSendNow.call(fake);
 
 			expect(fake.session.abort).not.toHaveBeenCalled();
+			expect(fake.session.interruptStep).not.toHaveBeenCalled();
 			expect(fake.editor.onSubmit).toHaveBeenCalledWith(text);
 			expect(fake.editor.text).toBe("");
 			expect(fake.session.steering).toEqual(["queued"]);
@@ -266,6 +385,7 @@ describe("InteractiveMode send now", () => {
 		await handleSendNow.call(fake);
 
 		expect(fake.session.abort).not.toHaveBeenCalled();
+		expect(fake.session.interruptStep).not.toHaveBeenCalled();
 		expect(fake.showStatus).toHaveBeenCalledWith("Nothing to send");
 		expect(fake.pendingUserInputs).toEqual([]);
 		expect(fake.editor.onSubmit).not.toHaveBeenCalled();
@@ -273,7 +393,7 @@ describe("InteractiveMode send now", () => {
 
 	it("ignores a second press while the abort is pending", async () => {
 		const abort = deferred();
-		const fake = createFakeMode({ text: "go", steering: ["queued"], abort: () => abort.promise });
+		const fake = createFakeMode({ followUp: ["queued"], abort: () => abort.promise });
 
 		const first = handleSendNow.call(fake);
 		await Promise.resolve();
@@ -288,7 +408,7 @@ describe("InteractiveMode send now", () => {
 		await first;
 
 		expect(fake.session.abort).toHaveBeenCalledTimes(1);
-		expect(fake.pendingUserInputs).toEqual(["queued\n\ngo"]);
+		expect(fake.pendingUserInputs).toEqual(["queued"]);
 		expect(fake.editor.onSubmit).not.toHaveBeenCalled();
 	});
 

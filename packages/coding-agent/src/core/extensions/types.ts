@@ -471,6 +471,12 @@ export interface ExtensionContext {
 	getQueuedMessages?(): { steering: readonly string[]; followUp: readonly string[] };
 	/** Take every queued message out of the queue (they are not delivered) and return them. */
 	clearQueue?(): { steering: string[]; followUp: string[] };
+	/**
+	 * Interrupt the current step (assistant stream or tool batch) so queued steering messages are
+	 * delivered now, within the same run. Returns false and does nothing when nothing is
+	 * steering-queued. Absent in hosts without a message queue.
+	 */
+	interruptStep?(): boolean;
 	/** Gracefully shutdown pi and exit. Available in all contexts. */
 	shutdown(): void;
 	/** Get current context usage for the active model. */
@@ -2484,6 +2490,12 @@ export interface ExtensionContextActions {
 	hasPendingMessages: () => boolean;
 	getQueuedMessages?: () => { steering: readonly string[]; followUp: readonly string[] };
 	clearQueue?: () => { steering: string[]; followUp: string[] };
+	/**
+	 * Interrupt the current step (assistant stream or tool batch) so queued steering messages are
+	 * delivered now, within the same run. Returns false and does nothing when nothing is
+	 * steering-queued.
+	 */
+	interruptStep?: () => boolean;
 	shutdown: () => void;
 	getContextUsage: () => ContextUsage | undefined;
 	getCompactionSettings: () => CompactionSettings;

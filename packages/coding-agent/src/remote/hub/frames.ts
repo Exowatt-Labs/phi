@@ -152,8 +152,11 @@ export type HubFrame =
 	| { t: "ack"; re: string; ok: boolean; error?: RemoteError; sessionId?: string; cwd?: string; cwdFallback?: true }
 	/** `session.prompt` that was queued (feature `queue`). */
 	| { t: "ack"; re: string; ok: true; queued: true; queueId: string }
-	/** `session.sendNow`: how many queued messages were sent. */
-	| { t: "ack"; re: string; ok: true; sent: number }
+	/**
+	 * `session.sendNow`: how many queued messages were sent; `interrupted` when only the current step
+	 * was interrupted (the run goes on with the queued steering messages).
+	 */
+	| { t: "ack"; re: string; ok: true; sent: number; interrupted?: true }
 	/** `session.draft`: whether the text was applied, and the session's draft after handling it. */
 	| { t: "ack"; re: string; ok: true; applied: boolean; draft: DraftView }
 	/** `session.setServiceTier`: the tier now in effect and whether the model has a fast tier. */

@@ -27,6 +27,7 @@ import {
 	type AgentToolCallOutcome,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	isStepInterrupt,
 	type NewContextRequest,
 	type PrepareNextTurnContext,
 	runToolCall,
@@ -2792,7 +2793,10 @@ export class AgentSession {
 			return false;
 		}
 		if (!message) return this.agent.hasQueuedMessages();
-		if (message.stopReason === "aborted") {
+		// phi: a reply cut off by a step interrupt whose steering was unqueued before delivery ends the
+		// run like a reply that stopped: queued messages still run. Only a run abort stops here.
+		const endedLikeStop = message.stopReason === "stop" || isStepInterrupt(message);
+		if (message.stopReason === "aborted" && !endedLikeStop) {
 			this._pendingNewContext = undefined;
 			return false;
 		}
@@ -2803,7 +2807,7 @@ export class AgentSession {
 		}
 
 		if (this._consumeNewContext()) {
-			return message.stopReason !== "stop" || this.agent.hasQueuedMessages();
+			return !endedLikeStop || this.agent.hasQueuedMessages();
 		}
 
 		// Refusals are checked before retries on purpose: a policy decline is
@@ -2851,7 +2855,7 @@ export class AgentSession {
 		const compacted = await this._checkCompaction(message);
 		if (this._stopForHostAbort()) return false;
 		if (this._consumeNewContext()) {
-			return message.stopReason !== "stop" || this.agent.hasQueuedMessages();
+			return !endedLikeStop || this.agent.hasQueuedMessages();
 		}
 		if (compacted) return !this._agentRunAbortRequested;
 
@@ -3464,6 +3468,43 @@ export class AgentSession {
 		this.agent.clearAllQueues();
 		this._emitQueueUpdate();
 		return { steering, followUp };
+	}
+
+	/**
+	 * Interrupt the current step (assistant stream or tool batch) so queued steering messages are
+	 * delivered now, within the same run. Returns false and does nothing when nothing is
+	 * steering-queued.
+	 *
+	 * Every queued steering message goes in, even in one-at-a-time mode; follow-ups stay queued. A
+	 * cut-off stream keeps its partial (stop reason "aborted", `errorMessage` `STEP_INTERRUPTED_MESSAGE`,
+	 * tool calls dropped); the model sees its text marked as cut off. In a tool batch, running calls see
+	 * the abort (bash kills its command) and the loop waits for them: a call that then fails gets an
+	 * error result starting with `STEP_INTERRUPTED_MESSAGE`, a call that returns normally keeps its
+	 * result, and calls that had not started get that error without running. The run goes on: no
+	 * `agent_end` in between, no abort bookkeeping, the queue is not suspended, and `agent_settled`
+	 * reports `aborted: false` unless a host abort lands later.
+	 *
+	 * Returns true without interrupting anything when the loop has already taken the queued steering
+	 * and sends it with its next request (it is still listed until its user message starts).
+	 *
+	 * Also false while no run is streaming, during compaction, while no agent request is in flight
+	 * (retry backoff, `agent_before_settle`), after a host abort, and once the run is finishing.
+	 */
+	interruptStep(): boolean {
+		if (!this.isStreaming || this.isCompacting) return false;
+		if (this.agent.interruptStep()) return true;
+		// The loop drains the agent's steering queue at its poll after turn_end, but this mirror drops a
+		// text only at its user message_start; prepareNextTurn and turn_start handlers (pruning,
+		// compaction, hooks) run in between. Texts still listed here but no longer queued in the agent are
+		// being delivered with the next request now: nothing to interrupt, and a caller falling back to
+		// abort and resend would send them twice.
+		const runSignal = this.agent.signal;
+		return (
+			runSignal !== undefined &&
+			!runSignal.aborted &&
+			this._steeringMessages.length > 0 &&
+			!this.agent.hasQueuedSteeringMessages()
+		);
 	}
 
 	/** Number of pending messages (includes both steering and follow-up) */
@@ -5152,6 +5193,7 @@ export class AgentSession {
 				hasPendingMessages: () => this.pendingMessageCount > 0,
 				getQueuedMessages: () => ({ steering: this._steeringMessages, followUp: this._followUpMessages }),
 				clearQueue: () => this.clearQueue(),
+				interruptStep: () => this.interruptStep(),
 				shutdown: () => {
 					this._extensionShutdownHandler?.();
 				},

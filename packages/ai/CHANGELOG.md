@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Replies cut off by a step interrupt (phi's Send now) reach the model. An assistant message with stop reason `"aborted"` and `errorMessage` `STEP_INTERRUPTED_MESSAGE` (`Interrupted: the user sent a message`) is no longer skipped by every provider: its non-empty text blocks are replayed without signatures, the last one ending in `[cut off: the user sent a message]` (`STEP_INTERRUPTED_REPLAY_MARKER`), so the user's next message can refer to what the model was saying. Thinking, redacted thinking, tool calls and provider reasoning items are dropped, and a cut-off reply without text is skipped as before. Run aborts and errors are still skipped. `STEP_INTERRUPTED_MESSAGE`, `isStepInterruptedAssistantMessage()` and `stepInterruptedReplayText()` are exported; pi-agent-core re-exports the constant.
+
 ## [1.4.0] - 2026-10-21
 
 ### Breaking Changes

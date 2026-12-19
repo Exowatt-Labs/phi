@@ -13,6 +13,7 @@ import {
 	toToolDeclaration,
 } from "@earendil-works/pi-ai";
 import { runAgentLoop, runAgentLoopContinue } from "./agent-loop.ts";
+import { STEP_INTERRUPTED_MESSAGE, StepInterruptController } from "./step-interrupt.ts";
 import { getDefaultStreamFn } from "./stream-fn.ts";
 import type {
 	AfterToolCallContext,
@@ -175,8 +176,9 @@ class PendingMessageQueue {
 		return first ? [first.message] : [];
 	}
 
-	drain(): AgentMessage[] {
-		const drained = this.peek();
+	/** Take the messages selected for the next turn; `all` takes every queued message whatever the mode. */
+	drain(all = false): AgentMessage[] {
+		const drained = all ? this.messages.map(({ message }) => message) : this.peek();
 		this.messages = this.messages.slice(drained.length);
 		return drained;
 	}
@@ -208,6 +210,7 @@ type ActiveRun = {
 	promise: Promise<void>;
 	resolve: () => void;
 	abortController: AbortController;
+	stepInterrupt: StepInterruptController;
 };
 
 /**
@@ -259,6 +262,12 @@ export class Agent {
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	private activeRun?: ActiveRun;
 	private queueDeliverySuspended = false;
+	/**
+	 * phi: a step interrupt the last run accepted but could not deliver, because a provider error ended
+	 * that run first. The next run (the host's retry, or its continuation with the queued steering)
+	 * delivers every queued steering message at its first poll.
+	 */
+	private carriedStepInterrupt = false;
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
 	/** Optional per-level thinking token budgets forwarded to the stream function. */
@@ -356,6 +365,7 @@ export class Agent {
 	/** Remove all queued steering messages. */
 	clearSteeringQueue(): void {
 		this.steeringQueue.clear();
+		this.carriedStepInterrupt = false;
 	}
 
 	/** Remove all queued follow-up messages. */
@@ -389,6 +399,14 @@ export class Agent {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
 	}
 
+	/**
+	 * Returns true when the steering queue still contains pending messages. The loop drains it at a
+	 * steering poll and delivers the drained messages with its next request.
+	 */
+	hasQueuedSteeringMessages(): boolean {
+		return this.steeringQueue.hasItems();
+	}
+
 	/** Preview the messages selected for the next turn without consuming them. */
 	peekQueuedMessages(): AgentMessage[] {
 		const steering = this.steeringQueue.peek();
@@ -402,7 +420,38 @@ export class Agent {
 
 	/** Abort the current run, if one is active. */
 	abort(): void {
+		this.carriedStepInterrupt = false;
 		this.activeRun?.abortController.abort();
+	}
+
+	/**
+	 * phi: interrupt the current step (assistant stream or tool batch) so queued steering messages are
+	 * delivered now, within the same run: all of them, even in "one-at-a-time" mode.
+	 *
+	 * A cut-off stream keeps its partial message (stop reason "aborted", `errorMessage`
+	 * `STEP_INTERRUPTED_MESSAGE`, tool calls dropped) and runs no tools; providers replay its text
+	 * marked as cut off. In a tool batch every call gets a result: running calls see the abort on their
+	 * signal, and the loop waits for each to settle (a tool that ignores its signal holds the interrupt
+	 * until it returns). A call that then fails or throws gets an error result starting with
+	 * `STEP_INTERRUPTED_MESSAGE` followed by its own output; a call that returns normally keeps its
+	 * result; calls that had not started do not run and get that error. Between steps, the steering goes
+	 * into the next request without aborting anything. The run then goes on (one `agent_end` in the
+	 * end); `abort()` still ends it. If the steering was unqueued before the loop polled, the step ends
+	 * as it would have: the model answers the tool results, or a cut-off reply ends the run unless
+	 * follow-ups are queued.
+	 *
+	 * A provider error that comes back before the interrupt can cut the stream off ends the run as
+	 * usual (the host retries or falls back); the request carries over and the next run delivers every
+	 * queued steering message at its first poll.
+	 *
+	 * Returns false and does nothing when no run is active or finishing it has begun, nothing is
+	 * steering-queued, or queue delivery is suspended.
+	 */
+	interruptStep(): boolean {
+		const run = this.activeRun;
+		if (!run || run.abortController.signal.aborted) return false;
+		if (this.queueDeliverySuspended || !this.steeringQueue.hasItems()) return false;
+		return run.stepInterrupt.interrupt();
 	}
 
 	/**
@@ -461,7 +510,8 @@ export class Agent {
 			lastMessage.role === "assistant" ||
 			(options.queuedInputFirst === true && (lastMessage.role as string) === "custom");
 		if (queuedInputFirst && !this.queueDeliverySuspended) {
-			const queuedSteering = this.steeringQueue.drain();
+			// An interrupt the last run could not deliver asked for every queued steering message.
+			const queuedSteering = this.steeringQueue.drain(this.carriedStepInterrupt);
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
 				return;
@@ -501,11 +551,11 @@ export class Agent {
 		messages: AgentMessage[],
 		options: { skipInitialSteeringPoll?: boolean } = {},
 	): Promise<void> {
-		await this.runWithLifecycle(async (signal) => {
+		await this.runWithLifecycle(async (signal, stepInterrupt) => {
 			await runAgentLoop(
 				messages,
 				this.createContextSnapshot(),
-				this.createLoopConfig(options),
+				this.createLoopConfig({ ...options, stepInterrupt }),
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
@@ -514,10 +564,10 @@ export class Agent {
 	}
 
 	private async runContinuation(): Promise<void> {
-		await this.runWithLifecycle(async (signal) => {
+		await this.runWithLifecycle(async (signal, stepInterrupt) => {
 			await runAgentLoopContinue(
 				this.createContextSnapshot(),
-				this.createLoopConfig(),
+				this.createLoopConfig({ stepInterrupt }),
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFunction,
@@ -532,7 +582,9 @@ export class Agent {
 		};
 	}
 
-	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+	private createLoopConfig(
+		options: { skipInitialSteeringPoll?: boolean; stepInterrupt?: StepInterruptController } = {},
+	): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		return {
 			model: this._state.model,
@@ -564,14 +616,17 @@ export class Agent {
 			transformContext: this.transformContext,
 			getApiKey: this.getApiKey,
 			onProviderDispatch: this.onProviderDispatch,
-			getSteeringMessages: async () => {
+			getSteeringMessages: async (poll) => {
 				if (this.queueDeliverySuspended) return [];
-				if (skipInitialSteeringPoll) {
+				// An interrupt's poll always delivers: it asked for the queue that is there now.
+				if (skipInitialSteeringPoll && poll?.all !== true) {
 					skipInitialSteeringPoll = false;
 					return [];
 				}
-				return this.steeringQueue.drain();
+				skipInitialSteeringPoll = false;
+				return this.steeringQueue.drain(poll?.all === true);
 			},
+			stepInterrupt: options.stepInterrupt,
 			getFollowUpMessages: async () => {
 				if (this.queueDeliverySuspended) return [];
 				return this.followUpQueue.drain();
@@ -579,25 +634,34 @@ export class Agent {
 		};
 	}
 
-	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
+	private async runWithLifecycle(
+		executor: (signal: AbortSignal, stepInterrupt: StepInterruptController) => Promise<void>,
+	): Promise<void> {
 		if (this.activeRun) {
 			throw new Error("Agent is already processing.");
 		}
 
 		const abortController = new AbortController();
+		const stepInterrupt = new StepInterruptController();
 		let resolvePromise = () => {};
 		const promise = new Promise<void>((resolve) => {
 			resolvePromise = resolve;
 		});
-		this.activeRun = { promise, resolve: resolvePromise, abortController };
+		this.activeRun = { promise, resolve: resolvePromise, abortController, stepInterrupt };
+		// phi: an interrupt the last run accepted but could not deliver goes into this run's first poll.
+		if (this.carriedStepInterrupt) {
+			this.carriedStepInterrupt = false;
+			if (this.steeringQueue.hasItems()) stepInterrupt.interrupt();
+		}
 
 		this._state.isStreaming = true;
 		this._state.streamingMessage = undefined;
 		this._state.errorMessage = undefined;
 
 		try {
-			await executor(abortController.signal);
+			await executor(abortController.signal, stepInterrupt);
 		} catch (error) {
+			stepInterrupt.close();
 			await this.handleRunFailure(error, abortController.signal.aborted);
 		} finally {
 			this.finishRun();
@@ -623,6 +687,10 @@ export class Agent {
 	}
 
 	private finishRun(): void {
+		const run = this.activeRun;
+		run?.stepInterrupt.close();
+		// An interrupt a provider error kept from being delivered goes into the next run.
+		this.carriedStepInterrupt = run?.stepInterrupt.undelivered === true && !run.abortController.signal.aborted;
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
@@ -667,7 +735,12 @@ export class Agent {
 			}
 
 			case "turn_end":
-				if (event.message.role === "assistant" && event.message.errorMessage) {
+				// A stream cut off by a step interrupt is not an error of the run.
+				if (
+					event.message.role === "assistant" &&
+					event.message.errorMessage &&
+					event.message.errorMessage !== STEP_INTERRUPTED_MESSAGE
+				) {
 					this._state.errorMessage = event.message.errorMessage;
 				}
 				break;

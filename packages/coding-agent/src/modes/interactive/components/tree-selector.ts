@@ -1,3 +1,4 @@
+import { isStepInterrupt } from "@earendil-works/pi-agent-core";
 import {
 	type Component,
 	Container,
@@ -794,7 +795,8 @@ class TreeList implements Component {
 					if (textContent) {
 						result = theme.fg("success", "assistant: ") + textContent;
 					} else if (msgWithContent.stopReason === "aborted") {
-						result = theme.fg("success", "assistant: ") + theme.fg("muted", "(aborted)");
+						const label = isStepInterrupt(msgWithContent) ? "(interrupted)" : "(aborted)";
+						result = theme.fg("success", "assistant: ") + theme.fg("muted", label);
 					} else if (msgWithContent.errorMessage) {
 						const errMsg = normalize(msgWithContent.errorMessage).slice(0, 80);
 						result = theme.fg("success", "assistant: ") + theme.fg("error", errMsg);

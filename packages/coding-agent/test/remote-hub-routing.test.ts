@@ -725,6 +725,126 @@ describe("push notifications", () => {
 		expect(pushes).toEqual([]);
 	});
 
+	const working = (session: FakeSession) =>
+		session.send({ t: "event", sessionId: "s1", event: { type: "state", state: { status: "working" } } });
+
+	/** Send now from the phone; the session's request comes back for the test to answer. */
+	const sendNow = async (app: Awaited<ReturnType<typeof setup>>["app"], session: FakeSession, id = "n1") => {
+		app.send({ t: "session.sendNow", id, sessionId: "s1" });
+		return await session.nextReq("sendNow");
+	};
+
+	it("pushes once at the end of a run that send now interrupted one step of", async () => {
+		const { app, session } = await setup();
+		const req = await sendNow(app, session);
+		session.reply(req.id, { sent: 2, interrupted: true });
+		expect(await app.messages.next((m) => m.re === "n1")).toEqual({
+			t: "ack",
+			re: "n1",
+			ok: true,
+			sent: 2,
+			interrupted: true,
+		});
+		// The run never went idle; its real end buzzes the phone, once.
+		finish(session, "answered the steer");
+		await vi.waitFor(() => expect(pushes.length).toBe(1), { timeout: 2000 });
+		await sleep(100);
+		expect(pushes.length).toBe(1);
+		expect(pushes[0].alert.body).toBe("answered the steer");
+	});
+
+	it("pushes at the real end of the run after a send now with nothing queued (sent: 0)", async () => {
+		const { app, session } = await setup();
+		const req = await sendNow(app, session);
+		session.reply(req.id, { sent: 0 });
+		expect(await app.messages.next((m) => m.re === "n1")).toEqual({ t: "ack", re: "n1", ok: true, sent: 0 });
+		finish(session, "done");
+		await vi.waitFor(() => expect(pushes.length).toBe(1), { timeout: 2000 });
+		expect(pushes[0].alert.body).toBe("done");
+	});
+
+	it("pushes when the run ends while a send now that finds nothing queued is in flight", async () => {
+		const { app, session } = await setup();
+		const req = await sendNow(app, session);
+		// The real end reaches the hub before the session's sent: 0 reply.
+		finish(session, "done");
+		await sleep(100);
+		session.reply(req.id, { sent: 0 });
+		await app.messages.next((m) => m.re === "n1");
+		await vi.waitFor(() => expect(pushes.length).toBe(1), { timeout: 2000 });
+		expect(pushes[0].alert.body).toBe("done");
+	});
+
+	it("does not push on the idle between the abort and the resend of send now, but pushes once at the resent run's end", async () => {
+		const { app, session } = await setup();
+		const req = await sendNow(app, session);
+		// The brief idle reaches the hub before the reply (the session flushed its state at once). The
+		// abort cut a tool call, so the last assistant item is not marked aborted.
+		finish(session, "running the tests");
+		session.reply(req.id, { sent: 1 });
+		expect(await app.messages.next((m) => m.re === "n1")).toEqual({ t: "ack", re: "n1", ok: true, sent: 1 });
+		await sleep(150);
+		expect(pushes).toEqual([]);
+		// The resent message runs and ends.
+		working(session);
+		await sleep(20);
+		finish(session, "FOLLOWUP OK");
+		await vi.waitFor(() => expect(pushes.length).toBe(1), { timeout: 2000 });
+		await sleep(100);
+		expect(pushes.length).toBe(1);
+		expect(pushes[0].alert.body).toBe("FOLLOWUP OK");
+	});
+
+	it("pushes once at the resent run's end when the session's state throttle coalesced the brief idle", async () => {
+		const { app, session } = await setup();
+		const req = await sendNow(app, session);
+		// Abort + resend inside one 250 ms state window: the hub only ever sees `working`.
+		session.reply(req.id, { sent: 1 });
+		expect(await app.messages.next((m) => m.re === "n1")).toEqual({ t: "ack", re: "n1", ok: true, sent: 1 });
+		working(session);
+		await sleep(20);
+		finish(session, "FOLLOWUP OK");
+		await vi.waitFor(() => expect(pushes.length).toBe(1), { timeout: 2000 });
+		await sleep(100);
+		expect(pushes.length).toBe(1);
+		expect(pushes[0].alert.body).toBe("FOLLOWUP OK");
+	});
+
+	it("does not push on an app abort's idle when a send now was in flight", async () => {
+		const { app, session } = await setup();
+		const req = await sendNow(app, session);
+		app.send({ t: "session.abort", id: "a1", sessionId: "s1" });
+		const abortReq = await session.nextReq("abort");
+		session.reply(abortReq.id, {});
+		// The step interrupt answers after the abort was asked for; the abort's idle follows. The abort
+		// cut a tool call, so the last assistant item is not marked aborted.
+		session.reply(req.id, { sent: 1, interrupted: true });
+		await app.messages.next((m) => m.re === "n1");
+		finish(session, "running the tests");
+		await sleep(150);
+		expect(pushes).toEqual([]);
+	});
+
+	it("restores push on an error reply to send now", async () => {
+		const { app, session } = await setup();
+		const req = await sendNow(app, session);
+		session.send({ t: "reply", re: req.id, ok: false, error: { code: "internal", message: "nope" } });
+		expect(await app.messages.next((m) => m.re === "n1")).toMatchObject({ ok: false });
+		finish(session, "done");
+		await vi.waitFor(() => expect(pushes.length).toBe(1), { timeout: 2000 });
+
+		// An idle that arrived while the failed send now was in flight pushes once it answers.
+		working(session);
+		await sleep(20);
+		const req2 = await sendNow(app, session, "n2");
+		finish(session, "done again");
+		await sleep(100);
+		session.send({ t: "reply", re: req2.id, ok: false, error: { code: "internal", message: "nope" } });
+		await app.messages.next((m) => m.re === "n2");
+		await vi.waitFor(() => expect(pushes.length).toBe(2), { timeout: 2000 });
+		expect(pushes[1].alert.body).toBe("done again");
+	});
+
 	it("drops a dead push registration", async () => {
 		const { deviceId, session } = await setup();
 		pushResult = { ok: false, status: 400, reason: "BadDeviceToken", drop: true };

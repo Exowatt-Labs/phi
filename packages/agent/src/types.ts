@@ -15,6 +15,7 @@ import type {
 	Usage,
 } from "@earendil-works/pi-ai";
 import type { Static, TSchema } from "typebox";
+import type { StepInterruptController } from "./step-interrupt.ts";
 
 /**
  * Stream function used by the agent loop. `Models.streamSimple` satisfies
@@ -194,6 +195,15 @@ export type PrepareRequest = (
 
 export interface PrepareNextTurnContext extends AgentTurnContext {}
 
+/** Options for {@link AgentLoopConfig.getSteeringMessages}. */
+export interface SteeringPollOptions {
+	/**
+	 * Return every queued steering message, whatever the queue mode. Set on the first poll after a
+	 * step interrupt (`StepInterruptController.interrupt()`): "send now" sends everything queued.
+	 */
+	all?: boolean;
+}
+
 export interface AgentLoopConfig extends SimpleStreamOptions {
 	model: Model<any>;
 
@@ -295,9 +305,34 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 *
 	 * Use this for "steering" the agent while it's working.
 	 *
+	 * After a step interrupt (see `stepInterrupt`) the loop polls right away, with `{ all: true }`:
+	 * return every queued message then.
+	 *
 	 * Contract: must not throw or reject. Return [] when no steering messages are available.
 	 */
-	getSteeringMessages?: () => Promise<AgentMessage[]>;
+	getSteeringMessages?: (options?: SteeringPollOptions) => Promise<AgentMessage[]>;
+
+	/**
+	 * phi: lets the host interrupt the current step (one assistant stream plus its tool batch)
+	 * without ending the run, so queued steering is delivered now. Use one controller per run.
+	 *
+	 * An interrupted stream keeps its partial message (stop reason "aborted", `errorMessage`
+	 * `STEP_INTERRUPTED_MESSAGE`) and runs no tools. In an interrupted tool batch every call still gets
+	 * a result: calls that finished keep theirs, running calls see the step abort and the loop waits for
+	 * them to settle (a tool that ignores the signal holds the interrupt until it returns), and calls
+	 * that had not started do not run. A running call that then fails or throws, and a call that had not
+	 * started, get an error result starting with `STEP_INTERRUPTED_MESSAGE`; a call that returns
+	 * normally keeps its result. New-context and compaction requests of the calls that completed still
+	 * apply. Then `turn_end` is emitted as usual and the run continues with the steering messages, even
+	 * when `finishTurn` returns `{ action: "end" }` or the batch asked to terminate. When the steering
+	 * was unqueued before the poll, the step ends as it would have without the interrupt (a cut-off
+	 * stream like a reply without tool calls). A provider error message is never treated as
+	 * interrupted: it ends the run, and the request stays undelivered (`undelivered`). The stream (from
+	 * `onProviderDispatch` on) and tool execution (`resolveToolCall`, `beforeToolCall`, `execute`) get
+	 * the step signal; `transformContext`, `prepareRequest`, `prepareNextTurn`, `afterToolCall` and
+	 * `finishTurn` keep the run signal, so an interrupt never cancels them.
+	 */
+	stepInterrupt?: StepInterruptController;
 
 	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.

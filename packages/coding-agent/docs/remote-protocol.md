@@ -158,11 +158,13 @@ type LiveState = { status: "working" | "idle"; activity?: { tool: string; summar
 type TranscriptItem =
   | { id: string; ts: number; kind: "user"; text: string; images?: number }
   | { id: string; ts: number; kind: "assistant"; text: string; thinking?: string; model?: string;
-      streaming?: boolean; error?: string }
+      streaming?: boolean; error?: string;
+      interrupted?: true }        // additive: cut off by Send now, see Queued messages
   | { id: string; ts: number; kind: "tool"; toolCallId: string; name: string;
       summary: string;            // one line, e.g. "bash  ls -la" / "read  src/app.ts"
       args?: unknown;             // JSON, truncated to ~4 KB
       status: "running" | "ok" | "error";
+      interrupted?: true;         // additive, with status "error": stopped by Send now
       output?: string;            // text, truncated to ~8 KB (head + tail)
       outputTruncated?: boolean }
   | { id: string; ts: number; kind: "note"; label?: string; text: string }; // custom messages,
@@ -892,10 +894,13 @@ and keeps the summary in step with `state` events.
 // ack when the session was busy and the prompt was queued (else the usual { ok: true }):
 { t: "ack", re, ok: true, queued: true, queueId: "q3" }
 
-// Send now (Ctrl+Enter): take every queued message, abort the run (shown as aborted, like Escape),
-// send them as ONE prompt (texts joined by a blank line, images kept). Idle or empty: no-op.
+// Send now (Ctrl+Enter). Steering messages queued: interrupt the current step only; the run goes
+// on with every queued steer as its next user messages, follow-ups stay queued. Follow-ups only:
+// take every queued message, abort the run (shown as aborted, like Escape), send them as ONE
+// prompt (texts joined by a blank line, images kept). Idle or empty: no-op.
 { t: "session.sendNow", id, sessionId }
 { t: "ack", re, ok: true, sent: 2 }     // number of queued messages sent (0 = nothing to do)
+{ t: "ack", re, ok: true, sent: 2, interrupted: true } // only the current step was interrupted
 
 // Remove one queued message; the others stay queued, in order, under their ids.
 { t: "session.unqueue", id, sessionId, queueId }
@@ -908,8 +913,23 @@ and keeps the summary in step with `state` events.
   `item.upsert` (kind `user`, `queueIds` = the entries it delivered, `clientIds` their client ids)
   BEFORE the `state` event with the shorter queue. The app can drop its optimistic bubble on either
   signal and never shows the message twice or not at all.
-- Send now: the combined user item names every sent entry in `queueIds`; they remain listed until
-  then. Unqueue: the remaining entries keep their ids while they are re-queued.
+- Send now that interrupted a step (`interrupted: true`): the session stays working and each
+  steer is delivered within the same run as its own user item, tagged with `queueIds` like any
+  steering delivery. The idle push comes when that run ends.
+- What a step interrupt leaves in the transcript. It is not an abort, so nothing gets
+  `error: "aborted"`:
+  - An assistant reply that was streaming keeps its partial text and gets `interrupted: true`
+    with no `error`. Tool calls it had started to stream are dropped from the message, so they
+    never become tool items.
+  - Tool items of the interrupted batch end with `status: "error"` and `interrupted: true`, and
+    their `output` starts with "Interrupted: the user sent a message" (then the call's own output,
+    if it had any). That covers calls that were running and calls that never started. None stays
+    `running`.
+  - Both fields are additive. An app that does not know them shows the partial reply as a normal
+    reply and the tool items as failed with that output. The same fields appear in snapshots,
+    `session.history` and stored transcripts, since they come from the persisted messages.
+- Send now that aborted and resent: the combined user item names every sent entry in `queueIds`;
+  they remain listed until then. Unqueue: the remaining entries keep their ids while they are re-queued.
 - A message that leaves phi's queue without being delivered (the terminal user pressed Escape and
   the queue went back into the editor) disappears after at most 1 s.
 - `session.prompt` while the session is being transferred fails with `busy` (see "Transfer").

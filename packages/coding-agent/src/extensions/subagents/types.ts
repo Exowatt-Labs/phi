@@ -199,6 +199,12 @@ export interface SubagentToolDetails {
 	 * results arrive later as a `subagent-results` custom message.
 	 */
 	background?: boolean;
+	/**
+	 * Set with `background` when a blocking call was moved to the background by a
+	 * step interrupt (Send now): the runs kept going and their results arrive as
+	 * `subagent-results` messages like a background launch's.
+	 */
+	detached?: boolean;
 }
 
 /** Details persisted on the background results message. */

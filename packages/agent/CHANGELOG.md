@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `Agent.interruptStep()`: abort only the current step (assistant stream or tool batch) so queued steering messages are delivered now, within the same run. Running tool calls see the abort and the loop waits for them: a call that then throws or returns an error gets an error result starting with `STEP_INTERRUPTED_MESSAGE` (`Interrupted: the user sent a message`) plus its own output, a call that returns normally keeps its result, and calls that had not started do not run and get that error. New-context and compaction requests of the calls that completed still apply. A cut-off stream keeps its partial message without tool calls; pi-ai replays its text to the model, marked as cut off. An interrupt between steps joins the next request without aborting it. The next steering poll delivers every queued message, even in one-at-a-time mode. If the steering is unqueued before that poll, the step ends as it would have (a cut-off stream like a reply without tool calls, so queued follow-ups still run). A provider error is never treated as interrupted: the run ends on it for the host's retry or fallback, and the next run delivers every queued steering message at its first poll (`abort()` and `clearSteeringQueue()` drop that carried request). Returns false with no active run, an empty steering queue, or suspended queue delivery. Low-level loops opt in with `AgentLoopConfig.stepInterrupt` (a `StepInterruptController`, whose `undelivered` reports a request the run ended without delivering); `getSteeringMessages` receives `{ all: true }` on the poll after an interrupt. `STEP_INTERRUPTED_MESSAGE` is defined in pi-ai and re-exported.
+- `Agent.hasQueuedSteeringMessages()`: whether the steering queue still holds messages the loop has not taken.
+
 ## [1.4.0] - 2026-10-21
 
 ### Added

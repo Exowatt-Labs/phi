@@ -339,7 +339,9 @@ export function renderSubagentResult(
 		const lines = [
 			`${theme.fg("accent", "◉")} ${theme.fg("accent", theme.bold("subagents"))} ${theme.fg(
 				"muted",
-				`launched ${runs.length} in background (${details.mode})`,
+				details.detached
+					? `moved ${runs.length} to background (${details.mode}): the user sent a message`
+					: `launched ${runs.length} in background (${details.mode})`,
 			)}`,
 			theme.fg("dim", `  ${truncateText(names, 110)}`),
 			theme.fg("muted", "  results arrive as a message when they finish · /subagents to watch"),

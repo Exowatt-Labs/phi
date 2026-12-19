@@ -1633,13 +1633,24 @@ export class SessionBridge {
 	}
 
 	/**
-	 * Send now (Ctrl+Enter in the terminal): take the queued messages, abort the turn (it shows as
-	 * aborted, like Escape) and send them as one prompt. Idle or nothing queued: a no-op.
+	 * Send now (Ctrl+Enter in the terminal). Idle: a no-op.
+	 *
+	 * Steering messages queued: interrupt the current step only. The run goes on with every queued
+	 * steer as its next user messages (no abort, no idle), each tagged with its queue ids by the
+	 * mirror as usual; follow-ups stay queued. Replies `{ sent, interrupted: true }`.
+	 *
+	 * Follow-ups only (or the session cannot interrupt a step): take the queued messages, abort the
+	 * turn (it shows as aborted, like Escape) and send them as one prompt.
 	 */
-	private async sendNow(): Promise<{ sent: number }> {
+	private async sendNow(): Promise<{ sent: number; interrupted?: true }> {
 		const clearQueue = this.ctx.clearQueue;
 		if (!this.queueSupported() || !clearQueue) throw new OpError("bad_request", "this session has no message queue");
 		if (!this.isBusy()) return { sent: 0 };
+		const steering = this.ctx.getQueuedMessages?.().steering.length ?? 0;
+		if (steering > 0 && this.ctx.interruptStep?.() === true) {
+			this.touch();
+			return { sent: steering, interrupted: true };
+		}
 		const taken = this.queue.takeAll();
 		const cleared = clearQueue();
 		const texts = [...cleared.steering, ...cleared.followUp].filter((text) => text.trim());
