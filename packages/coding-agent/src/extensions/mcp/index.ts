@@ -33,6 +33,7 @@ type Reporter = (ctx: ExtensionContext, message: string, level: "info" | "warnin
 
 const MCP_STATUS_KEY = "mcp";
 const MCP_LOADED_TOOL_ENTRY = "mcp_tool_loaded";
+const MCP_SECTION = "mcp_instructions";
 const DEFAULT_INSTRUCTIONS_WAIT_MS = 3_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const FEADS_OFF_MESSAGE = "Feads is off for this session (/no-feads); the MCP bridge does not contact Feads servers.";
@@ -887,7 +888,14 @@ export default function mcpExtension(pi: ExtensionAPI): void {
 		}
 		const instructions = manager.buildInstructionsBlock();
 		if (!instructions) return;
-		return { systemPrompt: `${event.systemPrompt}\n\n${instructions}` };
+		// A structured section keeps the cached prompt prefix when tools load mid-thread; a replaced
+		// prompt rebuilds the whole system head. A handler that replaced the prompt earlier wins: append.
+		const sections = event.systemPromptOptions?.sections;
+		if (!sections || event.systemPromptOptions.forceSystemPrompt !== undefined) {
+			return { systemPrompt: `${event.systemPrompt}\n\n<${MCP_SECTION}>\n${instructions}\n</${MCP_SECTION}>` };
+		}
+		sections[MCP_SECTION] = instructions;
+		return undefined;
 	});
 
 	pi.on("session_shutdown", async () => {

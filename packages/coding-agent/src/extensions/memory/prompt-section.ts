@@ -1,9 +1,11 @@
+export const MEMORY_SECTION = "agent_memory";
+
+/** The `agent_memory` section body; the prompt builder adds the surrounding tags. */
 export function buildMemorySection(memoryDir: string, indexContent: string, truncated: boolean): string {
 	const truncationNote = truncated
 		? "\n(NOTE: the index above was truncated because it exceeds the injection cap — it is overgrown. Compact it: shorten hooks, merge overlapping memories, delete stale ones.)"
 		: "";
-	return `<agent_memory>
-You have a persistent, file-based memory for this project at:
+	return `You have a persistent, file-based memory for this project at:
 ${memoryDir}
 
 It survives across sessions: whatever you write there is loaded back into your context at the start of every future session in this working directory. The directory already exists — write to it directly with your write/edit tools (no mkdir, no permission needed).
@@ -28,6 +30,5 @@ Memory edits take effect at the next session start (or /memory reload) — do no
 Current MEMORY.md index:
 <memory_index path="${memoryDir}/MEMORY.md">
 ${indexContent}
-</memory_index>${truncationNote}
-</agent_memory>`;
+</memory_index>${truncationNote}`;
 }

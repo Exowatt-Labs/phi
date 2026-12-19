@@ -612,6 +612,13 @@ describe("instruction injection", () => {
 		expect(enabledResult?.systemPrompt).toContain("BASE PROMPT");
 		expect(enabledResult?.systemPrompt).toContain("Never deploy on Friday.");
 
+		// With structured sections the block becomes its own section instead of replacing the prompt.
+		const systemPromptOptions = { sections: {} as Record<string, string> };
+		expect(
+			await handler?.({ systemPrompt: "BASE PROMPT", systemPromptOptions }, { cwd: projectDir }),
+		).toBeUndefined();
+		expect(systemPromptOptions.sections.hub_instructions).toContain("Never deploy on Friday.");
+
 		await writeHubState(paths.statePath, {
 			"felipe/rules": { version: 1, enabled: false, path: versionDir, kinds: ["instructions"], track: "latest" },
 		});
