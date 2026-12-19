@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "../../core/extensions/types.ts";
 import { getMemoryDir } from "./paths.ts";
-import { buildMemorySection } from "./prompt-section.ts";
+import { buildMemorySection, MEMORY_SECTION } from "./prompt-section.ts";
 import { countIndexEntries, ensureMemoryDir, readIndex } from "./store.ts";
 
 export default function memoryExtension(pi: ExtensionAPI): void {
@@ -44,7 +44,14 @@ export default function memoryExtension(pi: ExtensionAPI): void {
 
 	pi.on("before_agent_start", async (event) => {
 		if (!section || disabled()) return;
-		return { systemPrompt: `${event.systemPrompt}\n\n${section}` };
+		// A structured section keeps the cached prompt prefix when tools load mid-thread; a replaced
+		// prompt rebuilds the whole system head. A handler that replaced the prompt earlier wins: append.
+		const sections = event.systemPromptOptions?.sections;
+		if (!sections || event.systemPromptOptions.forceSystemPrompt !== undefined) {
+			return { systemPrompt: `${event.systemPrompt}\n\n<${MEMORY_SECTION}>\n${section}\n</${MEMORY_SECTION}>` };
+		}
+		sections[MEMORY_SECTION] = section;
+		return undefined;
 	});
 
 	pi.registerCommand("memory", {

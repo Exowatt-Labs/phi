@@ -129,6 +129,22 @@ describe("memory extension", () => {
 		expect(result.systemPrompt).toContain("One line per memory");
 	});
 
+	it("3b. injection: writes a structured section when the host offers sections, keeping the prompt cacheable", async () => {
+		const ext = await loadMemory();
+		await sessionStart(ext);
+		const systemPromptOptions = { sections: {} as Record<string, string> };
+		const result = await dispatch(ext, "before_agent_start", {
+			type: "before_agent_start",
+			prompt: "",
+			systemPrompt: "BASE",
+			systemPromptOptions,
+		});
+
+		expect(result).toBeUndefined();
+		expect(systemPromptOptions.sections.agent_memory).toContain(getMemoryDir(PROJECT_CWD));
+		expect(systemPromptOptions.sections.agent_memory).not.toContain("<agent_memory>");
+	});
+
 	it("4. stability: consecutive before_agent_start calls are byte-identical", async () => {
 		const ext = await loadMemory();
 		await sessionStart(ext);

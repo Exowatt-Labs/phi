@@ -5,6 +5,8 @@ import { createHubEnvironment, type HubEnvironment } from "./operations.ts";
 import { registerHubTools } from "./tools.ts";
 import { announceStartupUpdateCheck } from "./updates.ts";
 
+const HUB_SECTION = "hub_instructions";
+
 /**
  * Built-in `hub` extension: the client side of the phi hub
  * (`Exowatt-Labs/phi-hub`, `docs/contract.md`).
@@ -51,6 +53,13 @@ export default function hubExtension(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", async (event, ctx) => {
 		const block = await getEnvironment(ctx.cwd).instructions.getBlock();
 		if (!block) return;
-		return { systemPrompt: `${event.systemPrompt}\n\n${block}` };
+		// A structured section keeps the cached prompt prefix when tools load mid-thread; a replaced
+		// prompt rebuilds the whole system head. A handler that replaced the prompt earlier wins: append.
+		const sections = event.systemPromptOptions?.sections;
+		if (!sections || event.systemPromptOptions.forceSystemPrompt !== undefined) {
+			return { systemPrompt: `${event.systemPrompt}\n\n<${HUB_SECTION}>\n${block}\n</${HUB_SECTION}>` };
+		}
+		sections[HUB_SECTION] = block;
+		return undefined;
 	});
 }
