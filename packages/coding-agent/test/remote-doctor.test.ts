@@ -280,7 +280,7 @@ function hubStatus(overrides: Partial<HubStatus> = {}): HubStatus {
 		hubId: "a8ec3ca6d2f76b20",
 		name: "devbox-farce",
 		pid: 1176,
-		version: "1.4.0-exo.56",
+		version: "1.4.0-exo.57",
 		port: 7717,
 		binds: ["127.0.0.1", "100.111.138.122"],
 		urls: ["http://100.111.138.122:7717"],
