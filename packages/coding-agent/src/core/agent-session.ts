@@ -75,6 +75,7 @@ import { collectImageAttachmentsFromText, hasImagePathCandidates } from "../util
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
 import { normalizeToolResultImages } from "../utils/tool-result-images.ts";
+import { isAgentChannelCustomType, isAgentChannelText } from "./agent-channel.ts";
 import { agentSessionRegistry } from "./agent-session-registry.ts";
 import { formatNoApiKeyFoundMessage, formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { type BashResult, executeBashWithOperations } from "./bash-executor.ts";
@@ -547,6 +548,13 @@ export class AgentSession {
 	private _eventListeners: AgentSessionEventListener[] = [];
 	private _isAgentRunActive = false;
 	private _agentRunAbortRequested = false;
+	/**
+	 * phi agent channel: the current run was started by agent traffic (an agent-channel custom message,
+	 * a legacy agent-text prompt, or a queued continuation with only background input) and has not
+	 * delivered a user message yet. A user steer queued meanwhile interrupts the current step at once
+	 * (like Send now), so agent work never delays what the user sends.
+	 */
+	private _runStartedByAgent = false;
 	/**
 	 * Incremented when a run starts. A fallback that awaits checks it, so a host abort of one run
 	 * cannot be outlived by a model switch that resumes after another run took over.
@@ -1773,6 +1781,8 @@ export class AgentSession {
 		if (event.type === "message_start" && event.message.role === "user") {
 			this._overflowRecoveryAttempted = false;
 			const messageText = contentText(event.message.content, "");
+			// The run has delivered the user's input: later steers wait for the step boundary as usual.
+			if (!isAgentChannelText(messageText)) this._runStartedByAgent = false;
 			if (messageText) {
 				// Check steering queue first
 				const steeringIndex = this._steeringMessages.indexOf(messageText);
@@ -2588,6 +2598,8 @@ export class AgentSession {
 
 	private async _runQueuedContinuation(): Promise<void> {
 		this._isAgentRunActive = true;
+		// Only agent messages (background) queued: the user's input must not wait behind this run.
+		this._runStartedByAgent = !this.agent.hasQueuedForegroundMessages();
 		// A host abort belongs to the run it landed in, not to this one.
 		this._agentRunAbortRequested = false;
 		this._runGeneration++;
@@ -2599,6 +2611,7 @@ export class AgentSession {
 				await this._continueAgent();
 			}
 		} finally {
+			this._runStartedByAgent = false;
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
@@ -2618,6 +2631,10 @@ export class AgentSession {
 	 */
 	private async _startRun(trigger: BeforeAgentStartTrigger, onStarted?: () => void): Promise<void> {
 		this._isAgentRunActive = true;
+		this._runStartedByAgent =
+			trigger.messageType === "custom"
+				? isAgentChannelCustomType(trigger.message.customType)
+				: isAgentChannelText(trigger.prompt);
 		this._agentRunAbortRequested = false;
 		this._runGeneration++;
 		this.agent.setQueueDeliverySuspended(false);
@@ -2626,6 +2643,7 @@ export class AgentSession {
 			messages = await this._prepareRun(trigger);
 		} catch (error) {
 			this._isAgentRunActive = false;
+			this._runStartedByAgent = false;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
 			this._resolveIdleWaitIfIdle();
@@ -2658,6 +2676,7 @@ export class AgentSession {
 				await this._continueAgent();
 			}
 		} finally {
+			this._runStartedByAgent = false;
 			this._skipNextProviderRequestPreflight = false;
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
@@ -2726,7 +2745,8 @@ export class AgentSession {
 				customType: msg.customType,
 				// Untyped extensions can pass null/missing content; normalize at ingestion.
 				content: msg.content ?? [],
-				display: msg.display,
+				// Agent-channel traffic is never shown (agent-channel.ts).
+				display: isAgentChannelCustomType(msg.customType) ? false : msg.display,
 				details: msg.details,
 				...(msg.ephemeral ? { ephemeral: true } : {}),
 				timestamp: Date.now(),
@@ -3238,6 +3258,9 @@ export class AgentSession {
 			content,
 			timestamp: Date.now(),
 		});
+		// phi agent channel: in a run agent traffic started, the user's steer goes in now (Send now
+		// semantics) instead of waiting for the agent's current step.
+		if (this._runStartedByAgent && !isAgentChannelText(text)) this.interruptStep();
 	}
 
 	/**
@@ -3324,6 +3347,11 @@ export class AgentSession {
 	 * - Not streaming + triggerTurn: appends to state/session, starts new turn
 	 * - Not streaming + no trigger: appends to state/session, no turn
 	 *
+	 * Agent-channel types (`isAgentChannelCustomType`, see agent-channel.ts) are agent-to-agent
+	 * traffic: stored and emitted with `display: false` whatever the caller passed, and queued as
+	 * background messages, which wait behind the user's queued input and never interrupt a step.
+	 * Like every custom message they never enter the steering/follow-up lists `queue_update` reports.
+	 *
 	 * @param message Custom message with customType, content, display, details
 	 * @param options.triggerTurn If true and not streaming, triggers a new LLM turn
 	 * @param options.deliverAs Delivery mode: "steer", "followUp", or "nextTurn"
@@ -3342,7 +3370,8 @@ export class AgentSession {
 			customType: message.customType,
 			// Untyped extensions can pass null/missing content; normalize at ingestion.
 			content: message.content ?? [],
-			display: message.display,
+			// Agent-channel traffic is never shown (agent-channel.ts).
+			display: isAgentChannelCustomType(message.customType) ? false : message.display,
 			details: message.details,
 			...(message.ephemeral ? { ephemeral: true } : {}),
 			timestamp: Date.now(),
@@ -3472,10 +3501,11 @@ export class AgentSession {
 
 	/**
 	 * Interrupt the current step (assistant stream or tool batch) so queued steering messages are
-	 * delivered now, within the same run. Returns false and does nothing when nothing is
-	 * steering-queued.
+	 * delivered now, within the same run. Returns false and does nothing when no user (foreground)
+	 * steering is queued: queued agent-channel messages alone never cut a step.
 	 *
-	 * Every queued steering message goes in, even in one-at-a-time mode; follow-ups stay queued. A
+	 * Every queued steering message goes in, even in one-at-a-time mode (the user's first, then queued
+	 * agent messages); follow-ups stay queued. A
 	 * cut-off stream keeps its partial (stop reason "aborted", `errorMessage` `STEP_INTERRUPTED_MESSAGE`,
 	 * tool calls dropped); the model sees its text marked as cut off. In a tool batch, running calls see
 	 * the abort (bash kills its command) and the loop waits for them: a call that then fails gets an
@@ -3503,7 +3533,7 @@ export class AgentSession {
 			runSignal !== undefined &&
 			!runSignal.aborted &&
 			this._steeringMessages.length > 0 &&
-			!this.agent.hasQueuedSteeringMessages()
+			!this.agent.hasQueuedForegroundSteeringMessages()
 		);
 	}
 
@@ -3561,10 +3591,12 @@ export class AgentSession {
 
 	private _queueCustomMessage(message: CustomMessage, mode: "steer" | "followUp", discardOnHostAbort: boolean): void {
 		if (discardOnHostAbort) this._hostAbortDiscardMessages.add(message);
+		// Agent traffic waits behind the user's queued input (agent-channel.ts).
+		const background = isAgentChannelCustomType(message.customType);
 		if (mode === "followUp") {
-			this.agent.followUp(message, { discardOnHostAbort });
+			this.agent.followUp(message, { discardOnHostAbort, background });
 		} else {
-			this.agent.steer(message, { discardOnHostAbort });
+			this.agent.steer(message, { discardOnHostAbort, background });
 		}
 	}
 
