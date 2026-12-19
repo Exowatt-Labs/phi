@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isDifferentRelease, type PhiRelease } from "../src/extensions/updater/version.ts";
+import { isDifferentRelease, isNewerPhiVersion, type PhiRelease } from "../src/extensions/updater/version.ts";
 
 function release(releaseId: string, version = releaseId.slice(0, releaseId.indexOf("+"))): PhiRelease {
 	const sha = /\+([0-9a-f]{12})/i.exec(releaseId)?.[1] ?? "a".repeat(12);
@@ -99,5 +99,22 @@ describe("isDifferentRelease", () => {
 		expect(
 			isDifferentRelease(current, { ...release("0.84.0-exo.1+bbbbbbbbbbbb.r101.1"), commit: "c".repeat(40) }),
 		).toBe(false);
+	});
+});
+
+describe("isNewerPhiVersion", () => {
+	// The Homebrew fallback only knows the formula's version, not a release id.
+	it("compares bare versions in fork order", () => {
+		expect(isNewerPhiVersion("1.4.0-exo.55", "1.4.0-exo.54")).toBe(true);
+		expect(isNewerPhiVersion("1.4.0-exo.54", "1.4.0-exo.54")).toBe(false);
+		expect(isNewerPhiVersion("1.4.0-exo.9", "1.4.0-exo.10")).toBe(false);
+		expect(isNewerPhiVersion("1.4.0-exo.1", "1.4.0")).toBe(true);
+		expect(isNewerPhiVersion("1.5.0", "1.4.0-exo.54")).toBe(true);
+		expect(isNewerPhiVersion(" 1.4.0-exo.55\n", "1.4.0-exo.54")).toBe(true);
+	});
+
+	it("never calls an unparseable version newer", () => {
+		expect(isNewerPhiVersion("not-a-version", "1.4.0-exo.54")).toBe(false);
+		expect(isNewerPhiVersion("1.4.0-exo.55", "")).toBe(false);
 	});
 });

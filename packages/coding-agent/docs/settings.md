@@ -327,7 +327,7 @@ Memory and the feads agent are configured through their own files and environmen
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `autoUpdate` | boolean | `false` | Install newer phi releases from the Forca feed automatically, so `/upgrade` is not needed. Interactive sessions check at start and every 30 minutes (one session per machine runs the installer, under `~/.pi/agent/phi-auto-update.lock`); the footer then shows `phi <version> installed · restart phi to use it`. Toggle it in `/settings` (also `/config`). |
+| `autoUpdate` | boolean | `false` | Install newer phi releases automatically, so `/upgrade` is not needed: from the Forca feed for a curl install, or with `brew upgrade exowatt-labs/exowatt/phi` for a Homebrew install. A curl install never switches to Homebrew on its own; only `/upgrade` does that, when the Forca feed is unreachable. Interactive sessions check at start and every 30 minutes (one session per machine runs the installer, under `~/.pi/agent/phi-auto-update.lock`); the footer then shows `phi <version> installed · restart phi to use it`. Toggle it in `/settings` (also `/config`). |
 | `collapseChangelog` | boolean | `false` | Show a condensed changelog after an update. |
 | `enableInstallTelemetry` | boolean | `false` in phi (`true` upstream) | Enable anonymous install/update reporting and selected provider attribution headers. Does not control update checks. `PI_TELEMETRY=1` also opts in. |
 | `enableAnalytics` | boolean | `false` | Opt in to analytics data sharing. Currently used only by the experimental first-run setup. |

@@ -67,7 +67,9 @@ So:
   commit (candidates are only built from `main`), then promotes the archived
   files into the flat `/downloads` names without a rebuild. This is the only
   path that changes what the curl command installs. No GitHub Actions are
-  involved in either step.
+  involved in either step. The same pipeline's `homebrew` step then copies that
+  build to the GitHub release on the tag and updates the
+  `exowatt-labs/exowatt/phi` Homebrew formula, so off-network installs get it too.
 - **Recovery uses the archive, not a rebuild — by installing it, not by
   re-promoting it.** Every candidate stays installable forever at its own
   `PHI_INSTALL_BASE_URL`, which is the supported way to put a specific build on a

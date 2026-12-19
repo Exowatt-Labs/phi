@@ -7,7 +7,7 @@ curl -fsSL https://forca.apps.exowatt.com/downloads/phi-install.sh | sh
 ```
 
 You must be on the Exowatt network — `forca.apps.exowatt.com` is internal-only DNS. No sudo is
-involved at any point.
+involved at any point. Off the Exowatt network, use [Homebrew](#homebrew) instead.
 
 Supported platforms: **macOS arm64**, **macOS x64**, **Linux x64**, **Linux arm64** (e.g. the
 Graviton devboxes). Anything else (Windows) exits with a clear message; ask in `#apps-help` and
@@ -37,6 +37,29 @@ phi --help    # header says phi
 The binary includes the stall guard and subagent watchdog. Their behavior is documented in
 [Stall guard v4](fork/stall-guard.md) and [Subagents and watchdog](fork/subagents.md); updating
 phi updates these runtime safeguards together with the rest of the binary.
+
+## Homebrew
+
+phi is also on Homebrew, and that install works off the Exowatt network:
+
+```sh
+brew install exowatt-labs/exowatt/phi
+```
+
+It installs the same LKG build as the curl installer, from the GitHub release on the LKG tag in
+`Exowatt-Labs/phi`. The formula lives in the `Exowatt-Labs/homebrew-exowatt` tap and links both
+`phi` and `pi` into the Homebrew `bin`.
+
+On a Homebrew install, `/upgrade` and `phi update self` run `brew update` and then
+`brew upgrade exowatt-labs/exowatt/phi`. You can run those yourself too.
+
+On a curl install, `/upgrade` and `phi update self` still use the Forca feed when they can reach
+it. When the feed cannot be reached, they fall back to Homebrew: if the formula has a newer build,
+they install it and switch that machine to the Homebrew install by re-pointing `~/.local/bin/phi`
+and `~/.local/bin/pi` at it. Automatic updates never make that switch on their own.
+
+You do not publish anything by hand. Every LKG promotion publishes the GitHub release and the
+formula (the `homebrew` step of `.woodpecker/promote.yaml`).
 
 ## Updating
 
@@ -135,7 +158,10 @@ only from `main`, so this is also the on-`main` check. If CI or the candidate is
 rerun the promote pipeline after it lands (`gh rr rerun <pipeline#>`). In an emergency,
 `PROMOTE_IGNORE_CI=1` on a manual run skips only the CI requirement, and the step log and
 promotion summary record it; `scripts/roadrunner-promote.sh` documents how. It then promotes the archived tarballs,
-installer, and `versions.json` into the flat `/downloads` names without rebuilding. The ordinary
+installer, and `versions.json` into the flat `/downloads` names without rebuilding. Its `homebrew`
+step then copies the same files to the GitHub release on the tag and writes the Homebrew formula
+(`scripts/roadrunner-homebrew.sh`, with the repo secret `github_release_token`, events tag); if
+it fails, fix the cause and rerun the pipeline, since every part of it is idempotent. The ordinary
 team command remains unchanged:
 
 ```sh

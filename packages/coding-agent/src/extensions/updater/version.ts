@@ -127,6 +127,17 @@ function comparePhiVersion(left: SemVer, right: SemVer): number {
 	return compare(left, right);
 }
 
+/**
+ * True when `latest` is a strictly newer phi package version than `current`,
+ * with the fork ordering above. Used where only a version string is known, such
+ * as a Homebrew formula's stable version. Unparseable versions are never newer.
+ */
+export function isNewerPhiVersion(latest: string, current: string): boolean {
+	const latestVersion = parse(latest.trim());
+	const currentVersion = parse(current.trim());
+	return latestVersion !== null && currentVersion !== null && comparePhiVersion(latestVersion, currentVersion) > 0;
+}
+
 function compareBuild(left: ParsedPhiReleaseId, right: ParsedPhiReleaseId): number | undefined {
 	if (left.run === undefined || left.attempt === undefined || right.run === undefined || right.attempt === undefined) {
 		return undefined;
@@ -168,9 +179,12 @@ export function isDifferentRelease(current: PhiRelease | undefined, latest: PhiR
 	return buildComparison === undefined || buildComparison > 0;
 }
 
-export async function readCurrentPhiRelease(packageDir = getPackageDir()): Promise<PhiRelease | undefined> {
+export async function readCurrentPhiRelease(
+	packageDir = getPackageDir(),
+	readFileImpl: (path: string) => Promise<string> = (path) => readFile(path, "utf8"),
+): Promise<PhiRelease | undefined> {
 	try {
-		return parseRelease(JSON.parse(await readFile(join(packageDir, LOCAL_RELEASE_NAME), "utf8")));
+		return parseRelease(JSON.parse(await readFileImpl(join(packageDir, LOCAL_RELEASE_NAME))));
 	} catch {
 		return undefined;
 	}
@@ -202,9 +216,16 @@ export type PhiUpdateCheck =
 	/** Feed unreachable or malformed, PI_OFFLINE set, or the local metadata unusable. */
 	| { status: "unavailable"; current: PhiRelease | undefined; reason: string };
 
-export async function inspectPhiUpdate(
-	options: { packageDir?: string; baseUrl?: string; timeoutMs?: number; fetchImpl?: typeof fetch } = {},
-): Promise<PhiUpdateCheck> {
+export interface PhiUpdateCheckOptions {
+	/** Directory holding the installed `phi-version.json`. */
+	packageDir?: string;
+	/** Feed to ask; defaults to `PHI_UPDATE_BASE_URL` or the Forca feed. */
+	baseUrl?: string;
+	timeoutMs?: number;
+	fetchImpl?: typeof fetch;
+}
+
+export async function inspectPhiUpdate(options: PhiUpdateCheckOptions = {}): Promise<PhiUpdateCheck> {
 	const packageDir = options.packageDir ?? getPackageDir();
 	const current = await readCurrentPhiRelease(packageDir);
 	if (!current) {
@@ -250,9 +271,11 @@ export async function inspectPhiUpdate(
 		: { status: "current", current, latest };
 }
 
-export async function checkForPhiUpdate(): Promise<{ current: PhiRelease; latest: PhiRelease } | undefined> {
+export async function checkForPhiUpdate(
+	options: PhiUpdateCheckOptions = {},
+): Promise<{ current: PhiRelease; latest: PhiRelease } | undefined> {
 	try {
-		const check = await inspectPhiUpdate();
+		const check = await inspectPhiUpdate(options);
 		return check.status === "update" ? { current: check.current, latest: check.latest } : undefined;
 	} catch {
 		return undefined;

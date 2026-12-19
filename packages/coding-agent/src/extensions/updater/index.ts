@@ -1,10 +1,41 @@
 import { spawn } from "node:child_process";
 import { join } from "node:path";
-import { getAgentDir } from "../../config.ts";
+import { getAgentDir, getPackageDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext } from "../../core/extensions/types.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { AUTO_UPDATE_CHECK_INTERVAL_MS, autoUpdatePhi } from "./auto-update.ts";
-import { checkForPhiUpdate, PHI_UPDATE_BASE_URL, type PhiRelease, readCurrentPhiRelease } from "./version.ts";
+import {
+	brewUpgradePhi,
+	detectHomebrewInstall,
+	findBrew,
+	getBrewPrefix,
+	getHomebrewBaseUrl,
+	getHomebrewPhiDir,
+	getPhiBinDir,
+	getPhiFormulaVersion,
+	HOMEBREW_CHECK_TIMEOUT_MS,
+	type HomebrewInstall,
+	type HomebrewSystem,
+	isPhiFormulaInstalled,
+	nodeHomebrewSystem,
+	PHI_HOMEBREW_FORMULA,
+	PHI_HOMEBREW_TAP,
+	type RelinkResult,
+	readHomebrewPhiRelease,
+	relinkBinsToHomebrew,
+	runBrew,
+	upgradeHomebrewPhiTo,
+} from "./homebrew.ts";
+import {
+	checkForPhiUpdate,
+	inspectPhiUpdate,
+	isNewerPhiVersion,
+	PHI_UPDATE_BASE_URL,
+	type PhiRelease,
+	type PhiUpdateCheck,
+	type PhiUpdateCheckOptions,
+	readCurrentPhiRelease,
+} from "./version.ts";
 
 type PhiUpdate = NonNullable<Awaited<ReturnType<typeof checkForPhiUpdate>>>;
 
@@ -94,6 +125,322 @@ export async function runPhiUpgrade(
 	});
 }
 
+/** Reported before the long-running step, so a caller can say what is happening. */
+export type PhiUpgradeProgress =
+	/** The Forca installer is about to run; `reinstall` when nothing newer exists (`--force`). */
+	| { step: "forca"; from: PhiRelease; to: PhiRelease; reinstall: boolean }
+	/** A Homebrew phi is about to run `brew update` and `brew upgrade` (`brew reinstall` with force). */
+	| { step: "homebrew"; force: boolean }
+	/** The Forca feed was unreachable; brew is about to take over. */
+	| { step: "homebrew-fallback"; reason: string };
+
+export type PhiUpgradeResult =
+	| { status: "updated"; via: "forca"; from: PhiRelease; to: PhiRelease }
+	| { status: "updated"; via: "homebrew"; from: PhiRelease | undefined; to: PhiRelease }
+	/** Forca was unreachable, so phi came from Homebrew and the bin links now point there. */
+	| {
+			status: "switched";
+			to: PhiRelease;
+			forcaReason: string;
+			prefix: string;
+			binDir: string;
+			relink: RelinkResult;
+	  }
+	| { status: "current"; via: "forca"; current: PhiRelease }
+	| { status: "current"; via: "homebrew"; current: PhiRelease }
+	/** Forca was unreachable and the formula is not newer than the running phi. */
+	| { status: "current"; via: "homebrew-fallback"; current: PhiRelease; formulaVersion: string; forcaReason: string }
+	| { status: "unmanaged" }
+	/** The check failed and no fallback applies (PI_OFFLINE, unreadable local metadata). */
+	| { status: "unavailable"; via: "forca" | "homebrew"; current: PhiRelease | undefined; reason: string }
+	/** Forca was unreachable and there is no brew to fall back to. */
+	| { status: "no-brew"; forcaReason: string }
+	| { status: "failed"; via: "forca" | "homebrew" | "homebrew-fallback"; error: string; forcaReason?: string };
+
+export interface PhiUpgradeOptions {
+	/** Reinstall even when nothing newer is available (CLI `--force`). */
+	force?: boolean;
+	/** Stream installer and brew output to the terminal (CLI) instead of capturing it. */
+	inheritStdio?: boolean;
+	/** Runs the Forca installer for a release; defaults to `runPhiUpgrade`. */
+	forcaUpgrade?: (release: PhiRelease) => Promise<unknown>;
+	onProgress?: (progress: PhiUpgradeProgress) => void;
+	packageDir?: string;
+	inspect?: (options: PhiUpdateCheckOptions) => Promise<PhiUpdateCheck>;
+	system?: HomebrewSystem;
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The one upgrade flow behind `/upgrade` and `phi update self`. A Homebrew phi
+ * upgrades through brew. A Forca phi uses the Forca feed, and when that feed
+ * cannot be reached, installs the formula and moves the bin links to it, so
+ * the machine updates through Homebrew from then on. Never throws for an
+ * expected failure; the result says what happened.
+ */
+export async function upgradePhi(options: PhiUpgradeOptions = {}): Promise<PhiUpgradeResult> {
+	const system = options.system ?? nodeHomebrewSystem;
+	const packageDir = options.packageDir ?? getPackageDir();
+	const homebrew = detectHomebrewInstall(packageDir, system);
+	if (homebrew) return await upgradeHomebrewManaged(homebrew, options, system);
+
+	const check = await (options.inspect ?? inspectPhiUpdate)({ packageDir });
+	switch (check.status) {
+		case "unmanaged":
+			return { status: "unmanaged" };
+		case "unavailable":
+			// Only a feed that cannot be reached falls back. PI_OFFLINE means no network
+			// at all, and without local metadata there is no running version to compare.
+			if (process.env.PI_OFFLINE || !check.current) {
+				return { status: "unavailable", via: "forca", current: check.current, reason: check.reason };
+			}
+			return await fallBackToHomebrew(check.current, check.reason, packageDir, options, system);
+		case "current":
+			if (!options.force) return { status: "current", via: "forca", current: check.current };
+			break;
+		case "update":
+			break;
+	}
+
+	options.onProgress?.({
+		step: "forca",
+		from: check.current,
+		to: check.latest,
+		reinstall: check.status === "current",
+	});
+	const forcaUpgrade =
+		options.forcaUpgrade ?? ((release: PhiRelease) => runPhiUpgrade({ release, inheritStdio: options.inheritStdio }));
+	try {
+		await forcaUpgrade(check.latest);
+	} catch (error) {
+		return { status: "failed", via: "forca", error: errorMessage(error) };
+	}
+	return { status: "updated", via: "forca", from: check.current, to: check.latest };
+}
+
+async function upgradeHomebrewManaged(
+	install: HomebrewInstall,
+	options: PhiUpgradeOptions,
+	system: HomebrewSystem,
+): Promise<PhiUpgradeResult> {
+	const before = await readHomebrewPhiRelease(install.prefix, system);
+	if (process.env.PI_OFFLINE) {
+		return { status: "unavailable", via: "homebrew", current: before, reason: "PI_OFFLINE is set" };
+	}
+	const brew = findBrew({ prefix: install.prefix }, system);
+	if (!brew) return { status: "failed", via: "homebrew", error: `brew not found (looked for ${install.brew} first)` };
+
+	const force = options.force === true;
+	options.onProgress?.({ step: "homebrew", force });
+	try {
+		await brewUpgradePhi(brew, { force, inheritStdio: options.inheritStdio }, system);
+	} catch (error) {
+		return { status: "failed", via: "homebrew", error: errorMessage(error) };
+	}
+	const after = await readHomebrewPhiRelease(install.prefix, system);
+	if (!after) {
+		const missing = join(getHomebrewPhiDir(install.prefix), "phi-version.json");
+		return { status: "failed", via: "homebrew", error: `brew finished, but ${missing} is missing` };
+	}
+	if (!force && before?.releaseId === after.releaseId) return { status: "current", via: "homebrew", current: after };
+	return { status: "updated", via: "homebrew", from: before, to: after };
+}
+
+async function fallBackToHomebrew(
+	current: PhiRelease,
+	forcaReason: string,
+	packageDir: string,
+	options: PhiUpgradeOptions,
+	system: HomebrewSystem,
+): Promise<PhiUpgradeResult> {
+	const brew = findBrew({}, system);
+	if (!brew) return { status: "no-brew", forcaReason };
+
+	const force = options.force === true;
+	const run = { inheritStdio: options.inheritStdio };
+	options.onProgress?.({ step: "homebrew-fallback", reason: forcaReason });
+	try {
+		const prefix = await getBrewPrefix(brew, system);
+		await runBrew(brew, ["update"], run, system);
+		// `brew install` taps on its own but `brew info` does not, so tap first or the
+		// version check fails on a machine that never used the Exowatt tap.
+		await runBrew(brew, ["tap", PHI_HOMEBREW_TAP], run, system);
+		const formulaVersion = await getPhiFormulaVersion(brew, system);
+		// --force may reinstall the same version, but never downgrade: the formula can
+		// trail Forca, which publishes first.
+		const formulaIsOlder = isNewerPhiVersion(current.version, formulaVersion);
+		if (formulaIsOlder || (!force && !isNewerPhiVersion(formulaVersion, current.version))) {
+			return { status: "current", via: "homebrew-fallback", current, formulaVersion, forcaReason };
+		}
+		const installed = await isPhiFormulaInstalled(brew, system);
+		const action = !installed ? "install" : force ? "reinstall" : "upgrade";
+		await runBrew(brew, [action, PHI_HOMEBREW_FORMULA], run, system);
+		const to = await readHomebrewPhiRelease(prefix, system);
+		// Never point the bin links at a keg that is not there.
+		if (!to) throw new Error(`brew finished, but ${join(getHomebrewPhiDir(prefix), "phi-version.json")} is missing`);
+		const binDir = getPhiBinDir(system);
+		const relink = relinkBinsToHomebrew({ packageDir, prefix, binDir }, system);
+		return { status: "switched", to, forcaReason, prefix, binDir, relink };
+	} catch (error) {
+		return { status: "failed", via: "homebrew-fallback", error: errorMessage(error), forcaReason };
+	}
+}
+
+/** "from X to Y" in versions, or in release ids when only the build changed. */
+function describeChange(from: PhiRelease, to: PhiRelease): string {
+	return from.version !== to.version
+		? `from ${from.version} to ${to.version}`
+		: `from ${from.releaseId} to ${to.releaseId}`;
+}
+
+/** What the TUI shows before the long-running step of an upgrade. */
+export function describePhiUpgradeProgress(progress: PhiUpgradeProgress): string {
+	return progress.step === "homebrew-fallback"
+		? "Forca feed unreachable, upgrading through Homebrew…"
+		: "Installing the latest phi release…";
+}
+
+/**
+ * User-facing outcome of `upgradePhi`, shared by `/upgrade` and `phi update self`.
+ * `problems` are follow-ups the user has to do by hand (a link phi could not move).
+ */
+export function describePhiUpgrade(result: PhiUpgradeResult): {
+	level: "info" | "warning" | "error";
+	lines: string[];
+	problems?: string[];
+} {
+	switch (result.status) {
+		case "updated":
+			if (result.via === "forca") {
+				return {
+					level: "info",
+					lines: [`Updated phi from ${result.from.releaseId} to ${result.to.releaseId}. Restart phi to use it.`],
+				};
+			}
+			if (!result.from) {
+				return {
+					level: "info",
+					lines: [`Installed phi ${result.to.version} through Homebrew. Restart phi to use it.`],
+				};
+			}
+			if (result.from.releaseId === result.to.releaseId) {
+				return {
+					level: "info",
+					lines: [`Reinstalled phi ${result.to.version} through Homebrew. Restart phi to use it.`],
+				};
+			}
+			return {
+				level: "info",
+				lines: [`Updated phi ${describeChange(result.from, result.to)} through Homebrew. Restart phi to use it.`],
+			};
+		case "switched": {
+			const lines = [
+				`The Forca feed was unreachable, so phi ${result.to.version} was installed from Homebrew (${PHI_HOMEBREW_FORMULA}). phi now updates through Homebrew. Restart phi to use it.`,
+				...result.relink.changed.map((change) => `Linked ${change.path} to ${change.target}.`),
+			];
+			if (result.relink.changed.length === 0 && result.relink.errors.length === 0) {
+				lines.push(
+					`No phi or pi link in ${result.binDir} pointed at this install. Make sure ${join(result.prefix, "bin", "phi")} is the phi on your PATH.`,
+				);
+			}
+			const problems = result.relink.errors.map(
+				(failure) =>
+					`Could not re-point ${failure.path}: ${failure.error}. Point it at ${failure.target} yourself.`,
+			);
+			return { level: problems.length > 0 ? "warning" : "info", lines, problems };
+		}
+		case "current":
+			if (result.via === "forca") return { level: "info", lines: [new NoNewerPhiReleaseError().message] };
+			if (result.via === "homebrew") {
+				return { level: "info", lines: [`phi is already up to date (${result.current.version} from Homebrew).`] };
+			}
+			return {
+				level: "info",
+				lines: [
+					`phi ${result.current.version} is up to date. The Forca feed was unreachable, and Homebrew (${PHI_HOMEBREW_FORMULA}) has ${result.formulaVersion}, which is not newer.`,
+				],
+			};
+		case "unmanaged":
+			// As before the Homebrew fallback: with no release metadata there is no newer release.
+			return { level: "info", lines: [new NoNewerPhiReleaseError().message] };
+		case "unavailable":
+			return { level: "error", lines: [`Could not check for a phi update: ${result.reason}`] };
+		case "no-brew":
+			return {
+				level: "error",
+				lines: [
+					`Could not reach the Forca feed (${result.forcaReason}), and Homebrew was not found. Connect to the Exowatt network, or install Homebrew from https://brew.sh, then try again.`,
+				],
+			};
+		case "failed":
+			if (result.via === "forca") return { level: "error", lines: [`phi upgrade failed: ${result.error}`] };
+			if (result.via === "homebrew") {
+				return { level: "error", lines: [`phi upgrade through Homebrew failed: ${result.error}`] };
+			}
+			return {
+				level: "error",
+				lines: [
+					`The Forca feed was unreachable (${result.forcaReason}), and the Homebrew upgrade failed: ${result.error}`,
+				],
+			};
+	}
+}
+
+/** How this phi checks for and installs updates in the background (footer notice, auto-update). */
+export interface PhiUpdateRoute {
+	/** Set for a Homebrew install: updates come from the public releases and brew. */
+	homebrew: HomebrewInstall | undefined;
+	/** Directory whose phi-version.json names the release the next `phi` starts. */
+	installedDir: string;
+	checkForUpdate(): Promise<PhiUpdate | undefined>;
+	/** Unattended install for auto-update. Never moves a Forca phi to Homebrew. */
+	install(release: PhiRelease): Promise<unknown>;
+}
+
+export function resolvePhiUpdateRoute(
+	options: { packageDir?: string; system?: HomebrewSystem; fetchImpl?: typeof fetch } = {},
+): PhiUpdateRoute {
+	const packageDir = options.packageDir ?? getPackageDir();
+	const system = options.system ?? nodeHomebrewSystem;
+	const homebrew = detectHomebrewInstall(packageDir, system);
+	if (!homebrew) {
+		return {
+			homebrew,
+			installedDir: packageDir,
+			checkForUpdate: () => checkForPhiUpdate({ packageDir, fetchImpl: options.fetchImpl }),
+			install: (release) => runPhiUpgrade({ release }),
+		};
+	}
+	// Compare against the keg `opt/phi` points at, not the running one: after an
+	// upgrade the running Cellar dir stays behind, and must not look outdated.
+	const installedDir = getHomebrewPhiDir(homebrew.prefix);
+	return {
+		homebrew,
+		installedDir,
+		checkForUpdate: () =>
+			checkForPhiUpdate({
+				packageDir: installedDir,
+				baseUrl: getHomebrewBaseUrl(),
+				timeoutMs: HOMEBREW_CHECK_TIMEOUT_MS,
+				fetchImpl: options.fetchImpl,
+			}),
+		install: (release) => upgradeHomebrewPhiTo(homebrew, release, system),
+	};
+}
+
+/**
+ * Footer notice for a newer release. A Homebrew release is named by its formula
+ * version, which is what `brew` shows; a Forca release by its release id, since
+ * Forca also ships new builds of the same version.
+ */
+export function describePhiUpdateNotice(latest: PhiRelease, route: Pick<PhiUpdateRoute, "homebrew">): string {
+	const release = route.homebrew ? `${latest.version} on Homebrew` : latest.releaseId;
+	return `newer phi available (${release}) · /upgrade, or turn on Auto-update in /settings`;
+}
+
 /** The release this process runs: what phi-version.json said when phi started. */
 let runningRelease: Promise<PhiRelease | undefined> | undefined;
 
@@ -118,20 +465,14 @@ export default function updaterExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const showUpdateNotice = (ctx: ExtensionContext, update: PhiUpdate) => {
+	const showUpdateNotice = (ctx: ExtensionContext, update: PhiUpdate, route: PhiUpdateRoute) => {
 		updateNoticeKey = "phi-update";
-		ctx.ui.setStatus(
-			updateNoticeKey,
-			ctx.ui.theme.fg(
-				"warning",
-				`newer phi available (${update.latest.releaseId}) · /upgrade, or turn on Auto-update in /settings`,
-			),
-		);
+		ctx.ui.setStatus(updateNoticeKey, ctx.ui.theme.fg("warning", describePhiUpdateNotice(update.latest, route)));
 	};
 
 	/** Show "restart to use it" once the release on disk differs from the one running. */
-	const showInstalledNotice = async (ctx: ExtensionContext, generation: number) => {
-		const [running, installed] = await Promise.all([runningRelease, readCurrentPhiRelease()]);
+	const showInstalledNotice = async (ctx: ExtensionContext, generation: number, installedDir: string) => {
+		const [running, installed] = await Promise.all([runningRelease, readCurrentPhiRelease(installedDir)]);
 		if (generation !== sessionGeneration || !running || !installed) return;
 		if (installed.releaseId === running.releaseId) return;
 		updateNoticeKey = "phi-update";
@@ -146,9 +487,12 @@ export default function updaterExtension(pi: ExtensionAPI): void {
 		autoUpdateRunning = true;
 		lastAutoCheckAt = Date.now();
 		try {
+			// A Forca phi stays on Forca here: only /upgrade and `phi update self` move a
+			// machine to Homebrew, and they say so.
+			const route = resolvePhiUpdateRoute();
 			const result = await autoUpdatePhi({
-				checkForUpdate: checkForPhiUpdate,
-				upgrade: (release) => runPhiUpgrade({ release }),
+				checkForUpdate: route.checkForUpdate,
+				upgrade: route.install,
 				lockPath: join(getAgentDir(), "phi-auto-update.lock"),
 			});
 			if (generation !== sessionGeneration) return;
@@ -158,7 +502,7 @@ export default function updaterExtension(pi: ExtensionAPI): void {
 				reportedFailures.add(result.release.releaseId);
 				ctx.ui.notify(`phi auto-update failed (will retry): ${result.error}`, "warning");
 			}
-			await showInstalledNotice(ctx, generation);
+			await showInstalledNotice(ctx, generation, route.installedDir);
 		} catch {
 			// Fail quiet; the next tick retries.
 		} finally {
@@ -193,9 +537,10 @@ export default function updaterExtension(pi: ExtensionAPI): void {
 			void runAutoUpdate(ctx, generation);
 			return;
 		}
-		void checkForPhiUpdate().then((update) => {
+		const route = resolvePhiUpdateRoute();
+		void route.checkForUpdate().then((update) => {
 			if (!update || generation !== sessionGeneration) return;
-			showUpdateNotice(ctx, update);
+			showUpdateNotice(ctx, update, route);
 		});
 	});
 
@@ -210,21 +555,23 @@ export default function updaterExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.registerCommand("upgrade", {
-		description: "Install the latest phi release from the internal Forca feed",
+		description: "Install the latest phi release from the Forca feed, or through Homebrew",
 		acceptsArgs: false,
 		handler: async (_args, ctx) => {
-			ctx.ui.notify("Installing the latest phi release…", "info");
+			let result: PhiUpgradeResult;
 			try {
-				await runPhiUpgrade();
-				if (updateNoticeKey) ctx.ui.setStatus(updateNoticeKey, undefined);
-				ctx.ui.notify("phi upgraded successfully. Restart phi to use the new release.", "info");
+				result = await upgradePhi({
+					onProgress: (progress) => ctx.ui.notify(describePhiUpgradeProgress(progress), "info"),
+				});
 			} catch (error) {
-				if (error instanceof NoNewerPhiReleaseError) {
-					ctx.ui.notify(error.message, "info");
-					return;
-				}
-				ctx.ui.notify(`phi upgrade failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+				ctx.ui.notify(`phi upgrade failed: ${errorMessage(error)}`, "error");
+				return;
 			}
+			if ((result.status === "updated" || result.status === "switched") && updateNoticeKey) {
+				ctx.ui.setStatus(updateNoticeKey, undefined);
+			}
+			const { level, lines, problems = [] } = describePhiUpgrade(result);
+			ctx.ui.notify([...lines, ...problems].join("\n"), level);
 		},
 	});
 }

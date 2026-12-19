@@ -35,8 +35,14 @@ import { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
 import { DefaultResourceLoader, isBuiltinExtension } from "./core/resource-loader.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
-import { getPhiInstallerCommand, runPhiUpgrade } from "./extensions/updater/index.ts";
-import { inspectPhiUpdate } from "./extensions/updater/version.ts";
+import { PHI_HOMEBREW_FORMULA } from "./extensions/updater/homebrew.ts";
+import {
+	describePhiUpgrade,
+	getPhiInstallerCommand,
+	type PhiUpgradeProgress,
+	runPhiUpgrade,
+	upgradePhi,
+} from "./extensions/updater/index.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcess } from "./utils/child-process.ts";
 import { canonicalizePath, getCwdRelativePath } from "./utils/paths.ts";
 import { getPiUserAgent } from "./utils/pi-user-agent.ts";
@@ -741,17 +747,48 @@ async function runSelfUpdate(command: SelfUpdateCommand): Promise<void> {
 	}
 }
 
+function printCompiledSelfUpdateProgress(progress: PhiUpgradeProgress): void {
+	switch (progress.step) {
+		case "forca":
+			console.log(
+				chalk.dim(
+					progress.reinstall
+						? `Reinstalling ${APP_NAME} ${progress.to.releaseId} (--force)...`
+						: `Updating ${APP_NAME} ${progress.from.releaseId} → ${progress.to.releaseId}...`,
+				),
+			);
+			return;
+		case "homebrew":
+			console.log(
+				chalk.dim(
+					`${progress.force ? "Reinstalling" : "Updating"} ${APP_NAME} through Homebrew (${PHI_HOMEBREW_FORMULA})...`,
+				),
+			);
+			return;
+		case "homebrew-fallback":
+			console.log(chalk.yellow(`Could not reach the Forca feed: ${progress.reason}`));
+			console.log(chalk.dim(`Updating ${APP_NAME} through Homebrew (${PHI_HOMEBREW_FORMULA})...`));
+			return;
+	}
+}
+
 /**
- * Self-update for the compiled (bun-binary) distribution. Compiled phi is
- * installed by phi-install.sh from the internal Forca feed, not from npm, so
- * the upstream package-manager plan does not apply: ask the feed for the
- * latest release id and re-run the pinned installer for it. Returns whether
- * the command succeeded; the caller sets the exit code.
+ * Self-update for the compiled (bun-binary) distribution. Compiled phi comes
+ * from the internal Forca feed (phi-install.sh) or from Homebrew, never from
+ * npm, so the upstream package-manager plan does not apply. `upgradePhi` picks
+ * the channel and falls back to Homebrew when Forca is unreachable. Returns
+ * whether the command succeeded; the caller sets the exit code.
  */
 async function runCompiledSelfUpdate(force: boolean): Promise<boolean> {
 	const installerCommand = getPhiInstallerCommand(APP_NAME);
-	const check = await inspectPhiUpdate();
-	switch (check.status) {
+	const result = await upgradePhi({
+		force,
+		inheritStdio: true,
+		forcaUpgrade: (release) => runPhiUpgrade({ release, inheritStdio: true }),
+		onProgress: printCompiledSelfUpdateProgress,
+	});
+	const { lines, problems = [] } = describePhiUpgrade(result);
+	switch (result.status) {
 		case "unmanaged":
 			console.error(`error: ${APP_NAME} cannot self-update this installation.`);
 			console.error(
@@ -760,36 +797,53 @@ async function runCompiledSelfUpdate(force: boolean): Promise<boolean> {
 			console.error(`Re-run the installer to update: ${installerCommand}`);
 			return false;
 		case "unavailable":
-			console.error(chalk.red(`Could not check for a ${APP_NAME} update: ${check.reason}`));
-			if (check.current) console.error(chalk.dim(`Current release: ${check.current.releaseId}`));
-			console.error(chalk.dim(`Are you on the Exowatt network? To update without the check: ${installerCommand}`));
+			console.error(chalk.red(`Could not check for a ${APP_NAME} update: ${result.reason}`));
+			if (result.current) console.error(chalk.dim(`Current release: ${result.current.releaseId}`));
+			console.error(
+				chalk.dim(
+					result.via === "homebrew"
+						? `To update by hand: brew update && brew upgrade ${PHI_HOMEBREW_FORMULA}`
+						: `Are you on the Exowatt network? To update without the check: ${installerCommand}`,
+				),
+			);
 			return false;
 		case "current":
-			if (!force) {
-				console.log(chalk.green(`${APP_NAME} is already up to date (v${VERSION}, ${check.current.releaseId})`));
-				return true;
+			if (result.via === "forca") {
+				console.log(chalk.green(`${APP_NAME} is already up to date (v${VERSION}, ${result.current.releaseId})`));
+			} else {
+				for (const line of lines) console.log(chalk.green(line));
 			}
-			console.log(chalk.dim(`Reinstalling ${APP_NAME} ${check.latest.releaseId} (--force)...`));
-			break;
-		case "update":
-			console.log(chalk.dim(`Updating ${APP_NAME} ${check.current.releaseId} → ${check.latest.releaseId}...`));
-			break;
+			return true;
+		case "updated":
+			for (const line of lines) console.log(chalk.green(line));
+			return true;
+		case "switched": {
+			const [summary, ...details] = lines;
+			console.log(chalk.green(summary));
+			for (const line of details) console.log(chalk.dim(line));
+			// phi is installed, but a link the user relies on still points at the old one.
+			for (const problem of problems) console.error(chalk.red(problem));
+			return problems.length === 0;
+		}
+		case "no-brew":
+			for (const line of lines) console.error(chalk.red(line));
+			return false;
+		case "failed":
+			if (result.via === "forca") {
+				console.error(chalk.red(`Error: ${result.error}`));
+				console.error(chalk.dim(`If this keeps failing, run the installer yourself: ${installerCommand}`));
+				return false;
+			}
+			for (const line of lines) console.error(chalk.red(line));
+			console.error(
+				chalk.dim(
+					result.via === "homebrew"
+						? `To update by hand: brew update && brew upgrade ${PHI_HOMEBREW_FORMULA}`
+						: `To install by hand: brew install ${PHI_HOMEBREW_FORMULA}`,
+				),
+			);
+			return false;
 	}
-
-	try {
-		await runPhiUpgrade({ release: check.latest, inheritStdio: true });
-	} catch (error: unknown) {
-		const message = error instanceof Error ? error.message : "Unknown installer error";
-		console.error(chalk.red(`Error: ${message}`));
-		console.error(chalk.dim(`If this keeps failing, run the installer yourself: ${installerCommand}`));
-		return false;
-	}
-	console.log(
-		chalk.green(
-			`Updated ${APP_NAME} from ${check.current.releaseId} to ${check.latest.releaseId}. Restart ${APP_NAME} to use it.`,
-		),
-	);
-	return true;
 }
 
 function prepareWindowsNpmSelfUpdate(): void {

@@ -3,7 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionAPI, ExtensionCommandContext, RegisteredCommand } from "../src/core/extensions/types.ts";
+import { PHI_HOMEBREW_FORMULA } from "../src/extensions/updater/homebrew.ts";
+import { describePhiUpdateNotice } from "../src/extensions/updater/index.ts";
 import {
 	fetchLatestPhiRelease,
 	inspectPhiUpdate,
@@ -12,6 +15,15 @@ import {
 	parseVersionsManifest,
 } from "../src/extensions/updater/version.ts";
 import { allowNetwork } from "./test-network-env.ts";
+import {
+	cleanupRoots,
+	fakeHomebrewSystem,
+	installKeg,
+	makeForcaInstall,
+	makePrefix,
+	makeRoot,
+	phiRelease,
+} from "./updater-homebrew-helpers.ts";
 
 const current: PhiRelease = {
 	version: "0.83.0-exo.1",
@@ -343,5 +355,157 @@ describe("phi upgrade command", () => {
 			runMockedUpgrade({ release: { ...latest, installer: "phi.msi" }, inheritStdio: true }),
 		).rejects.toThrow("unsupported phi installer");
 		vi.doUnmock("node:child_process");
+	});
+});
+
+describe("/upgrade", () => {
+	const exo54 = phiRelease("1.4.0-exo.54", 100, "a".repeat(12));
+	const exo55 = phiRelease("1.4.0-exo.55", 101, "b".repeat(12));
+
+	afterEach(() => {
+		vi.doUnmock("../src/extensions/updater/homebrew.ts");
+		vi.doUnmock("../src/extensions/updater/version.ts");
+		vi.resetModules();
+		cleanupRoots();
+	});
+
+	/** Load the extension with `system` in place of the real process and filesystem access. */
+	async function loadUpgradeCommand(options: Parameters<typeof fakeHomebrewSystem>[0], check?: () => unknown) {
+		vi.resetModules();
+		const fake = fakeHomebrewSystem(options);
+		vi.doMock("../src/extensions/updater/homebrew.ts", async (importOriginal) => ({
+			...(await importOriginal<typeof import("../src/extensions/updater/homebrew.ts")>()),
+			nodeHomebrewSystem: fake.system,
+		}));
+		const inspectPhiUpdate = vi.fn(check ?? (async () => ({ status: "unmanaged" })));
+		vi.doMock("../src/extensions/updater/version.ts", async (importOriginal) => ({
+			...(await importOriginal<typeof import("../src/extensions/updater/version.ts")>()),
+			inspectPhiUpdate,
+		}));
+		const { default: updaterExtension } = await import("../src/extensions/updater/index.ts");
+		const commands = new Map<string, Omit<RegisteredCommand, "name" | "sourceInfo">>();
+		const pi = {
+			on: vi.fn(),
+			registerCommand: (name: string, command: Omit<RegisteredCommand, "name" | "sourceInfo">) =>
+				commands.set(name, command),
+		};
+		updaterExtension(pi as unknown as ExtensionAPI);
+		const command = commands.get("upgrade");
+		if (!command) throw new Error("upgrade command not registered");
+		const notify = vi.fn();
+		const ctx = { ui: { notify, setStatus: vi.fn() } } as unknown as ExtensionCommandContext;
+		return { command, run: () => command.handler("", ctx), notify, inspectPhiUpdate, ...fake };
+	}
+
+	it("says it uses the Forca feed or Homebrew", async () => {
+		const { command } = await loadUpgradeCommand({ root: makeRoot() });
+		expect(command.description).toBe("Install the latest phi release from the Forca feed, or through Homebrew");
+	});
+
+	it("upgrades a Homebrew install through brew", async () => {
+		allowNetwork();
+		const root = makeRoot();
+		const prefix = makePrefix(root);
+		vi.stubEnv("PI_PACKAGE_DIR", installKeg(prefix, exo54));
+		const t = await loadUpgradeCommand({ root, prefix, installs: exo55 });
+
+		await t.run();
+
+		expect(t.inspectPhiUpdate).not.toHaveBeenCalled();
+		expect(t.calls.map((call) => call.args)).toEqual([["update"], ["upgrade", PHI_HOMEBREW_FORMULA]]);
+		expect(t.notify.mock.calls).toEqual([
+			["Installing the latest phi release…", "info"],
+			["Updated phi from 1.4.0-exo.54 to 1.4.0-exo.55 through Homebrew. Restart phi to use it.", "info"],
+		]);
+	});
+
+	it("falls back to Homebrew when the Forca feed is unreachable", async () => {
+		allowNetwork();
+		const root = makeRoot();
+		const prefix = makePrefix(root);
+		const { packageDir, binDir } = makeForcaInstall(root, exo54);
+		vi.stubEnv("PI_PACKAGE_DIR", packageDir);
+		const t = await loadUpgradeCommand(
+			{
+				root,
+				prefix,
+				env: { PATH: join(prefix, "bin"), PHI_BIN_DIR: binDir },
+				stable: exo55.version,
+				installs: exo55,
+			},
+			async () => ({
+				status: "unavailable",
+				current: exo54,
+				reason: "getaddrinfo ENOTFOUND forca.apps.exowatt.com",
+			}),
+		);
+
+		await t.run();
+
+		expect(t.calls.at(-1)?.args).toEqual(["install", PHI_HOMEBREW_FORMULA]);
+		expect(t.notify.mock.calls).toEqual([
+			["Forca feed unreachable, upgrading through Homebrew…", "info"],
+			[
+				[
+					"The Forca feed was unreachable, so phi 1.4.0-exo.55 was installed from Homebrew (exowatt-labs/exowatt/phi). phi now updates through Homebrew. Restart phi to use it.",
+					`Linked ${join(binDir, "phi")} to ${join(prefix, "opt/phi/bin/phi")}.`,
+					`Linked ${join(binDir, "pi")} to ${join(prefix, "opt/phi/bin/pi")}.`,
+				].join("\n"),
+				"info",
+			],
+		]);
+	});
+
+	it("keeps the Forca flow and its nothing-newer notice when Forca answers", async () => {
+		allowNetwork();
+		const root = makeRoot();
+		const prefix = makePrefix(root);
+		const { packageDir } = makeForcaInstall(root, exo54);
+		vi.stubEnv("PI_PACKAGE_DIR", packageDir);
+		const t = await loadUpgradeCommand({ root, prefix, env: { PATH: join(prefix, "bin") } }, async () => ({
+			status: "current",
+			current: exo54,
+			latest: exo54,
+		}));
+
+		await t.run();
+
+		expect(t.calls).toEqual([]);
+		expect(t.notify.mock.calls).toEqual([
+			["No strictly newer phi release is available; refusing to reinstall or downgrade.", "info"],
+		]);
+	});
+
+	it("names both ways out when Forca is unreachable and brew is missing", async () => {
+		allowNetwork();
+		const root = makeRoot();
+		const { packageDir } = makeForcaInstall(root, exo54);
+		vi.stubEnv("PI_PACKAGE_DIR", packageDir);
+		const t = await loadUpgradeCommand({ root, env: { PATH: "/nowhere" } }, async () => ({
+			status: "unavailable",
+			current: exo54,
+			reason: "fetch failed",
+		}));
+
+		await t.run();
+
+		expect(t.notify.mock.calls).toEqual([
+			[
+				"Could not reach the Forca feed (fetch failed), and Homebrew was not found. Connect to the Exowatt network, or install Homebrew from https://brew.sh, then try again.",
+				"error",
+			],
+		]);
+	});
+});
+
+describe("update notice", () => {
+	it("names a Homebrew release by version and a Forca one by release id", () => {
+		const release = phiRelease("1.4.0-exo.55", 101, "b".repeat(12));
+		expect(
+			describePhiUpdateNotice(release, { homebrew: { prefix: "/opt/homebrew", brew: "/opt/homebrew/bin/brew" } }),
+		).toBe("newer phi available (1.4.0-exo.55 on Homebrew) · /upgrade, or turn on Auto-update in /settings");
+		expect(describePhiUpdateNotice(release, { homebrew: undefined })).toBe(
+			`newer phi available (${release.releaseId}) · /upgrade, or turn on Auto-update in /settings`,
+		);
 	});
 });
