@@ -149,11 +149,29 @@ export interface AgentOptions {
 	identity?: ClientIdentity;
 }
 
+/** Options for {@link Agent.steer} and {@link Agent.followUp}. */
+export interface QueueMessageOptions {
+	/** Drop the message when the host aborts the run (`removeQueuedMessagesForHostAbort()`). */
+	discardOnHostAbort?: boolean;
+	/**
+	 * phi: a background message (agent-to-agent traffic, not the user's input). It waits behind every
+	 * foreground message of its queue, is delivered together with the other background messages of that
+	 * queue (whatever the queue mode), and never makes `interruptStep()` fire on its own.
+	 */
+	background?: boolean;
+}
+
 type PendingAgentMessage = {
 	message: AgentMessage;
 	discardOnHostAbort: boolean;
+	background: boolean;
 };
 
+/**
+ * A steering or follow-up queue. A selection takes foreground messages first, respecting the queue
+ * mode; only when no foreground message is queued does it take the background messages, all at once.
+ * Each group keeps its arrival order.
+ */
 class PendingMessageQueue {
 	private messages: PendingAgentMessage[] = [];
 	public mode: QueueMode;
@@ -162,25 +180,44 @@ class PendingMessageQueue {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage, options?: { discardOnHostAbort?: boolean }): void {
-		this.messages.push({ message, discardOnHostAbort: options?.discardOnHostAbort ?? false });
+	enqueue(message: AgentMessage, options?: QueueMessageOptions): void {
+		this.messages.push({
+			message,
+			discardOnHostAbort: options?.discardOnHostAbort ?? false,
+			background: options?.background ?? false,
+		});
 	}
 
 	hasItems(): boolean {
 		return this.messages.length > 0;
 	}
 
-	peek(): AgentMessage[] {
-		if (this.mode === "all") return this.messages.map(({ message }) => message);
-		const first = this.messages[0];
-		return first ? [first.message] : [];
+	hasForegroundItems(): boolean {
+		return this.messages.some(({ background }) => !background);
 	}
 
-	/** Take the messages selected for the next turn; `all` takes every queued message whatever the mode. */
+	peek(): AgentMessage[] {
+		return this.select(false).map(({ message }) => message);
+	}
+
+	/**
+	 * Take the messages selected for the next turn. `all` (a step interrupt's poll) takes every queued
+	 * message whatever the mode: the foreground ones, then the background ones.
+	 */
 	drain(all = false): AgentMessage[] {
-		const drained = all ? this.messages.map(({ message }) => message) : this.peek();
-		this.messages = this.messages.slice(drained.length);
-		return drained;
+		const selected = this.select(all);
+		if (selected.length === 0) return [];
+		const taken = new Set(selected);
+		this.messages = this.messages.filter((pending) => !taken.has(pending));
+		return selected.map(({ message }) => message);
+	}
+
+	private select(all: boolean): PendingAgentMessage[] {
+		const foreground = this.messages.filter(({ background }) => !background);
+		const background = this.messages.filter(({ background }) => background);
+		if (all) return [...foreground, ...background];
+		if (foreground.length > 0) return this.mode === "all" ? foreground : foreground.slice(0, 1);
+		return background;
 	}
 
 	clear(): void {
@@ -352,13 +389,19 @@ export class Agent {
 		return this.followUpQueue.mode;
 	}
 
-	/** Queue a message to be injected after the current assistant turn finishes. */
-	steer(message: AgentMessage, options?: { discardOnHostAbort?: boolean }): void {
+	/**
+	 * Queue a message to be injected after the current assistant turn finishes. A `background`
+	 * message waits behind every foreground one (see {@link QueueMessageOptions.background}).
+	 */
+	steer(message: AgentMessage, options?: QueueMessageOptions): void {
 		this.steeringQueue.enqueue(message, options);
 	}
 
-	/** Queue a message to run only after the agent would otherwise stop. */
-	followUp(message: AgentMessage, options?: { discardOnHostAbort?: boolean }): void {
+	/**
+	 * Queue a message to run only after the agent would otherwise stop. A `background` message waits
+	 * behind every foreground one (see {@link QueueMessageOptions.background}).
+	 */
+	followUp(message: AgentMessage, options?: QueueMessageOptions): void {
 		this.followUpQueue.enqueue(message, options);
 	}
 
@@ -407,6 +450,19 @@ export class Agent {
 		return this.steeringQueue.hasItems();
 	}
 
+	/**
+	 * phi: returns true when the steering queue holds a foreground (non-`background`) message: input
+	 * that a step interrupt delivers now. Background messages alone never interrupt a step.
+	 */
+	hasQueuedForegroundSteeringMessages(): boolean {
+		return this.steeringQueue.hasForegroundItems();
+	}
+
+	/** phi: returns true when either queue holds a foreground (non-`background`) message. */
+	hasQueuedForegroundMessages(): boolean {
+		return this.steeringQueue.hasForegroundItems() || this.followUpQueue.hasForegroundItems();
+	}
+
 	/** Preview the messages selected for the next turn without consuming them. */
 	peekQueuedMessages(): AgentMessage[] {
 		const steering = this.steeringQueue.peek();
@@ -426,7 +482,9 @@ export class Agent {
 
 	/**
 	 * phi: interrupt the current step (assistant stream or tool batch) so queued steering messages are
-	 * delivered now, within the same run: all of them, even in "one-at-a-time" mode.
+	 * delivered now, within the same run: all of them, even in "one-at-a-time" mode (foreground first,
+	 * then background). Only a queued foreground steering message makes it fire: background (agent)
+	 * messages alone never cut a step.
 	 *
 	 * A cut-off stream keeps its partial message (stop reason "aborted", `errorMessage`
 	 * `STEP_INTERRUPTED_MESSAGE`, tool calls dropped) and runs no tools; providers replay its text
@@ -444,13 +502,13 @@ export class Agent {
 	 * usual (the host retries or falls back); the request carries over and the next run delivers every
 	 * queued steering message at its first poll.
 	 *
-	 * Returns false and does nothing when no run is active or finishing it has begun, nothing is
-	 * steering-queued, or queue delivery is suspended.
+	 * Returns false and does nothing when no run is active or finishing it has begun, no foreground
+	 * message is steering-queued, or queue delivery is suspended.
 	 */
 	interruptStep(): boolean {
 		const run = this.activeRun;
 		if (!run || run.abortController.signal.aborted) return false;
-		if (this.queueDeliverySuspended || !this.steeringQueue.hasItems()) return false;
+		if (this.queueDeliverySuspended || !this.steeringQueue.hasForegroundItems()) return false;
 		return run.stepInterrupt.interrupt();
 	}
 
@@ -651,7 +709,7 @@ export class Agent {
 		// phi: an interrupt the last run accepted but could not deliver goes into this run's first poll.
 		if (this.carriedStepInterrupt) {
 			this.carriedStepInterrupt = false;
-			if (this.steeringQueue.hasItems()) stepInterrupt.interrupt();
+			if (this.steeringQueue.hasForegroundItems()) stepInterrupt.interrupt();
 		}
 
 		this._state.isStreaming = true;
