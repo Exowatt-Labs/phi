@@ -5,6 +5,7 @@
  */
 
 import type {
+	ClaudeUsageData,
 	CommandInfo,
 	CommandUsage,
 	ControlOp,
@@ -24,6 +25,7 @@ import type {
 	RemoteServiceTier,
 	ServiceTierData,
 	SessionSummary,
+	SmartRenameItemResult,
 	TranscriptItem,
 	TransferDevice,
 	TransferProgress,
@@ -74,6 +76,18 @@ export type ClientFrame =
 	/** The composer's text for the terminal's editor (feature `draft`). */
 	| { t: "session.draft"; id: string; sessionId: string; text: string; baseRev: number; clientRev: number }
 	| { t: "commands.usage"; id: string; sessionId?: string }
+	/** This machine's Anthropic subscription usage (feature `claudeUsage`). */
+	| { t: "claude.usage"; id: string; refresh?: boolean }
+	/** Name one session with a model-written title (feature `smartRename`). */
+	| { t: "session.smartRename"; id: string; sessionId: string; force?: boolean }
+	/** Name many sessions (feature `smartRename`); default scope `recent`. */
+	| {
+			t: "sessions.smartRename";
+			id: string;
+			sessionIds?: string[];
+			scope?: "live" | "recent" | "all";
+			limit?: number;
+	  }
 	| { t: "transfer.devices"; id: string }
 	| { t: "session.transfer"; id: string; sessionId: string; device: string }
 	| { t: "session.transfer.finish"; id: string; sessionId: string; transferId: string }
@@ -146,6 +160,16 @@ export type HubFrame =
 	| ({ t: "ack"; re: string; ok: true } & ServiceTierData)
 	| ({ t: "ack"; re: string; ok: true } & TransferResult)
 	| { t: "commands.usage"; re: string; items: CommandUsage[]; indexing?: true }
+	| { t: "claude.usage"; re: string; usage: ClaudeUsageData }
+	| { t: "session.smartRename"; re: string; result: SmartRenameItemResult }
+	| {
+			t: "sessions.smartRename";
+			re: string;
+			results: SmartRenameItemResult[];
+			renamed: number;
+			skipped: number;
+			failed: number;
+	  }
 	| { t: "transfer.devices"; re: string; devices: TransferDevice[]; error?: string }
 	| ({ t: "transfer.progress" } & TransferProgress)
 	| { t: "error"; re?: string; code: RemoteErrorCode; message: string }

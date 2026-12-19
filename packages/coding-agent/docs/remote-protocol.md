@@ -135,6 +135,7 @@ type SessionSummary = {
   sessionId: string;          // phi session id
   name: string;               // session name, else tmux session (v1 addition), else first prompt
                               // line (≤60), else cwd basename
+  named?: true;               // v1 addition: name is an explicit session_info name (see Smart rename)
   cwd: string;
   host: string;               // hostname
   pid: number;
@@ -1057,6 +1058,87 @@ interface ModelInfo {
   `session.spawn` accept hidden models like any other.
 - Without the feature (older hubs) the app cannot tell "unused" from "unknown" and ranks by its own
   pick history only.
+
+## Claude usage (v1 addition)
+
+Additive to protocol v1 (`welcome.host.features` includes `"claudeUsage"`). The rate limits, extra
+usage and spend of the Anthropic subscription signed in on this machine (`/login anthropic`, the
+auth.json `anthropic` credential with `type: "oauth"`), as Claude Code's `/usage` shows them.
+
+```ts
+{ t: "claude.usage", id, refresh?: boolean }
+{ t: "claude.usage", re, usage: ClaudeUsageData }
+
+interface ClaudeUsageData {
+  status: "ok" | "not_configured" | "not_oauth" | "error";
+  fetchedAt: number;            // epoch ms, hub clock
+  error?: string;               // status "error": e.g. "HTTP 401: ..."
+  account?: { email?; displayName?; orgName?; orgType?; seatTier?; rateLimitTier?; plan? };
+  windows: { key: string; label: string; utilization: number; resetsAt?: string }[];
+  extraUsage?: { enabled: boolean; monthlyLimitCents?; usedCreditsCents?; utilization?; currency? };
+  spend?: { percent?: number; severity?: string };
+}
+```
+
+- `not_configured`: no `anthropic` credential on this machine; `not_oauth`: it is an API key. Neither
+  makes a request. `error`: the token refresh or the usage request failed.
+- The hub refreshes the OAuth token like phi does (written back to auth.json), then reads
+  `GET https://api.anthropic.com/api/oauth/usage` and, best effort, `/api/oauth/profile`
+  (`anthropic-beta: oauth-2025-04-20`, 10 s timeout each). A failing profile leaves `account` out.
+- `windows`: the non-null windows in order `five_hour` ("5-hour"), `seven_day` ("7-day"),
+  `seven_day_opus`, `seven_day_sonnet`, `seven_day_oauth_apps`, `seven_day_cowork`, then the
+  structured `limits[]` entries (key `limit:<kind>[:<model>]`, e.g. `limit:weekly_scoped:fable`,
+  label "7-day Fable"); one window per label. `utilization` is a percentage, 0..100; `resetsAt` ISO
+  8601. Enterprise seats return no windows, only `extraUsage` (cents) and `spend`.
+- `account.plan`: "Enterprise", "Team", "Claude Max" or "Claude Pro". Apps that read several
+  machines can dedupe by `account.email` + `account.orgName`.
+- Answers are cached for 20 s (errors are not); `refresh: true` fetches again.
+
+## Smart rename (v1 addition)
+
+Additive to protocol v1 (`welcome.host.features` includes `"smartRename"`). The hub names sessions
+with a short title written by an Anthropic model from the session's first turns.
+
+```ts
+{ t: "session.smartRename", id, sessionId: string, force?: boolean }
+{ t: "session.smartRename", re, result: SmartRenameItemResult }
+
+{ t: "sessions.smartRename", id, sessionIds?: string[], scope?: "live" | "recent" | "all", limit?: number }
+{ t: "sessions.smartRename", re, results: SmartRenameItemResult[], renamed: number, skipped: number, failed: number }
+
+interface SmartRenameItemResult {
+  sessionId: string;
+  status: "renamed" | "skipped" | "failed";
+  name?: string;     // renamed: the new name; skipped already_named: the current one
+  reason?: string;   // skipped: "already_named" | "subagent" | "empty" | "not_found"
+  error?: string;    // failed: plain words, e.g. "Anthropic OAuth subscription not signed in on this computer"
+}
+```
+
+- `SessionSummary.named?: true`: the session's name is an explicit `session_info` name (`/name`, the
+  phone, smart rename), not derived from its first message. Without `force`, sessions that are
+  already named are `skipped` with `already_named` (a live session counts as named when its summary
+  or its file says so), as are subagent sessions (`subagent`) and sessions without message text
+  (`empty`).
+- Only this machine's Anthropic subscription is used (auth.json `anthropic`, `type: "oauth"`,
+  refreshed like phi does), against api.anthropic.com: never an API key, a gateway or another
+  provider. Models in order: `claude-sonnet-5-5`, `claude-sonnet-4-6`, `claude-sonnet-4-5`,
+  `claude-haiku-5-5`, `claude-haiku-4-5`, moving on when the catalog lacks one or Anthropic answers
+  404 / not found. Low thinking, no prompt caching.
+- Input: the folder name plus about six turns of the session (≤ 2500 characters, code blocks
+  dropped). Output: one plain line, ≤ 60 characters (quotes, markdown, a "Title:" prefix and a
+  trailing period removed); an empty title fails that session.
+- Applying the name: a live session gets the `setName` op (as `/name`; it re-sends its summary
+  with `named: true`). A live session from before `setName` gets `/name <title>` when idle; while
+  working, a `session_info` entry is appended to its file and the hub shows the name until the
+  session's next summary. A stored session gets a `session_info` entry appended to its file
+  (parent: the file's last entry), so `/resume` and `history.list` show the name.
+- `sessions.smartRename` with `sessionIds` renames those; without, the unnamed top-level live
+  sessions plus, for `scope` `recent` (default), the unnamed stored sessions active in the last
+  24 hours, or for `all` every unnamed stored session, newest first. At most `limit` (default 25,
+  max 100), four at a time. The reply comes when every session is done.
+- `bad_request` (an `error` frame): no `sessionId`, `sessionIds` not a list of ids, an unknown
+  `scope`, or `limit` < 1. Per-session failures are results, never an `error` frame.
 
 ## Transfer (v1 addition)
 

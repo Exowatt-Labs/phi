@@ -72,6 +72,7 @@ import {
 	REMOTE_FEATURE_INLINE,
 	REMOTE_FEATURE_SUBAGENTS,
 	REMOTE_FEATURE_TRANSFER,
+	REMOTE_HOST_FEATURE_CLAUDE_USAGE,
 	REMOTE_HOST_FEATURE_COMMANDS_USAGE,
 	REMOTE_HOST_FEATURE_DRAFT,
 	REMOTE_HOST_FEATURE_HISTORY,
@@ -81,6 +82,7 @@ import {
 	REMOTE_HOST_FEATURE_QUESTIONS,
 	REMOTE_HOST_FEATURE_QUEUE,
 	REMOTE_HOST_FEATURE_RELAY,
+	REMOTE_HOST_FEATURE_SMART_RENAME,
 	REMOTE_HOST_FEATURE_WAITS,
 	REMOTE_PROTOCOL_VERSION,
 	type RemoteError,
@@ -100,6 +102,7 @@ import { CaptureSocket, type MailState, type OpenedMail } from "../relay/mail.ts
 import { HubRelay, type HubRelayOptions } from "../relay/service.ts";
 import type { RelayStream } from "../relay/stream.ts";
 import { ApnsClient, type PushAlert, type PushSender } from "./apns.ts";
+import { ClaudeUsageFetcher, type ClaudeUsageProvider } from "./claude-usage.ts";
 import { CommandUsageCache } from "./command-usage.ts";
 import { ConnLog, formatAddr, formatDuration, logValue, plainIp } from "./conn-log.ts";
 import { DeviceStore } from "./devices.ts";
@@ -147,6 +150,7 @@ import { displayHostname, isTailscaleIPv4, lookupMagicDnsName, pairingUrls, tail
 import { boardData, boardThreads, countThreads, OverseerIndex, registryLink } from "./overseers.ts";
 import { PairCodes, RateLimiter } from "./pairing.ts";
 import { readRecentSessionCwds } from "./recent-cwds.ts";
+import { AnthropicTitleGenerator, SmartRenamer, type TitleGenerator } from "./smart-rename.ts";
 import {
 	buildSessionArgs,
 	filterThreadEnv,
@@ -236,6 +240,10 @@ export interface HubOptions {
 	forca?: boolean | ForcaOptions;
 	/** Models for `models.list` without a session and spawn validation (default: phi's registry). */
 	modelCatalog?: ModelCatalog;
+	/** `claude.usage` (default: this machine's Anthropic subscription, auth.json `anthropic` OAuth). */
+	claudeUsage?: ClaudeUsageProvider;
+	/** Titles for `session.smartRename` / `sessions.smartRename` (default: an Anthropic model, same OAuth). */
+	smartRenamer?: TitleGenerator;
 	magicDnsLookup?: () => Promise<string | undefined>;
 	/** Network interfaces for the default binds (tests); defaults to `os.networkInterfaces()`. */
 	interfaces?: () => NodeJS.Dict<NetworkInterfaceInfo[]>;
@@ -752,6 +760,8 @@ export class Hub {
 	private readonly overseers: OverseerIndex;
 	private readonly commandUsage: CommandUsageCache;
 	private readonly modelUsage: ModelUsageCache;
+	private readonly claudeUsage: ClaudeUsageProvider;
+	private readonly smartRename: SmartRenamer;
 	/** `session.transfer`s by session id. */
 	private readonly transfers = new Map<string, TransferState>();
 	private transferSeq = 0;
@@ -797,6 +807,34 @@ export class Hub {
 		});
 		this.commandUsage = new CommandUsageCache(this.history);
 		this.modelUsage = new ModelUsageCache(this.history);
+		this.claudeUsage = options.claudeUsage ?? new ClaudeUsageFetcher();
+		this.smartRename = new SmartRenamer(
+			{
+				liveSummary: (sid) => {
+					const entry = this.sessions.get(sid);
+					return entry && !entry.conn.socket.destroyed ? entry.summary : undefined;
+				},
+				liveSummaries: () =>
+					[...this.sessions.values()].filter((e) => !e.conn.socket.destroyed).map((e) => e.summary),
+				history: this.history,
+				request: (sid, op) =>
+					new Promise((resolve, reject) =>
+						this.requestSession(sid, op, (error, data) => (error ? reject(error) : resolve(data))),
+					),
+				transcript: async (sid, limit) => {
+					const page = await this.transcriptPage({ sessionId: sid, limit });
+					if ("error" in page) throw page.error;
+					return page.items;
+				},
+				renamedLive: (sid, name) => {
+					const entry = this.sessions.get(sid);
+					if (!entry) return;
+					entry.summary = { ...entry.summary, name, named: true };
+					this.publish(entry);
+				},
+			},
+			options.smartRenamer ?? new AnthropicTitleGenerator(),
+		);
 		this.overseers = new OverseerIndex({
 			// Next to the sessions folder (both live in the agent dir; tests point sessionsDir at a temp dir).
 			dir:
@@ -1594,6 +1632,8 @@ export class Hub {
 					REMOTE_HOST_FEATURE_QUESTIONS,
 					REMOTE_FEATURE_INLINE,
 					REMOTE_HOST_FEATURE_DRAFT,
+					REMOTE_HOST_FEATURE_CLAUDE_USAGE,
+					REMOTE_HOST_FEATURE_SMART_RENAME,
 					...(relay ? [REMOTE_HOST_FEATURE_RELAY, REMOTE_HOST_FEATURE_MAIL] : []),
 				],
 			},
@@ -1794,6 +1834,17 @@ export class Hub {
 						this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
 				);
 				return;
+			case "claude.usage":
+				this.claudeUsage.get({ refresh: f.refresh === true }).then(
+					(usage) => this.send(client, { t: "claude.usage", re: id, usage }),
+					(error: unknown) =>
+						this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
+				);
+				return;
+			case "session.smartRename":
+			case "sessions.smartRename":
+				this.smartRenameRequest(client, t, id, f);
+				return;
 			case "transfer.devices":
 				this.transferDevices(client, id).catch((error: unknown) =>
 					this.sendError(client, id, "internal", error instanceof Error ? error.message : String(error)),
@@ -1975,6 +2026,48 @@ export class Hub {
 			default:
 				this.sendError(client, re, "bad_request", `unknown frame type: ${t}`);
 		}
+	}
+
+	/** `session.smartRename` / `sessions.smartRename` (feature `smartRename`). */
+	private smartRenameRequest(client: AppClient, t: string, re: string, f: Record<string, unknown>): void {
+		const internal = (error: unknown) =>
+			this.sendError(client, re, "internal", error instanceof Error ? error.message : String(error));
+		if (t === "session.smartRename") {
+			const sid = str(f.sessionId);
+			if (!sid) {
+				this.fail(client, t, re, { code: "bad_request", message: "sessionId is required" });
+				return;
+			}
+			this.smartRename
+				.renameOne(sid, { force: f.force === true })
+				.then((result) => this.send(client, { t: "session.smartRename", re, result }), internal);
+			return;
+		}
+		const ids = f.sessionIds;
+		const scope = f.scope ?? "recent";
+		const limit = f.limit;
+		let message: string | undefined;
+		if (
+			ids !== undefined &&
+			(!Array.isArray(ids) || !ids.every((sid) => typeof sid === "string" && sid.length > 0))
+		) {
+			message = "sessionIds must be session ids";
+		} else if (scope !== "live" && scope !== "recent" && scope !== "all") {
+			message = "scope must be live, recent or all";
+		} else if (limit !== undefined && (typeof limit !== "number" || !Number.isFinite(limit) || limit < 1)) {
+			message = "limit must be a number >= 1";
+		}
+		if (message) {
+			this.fail(client, t, re, { code: "bad_request", message });
+			return;
+		}
+		this.smartRename
+			.renameMany({
+				...(ids ? { sessionIds: ids as string[] } : {}),
+				scope: scope as "live" | "recent" | "all",
+				...(typeof limit === "number" ? { limit: Math.floor(limit) } : {}),
+			})
+			.then((result) => this.send(client, { t: "sessions.smartRename", re, ...result }), internal);
 	}
 
 	private requireSession(client: AppClient, t: string, re: string, f: Record<string, unknown>): string | undefined {
@@ -3725,6 +3818,8 @@ export class Hub {
 		// So is `closable` (see `present`). `fast`: exactly `true` or absent.
 		delete summary.closable;
 		if (summary.fast !== true) delete summary.fast;
+		// `named`: exactly `true` (the name is an explicit session_info name) or absent.
+		if (summary.named !== true) delete summary.named;
 		// Overseer threads (sessions.list for the control wire): well-formed or absent.
 		const overseer = overseerLink(value.overseer);
 		if (overseer) summary.overseer = overseer;

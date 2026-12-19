@@ -1268,6 +1268,7 @@ export class SessionBridge {
 				firstPrompt: this.firstPrompt,
 				cwdName: basename(cwd) || cwd,
 			}),
+			...(name ? { named: true as const } : {}),
 			cwd,
 			host: this.host,
 			pid: process.pid,
@@ -1423,6 +1424,14 @@ export class SessionBridge {
 			}
 			case "setServiceTier":
 				return this.setServiceTier(args);
+			case "setName": {
+				const name = typeof args.name === "string" ? args.name.replace(/[\r\n]+/g, " ").trim() : "";
+				if (!name) throw new OpError("bad_request", "name must be a non-empty string");
+				if (!this.pi.setSessionName) throw new OpError("internal", "setName is not available in this session");
+				this.pi.setSessionName(name);
+				this.pushSummary();
+				return { name };
+			}
 			case "close":
 				// A headless session closes for anyone on the hub; an interactive one only for the
 				// overseer that started it (its PHI_OVERSEER_SESSION_ID), when the hub moved it to

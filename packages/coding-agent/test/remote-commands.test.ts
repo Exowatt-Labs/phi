@@ -368,6 +368,28 @@ describe("session bridge: slash commands", () => {
 		expect(pi.sendUserMessage).not.toHaveBeenCalled();
 	});
 
+	it("sets the name with the setName op and marks the summary named", async () => {
+		const { bridge, link, pi } = makeBridge();
+		let name: string | undefined;
+		pi.getSessionName = () => name;
+		pi.setSessionName.mockImplementation((next: string) => {
+			name = next;
+		});
+		bridge.onConnected();
+		expect(bridge.summary().named).toBeUndefined();
+		expect(await request(bridge, link, "setName", { name: "  Fix hub\r\nrouting  " })).toMatchObject({
+			ok: true,
+			data: { name: "Fix hub routing" },
+		});
+		expect(pi.setSessionName).toHaveBeenCalledWith("Fix hub routing");
+		expect(bridge.summary()).toMatchObject({ name: "Fix hub routing", named: true });
+		expect(await request(bridge, link, "setName", { name: " \n " })).toMatchObject({
+			ok: false,
+			error: { code: "bad_request" },
+		});
+		expect(await request(bridge, link, "setName", {})).toMatchObject({ ok: false, error: { code: "bad_request" } });
+	});
+
 	it("starts a new session through a command context, for /new and /clear", async () => {
 		const { bridge, link, newSession, withCommandContext } = makeBridge();
 		expect(await prompt(bridge, link, "/new")).toMatchObject({ ok: true });

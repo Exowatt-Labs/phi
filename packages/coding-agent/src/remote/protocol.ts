@@ -50,6 +50,96 @@ export const REMOTE_HOST_FEATURE_MODELS_USAGE = "modelsUsage";
 export const REMOTE_HOST_FEATURE_QUEUE = "queue";
 
 // ---------------------------------------------------------------------------------------------
+// Claude usage (v1 addition, feature `claudeUsage`; docs/remote-protocol.md, "Claude usage")
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Hub capability: answers `claude.usage` with the rate limits, extra usage and spend of the Anthropic
+ * subscription signed in on this machine (`/login anthropic`, OAuth).
+ */
+export const REMOTE_HOST_FEATURE_CLAUDE_USAGE = "claudeUsage";
+
+/** One Anthropic rate-limit window (`five_hour`, `seven_day`, per-model weekly limits). */
+export interface ClaudeUsageWindow {
+	/** Stable key: `five_hour`, `seven_day`, `seven_day_opus`, `limit:weekly_scoped:fable`, ... */
+	key: string;
+	/** Human label: "5-hour", "7-day", "7-day Opus". */
+	label: string;
+	/** Percent used, 0..100. */
+	utilization: number;
+	/** ISO 8601 time the window resets, when known. */
+	resetsAt?: string;
+}
+
+/** Usage-based (overage) billing: Enterprise usage, Pro / Max extra usage. Amounts in cents. */
+export interface ClaudeExtraUsage {
+	enabled: boolean;
+	monthlyLimitCents?: number;
+	usedCreditsCents?: number;
+	/** Percent of the monthly limit used, 0..100. */
+	utilization?: number;
+	/** ISO 4217 code, e.g. "USD". */
+	currency?: string;
+}
+
+/** Enterprise spend meter. */
+export interface ClaudeSpend {
+	percent?: number;
+	severity?: string;
+}
+
+/** `claude.usage` reply payload. */
+export interface ClaudeUsageData {
+	/**
+	 * `not_configured`: no `anthropic` credential on this machine; `not_oauth`: an API key, not a
+	 * subscription; `error`: the credential or Anthropic's usage endpoint failed (see `error`).
+	 */
+	status: "ok" | "not_configured" | "not_oauth" | "error";
+	/** Epoch ms the data was fetched (hub clock). */
+	fetchedAt: number;
+	/** Set on error (e.g. HTTP status or message). */
+	error?: string;
+	/** Account / org identity from /api/oauth/profile when available (for cross-host dedupe & display). */
+	account?: {
+		email?: string;
+		displayName?: string;
+		orgName?: string;
+		orgType?: string;
+		seatTier?: string;
+		rateLimitTier?: string;
+		plan?: string;
+	};
+	/** 5-hour / 7-day / per-model rate limit windows (only non-null windows). */
+	windows: ClaudeUsageWindow[];
+	/** Usage-based / overage billing (Enterprise / Pro / Max extra usage). */
+	extraUsage?: ClaudeExtraUsage;
+	/** Enterprise spend meter when returned. */
+	spend?: ClaudeSpend;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Smart rename (v1 addition, feature `smartRename`; docs/remote-protocol.md, "Smart rename")
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Hub capability: answers `session.smartRename` and `sessions.smartRename` (a short title written by
+ * an Anthropic model through this machine's Anthropic subscription, set as the session name).
+ */
+export const REMOTE_HOST_FEATURE_SMART_RENAME = "smartRename";
+
+/** The outcome of smart-renaming one session. */
+export interface SmartRenameItemResult {
+	sessionId: string;
+	status: "renamed" | "skipped" | "failed";
+	/** `renamed`: the new name; `skipped` with `already_named`: the current one. */
+	name?: string;
+	/** `skipped` / `failed`: why, as a code. */
+	reason?: "already_named" | "empty" | "not_found" | "subagent" | string;
+	/** `failed`: what went wrong, in plain words. */
+	error?: string;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Draft sync (v1 addition, feature `draft`; docs/remote-protocol.md, "Draft sync")
 // ---------------------------------------------------------------------------------------------
 
@@ -536,6 +626,8 @@ export interface SessionSummary {
 	 * basename. Subagents: task name, else agent, else first task line.
 	 */
 	name: string;
+	/** True when name came from an explicit session_info name (e.g. /name or smart rename). */
+	named?: true;
 	cwd: string;
 	host: string;
 	pid: number;
@@ -810,6 +902,8 @@ export type SessionOp =
 	| { op: "inline"; args: InlineInputArgs }
 	/** Draft sync: a phone's composer text for the terminal's editor -> DraftResult. */
 	| { op: "draft"; args: DraftArgs }
+	/** Set the session name (as `/name`; newlines become spaces) -> { name }. */
+	| { op: "setName"; args: { name: string } }
 	/** `overseer`: set by a control-wire close; an interactive session closes only for its own overseer. */
 	/** `transfer`: the hub ends a session it moved to another computer (any kind; exits as /quit does). */
 	/** `hub`: the hub ends an interactive session it started itself in a FORCA tab (exits as /quit does). */
@@ -834,6 +928,7 @@ export type SessionOpReplyData =
 	| { sent: number } // sendNow
 	| DraftResult // draft
 	| ServiceTierData // setServiceTier
+	| { name: string } // setName
 	| Record<string, never>; // everything else
 
 /** Session -> hub. */

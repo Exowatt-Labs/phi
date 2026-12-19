@@ -1,6 +1,12 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { connect, type Socket } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { SessionManager } from "../src/core/session-manager.ts";
+import type { ClaudeUsageProvider } from "../src/remote/hub/claude-usage.ts";
+import { Hub } from "../src/remote/hub/hub.ts";
 import {
 	acceptWebSocket,
 	computeAcceptKey,
@@ -14,6 +20,9 @@ import {
 	type WsConnection,
 	type WsOptions,
 } from "../src/remote/hub/ws.ts";
+import { hubSocketPath } from "../src/remote/paths.ts";
+import type { ClaudeUsageData } from "../src/remote/protocol.ts";
+import { AppClient, FakeSession, postJson, summary } from "./remote-hub-helpers.ts";
 
 interface Frame {
 	fin: boolean;
@@ -318,5 +327,144 @@ describe("phi remote hub WebSocket server", () => {
 		const closed = new Promise<number>((r) => ws.addEventListener("close", (e) => r(e.code)));
 		echo.conns[0].close(4426, "protocol 1 required");
 		expect(await closed).toBe(4426);
+	});
+});
+
+describe("phi remote hub frames: claude.usage and smart rename", () => {
+	let tmp: string | undefined;
+	let hub: Hub | undefined;
+	const closers: (() => void)[] = [];
+
+	afterEach(async () => {
+		for (const close of closers.splice(0)) close();
+		await hub?.stop();
+		hub = undefined;
+		vi.unstubAllEnvs();
+		if (tmp) rmSync(tmp, { recursive: true, force: true });
+		tmp = undefined;
+	});
+
+	const USAGE: ClaudeUsageData = {
+		status: "ok",
+		fetchedAt: 5,
+		account: { email: "felipe@exowatt.com", plan: "Enterprise" },
+		windows: [{ key: "five_hour", label: "5-hour", utilization: 12 }],
+		extraUsage: { enabled: true, monthlyLimitCents: 6_000_000, usedCreditsCents: 1_674_746, utilization: 27.91 },
+	};
+
+	async function start(): Promise<{ app: AppClient; welcome: any; sessionsDir: string; home: string }> {
+		tmp = mkdtempSync(join(tmpdir(), "phi-hub-frames-"));
+		const home = join(tmp, "home");
+		const sessionsDir = join(home, ".pi", "agent", "sessions");
+		mkdirSync(join(home, "project"), { recursive: true });
+		mkdirSync(sessionsDir, { recursive: true });
+		vi.stubEnv("PI_REMOTE_DIR", join(tmp, "remote"));
+		const claudeUsage: ClaudeUsageProvider = {
+			get: vi.fn(async (options) => ({ ...USAGE, fetchedAt: options?.refresh ? 6 : 5 })),
+		};
+		hub = new Hub({
+			port: 0,
+			binds: ["127.0.0.1"],
+			home,
+			hostname: "test-host",
+			version: "9.9.9",
+			sessionsDir,
+			helloTimeoutMs: 500,
+			requestTimeoutMs: 1000,
+			pushSender: async () => ({ ok: true, drop: false }),
+			pushEnabled: () => false,
+			log: () => {},
+			magicDnsLookup: async () => undefined,
+			claudeUsage,
+			smartRenamer: {
+				title: async (excerpt) => (excerpt.includes("roadrunner") ? "Roadrunner CI port" : "Hub smart rename"),
+			},
+		});
+		await hub.start();
+		const info = await hub.createPair();
+		const res = await postJson(`http://127.0.0.1:${hub.port}/v1/pair`, { code: info.code, deviceName: "Phone" });
+		const app = new AppClient(`ws://127.0.0.1:${hub.port}/v1/ws`);
+		closers.push(() => app.close());
+		const welcome = await app.hello(res.body.token);
+		return { app, welcome, sessionsDir, home };
+	}
+
+	it("advertises claudeUsage and smartRename and answers claude.usage", async () => {
+		const { app, welcome } = await start();
+		expect(welcome.host.features).toEqual(expect.arrayContaining(["claudeUsage", "smartRename"]));
+		app.send({ t: "claude.usage", id: "u1" });
+		expect(await app.messages.next((m) => m.re === "u1")).toEqual({ t: "claude.usage", re: "u1", usage: USAGE });
+		app.send({ t: "claude.usage", id: "u2", refresh: true });
+		expect((await app.messages.next((m) => m.re === "u2")).usage.fetchedAt).toBe(6);
+	});
+
+	it("session.smartRename names a live session with setName and sees named in its summary", async () => {
+		const { app } = await start();
+		const session = await FakeSession.connect(hubSocketPath());
+		closers.push(() => session.close());
+		await session.register(summary("live-1", { name: "fix the hub" }));
+		app.send({ t: "session.smartRename", id: "r1", sessionId: "live-1" });
+		const snapshot = await session.nextReq("snapshot");
+		session.reply(snapshot.id, { items: [{ id: "u", ts: 1, kind: "user", text: "smart rename in the hub" }] });
+		const setName = await session.nextReq("setName");
+		expect(setName.args).toEqual({ name: "Hub smart rename" });
+		session.reply(setName.id, { name: "Hub smart rename" });
+		session.send({ t: "upsert", session: summary("live-1", { name: "Hub smart rename", named: true }) });
+		expect(await app.messages.next((m) => m.re === "r1")).toEqual({
+			t: "session.smartRename",
+			re: "r1",
+			result: { sessionId: "live-1", status: "renamed", name: "Hub smart rename" },
+		});
+		app.send({ t: "sessions.list", id: "l1" });
+		const list = await app.messages.next((m) => m.re === "l1");
+		expect(list.sessions.find((s: any) => s.sessionId === "live-1")).toMatchObject({ named: true });
+		// Already named now: skipped.
+		app.send({ t: "session.smartRename", id: "r2", sessionId: "live-1" });
+		expect((await app.messages.next((m) => m.re === "r2")).result).toMatchObject({
+			status: "skipped",
+			reason: "already_named",
+		});
+		app.send({ t: "session.smartRename", id: "r3" });
+		expect(await app.messages.next((m) => m.re === "r3")).toMatchObject({ t: "error", code: "bad_request" });
+	});
+
+	it("sessions.smartRename renames recent unnamed stored sessions and counts the results", async () => {
+		const { app, sessionsDir, home } = await start();
+		const sm = SessionManager.create(join(home, "project"), join(sessionsDir, "proj"));
+		sm.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "port to roadrunner" }],
+			timestamp: Date.now(),
+		});
+		sm.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "ok" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-opus-5-5",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+		await hub!.indexed();
+		app.send({ t: "sessions.smartRename", id: "b1" });
+		expect(await app.messages.next((m) => m.re === "b1", 5000)).toEqual({
+			t: "sessions.smartRename",
+			re: "b1",
+			results: [{ sessionId: sm.getSessionId(), status: "renamed", name: "Roadrunner CI port" }],
+			renamed: 1,
+			skipped: 0,
+			failed: 0,
+		});
+		expect(SessionManager.open(sm.getSessionFile() as string).getSessionName()).toBe("Roadrunner CI port");
+		app.send({ t: "sessions.smartRename", id: "b2", scope: "everything" });
+		expect(await app.messages.next((m) => m.re === "b2")).toMatchObject({ t: "error", code: "bad_request" });
 	});
 });

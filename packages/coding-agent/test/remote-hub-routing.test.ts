@@ -197,6 +197,8 @@ describe("hello auth", () => {
 					"questions",
 					"inline",
 					"draft",
+					"claudeUsage",
+					"smartRename",
 				],
 			},
 			deviceId,

@@ -230,6 +230,8 @@ describe("capability", () => {
 				"questions",
 				"inline",
 				"draft",
+				"claudeUsage",
+				"smartRename",
 			],
 		});
 		// Everything an old app does still works the same.
@@ -250,6 +252,8 @@ describe("capability", () => {
 			"questions",
 			"inline",
 			"draft",
+			"claudeUsage",
+			"smartRename",
 		]);
 	});
 });
