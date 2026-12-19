@@ -56,6 +56,12 @@ export type RpcCommand =
 	  }
 	| { id?: string; type: "steer"; message: string; images?: ImageContent[]; author?: RpcInputAuthor }
 	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[]; author?: RpcInputAuthor }
+	/**
+	 * phi agent channel: a message from another agent (a parent, an overseer, a peer), never shown to the
+	 * user. Delivered as an `agent-channel` custom message with `display: false`, queued behind the
+	 * user's input; starts a turn when idle. `deliverAs` defaults to "steer"; `from` names the sender.
+	 */
+	| { id?: string; type: "agent_message"; message: string; deliverAs?: "steer" | "followUp"; from?: string }
 	| { id?: string; type: "abort" }
 	| { id?: string; type: "clear_queue" }
 	| { id?: string; type: "new_session"; parentSession?: string }
@@ -160,6 +166,7 @@ export type RpcResponse =
 			success: true;
 			data: { disposition: QueuedInputDisposition };
 	  }
+	| { id?: string; type: "response"; command: "agent_message"; success: true }
 	| { id?: string; type: "response"; command: "abort"; success: true }
 	| {
 			id?: string;

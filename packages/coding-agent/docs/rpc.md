@@ -68,6 +68,8 @@ A successful `prompt` response means the prompt was accepted, queued, or handled
 
 Continue consuming [events](json.md) after that response. `agent_end` marks the end of one low-level agent run, but retries, overflow recovery, compaction, steering, or follow-up work can still follow. Wait for `agent_settled` when the client needs to know Pi will not continue automatically.
 
+Another agent driving the process (a parent agent, an overseer) sends its messages with [`agent_message`](rpc-commands.md#agent_message), not `prompt`/`steer`/`follow_up`: they reach the model as hidden `agent-channel` custom messages, wait behind the user's queued input, and never show up as user messages or in `queue_update`.
+
 Subscribe before sending a prompt to avoid missing a fast completion. `RpcClient.promptAndWait()` does this internally. If using separate `RpcClient` calls, install the event listener before `prompt()` and call `waitForIdle()` only while a run is active.
 
 ## Errors

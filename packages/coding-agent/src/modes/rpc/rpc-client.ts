@@ -225,6 +225,20 @@ export class RpcClient {
 	}
 
 	/**
+	 * phi agent channel: send a message from another agent (never shown to the user). Queued behind the
+	 * user's input; starts a turn when the session is idle. `deliverAs` defaults to "steer".
+	 */
+	async agentMessage(message: string, options?: { deliverAs?: "steer" | "followUp"; from?: string }): Promise<void> {
+		const response = await this.send({
+			type: "agent_message",
+			message,
+			deliverAs: options?.deliverAs,
+			from: options?.from,
+		});
+		this.getData(response);
+	}
+
+	/**
 	 * Abort current operation.
 	 */
 	async abort(): Promise<void> {

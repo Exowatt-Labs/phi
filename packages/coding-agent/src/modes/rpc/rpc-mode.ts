@@ -12,6 +12,7 @@
  */
 
 import * as crypto from "node:crypto";
+import { AGENT_CHANNEL_MESSAGE_TYPE } from "../../core/agent-channel.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type {
 	ExtensionUIContext,
@@ -452,6 +453,38 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					author: rpcInputAuthor(command.author),
 				});
 				return success(id, "follow_up", { disposition });
+			}
+
+			case "agent_message": {
+				if (typeof command.message !== "string" || command.message.trim() === "") {
+					return error(id, "agent_message", "agent_message needs a non-empty message");
+				}
+				const deliverAs = command.deliverAs ?? "steer";
+				if (deliverAs !== "steer" && deliverAs !== "followUp") {
+					return error(id, "agent_message", `agent_message deliverAs must be "steer" or "followUp"`);
+				}
+				const from = typeof command.from === "string" && command.from !== "" ? command.from : undefined;
+				// Queued (or the run started) synchronously; an idle-started run is not awaited, so this
+				// connection keeps taking commands while it runs. A later failure is reported like prompt's.
+				void session
+					.sendCustomMessage(
+						{
+							customType: AGENT_CHANNEL_MESSAGE_TYPE,
+							content: command.message,
+							display: false,
+							details: from ? { from } : {},
+						},
+						{ deliverAs, triggerTurn: true },
+					)
+					.catch((e: unknown) => {
+						output({
+							type: "extension_error",
+							extensionPath: "agent_message",
+							event: "agent_message",
+							error: e instanceof Error ? e.message : String(e),
+						});
+					});
+				return success(id, "agent_message");
 			}
 
 			case "abort": {

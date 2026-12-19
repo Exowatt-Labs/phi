@@ -97,6 +97,23 @@ Response:
 
 See [set_follow_up_mode](#set_follow_up_mode) for controlling how follow-up messages are processed.
 
+### agent_message
+
+phi: deliver a message from another agent (a parent agent, an overseer, a peer session). It goes over the agent channel, kept apart from the channel the user types into: an `agent-channel` custom message with `display: false`, never a user message. The model receives it; no user surface shows it, and it never enters the steering or follow-up lists of `queue_update` (so no Send now for it).
+
+```json
+{"type": "agent_message", "message": "Thread t1 finished: tests pass", "deliverAs": "steer", "from": "overseer"}
+```
+
+`deliverAs` is `"steer"` (default) or `"followUp"`; `from` (optional) is stored as the message's `details.from`. While a run is active the message is queued as a background message: the user's queued steers and follow-ups are always delivered first, and it never interrupts a step on its own. When the session is idle it starts a turn. If the user steers during a run that agent messages started, that steer interrupts the current step at once.
+
+Response:
+```json
+{"type": "response", "command": "agent_message", "success": true}
+```
+
+The response comes right after the message is queued or its run started, not when the run ends; a failure after that is reported as an `extension_error` record with `event: "agent_message"`. An empty `message` or another `deliverAs` value fails the command. An older phi answers `Unknown command: agent_message`; fall back to `steer`/`follow_up` there. `RpcClient.agentMessage(message, { deliverAs, from })` wraps this command.
+
 ### abort
 
 Abort the current operation and wait for the session to become idle before responding.
