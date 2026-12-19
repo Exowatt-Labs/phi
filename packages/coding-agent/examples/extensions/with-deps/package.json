@@ -1,7 +1,7 @@
 {
   "name": "pi-extension-with-deps",
   "private": true,
-  "version": "1.4.0-exo.55",
+  "version": "1.4.0-exo.56",
   "type": "module",
   "scripts": {
     "clean": "echo 'nothing to clean'",
