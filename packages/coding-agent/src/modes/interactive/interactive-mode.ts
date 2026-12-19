@@ -71,6 +71,7 @@ import {
 	getDocsPath,
 	VERSION,
 } from "../../config.ts";
+import { isAgentChannelCustomType, isAgentChannelText } from "../../core/agent-channel.ts";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
@@ -4225,7 +4226,8 @@ export class InteractiveMode {
 				break;
 			}
 			case "custom": {
-				if (message.display) {
+				// Agent-to-agent traffic is never drawn, even when an older session stored it with display: true.
+				if (message.display && !isAgentChannelCustomType(message.customType)) {
 					const renderer = this.session.extensionRunner.getMessageRenderer(message.customType);
 					const component = new CustomMessageComponent(
 						message,
@@ -4264,7 +4266,8 @@ export class InteractiveMode {
 				break;
 			case "user": {
 				const textContent = this.getUserMessageText(message);
-				if (textContent) {
+				// Agent traffic an older sender delivered as a user prompt is not the user's message.
+				if (textContent && !isAgentChannelText(textContent)) {
 					if (this.chatContainer.children.length > 0) {
 						this.chatContainer.addChild(new Spacer(1));
 					}
@@ -5317,7 +5320,9 @@ export class InteractiveMode {
 		}
 
 		// Messages queued during a compaction are not in the session's queues: the abort path sends them.
-		if (this.compactionQueuedMessages.length === 0 && (editorText || this.session.getSteeringMessages().length > 0)) {
+		// Queued agent traffic is not the user's to send now: only their own steers count.
+		const userSteering = () => this.session.getSteeringMessages().filter((text) => !isAgentChannelText(text));
+		if (this.compactionQueuedMessages.length === 0 && (editorText || userSteering().length > 0)) {
 			if (editorText) {
 				const typed = editorText;
 				editorText = "";
@@ -5335,7 +5340,7 @@ export class InteractiveMode {
 			this.updatePendingMessagesDisplay();
 			this.ui.requestRender();
 			// Not interrupted and nothing left to steer: the loop already took the steers.
-			if (interrupted || this.session.getSteeringMessages().length === 0) return;
+			if (interrupted || userSteering().length === 0) return;
 		}
 
 		// Take the queue first so the abort has nothing to hand back to the editor.
@@ -5553,13 +5558,15 @@ export class InteractiveMode {
 	 * Combines session queue and compaction queue.
 	 */
 	private getAllQueuedMessages(): { steering: string[]; followUp: string[] } {
+		// Agent traffic an older sender queued as user text is hidden like every agent message.
+		const isUserText = (text: string) => !isAgentChannelText(text);
 		return {
 			steering: [
-				...this.session.getSteeringMessages(),
+				...this.session.getSteeringMessages().filter(isUserText),
 				...this.compactionQueuedMessages.filter((msg) => msg.mode === "steer").map((msg) => msg.text),
 			],
 			followUp: [
-				...this.session.getFollowUpMessages(),
+				...this.session.getFollowUpMessages().filter(isUserText),
 				...this.compactionQueuedMessages.filter((msg) => msg.mode === "followUp").map((msg) => msg.text),
 			],
 		};
