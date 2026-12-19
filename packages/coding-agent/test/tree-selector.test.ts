@@ -806,4 +806,82 @@ describe("TreeSelectorComponent", () => {
 			expect(rendered).toContain("assistant: (aborted)");
 		});
 	});
+
+	// phi agent channel (2026-12-19): agent-to-agent traffic never shows in /tree, in any filter mode.
+	describe("TreeSelectorComponent agent traffic", () => {
+		const agentMail = (id: string, parentId: string, customType: string): SessionEntry => ({
+			type: "custom_message",
+			id,
+			parentId,
+			timestamp: new Date().toISOString(),
+			customType,
+			content: customType === "my-extension" ? "extension note" : `${customType} secret payload`,
+			display: true,
+		});
+		const entries = (): SessionEntry[] => [
+			userMessage("user-1", null, "hello"),
+			assistantMessage("asst-1", "user-1", "hi"),
+			agentMail("mail-1", "asst-1", "agent_mail"),
+			assistantMessage("asst-2", "mail-1", "got mail"),
+			userMessage("legacy-1", "asst-2", "[remote-overseer] 2 remote thread updates secret payload"),
+			agentMail("results-1", "legacy-1", "subagent-results"),
+			assistantMessage("asst-3", "results-1", "done"),
+			agentMail("other-1", "asst-3", "my-extension"),
+		];
+
+		test("hides agent-channel custom messages and legacy agent user messages in every mode and search", () => {
+			const modes = ["default", "no-tools", "user-only", "labeled-only", "all"] as const;
+			for (const mode of modes) {
+				const selector = new TreeSelectorComponent(
+					buildTree(entries()),
+					"other-1",
+					40,
+					() => {},
+					() => {},
+					undefined,
+					undefined,
+					mode,
+				);
+				const rendered = selector.getTreeList().render(200).map(stripVTControlCharacters).join("\n");
+				expect(rendered, mode).not.toContain("secret payload");
+				expect(rendered, mode).not.toContain("agent_mail");
+				expect(rendered, mode).not.toContain("subagent-results");
+				expect(rendered, mode).not.toContain("remote-overseer");
+			}
+
+			const all = new TreeSelectorComponent(
+				buildTree(entries()),
+				"other-1",
+				40,
+				() => {},
+				() => {},
+				undefined,
+				undefined,
+				"all",
+			);
+			// Non-agent custom messages still show in "all".
+			expect(all.getTreeList().render(200).map(stripVTControlCharacters).join("\n")).toContain("my-extension");
+			for (const ch of "secret") all.handleInput(ch);
+			const searched = all.getTreeList().render(200).map(stripVTControlCharacters).join("\n");
+			expect(searched).not.toContain("agent_mail");
+			expect(searched).not.toContain("remote-overseer");
+		});
+
+		test("navigates across hidden agent traffic and selects the nearest visible ancestor of a hidden leaf", () => {
+			const selector = new TreeSelectorComponent(
+				buildTree(entries().slice(0, 6)),
+				"results-1",
+				40,
+				() => {},
+				() => {},
+			);
+			const list = selector.getTreeList();
+			// Current leaf results-1 is hidden; its parent legacy-1 is hidden too, so asst-2 is selected.
+			expect(list.getSelectedNode()?.entry.id).toBe("asst-2");
+			selector.handleInput("\x1b[A");
+			expect(list.getSelectedNode()?.entry.id).toBe("asst-1");
+			selector.handleInput("\x1b[B");
+			expect(list.getSelectedNode()?.entry.id).toBe("asst-2");
+		});
+	});
 });

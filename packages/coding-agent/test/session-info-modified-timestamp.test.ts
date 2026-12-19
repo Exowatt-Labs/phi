@@ -81,3 +81,16 @@ describe("SessionInfo.modified", () => {
 		expect(s!.modified.getTime()).not.toBe(before.mtime.getTime());
 	});
 });
+
+describe("SessionInfo.firstMessage", () => {
+	it("skips legacy agent-text user prompts when choosing the /resume preview", async () => {
+		const filePath = join(tmpdir(), `pi-session-${Date.now()}-agent-preview.jsonl`);
+		createSessionFile(filePath);
+		const mgr = SessionManager.open(filePath);
+		mgr.appendMessage({ role: "user", content: "[remote-overseer] 2 remote thread updates", timestamp: Date.now() });
+		mgr.appendMessage({ role: "user", content: "real user question", timestamp: Date.now() });
+
+		const sessions = await SessionManager.list("/tmp", dirname(filePath));
+		expect(sessions.find((x) => x.path === filePath)?.firstMessage).toBe("real user question");
+	});
+});

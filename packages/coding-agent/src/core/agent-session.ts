@@ -6342,7 +6342,8 @@ export class AgentSession {
 			if (entry.message.role !== "user") continue;
 
 			const text = contentText(entry.message.content, "");
-			if (text) {
+			// Legacy agent traffic stored as a user prompt is not the user's message to fork from.
+			if (text && !isAgentChannelText(text)) {
 				result.push({ entryId: entry.id, text });
 			}
 		}

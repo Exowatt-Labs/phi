@@ -33,6 +33,7 @@ import { createInterface } from "readline";
 import { StringDecoder } from "string_decoder";
 import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { isAgentChannelText } from "./agent-channel.ts";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
@@ -1029,7 +1030,8 @@ async function buildSessionInfo(
 			if (!textContent) continue;
 
 			allMessages.push(textContent);
-			if (!firstMessage && message.role === "user") {
+			// Legacy agent traffic stored as a user prompt never becomes the /resume preview.
+			if (!firstMessage && message.role === "user" && !isAgentChannelText(textContent)) {
 				firstMessage = textContent;
 			}
 		}

@@ -356,4 +356,15 @@ describe("AgentSession agent channel", () => {
 
 		expect(getMessageText(getToolResult(harness, "wait")).startsWith(STEP_INTERRUPTED_MESSAGE)).toBe(true);
 	});
+
+	it("leaves legacy agent-text prompts out of the /fork message list", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		harness.setResponses([fauxAssistantMessage("one"), fauxAssistantMessage("two")]);
+
+		await harness.session.prompt("user question");
+		await harness.session.prompt("[message from your parent agent] check the logs");
+
+		expect(harness.session.getUserMessagesForForking().map((m) => m.text)).toEqual(["user question"]);
+	});
 });

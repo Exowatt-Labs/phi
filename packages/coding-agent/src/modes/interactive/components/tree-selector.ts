@@ -13,6 +13,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { isAgentChannelCustomType, isAgentTrafficMessage } from "../../../core/agent-channel.ts";
 import type { SessionTreeNode } from "../../../core/session-manager.ts";
 import { formatReadLineRange } from "../../../core/tools/render-utils.ts";
 import { theme } from "../theme/theme.ts";
@@ -341,6 +342,10 @@ class TreeList implements Component {
 		this.filteredNodes = this.flatNodes.filter((flatNode) => {
 			const entry = flatNode.node.entry;
 			if (entry.type === "usage") return false;
+			// Agent-to-agent traffic is never shown, in any filter mode (like usage entries; navigation
+			// falls back to the nearest visible ancestor when the current leaf is one of them).
+			if (entry.type === "custom_message" && isAgentChannelCustomType(entry.customType)) return false;
+			if (entry.type === "message" && isAgentTrafficMessage(entry.message)) return false;
 			const isCurrentLeaf = entry.id === this.currentLeafId;
 
 			// Skip assistant messages with only tool calls (no text) unless error/aborted
