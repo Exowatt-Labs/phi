@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import {
 	existsSync,
 	mkdirSync,
@@ -27,8 +27,21 @@ import { ENV_AGENT_DIR } from "../src/config.ts";
 const cliPath = resolve(__dirname, "../src/cli.ts");
 const sourceResolverUrl = pathToFileURL(resolve(__dirname, "../src/experimental/source-resolver.ts")).href;
 const subprocessTempDirs: string[] = [];
+const runningChildren = new Set<ChildProcess>();
 
-afterEach(() => {
+afterEach(async () => {
+	// A test that failed or timed out can leave its CLI child running; end it before its temp tree is
+	// removed, or its close handler snapshots a deleted directory and throws into the next test.
+	await Promise.all(
+		[...runningChildren].map(
+			(child) =>
+				new Promise<void>((resolveClosed) => {
+					child.once("close", () => resolveClosed());
+					child.kill("SIGKILL");
+				}),
+		),
+	);
+	runningChildren.clear();
 	for (const directory of subprocessTempDirs.splice(0)) {
 		rmSync(directory, { recursive: true, force: true });
 	}
@@ -84,8 +97,13 @@ async function runRealCli(options: {
 		child.stderr.on("data", (chunk: Buffer) => {
 			stderr += chunk.toString();
 		});
-		child.on("error", reject);
+		runningChildren.add(child);
+		child.on("error", (error) => {
+			runningChildren.delete(child);
+			reject(error);
+		});
 		child.on("close", (code) => {
+			runningChildren.delete(child);
 			resolvePromise({
 				code,
 				stdout,
@@ -445,19 +463,26 @@ describe("auth token command", () => {
 		});
 	});
 
-	test("subprocess handles help, missing, malformed, and OAuth stores without startup writes", async () => {
+	// One cold CLI start per test: six of them in one test overran its 30 s budget on loaded CI engines.
+	test("subprocess prints auth token help without startup writes", async () => {
 		const help = await runRealCli({ args: ["auth", "token", "--help"] });
 		expect(help).toMatchObject({ code: 0, stderr: "", filesUnchanged: true });
 		expect(help.stdout).toContain("Usage:\n  phi auth token [--json] [--force]");
+	});
 
+	test("subprocess prints auth help without startup writes", async () => {
 		const authHelp = await runRealCli({ args: ["auth", "--help"] });
 		expect(authHelp).toMatchObject({ code: 0, stderr: "", filesUnchanged: true });
 		expect(authHelp.stdout).toContain("phi auth token [--json] [--force]");
+	});
 
+	test("subprocess global help lists auth token", async () => {
 		const globalHelp = await runRealCli({ args: ["--help"] });
 		expect(globalHelp).toMatchObject({ code: 0, stderr: "" });
 		expect(globalHelp.stdout).toContain("phi auth token [options]");
+	});
 
+	test("subprocess reports a missing auth store without startup writes", async () => {
 		const missing = await runRealCli({ args: ["auth", "token"] });
 		expect(missing).toMatchObject({
 			code: 2,
@@ -465,7 +490,9 @@ describe("auth token command", () => {
 			stderr: "Error: no usable exowatt API key is configured\n",
 			filesUnchanged: true,
 		});
+	});
 
+	test("subprocess reports a malformed auth store without startup writes", async () => {
 		const malformed = await runRealCli({ args: ["auth", "token"], auth: "{not-json" });
 		expect(malformed).toMatchObject({
 			code: 3,
@@ -473,7 +500,9 @@ describe("auth token command", () => {
 			stderr: "Error: auth store is malformed or unreadable\n",
 			filesUnchanged: true,
 		});
+	});
 
+	test("subprocess refuses an OAuth-only store without startup writes", async () => {
 		const oauth = await runRealCli({
 			args: ["auth", "token"],
 			auth: JSON.stringify({ exowatt: { type: "oauth", access: "must-not-print", refresh: "must-not-print" } }),

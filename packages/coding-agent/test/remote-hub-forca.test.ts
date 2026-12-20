@@ -82,9 +82,11 @@ sock.on("data", (d) => {
 	while ((nl = buf.indexOf("\n")) >= 0) {
 		const m = JSON.parse(buf.slice(0, nl)); buf = buf.slice(nl + 1);
 		if (m.t !== "req") continue;
+		// Log the close before replying: the hub acks the app on this reply, and the test reads the log then.
+		if (m.op === "close") appendFileSync(process.env.FAKE_CLOSE_LOG, JSON.stringify(m.args) + "\n");
 		send({ t: "reply", re: m.id, ok: true, data: {} });
 		if (m.op === "prompt") { prompts.push(m.args.text); send({ t: "upsert", session: { ...base, name: "prompts:" + prompts.join("|") } }); }
-		if (m.op === "close") { appendFileSync(process.env.FAKE_CLOSE_LOG, JSON.stringify(m.args) + "\n"); setTimeout(() => process.exit(0), 20); }
+		if (m.op === "close") setTimeout(() => process.exit(0), 20);
 	}
 });
 if (headless) { process.stdin.resume(); process.stdin.on("end", () => process.exit(0)); }
