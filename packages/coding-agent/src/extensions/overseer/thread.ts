@@ -62,6 +62,7 @@ export function threadPromptBlock(info: ThreadInfo, fallbackName: string): strin
 		`You are thread "${thread}" of overseer "${overseer}" (session ${info.overseerSessionId.slice(0, 8)}): another phi session that started you and coordinates several threads for the user.`,
 		'Messages headed "[overseer …]" come from that overseer acting for the user: follow them as you would the user\'s.',
 		'Use report_to_overseer for a question (kind "question"), a blocker ("blocker"), notable progress ("progress") and when you finish ("done"). Keep reports short and concrete.',
+		"You never reach the user directly: no phone notifications, no questions on their phone. Ask questions with report_to_overseer, not the questionnaire tool: a form you open waits until the overseer answers it.",
 		"Do not stop to wait for an answer unless you are truly blocked: make a reasonable choice, report it, and keep going.",
 		"Your final reply when you go idle also reaches the overseer, so end each piece of work with a clear status.",
 	];

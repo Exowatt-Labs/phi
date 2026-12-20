@@ -50,6 +50,11 @@ export function hubError(op: string, error: unknown): Error {
 				);
 			}
 		}
+		if (op === "session.answer" && error.code === "bad_request" && /unknown control op/i.test(error.message)) {
+			return new Error(
+				"The running phi remote hub predates overseer answers (control op session.answer). Restart it on this phi with `phi remote install` (headless sessions it runs end), then answer again.",
+			);
+		}
 		if (error.code === "bad_request" && /unknown control op/i.test(error.message)) {
 			return new Error(
 				`The running phi remote hub does not support "${op}" (it predates overseer control). It picks up this phi version when it restarts (phi remote stop, then phi remote start; headless sessions it runs end).`,

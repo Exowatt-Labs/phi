@@ -5,7 +5,7 @@
  */
 
 import { basename } from "node:path";
-import type { SessionSummary, TranscriptItem } from "../../remote/protocol.ts";
+import type { PendingQuestion, SessionSummary, TranscriptItem } from "../../remote/protocol.ts";
 import { modelLabel } from "./model.ts";
 import type { OverseerEvent, ThreadRecord } from "./types.ts";
 
@@ -260,7 +260,59 @@ export function lastAssistantModel(items: readonly TranscriptItem[]): string | u
 	return undefined;
 }
 
-const KIND_ORDER: Record<OverseerEvent["kind"], number> = { error: 0, stalled: 1, exited: 2, idle: 3, heartbeat: 4 };
+/** `question` event summary: `k3 · select`. */
+export function questionSummary(question: PendingQuestion): string {
+	const count = question.questions.length;
+	return `${question.id} · ${question.kind}${count > 1 ? ` · ${count} questions` : ""}`;
+}
+
+/** What one question takes, in the words of the `answer` action. */
+function answerRule(question: PendingQuestion, item: PendingQuestion["questions"][number]): string {
+	if (question.kind === "input" || item.options.length === 0) return 'typed text only: {other:"<text>"}';
+	if (question.kind !== "questionnaire") return "pick exactly one label";
+	if (item.multiSelect) return `pick any number of labels${item.allowOther ? ", and/or typed text in other" : ""}`;
+	return `pick one label${item.allowOther ? ", or typed text in other instead" : ""}`;
+}
+
+/**
+ * The body of a `question` event: each question with its options and rules, then the exact `answer`
+ * call (an example with the first option) and how to cancel.
+ */
+export function formatQuestion(threadName: string, question: PendingQuestion, now: number): string {
+	const lines: string[] = [];
+	const asked = `asked ${formatAge(now - question.askedAt)} ago`;
+	const expires = question.expiresAt ? ` · closes unanswered in ${formatAge(question.expiresAt - now)}` : "";
+	lines.push(`${question.title ? `"${oneLine(question.title, 200)}" · ` : ""}${asked}${expires}`);
+	const many = question.questions.length > 1;
+	question.questions.forEach((item, index) => {
+		lines.push(`${many ? `${index + 1}. ` : ""}[${oneLine(item.header, 24)}] ${clip(item.question.trim(), 1000)}`);
+		for (const option of item.options) {
+			const description = option.description ? `: ${oneLine(option.description, 160)}` : "";
+			lines.push(`   - ${JSON.stringify(option.label)}${description}`);
+		}
+		lines.push(`   (${answerRule(question, item)})`);
+	});
+	const example = question.questions.map((item) =>
+		question.kind === "input" || item.options.length === 0
+			? '{other:"<text>"}'
+			: `{selected:[${JSON.stringify(item.options[0].label)}]}`,
+	);
+	const target = JSON.stringify(threadName);
+	const id = JSON.stringify(question.id);
+	lines.push(
+		`Answer: overseer {action:"answer", target:${target}, questionId:${id}, answers:[${example.join(", ")}]}${many ? " (one entry per question, in order; {} skips one)" : ""}. Cancel: overseer {action:"answer", target:${target}, questionId:${id}, cancel:true}.`,
+	);
+	return lines.join("\n");
+}
+
+const KIND_ORDER: Record<OverseerEvent["kind"], number> = {
+	question: 0,
+	error: 1,
+	stalled: 2,
+	exited: 3,
+	idle: 4,
+	heartbeat: 5,
+};
 
 /** Content of one batched `overseer_event` message. */
 export function formatEvents(events: readonly OverseerEvent[]): string {
@@ -277,6 +329,11 @@ export function formatEvents(events: readonly OverseerEvent[]): string {
 	if (heartbeat) {
 		if (sorted.length > 0) lines.push(`── heartbeat${heartbeat.summary ? ` · ${heartbeat.summary}` : ""}`);
 		if (heartbeat.text) lines.push(heartbeat.text);
+	}
+	if (sorted.some((event) => event.kind === "question")) {
+		lines.push(
+			"A thread question waits for you, not the user: answer it with the answer call above (the thread continues at once), or cancel it. Ask your user only when the decision is really theirs.",
+		);
 	}
 	lines.push(
 		'Reply with overseer {action:"send", target:"<thread>", message}; inspect with overseer {action:"read", target:"<thread>"}. These are thread reports, not user messages.',

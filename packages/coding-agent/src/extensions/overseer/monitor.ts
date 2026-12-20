@@ -3,10 +3,14 @@
  * request every 15 s), detect per-thread transitions and wake the overseer with ONE batched
  * `overseer_event` message per ~3 s window.
  *
+ * - question: a thread of this overseer waits on a new question (`summary.questions`: the
+ *   questionnaire form, an extension dialog), once per question, whatever `watch` says; threads
+ *   never reach the user's phone, so the overseer answers (`answer` action);
  * - idle: working → idle (or a turn finished between two polls), with the last reply (≤ 1,500
  *   chars), when `watch.onIdle`;
  * - error: `summary.lastError` appeared (once per distinct error);
- * - stalled: working and `lastActivityAt` unchanged for `stallMinutes` (once per stall);
+ * - stalled: working and `lastActivityAt` unchanged for `stallMinutes` (once per stall), unless it
+ *   waits on a question;
  * - exited: registered before, gone from the hub now, and its process is gone;
  * - heartbeat: a board digest every `heartbeatMinutes` while any thread works (opt-in).
  *
@@ -20,14 +24,16 @@ import {
 	clip,
 	formatAge,
 	formatBoard,
+	formatQuestion,
 	IDLE_REPLY_LIMIT,
 	lastAssistantModel,
 	lastAssistantText,
+	questionSummary,
 	toolActivityText,
 } from "./format.ts";
 import { modelLabel } from "./model.ts";
 import { applySummary, type ThreadRegistry } from "./registry.ts";
-import type { OverseerEvent, ThreadRecord } from "./types.ts";
+import { type OverseerEvent, questionKey, type ThreadRecord } from "./types.ts";
 
 export const POLL_MS = 15_000;
 export const COALESCE_MS = 3_000;
@@ -132,12 +138,36 @@ export class ThreadMonitor {
 		const events: OverseerEvent[] = [];
 		for (const record of registry.active()) {
 			const summary = this.live.get(record.sessionId);
+			// Only this overseer's own threads: an adopted session that is no thread (or another
+			// overseer's) still asks its user (or that overseer).
+			if (summary?.overseer?.sessionId === registry.overseerSessionId) {
+				events.push(...this.observeQuestions(record, summary, now));
+			}
 			const event = summary ? await this.observeLive(record, summary, now) : this.observeMissing(record, now);
 			if (event) events.push(event);
 		}
 		const heartbeat = this.heartbeat(registry, now);
 		if (heartbeat) events.push(heartbeat);
 		return events;
+	}
+
+	/** One `question` event per pending question not reported before; the record keeps the pending ones. */
+	private observeQuestions(record: ThreadRecord, summary: SessionSummary, now: number): OverseerEvent[] {
+		const pending = summary.questions ?? [];
+		const reported = new Set(record.notifiedQuestions ?? []);
+		if (pending.length > 0) record.notifiedQuestions = pending.map(questionKey);
+		else delete record.notifiedQuestions;
+		return pending
+			.filter((question) => !reported.has(questionKey(question)))
+			.map((question) => ({
+				kind: "question",
+				thread: record.name,
+				sessionId: record.sessionId,
+				at: now,
+				summary: questionSummary(question),
+				text: formatQuestion(record.name, question, now),
+				question,
+			}));
 	}
 
 	private observeMissing(record: ThreadRecord, now: number): OverseerEvent | undefined {
@@ -197,7 +227,8 @@ export class ThreadMonitor {
 
 		if (summary.status === "working") {
 			delete record.awaitingReplySince;
-			if (record.watch.stallMinutes > 0) {
+			// Waiting on a question is not a stall: the question was reported (or is its user's).
+			if (record.watch.stallMinutes > 0 && !summary.questions?.length) {
 				const quiet = now - summary.lastActivityAt;
 				if (quiet >= record.watch.stallMinutes * 60_000 && record.notifiedStallAt !== summary.lastActivityAt) {
 					record.notifiedStallAt = summary.lastActivityAt;
@@ -290,9 +321,14 @@ export class ThreadMonitor {
 		if (this.flushTimer) clearTimeout(this.flushTimer);
 		this.flushTimer = undefined;
 		if (this.disposed || this.pending.length === 0) return;
-		// One event per thread and kind: the latest wins.
+		// One event per thread and kind (per question for questions): the latest wins.
 		const byKey = new Map<string, OverseerEvent>();
-		for (const event of this.pending) byKey.set(`${event.kind}\u0000${event.thread}`, event);
+		for (const event of this.pending) {
+			byKey.set(
+				`${event.kind}\u0000${event.thread}\u0000${event.question ? questionKey(event.question) : ""}`,
+				event,
+			);
+		}
 		this.pending = [];
 		try {
 			this.host.wake([...byKey.values()]);

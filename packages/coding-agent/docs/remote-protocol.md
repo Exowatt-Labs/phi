@@ -191,6 +191,11 @@ place, an unknown id appends.
   of the final assistant text (or the error). Custom payload: `{ "hubId": "...", "sessionId": "..." }`.
   `apns-push-type: alert`, `apns-topic: <bundleId>`, `env` picks `api.sandbox.push.apple.com` vs
   `api.push.apple.com` (TestFlight builds are `production`).
+- Only top-level sessions push: never a subagent session (`kind: "subagent"`) and never an
+  overseer's thread, at any depth (a session whose `overseer.sessionId` names another session; see
+  "Overseer threads and last error"). That covers the idle push and the question push below. The
+  hub checks it when the push would go out, so a thread whose `overseer` field arrives after the
+  turn ended or the question was asked stays silent too.
 - APNs `410`/`BadDeviceToken` → drop that device's push registration.
 
 ## Headless sessions (`session.spawn`)
@@ -533,6 +538,10 @@ type SessionSummary = {
 Neither changes any frame or any other field. Sessions started by an overseer may be interactive or
 headless; `kind` keeps its meaning. See "Local control for agents (overseer)" in
 [phi remote](remote.md).
+
+A session with `overseer` set (to another session's id) is a thread: it never reaches the user. The
+hub sends no push for it (see "Push notifications"), and its questions are its overseer's to answer
+(see "Questions"). An app should not count a thread's `questions` as waiting on the user.
 
 ## Session history (v1 addition)
 
@@ -1048,11 +1057,18 @@ with status `ok`, live and stored alike.
   - Cancel: undefined / false, as Esc in the terminal.
 - The question leaves `questions` the moment it is answered (either side), cancelled, aborted (the
   run was stopped) or timed out (`expiresAt`). An answer that lost the race gets `not_found`.
-- Push: when a session asks a new question, the hub sends one push
+- Push: when a top-level session asks a new question, the hub sends one push
   (`"<session name> needs your answer"`; body: the title, else the question, plus a confirm's
   message, or "Release plan (3 questions)") after the usual debounce, unless
   it was already answered or a device has that session in focus. Subagent sessions never carry
   `questions`; `session.answer` on them is `bad_request`.
+- Threads: an overseer's thread (`overseer` set) sends no question push. It still lists
+  `questions`, and the phone can still answer one when the user opens that thread, but its overseer
+  is who answers: the overseer polls `sessions.list`, gets one `[overseer]` question update per new
+  question, and answers with the hub control op `session.answer` (`sessionId`, `questionId`,
+  `answers?`, `cancel?`; same checks, reply `{}`). A headless thread never lists a question: its
+  dialogs are cancelled at once (as in any headless session not spawned from the phone) and it is not
+  offered the `questionnaire` tool, so it asks its overseer with `report_to_overseer`.
 - Questions with more than 100 options, duplicate option labels or more than 30 questions stay
   terminal-only (never listed).
 

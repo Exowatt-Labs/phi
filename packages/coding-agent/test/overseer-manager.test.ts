@@ -19,7 +19,7 @@ import {
 	type ThreadRecord,
 } from "../src/extensions/overseer/types.ts";
 import { HubControlError } from "../src/remote/hub/control.ts";
-import type { SessionSummary } from "../src/remote/protocol.ts";
+import type { PendingQuestion, SessionSummary } from "../src/remote/protocol.ts";
 import { FakeHub, fakeRunner, type Mounted, mountOverseer, summary, testDeps } from "./overseer-helpers.ts";
 
 const OVERSEER = "0190aaaa-0000-7000-8000-00000000beef";
@@ -529,6 +529,112 @@ describe("overseer thread control", () => {
 		).rejects.toThrow(/has no fast mode/);
 		expect(stored()[0]).toMatchObject({ model: "anthropic/claude-opus-5-5", thinking: "high" });
 		expect(stored()[0]).not.toHaveProperty("fast");
+	});
+
+	describe("answer", () => {
+		const form: PendingQuestion = {
+			id: "k3",
+			kind: "questionnaire",
+			askedAt: 1,
+			questions: [
+				{
+					question: "Region?",
+					header: "Region",
+					options: [{ label: "us-east-1" }, { label: "eu-west-1" }],
+					multiSelect: false,
+					allowOther: true,
+				},
+				{ question: "Notes?", header: "Notes", options: [], multiSelect: false, allowOther: true },
+			],
+		};
+		const asking = () => [
+			summary({ sessionId: THREAD_ID, status: "working", overseer: { ...MINE, thread: "api" }, questions: [form] }),
+		];
+
+		it("answers and cancels a question a thread waits on through the hub's session.answer", async () => {
+			const { hub, m } = await withThreads([record("api", THREAD_ID)], asking());
+			const answered = await m.call({
+				action: "answer",
+				target: "api",
+				questionId: "k3",
+				answers: [{ selected: ["us-east-1"] }, {}],
+			});
+			expect(hub.ops("session.answer")).toEqual([
+				{
+					op: "session.answer",
+					sessionId: THREAD_ID,
+					questionId: "k3",
+					answers: [{ selected: ["us-east-1"] }, null],
+				},
+			]);
+			expect(answered.text).toBe(
+				'Answered question k3 of "api"; it continues. Its next update arrives as an [overseer] message.',
+			);
+			expect(answered.details).toEqual({
+				action: "answer",
+				sessionId: THREAD_ID,
+				questionId: "k3",
+				kind: "questionnaire",
+				cancel: false,
+			});
+			await m.call({ action: "answer", target: "api", questionId: "k3", answers: [{}, { other: "ship it" }] });
+			expect(hub.ops("session.answer")[1]).toMatchObject({ answers: [null, { selected: [], other: "ship it" }] });
+			const cancelled = await m.call({ action: "answer", target: "api", questionId: "k3", cancel: true });
+			expect(hub.ops("session.answer")[2]).toEqual({
+				op: "session.answer",
+				sessionId: THREAD_ID,
+				questionId: "k3",
+				cancel: true,
+			});
+			expect(cancelled.text).toContain('Cancelled question k3 of "api"');
+		});
+
+		it("checks the question before calling the hub", async () => {
+			const { hub, m } = await withThreads([record("api", THREAD_ID), record("gone", OTHER_THREAD_ID)], asking());
+			await expect(m.call({ action: "answer", target: "api", answers: [] })).rejects.toThrow(
+				'action "answer" needs "questionId".',
+			);
+			await expect(m.call({ action: "answer", target: "api", questionId: "k3" })).rejects.toThrow(
+				'answer needs "answers" (one entry per question, in order) or cancel: true.',
+			);
+			await expect(m.call({ action: "answer", target: "api", questionId: "k9", cancel: true })).rejects.toThrow(
+				'Question "k9" is not waiting in "api" (answered in its terminal, cancelled, timed out, or the thread restarted). Waiting now: k3 (questionnaire).',
+			);
+			await expect(m.call({ action: "answer", target: "gone", questionId: "k3", cancel: true })).rejects.toThrow(
+				'"gone" is not live; a question it asked ended with it.',
+			);
+			expect(hub.ops("session.answer")).toEqual([]);
+		});
+
+		it("explains a hub too old for answers and passes the thread's refusal on", async () => {
+			const { hub, m } = await withThreads([record("api", THREAD_ID)], asking());
+			hub.handlers["session.answer"] = () => {
+				throw new HubControlError("bad_request", "unknown control op: session.answer");
+			};
+			await expect(m.call({ action: "answer", target: "api", questionId: "k3", cancel: true })).rejects.toThrow(
+				"The running phi remote hub predates overseer answers (control op session.answer). Restart it on this phi with `phi remote install` (headless sessions it runs end), then answer again.",
+			);
+			hub.handlers["session.answer"] = () => {
+				throw new HubControlError("bad_request", 'answer 1: "us-west-9" is not one of the options');
+			};
+			await expect(
+				m.call({ action: "answer", target: "api", questionId: "k3", answers: [{ selected: ["us-west-9"] }] }),
+			).rejects.toThrow('hub session.answer: bad_request: answer 1: "us-west-9" is not one of the options');
+		});
+
+		it("wakes the overseer with a thread's question as a steer, with the answer call", async () => {
+			const { m } = await withThreads([record("api", THREAD_ID, { lastStatus: "working" })], asking());
+			// session_start polls once; the batch goes out after the coalescing window.
+			await new Promise((resolve) => setTimeout(resolve, 3_200));
+			expect(m.sent).toHaveLength(1);
+			expect(m.sent[0].options).toEqual({ deliverAs: "steer", triggerTurn: true });
+			const content = String(m.sent[0].message.content);
+			expect(content).toContain("── api · question · k3 · questionnaire · 2 questions");
+			expect(content).toContain(
+				'Answer: overseer {action:"answer", target:"api", questionId:"k3", answers:[{selected:["us-east-1"]}, {other:"<text>"}]}',
+			);
+			expect(stored()[0].notifiedQuestions).toEqual(["k3@1"]);
+		}, 10_000);
 	});
 
 	it("keeps the label of the model a running turn started on when the model is switched", async () => {

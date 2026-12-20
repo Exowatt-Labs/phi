@@ -1847,24 +1847,11 @@ export class Hub {
 			case "session.answer": {
 				const sid = this.requireSession(client, t, id, f);
 				if (!sid) return;
-				const questionId = str(f.questionId);
-				const answers = f.answers;
-				if (
-					!questionId ||
-					(answers !== undefined && answers !== null && !Array.isArray(answers)) ||
-					(f.cancel !== undefined && typeof f.cancel !== "boolean")
-				) {
+				const args = answerArgs(f);
+				if (!args) {
 					this.fail(client, t, id, { code: "bad_request", message: "invalid answer" });
 					return;
 				}
-				// The session checks the answers against the question (option labels, one vs. several).
-				const args = {
-					questionId,
-					...(Array.isArray(answers)
-						? { answers: answers.slice(0, MAX_QUESTIONS) as Array<QuestionAnswer | null> }
-						: {}),
-					...(f.cancel === true ? { cancel: true as const } : {}),
-				};
 				this.forward(client, t, id, sid, { op: "answer", args }, () => this.sendAck(client, id));
 				return;
 			}
@@ -2997,7 +2984,7 @@ export class Hub {
 		for (const entry of this.sessions.values()) {
 			const summary = entry.summary;
 			const overseer = summary.overseer?.sessionId;
-			if (!overseer || summary.kind === "subagent" || overseer === summary.sessionId) continue;
+			if (!overseer || !isOverseenThread(summary)) continue;
 			const list = map.get(overseer);
 			if (list) list.push(summary);
 			else map.set(overseer, [summary]);
@@ -3009,12 +2996,7 @@ export class Hub {
 		const out: SessionSummary[] = [];
 		for (const entry of this.sessions.values()) {
 			const summary = entry.summary;
-			if (
-				summary.overseer?.sessionId === overseerSessionId &&
-				summary.kind !== "subagent" &&
-				summary.sessionId !== overseerSessionId
-			)
-				out.push(summary);
+			if (summary.overseer?.sessionId === overseerSessionId && isOverseenThread(summary)) out.push(summary);
 		}
 		return out;
 	}
@@ -4233,7 +4215,8 @@ export class Hub {
 	private setStatus(entry: SessionEntry, status: SessionStatus): void {
 		const previous = entry.status;
 		entry.status = status;
-		// Subagent threads never push: their parent's turn is what the user waits on.
+		// Subagent threads never push: their parent's turn is what the user waits on. Overseer threads
+		// do not either; `schedulePush` and the notify methods check that, since the link can come late.
 		if (entry.summary.kind === "subagent") return;
 		if (status === "working") {
 			if (entry.pushTimer) clearTimeout(entry.pushTimer);
@@ -4283,6 +4266,8 @@ export class Hub {
 		// resend of a send now whose brief idle landed after its reply) should not buzz the phone, and
 		// the final assistant item may land just after the state.
 		if (entry.pushTimer) clearTimeout(entry.pushTimer);
+		entry.pushTimer = undefined;
+		if (!pushesToUser(entry.summary)) return;
 		entry.pushTimer = setTimeout(() => {
 			entry.pushTimer = undefined;
 			if (this.sessions.get(entry.summary.sessionId) === entry && entry.status === "idle") {
@@ -4296,11 +4281,12 @@ export class Hub {
 	/**
 	 * A question the session had not asked before buzzes the phone ("needs your answer"), once per
 	 * question id, after the push debounce if it is still waiting (answered in the terminal at once:
-	 * no push). Subagent threads never push.
+	 * no push). Subagent and overseer threads never push: an overseer thread's questions go to its
+	 * overseer (its monitor wakes it with a `question` event, extensions/overseer/monitor.ts).
 	 */
 	private noteQuestions(entry: SessionEntry): void {
 		const questions = entry.summary.questions;
-		if (!questions || entry.summary.kind === "subagent") return;
+		if (!questions || !pushesToUser(entry.summary)) return;
 		const asked = entry.askedIds ?? new Set<string>();
 		entry.askedIds = asked;
 		const fresh = questions.filter((question) => !asked.has(question.id));
@@ -4322,7 +4308,8 @@ export class Hub {
 	}
 
 	private async notifyQuestion(entry: SessionEntry, question: PendingQuestion): Promise<void> {
-		if (!this.pushEnabled()) return;
+		// Decided again now: the overseer link may have arrived after the question.
+		if (!this.pushEnabled() || !pushesToUser(entry.summary)) return;
 		const sessionId = entry.summary.sessionId;
 		const first = question.questions[0];
 		// What the phone's card leads with: a questionnaire's or confirm's title, else the question; a
@@ -4348,7 +4335,7 @@ export class Hub {
 	}
 
 	private async notifyIdle(entry: SessionEntry): Promise<void> {
-		if (!this.pushEnabled()) return;
+		if (!this.pushEnabled() || !pushesToUser(entry.summary)) return;
 		const sessionId = entry.summary.sessionId;
 		const last = entry.lastAssistant;
 		if (last?.error === "aborted") return; // aborted (e.g. Esc in the terminal): never pushes
@@ -4405,6 +4392,7 @@ export class Hub {
 				case "session.setModel":
 				case "session.setThinking":
 				case "session.setServiceTier":
+				case "session.answer":
 				case "session.close":
 				case "session.snapshot":
 				case "session.history":
@@ -4523,6 +4511,12 @@ export class Hub {
 				return forward({ op: "setServiceTier", args: { tier: f.tier } }, (data) =>
 					reply.ok(serviceTierData(data) ?? {}),
 				);
+			}
+			case "session.answer": {
+				// An overseer answering its thread's question, exactly as the phone would.
+				const args = answerArgs(f);
+				if (!args) return bad("questionId is required; answers must be a list and cancel a boolean");
+				return forward({ op: "answer", args }, () => reply.ok({}));
 			}
 			case "session.snapshot": {
 				const limit = limitArg(f.limit);
@@ -4855,6 +4849,48 @@ function overseerLink(value: unknown): SessionSummary["overseer"] {
 	const name = oneLine(value.name, 200);
 	const thread = oneLine(value.thread, 200);
 	return { sessionId, ...(name ? { name } : {}), ...(thread ? { thread } : {}) };
+}
+
+/**
+ * A thread of an overseer: a (non-subagent) session whose `summary.overseer` names another session.
+ * An overseer that is itself a thread counts, so this holds at any depth; a top-level overseer has
+ * no link and does not.
+ */
+export function isOverseenThread(summary: SessionSummary): boolean {
+	const overseer = summary.overseer?.sessionId;
+	return !!overseer && overseer !== summary.sessionId && summary.kind !== "subagent";
+}
+
+/**
+ * Whether the session's own idle and questions may push to the phone: only a top-level session
+ * (a plain one or an overseer). Subagent threads report to their parent, overseer threads to their
+ * overseer.
+ */
+function pushesToUser(summary: SessionSummary): boolean {
+	return summary.kind !== "subagent" && !isOverseenThread(summary);
+}
+
+/**
+ * `session.answer` arguments (app frame and control op), undefined when malformed. The session checks
+ * the answers against the question (option labels, one vs. several).
+ */
+function answerArgs(
+	f: Record<string, unknown>,
+): { questionId: string; answers?: Array<QuestionAnswer | null>; cancel?: true } | undefined {
+	const questionId = str(f.questionId);
+	const answers = f.answers;
+	if (
+		!questionId ||
+		(answers !== undefined && answers !== null && !Array.isArray(answers)) ||
+		(f.cancel !== undefined && typeof f.cancel !== "boolean")
+	) {
+		return undefined;
+	}
+	return {
+		questionId,
+		...(Array.isArray(answers) ? { answers: answers.slice(0, MAX_QUESTIONS) as Array<QuestionAnswer | null> } : {}),
+		...(f.cancel === true ? { cancel: true as const } : {}),
+	};
 }
 
 /** Control-wire `env` (`session.spawn` / `session.resume`): absent, or an object filtered to thread variables. */

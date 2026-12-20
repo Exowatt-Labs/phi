@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
 	formatAge,
 	formatEvents,
+	formatQuestion,
 	formatTranscript,
+	questionSummary,
 	shortIds,
 	table,
 	toolActivityText,
@@ -22,6 +24,7 @@ import {
 } from "../src/extensions/overseer/model.ts";
 import { resolveTarget, ThreadRegistry } from "../src/extensions/overseer/registry.ts";
 import { DEFAULT_WATCH, type ThreadRecord } from "../src/extensions/overseer/types.ts";
+import type { PendingQuestion } from "../src/remote/protocol.ts";
 import { fakeModels } from "./overseer-helpers.ts";
 
 const models = fakeModels([
@@ -263,5 +266,101 @@ describe("overseer text formatting", () => {
 				{ kind: "heartbeat", thread: "", at: 1, summary: "2 threads (1 working)", text: "BOARD" },
 			]).split("\n")[0],
 		).toBe("[overseer] heartbeat · 2 threads (1 working)");
+	});
+
+	it("formats a thread question with its options, rules and the exact answer call", () => {
+		const form: PendingQuestion = {
+			id: "k3",
+			kind: "questionnaire",
+			title: "Deploy plan",
+			askedAt: 0,
+			expiresAt: 10 * 60_000,
+			questions: [
+				{
+					question: "Which region?",
+					header: "Region",
+					options: [{ label: "us-east-1", description: "closest to the API" }, { label: "eu-west-1" }],
+					multiSelect: false,
+					allowOther: true,
+				},
+				{
+					question: "Which checks?",
+					header: "Checks",
+					options: [{ label: "lint" }, { label: "e2e" }],
+					multiSelect: true,
+					allowOther: false,
+				},
+			],
+		};
+		expect(questionSummary(form)).toBe("k3 · questionnaire · 2 questions");
+		expect(formatQuestion("api", form, 2 * 60_000).split("\n")).toEqual([
+			'"Deploy plan" · asked 2m ago · closes unanswered in 8m',
+			"1. [Region] Which region?",
+			'   - "us-east-1": closest to the API',
+			'   - "eu-west-1"',
+			"   (pick one label, or typed text in other instead)",
+			"2. [Checks] Which checks?",
+			'   - "lint"',
+			'   - "e2e"',
+			"   (pick any number of labels)",
+			'Answer: overseer {action:"answer", target:"api", questionId:"k3", answers:[{selected:["us-east-1"]}, {selected:["lint"]}]} (one entry per question, in order; {} skips one). Cancel: overseer {action:"answer", target:"api", questionId:"k3", cancel:true}.',
+		]);
+
+		const confirm: PendingQuestion = {
+			id: "k1",
+			kind: "confirm",
+			askedAt: 0,
+			questions: [
+				{
+					question: "Overwrite config.json?",
+					header: "Confirm",
+					options: [{ label: "Yes" }, { label: "No" }],
+					multiSelect: false,
+					allowOther: false,
+				},
+			],
+		};
+		const input: PendingQuestion = {
+			id: "k2",
+			kind: "input",
+			askedAt: 0,
+			questions: [{ question: "Branch name", header: "Answer", options: [], multiSelect: false, allowOther: true }],
+		};
+		const text = formatEvents([
+			{ kind: "idle", thread: "docs", at: 1, summary: "turn finished", text: "Done." },
+			{
+				kind: "question",
+				thread: "api",
+				at: 2,
+				summary: questionSummary(confirm),
+				text: formatQuestion("api", confirm, 5000),
+			},
+			{
+				kind: "question",
+				thread: "web ui",
+				at: 3,
+				summary: questionSummary(input),
+				text: formatQuestion("web ui", input, 5000),
+			},
+		]);
+		expect(text.split("\n")).toEqual([
+			"[overseer] 3 thread updates",
+			"── api · question · k1 · confirm",
+			"asked 5s ago",
+			"[Confirm] Overwrite config.json?",
+			'   - "Yes"',
+			'   - "No"',
+			"   (pick exactly one label)",
+			'Answer: overseer {action:"answer", target:"api", questionId:"k1", answers:[{selected:["Yes"]}]}. Cancel: overseer {action:"answer", target:"api", questionId:"k1", cancel:true}.',
+			"── web ui · question · k2 · input",
+			"asked 5s ago",
+			"[Answer] Branch name",
+			'   (typed text only: {other:"<text>"})',
+			'Answer: overseer {action:"answer", target:"web ui", questionId:"k2", answers:[{other:"<text>"}]}. Cancel: overseer {action:"answer", target:"web ui", questionId:"k2", cancel:true}.',
+			"── docs · idle · turn finished",
+			"Done.",
+			"A thread question waits for you, not the user: answer it with the answer call above (the thread continues at once), or cancel it. Ask your user only when the decision is really theirs.",
+			'Reply with overseer {action:"send", target:"<thread>", message}; inspect with overseer {action:"read", target:"<thread>"}. These are thread reports, not user messages.',
+		]);
 	});
 });

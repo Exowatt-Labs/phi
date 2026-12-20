@@ -185,6 +185,8 @@ app about them (`welcome.host.features` includes `overseer`):
   `isOverseer`, so the phone can group them after the processes are gone.
 - The app starts an overseer as a headless session named `Overseer · <goal>` whose first prompt
   invokes the overseer skill; no extra hub op is involved.
+- Threads never reach you: the hub sends no push for them, and their questions go to their
+  overseer (see [Push notifications](#push-notifications)). The overseer pushes as any session does.
 
 The registry files are read-only to the hub. A file that does not parse is logged once in
 `hub.log`; its last good contents still count, and its board answers with an error until the
@@ -299,6 +301,7 @@ directory: the allowed roots (`--allow-root`) apply to the phone only.
 | `session.transcript` | `sessionId`, `before?`, `limit?` (default 120, at most 500) | `{ items, hasMore }` of any stored session, live or not. |
 | `session.resume` | `sessionId`, `prompt?`, `provider?`, `modelId?`, `thinkingLevel?`, `env?`, `serviceTier?` | `{ sessionId, cwd, pid?, cwdFallback? }`, once the session is live. |
 | `session.close` | `sessionId`, `overseer?` | `{}` |
+| `session.answer` | `sessionId`, `questionId`, `answers?` (one `{ selected, other? }` or `null` per question), `cancel?` | `{}` once the session took it; `not_found` when the question no longer waits, `bad_request` for an answer that does not fit it. |
 | `overseer.board` | `sessionId` (the overseer) | `{ sessionId, name?, threads }`: its threads, registry and live merged, as the app's `overseer.board` ([remote-protocol.md](remote-protocol.md), "Overseers"). `not_found` for an unknown overseer, `internal` for an unreadable registry file. |
 
 The `status`, `pair.create`, `devices.list`, `devices.revoke`, `push.test` and `shutdown` ops of the
@@ -361,6 +364,13 @@ checks this and forwards the close; the session checks it again against its own
 terminal it ran in stays open. Any other interactive close is `forbidden`. Subagent threads cannot be
 closed (`bad_request`).
 
+**`session.answer`** answers a question the session waits on (its `summary.questions`: the
+[`questionnaire`](questionnaire.md) form or an extension's select / confirm / input dialog), the
+same as the app's `session.answer`. The overseer's `answer` action uses it for its threads. `answers`
+has the same shape and checks as the app's; `cancel: true` closes the question like Esc in the
+terminal. A subagent thread does not take it (`bad_request`). A hub older than this phi answers
+`bad_request` `unknown control op: session.answer`.
+
 **Summary fields.** A session started with `PHI_OVERSEER_SESSION_ID` in its environment reports
 `overseer: { sessionId, name?, thread? }` (from `PHI_OVERSEER_SESSION_ID`, `PHI_OVERSEER_NAME`,
 `PHI_OVERSEER_THREAD`), so an overseer can find its threads again after a restart. Every session
@@ -408,12 +418,23 @@ is the start of the final reply, or the error. A push is not sent:
 
 - when the phone has that session open on screen;
 - when the run was aborted;
-- when push is not configured.
+- when push is not configured;
+- for a subagent thread;
+- for an overseer's thread, at any depth: a session whose `summary.overseer.sessionId` names
+  another session (it was started with `PHI_OVERSEER_SESSION_ID`).
 
 A session that asks you something and waits (the [`questionnaire`](questionnaire.md) form, or an
 extension's select / confirm / input dialog) sends one push titled "<session name> needs your
 answer", unless it was answered in the terminal within a second. The app answers it in place; the
 first answer, terminal or phone, wins.
+
+Only top-level sessions reach you: plain sessions and overseers. A thread's work reaches you through
+its overseer. The hub decides when it would send the push, so a thread whose overseer link arrives
+late stays silent too. A thread's question goes to its overseer instead: the overseer's monitor
+wakes it with an `[overseer]` question update, and it answers with the `answer` action (ctl
+`session.answer`). A headless thread never shows a dialog: its dialogs are cancelled at once and
+it has no `questionnaire` tool, so it asks with `report_to_overseer`. The app still shows a
+thread's question when you open that thread, but never counts it as waiting on you.
 
 If APNs reports that a device token is no longer valid, the hub drops that device's push
 registration. The app registers again the next time it opens.

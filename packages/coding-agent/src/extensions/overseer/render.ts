@@ -22,6 +22,25 @@ interface CallArgs {
 	backend?: string;
 	fast?: boolean;
 	all?: boolean;
+	questionId?: string;
+	answers?: Array<{ selected?: string[]; other?: string }>;
+	cancel?: boolean;
+}
+
+/** `answer` call preview: `k3 ← "Yes"`, `k3 ← cancel`. */
+function answerPreview(args: CallArgs): string | undefined {
+	if (args.action !== "answer") return undefined;
+	const picks = Array.isArray(args.answers)
+		? args.answers.map((answer) =>
+				[
+					...(Array.isArray(answer?.selected) ? answer.selected : []).map((label) => JSON.stringify(label)),
+					typeof answer?.other === "string" ? answer.other : undefined,
+				]
+					.filter(Boolean)
+					.join(" + "),
+			)
+		: [];
+	return `${args.questionId ?? "?"} ← ${args.cancel ? "cancel" : picks.join(" | ") || "-"}`;
 }
 
 export function renderOverseerCall(args: CallArgs, theme: Theme): Text {
@@ -33,7 +52,7 @@ export function renderOverseerCall(args: CallArgs, theme: Theme): Text {
 		.filter(Boolean)
 		.join(" · ");
 	let text = `${title}${action}${subject ? ` ${theme.fg("text", oneLine(subject, 40))}` : ""}${extras ? theme.fg("muted", `  ${extras}`) : ""}`;
-	const preview = args.prompt ?? args.message;
+	const preview = args.prompt ?? args.message ?? answerPreview(args);
 	if (preview) text += `\n  ${theme.fg("dim", oneLine(preview, 96))}`;
 	return new Text(text, 0, 0);
 }
@@ -64,6 +83,8 @@ export function renderOverseerEvent(
 		if (event.kind === "heartbeat") continue;
 		lines.push(`  ${event.thread} · ${event.kind}${event.summary ? ` · ${oneLine(event.summary, 100)}` : ""}`);
 		if (event.kind === "idle" && event.text) lines.push(`    ${oneLine(event.text, 110)}`);
+		const asked = event.kind === "question" ? event.question?.questions[0]?.question : undefined;
+		if (asked) lines.push(`    ${oneLine(asked, 110)}`);
 	}
 	return new Text(theme.fg("muted", lines.join("\n")), options.outputPad, 0);
 }

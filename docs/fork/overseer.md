@@ -6,9 +6,9 @@ phi remote app and the threads board), and a way to survive the manager's compac
 restart. The **overseer** feature lets the
 phi session you are talking to (the **overseer**) start other full phi sessions
 (**threads**) with a pinned model, thinking level and subagent model policy, then manage
-them: list, monitor, read, talk to, abort, re-model (including fast mode), close, resume and
-adopt. Threads run headless by default; tmux only when the caller asks for it. Threads
-report back with `report_to_overseer`. The `/overseer` skill holds the operating
+them: list, monitor, read, talk to, answer their questions, abort, re-model (including fast
+mode), close, resume and adopt. Threads run headless by default; tmux only when the caller asks
+for it. Threads report back with `report_to_overseer` and never reach the user directly. The `/overseer` skill holds the operating
 discipline; this page is the reference. For short tasks see [Subagents and
 watchdog](subagents.md); for messaging between independent sessions see [Agent
 messaging](agent-messaging.md).
@@ -42,16 +42,23 @@ overseer session                       phi remote hub (login service)          t
 - **Thread side.** The same extension, in a session started with
   `PHI_OVERSEER_SESSION_ID`, adds an `overseer_thread` system-prompt section (it is thread
   `<thread>` of overseer `<name>`; messages headed `[overseer …]` come from the overseer
-  acting for the user; report with `report_to_overseer`; do not stop to wait unless
-  blocked; its final reply also reaches the overseer; the subagent policy if one is set)
+  acting for the user; report with `report_to_overseer`; it never reaches the user directly,
+  so it asks the overseer with `report_to_overseer`, not the `questionnaire` tool; do not stop
+  to wait unless blocked; its final reply also reaches the overseer; the subagent policy if one
+  is set)
   and registers `report_to_overseer`. The session's remote bridge fills
   `SessionSummary.overseer` from the env, so the hub and the overseer can tell which
   sessions belong to whom.
+- **Threads never reach the user.** Only top-level sessions (plain sessions and overseers) do.
+  The hub sends no push for a thread at any depth (a session whose `summary.overseer.sessionId`
+  names another session) nor for a subagent; a thread's question goes to its overseer as a
+  `question` event (see [Thread questions](#thread-questions)). The user still sees every thread
+  on the phone and the threads board, and its work reaches them through the overseer.
 
 ## The `overseer` tool
 
 One tool, selected by `action`. `target` is a thread name (case-insensitive), a session ID,
-or a unique ID prefix. `send`, `abort`, `model`, `close`, `resume` and `watch` resolve only
+or a unique ID prefix. `send`, `abort`, `model`, `close`, `resume`, `watch` and `answer` resolve only
 threads in this overseer's registry (spawned or adopted; `resume` also closed ones);
 `read` falls back to any live hub session.
 
@@ -67,6 +74,7 @@ threads in this overseer's registry (spawned or adopted; `resume` also closed on
 | `resume` | `target`, `prompt?` | Resume a closed or exited thread, always headless, with its env and fast mode |
 | `adopt` | `target`, `name?`, `watch?` | Monitor a live hub session not in the registry |
 | `watch` | `target?` (default `"all"`), `watch?` | Change monitoring for one or all threads; without `watch`, show it |
+| `answer` | `target`, `questionId`, `answers?` or `cancel?` | Answer or cancel a question the thread waits on (see [Thread questions](#thread-questions)) |
 
 `spawn` details:
 
@@ -220,15 +228,17 @@ thread transitions:
 
 | Event | When |
 |---|---|
+| `question` | the thread waits on a new question (`summary.questions`); once per question, whatever `watch` says; only for sessions whose `summary.overseer.sessionId` is this overseer's |
 | `idle` | working → idle, or a turn that started and ended between polls; with the last reply (≤ 1,500 chars); only when `watch.onIdle`; not for an idle the overseer caused (`abort`, `close`) |
 | `error` | the thread's `lastError` appears (the last turn ended in an error); once per distinct error; not for a turn the overseer aborted or closed |
-| `stalled` | still working and `lastActivityAt` has not moved for `stallMinutes`; once per stall |
+| `stalled` | still working and `lastActivityAt` has not moved for `stallMinutes`; once per stall; not while it waits on a question |
 | `exited` | a thread that registered before left the hub and its process (pid) is gone |
 | `heartbeat` | a board digest every `heartbeatMinutes` (smallest across threads; opt-in) while any thread is working |
 
 Events within ~3 s are coalesced into **one** custom message (`customType:
-"overseer_event"`, `display: false`, delivered as a follow-up with `triggerTurn: true`; the
-latest event per thread and kind wins), so the overseer can end its turn and be woken when
+"overseer_event"`, `display: false`, delivered as a follow-up with `triggerTurn: true`, or as a
+steer when it holds a question; the latest event per thread and kind wins, and every question
+gets its own), so the overseer can end its turn and be woken when
 something needs it. It is agent-channel traffic: the overseer's model reads it, the overseer's
 user does not see it in the chat or on the phone (the board widget and `/threads` show thread
 state). Its content:
@@ -248,11 +258,49 @@ mid-turn does not relabel it. For a turn that started and ended between two poll
 that has changed since, the line shows the model ID stored on its reply, without a thinking
 level.
 
-Updates sort `error`, `stalled`, `exited`, `idle`; a heartbeat adds `── heartbeat · N
+Updates sort `question`, `error`, `stalled`, `exited`, `idle`; a heartbeat adds `── heartbeat · N
 threads (M working)` and the board (alone, the first line is `[overseer] heartbeat · …`).
 With a UI, the footer shows a status such as `threads 2 working · 1 idle` (or `threads N ·
 hub offline`); `/threads` prints the board, in the terminal and, as a `threads` note, on the phone
 and in ctl snapshots. In phi's own terminal UI the monitor also feeds the live board below.
+
+### Thread questions
+
+A thread can wait on a question: the `questionnaire` tool's form, or an extension's select /
+confirm / input dialog. The hub sends no push for it; the overseer answers it. The monitor sees
+it in the thread's `summary.questions` and raises one `question` event per new question, whatever
+`watch` says, so the batch is a steer (the overseer sees it after its current step). The record
+keeps the reported ones (`notifiedQuestions`, `<id>@<askedAt>`), so a restarted overseer does not
+repeat them. The event shows the title, each question with its options (labels quoted exactly),
+what it takes, and the exact call:
+
+```text
+[overseer] 1 thread update
+── api · question · k3 · select
+asked 12s ago
+[Choose] Which branch?
+   - "main"
+   - "dev"
+   (pick exactly one label)
+Answer: overseer {action:"answer", target:"api", questionId:"k3", answers:[{selected:["main"]}]}. Cancel: overseer {action:"answer", target:"api", questionId:"k3", cancel:true}.
+A thread question waits for you, not the user: answer it with the answer call above (the thread continues at once), or cancel it. Ask your user only when the decision is really theirs.
+Reply with overseer {action:"send", target:"<thread>", message}; inspect with overseer {action:"read", target:"<thread>"}. These are thread reports, not user messages.
+```
+
+`answer {target, questionId, answers}` sends ctl `session.answer`, as the phone answers.
+`answers` has one entry per question, in order: `{selected: ["<label>"]}` and/or
+`{other: "<text>"}`; `{}` skips one. `select` and `confirm` take exactly one label (`Yes` or
+`No` for confirm), `input` takes `{other}`. `cancel: true` closes it like Esc in the thread's
+terminal. The overseer first checks that the question still waits (`Waiting now: ...` otherwise);
+the thread rejects an answer it could not have given in its terminal, and the tool passes that
+error on. A hub older than this phi answers `unknown control op: session.answer`: restart it
+with `phi remote install`.
+
+Only tmux, adopted and other interactive threads show dialogs. A headless thread cancels every
+dialog at once (its hub answers `extension_ui_request` with a cancel) and is not offered the
+`questionnaire` tool, so it asks with `report_to_overseer` (kind `question`), which the overseer
+answers with `send`. Questions of an adopted session that is not this overseer's thread stay
+with that session's own user (or overseer).
 
 ## Terminal UI: threads board and thread banner
 
@@ -400,7 +448,8 @@ agent-mail note ends with `Reply with overseer {"action":"send","target":"<threa
 instead of an `agent_message` hint to that (possibly temporary) member. The receipt says `delivered` (overseer busy: seen after its current step;
 idle: starts its turn) or `Overseer not reachable (<reason>); your final reply will reach
 it when you go idle.` The overseer needs agent mail on. The thread does not wait for an
-answer unless blocked; the overseer answers with `send`.
+answer unless blocked; the overseer answers with `send`. This is how a thread asks: it never asks
+the user, and a form or dialog it does open waits for the overseer's `answer`.
 
 ## `phi remote ctl`
 
@@ -430,6 +479,7 @@ phi remote ctl '{"op":"session.close","sessionId":"<id>"}'   # headless; interac
 | `session.setThinking` | `sessionId`, `level` | `{}` |
 | `session.setServiceTier` | `sessionId`, `tier` (`fast` or `default`) | `{ serviceTier, fastSupported }` |
 | `session.close` | `sessionId`, `overseer?` | `{}` |
+| `session.answer` | `sessionId`, `questionId`, `answers?`, `cancel?` | `{}` once the thread took it; `not_found` when no longer pending |
 | `session.snapshot` | `sessionId`, `limit?` | `{ items, hasMore, state, summary }` |
 | `session.history` | `sessionId`, `before`, `limit?` | `{ items, hasMore }` (older live items) |
 | `session.transcript` | `sessionId`, `before?`, `limit?` | `{ items, hasMore }` (stored, live or not) |
@@ -459,7 +509,9 @@ fast mode).
 
 - **Same machine only.** The tool and the monitor talk to the local hub. On other hosts use
   `ssh <host> phi remote ctl '<op>'` against that host's hub; those threads are not in the
-  registry, are not monitored, and cannot `report_to_overseer` (agent mail is local).
+  registry, are not monitored, and cannot `report_to_overseer` (agent mail is local). Their hub
+  still sends no push for them (`ro` sets `PHI_OVERSEER_SESSION_ID`), but no `question` event
+  reaches this overseer either: answer with `ssh <host> phi remote ctl` `session.answer`.
 - `resume` brings a thread back **headless**, even if it started in tmux. It forgets the old
   tmux session name without killing it (the name may belong to a newer thread), removes launch
   files and clears the record's tmux/launcher fields.

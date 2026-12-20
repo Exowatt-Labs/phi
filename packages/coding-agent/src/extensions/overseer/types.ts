@@ -6,7 +6,7 @@
 
 import type { HubControlOp } from "../../remote/hub/frames.ts";
 import type { PhiInvocation } from "../../remote/hub/spawn.ts";
-import type { SessionStatus } from "../../remote/protocol.ts";
+import type { PendingQuestion, SessionStatus } from "../../remote/protocol.ts";
 
 export const OVERSEER_EVENT_TYPE = "overseer_event";
 export const OVERSEER_BOARD_ENTRY = "overseer-board";
@@ -31,6 +31,7 @@ export const ACTIONS = [
 	"resume",
 	"adopt",
 	"watch",
+	"answer",
 ] as const;
 export type OverseerAction = (typeof ACTIONS)[number];
 
@@ -104,6 +105,11 @@ export interface ThreadRecord {
 	notifiedError?: string;
 	notifiedStallAt?: number;
 	/**
+	 * Pending questions already reported (`questionKey`), only those still pending: a question wakes
+	 * the overseer once, also across its restarts.
+	 */
+	notifiedQuestions?: string[];
+	/**
 	 * `provider/id[:thinking]` the current turn started on, recorded when the turn is first seen
 	 * working (or when `model` switches a working thread); labels that turn's idle/error event, so a
 	 * mid-turn switch does not relabel it. Cleared once the thread is seen not working.
@@ -117,7 +123,7 @@ export interface ThreadRecord {
 	remote?: RemoteLocation;
 }
 
-export type OverseerEventKind = "idle" | "error" | "stalled" | "exited" | "heartbeat";
+export type OverseerEventKind = "question" | "idle" | "error" | "stalled" | "exited" | "heartbeat";
 
 export interface OverseerEvent {
 	kind: OverseerEventKind;
@@ -125,10 +131,23 @@ export interface OverseerEvent {
 	thread: string;
 	sessionId?: string;
 	at: number;
-	/** Body: last reply (idle), error text (error), board (heartbeat), detail line (stalled, exited). */
+	/**
+	 * Body: last reply (idle), error text (error), board (heartbeat), detail line (stalled, exited), the
+	 * question with its options and how to answer it (question).
+	 */
 	text?: string;
 	/** One-line summary shown after the header ("idle after 4m", "no activity for 16m"). */
 	summary?: string;
+	/** `question`: the pending question (its `id` is what `answer` takes as `questionId`). */
+	question?: PendingQuestion;
+}
+
+/**
+ * A pending question across thread restarts: ids (`k1`, `k2`, ...) restart with each process, so the
+ * id plus when it was asked.
+ */
+export function questionKey(question: Pick<PendingQuestion, "id" | "askedAt">): string {
+	return `${question.id}@${question.askedAt}`;
 }
 
 export interface OverseerEventDetails {

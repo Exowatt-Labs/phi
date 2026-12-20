@@ -84,6 +84,12 @@ export interface ActionResult {
 	details: Record<string, unknown>;
 }
 
+/** One answer of the `answer` action: checked option labels and/or typed text; `{}` skips a question. */
+export interface AnswerInput {
+	selected?: string[];
+	other?: string;
+}
+
 type Progress = (text: string) => void;
 
 /** Thread name: 1–64 printable chars, not starting with "-", not "all". */
@@ -352,7 +358,8 @@ export class OverseerManager {
 			// Agent channel: the overseer's model is woken, the user's chat never shows it (core hides the
 			// type anyway; display:false says so here).
 			{ customType: OVERSEER_EVENT_TYPE, content: formatEvents(events), display: false, details: { events } },
-			{ deliverAs: "followUp", triggerTurn: true },
+			// A thread waits on a question: seen after the overseer's current step, like a report_to_overseer.
+			{ deliverAs: events.some((event) => event.kind === "question") ? "steer" : "followUp", triggerTurn: true },
 		);
 	}
 
@@ -463,7 +470,7 @@ export class OverseerManager {
 						`Subagent policy: ${[subagentModels.default ? `default ${subagentModels.default}` : "", subagentModels.allow ? `allow ${subagentModels.allow.join(", ")}` : ""].filter(Boolean).join("; ")}.`,
 					]
 				: []),
-			`Watching: ${watchText(watch)}. [overseer] updates wake you when it goes idle, errors, stalls or exits — end your turn instead of polling.`,
+			`Watching: ${watchText(watch)}. [overseer] updates wake you when it asks a question, goes idle, errors, stalls or exits — end your turn instead of polling.`,
 			`Talk to it: overseer {action:"send", target:"${name}", message}. Inspect: overseer {action:"read", target:"${name}"}.`,
 		];
 		return { text: lines.join("\n"), details: { action: "spawn", thread: { ...record } } };
@@ -823,6 +830,57 @@ export class OverseerManager {
 		return {
 			text: `Aborted the current turn of "${record.name}". It is idle now; send it a message to continue.`,
 			details: { action: "abort", sessionId: record.sessionId },
+		};
+	}
+
+	/**
+	 * Answer (or cancel) a question a thread waits on (its `questionnaire` form or an extension dialog),
+	 * through the hub as the phone would (ctl `session.answer`): the thread continues as if answered in
+	 * its terminal. Threads never reach the user's phone, so this overseer is who answers them.
+	 */
+	async answer(
+		ctx: ExtensionContext,
+		target: string,
+		questionId: string,
+		answers: readonly AnswerInput[] | undefined,
+		cancel: boolean,
+	): Promise<ActionResult> {
+		const registry = this.registry(ctx);
+		const record = registry.resolve(target);
+		const id = questionId.trim();
+		if (!cancel && !answers?.length) {
+			throw new Error('answer needs "answers" (one entry per question, in order) or cancel: true.');
+		}
+		const summary = await this.liveSummary(record.sessionId);
+		if (!summary) throw new Error(`"${record.name}" is not live; a question it asked ended with it.`);
+		const pending = summary.questions ?? [];
+		const question = pending.find((candidate) => candidate.id === id);
+		if (!question) {
+			const waiting = pending.map((candidate) => `${candidate.id} (${candidate.kind})`).join(", ");
+			throw new Error(
+				`Question "${id}" is not waiting in "${record.name}" (answered in its terminal, cancelled, timed out, or the thread restarted). ${waiting ? `Waiting now: ${waiting}.` : "Nothing is waiting now."}`,
+			);
+		}
+		// `{}` (nothing picked, no text) skips a question: null on the wire.
+		const wire = answers?.map((answer) => {
+			const selected = Array.isArray(answer?.selected) ? answer.selected : [];
+			const other = typeof answer?.other === "string" ? answer.other : undefined;
+			return selected.length === 0 && other === undefined
+				? null
+				: { selected, ...(other !== undefined ? { other } : {}) };
+		});
+		await this.hub.call({
+			op: "session.answer",
+			sessionId: record.sessionId,
+			questionId: id,
+			...(wire ? { answers: wire } : {}),
+			...(cancel ? { cancel: true } : {}),
+		});
+		return {
+			text: cancel
+				? `Cancelled question ${id} of "${record.name}": it gets what Esc gives (no answer) and continues.`
+				: `Answered question ${id} of "${record.name}"; it continues. Its next update arrives as an [overseer] message.`,
+			details: { action: "answer", sessionId: record.sessionId, questionId: id, kind: question.kind, cancel },
 		};
 	}
 

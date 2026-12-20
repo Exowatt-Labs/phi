@@ -8,9 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PushAlert } from "../src/remote/hub/apns.ts";
-import { Hub, sanitizeQuestions } from "../src/remote/hub/hub.ts";
+import { ControlClient, type HubControlError } from "../src/remote/hub/control.ts";
+import { Hub, isOverseenThread, sanitizeQuestions } from "../src/remote/hub/hub.ts";
 import { hubSocketPath } from "../src/remote/paths.ts";
-import type { PendingQuestion } from "../src/remote/protocol.ts";
+import type { PendingQuestion, SessionSummary } from "../src/remote/protocol.ts";
 import { AppClient, FakeSession, postJson, sleep, summary } from "./remote-hub-helpers.ts";
 
 let tmp: string;
@@ -51,7 +52,7 @@ const question = (id: string, patch: Partial<PendingQuestion> = {}): PendingQues
 	...patch,
 });
 
-async function setup() {
+async function setup(patch: Partial<SessionSummary> = {}) {
 	hub = new Hub({
 		port: 0,
 		binds: ["127.0.0.1"],
@@ -84,8 +85,30 @@ async function setup() {
 	await app.messages.next((m) => m.re === "p1");
 	const session = await FakeSession.connect(hubSocketPath());
 	cleanups.push(() => session.close());
-	await session.register(summary("s1", { name: "Fix the build", status: "working", questions: [] }));
+	await session.register(summary("s1", { name: "Fix the build", status: "working", questions: [], ...patch }));
 	return { app, session, welcome };
+}
+
+async function connectSession(s: SessionSummary): Promise<FakeSession> {
+	const session = await FakeSession.connect(hubSocketPath());
+	cleanups.push(() => session.close());
+	await session.register(s);
+	return session;
+}
+
+const stateOf = (sessionId: string, status: "working" | "idle", questions: unknown = []) => ({
+	t: "event",
+	sessionId,
+	event: { type: "state", state: { status, questions } },
+});
+
+async function failure(promise: Promise<unknown>): Promise<HubControlError> {
+	try {
+		await promise;
+	} catch (error) {
+		return error as HubControlError;
+	}
+	throw new Error("expected the request to fail");
 }
 
 const stateWith = (questions: unknown) => ({
@@ -198,6 +221,106 @@ describe("hub: questions", () => {
 		expect(pushes[1].alert.body).toBe("Delete feat/old? It has 3 unmerged commits.");
 	});
 
+	it("never pushes for an overseer thread, at any depth; its top-level overseer still does", async () => {
+		// s1 is thread "api" of overseer ov; t2 is a thread of s1 (a thread that oversees its own).
+		const { session } = await setup({ overseer: { sessionId: "ov", name: "boss", thread: "api" } });
+		const overseer = await connectSession(summary("ov", { name: "boss", status: "working" }));
+		const nested = await connectSession(
+			summary("t2", { status: "working", overseer: { sessionId: "s1", thread: "docs" } }),
+		);
+		session.send(stateWith([question("k1")]));
+		session.send(stateOf("s1", "idle", [question("k1")]));
+		nested.send(stateOf("t2", "working", [question("k9", { kind: "select" })]));
+		nested.send(stateOf("t2", "idle", [question("k9", { kind: "select" })]));
+		await sleep(150);
+		expect(pushes).toEqual([]);
+
+		overseer.send(stateOf("ov", "idle"));
+		await vi.waitFor(() => expect(pushes).toHaveLength(1), { timeout: 2000 });
+		expect(pushes[0].payload).toEqual({ hubId: hub!.hubId, sessionId: "ov" });
+		overseer.send(stateOf("ov", "working", [question("k1")]));
+		await vi.waitFor(() => expect(pushes).toHaveLength(2), { timeout: 2000 });
+		expect(pushes[1].alert.title).toBe("boss needs your answer");
+	});
+
+	it("decides at push time: an overseer link that arrives after the question or the idle silences it", async () => {
+		const { session } = await setup();
+		const linked = summary("s1", {
+			name: "Fix the build",
+			status: "idle",
+			questions: [question("k1")],
+			overseer: { sessionId: "ov", thread: "api" },
+		});
+		// Question and idle land while s1 still looks top-level; the link comes inside the debounce.
+		session.send(stateWith([question("k1")]));
+		session.send(stateOf("s1", "idle", [question("k1")]));
+		session.send({ t: "upsert", session: linked });
+		await sleep(200);
+		expect(pushes).toEqual([]);
+		// Later questions and turns of the linked thread stay silent too.
+		session.send(stateOf("s1", "working", [question("k1"), question("k2")]));
+		session.send(stateOf("s1", "idle", [question("k1"), question("k2")]));
+		await sleep(150);
+		expect(pushes).toEqual([]);
+	});
+
+	it("ctl session.answer forwards the answer op, validates, and refuses subagent threads", async () => {
+		const { session } = await setup({ overseer: { sessionId: "ov", thread: "api" } });
+		const ctl = await ControlClient.connect();
+		cleanups.push(() => ctl.close());
+
+		const answered = ctl.request({
+			op: "session.answer",
+			sessionId: "s1",
+			questionId: "k1",
+			answers: [{ selected: ["Yes"] }, null],
+		});
+		const req = await session.nextReq("answer");
+		expect(req.args).toEqual({ questionId: "k1", answers: [{ selected: ["Yes"] }, null] });
+		session.reply(req.id, {});
+		expect(await answered).toEqual({});
+
+		const cancelled = ctl.request({ op: "session.answer", sessionId: "s1", questionId: "k1", cancel: true });
+		const cancel = await session.nextReq("answer");
+		expect(cancel.args).toEqual({ questionId: "k1", cancel: true });
+		session.send({
+			t: "reply",
+			re: cancel.id,
+			ok: false,
+			error: { code: "not_found", message: "question k1 is no longer waiting for an answer" },
+		});
+		expect(await failure(cancelled)).toMatchObject({ code: "not_found" });
+
+		for (const op of [
+			{ op: "session.answer", sessionId: "s1" },
+			{ op: "session.answer", sessionId: "s1", questionId: "k1", answers: "yes" },
+			{ op: "session.answer", sessionId: "s1", questionId: "k1", cancel: "yes" },
+		]) {
+			expect((await failure(ctl.request(op as never))).code).toBe("bad_request");
+		}
+		expect(
+			(await failure(ctl.request({ op: "session.answer", sessionId: "nope", questionId: "k1", cancel: true }))).code,
+		).toBe("not_found");
+		session.send({
+			t: "child.upsert",
+			session: summary("s1~sa~r1", {
+				kind: "subagent",
+				parentSessionId: "s1",
+				status: "working",
+				subagent: { runId: "r1", toolCallId: "t1", index: 0, task: "x", status: "running", startedAt: 1 },
+			} as Partial<SessionSummary>),
+		});
+		await sleep(50);
+		const sub = await failure(
+			ctl.request({ op: "session.answer", sessionId: "s1~sa~r1", questionId: "k1", cancel: true }),
+		);
+		expect(sub).toMatchObject({
+			code: "bad_request",
+			message: "session.answer is not available on a subagent session",
+		});
+		expect(session.messages.pending((m) => m.t === "req")).toEqual([]);
+	});
+
 	it("does not push to a device looking at the session", async () => {
 		const { app, session } = await setup();
 		app.send({ t: "focus", sessionId: "s1" });
@@ -205,6 +328,16 @@ describe("hub: questions", () => {
 		session.send(stateWith([question("k1", { kind: "select", title: undefined })]));
 		await sleep(150);
 		expect(pushes).toEqual([]);
+	});
+});
+
+describe("isOverseenThread", () => {
+	it("is true only for a non-subagent session linked to another session", () => {
+		expect(isOverseenThread(summary("a"))).toBe(false);
+		expect(isOverseenThread(summary("a", { overseer: { sessionId: "ov" } }))).toBe(true);
+		expect(isOverseenThread(summary("a", { kind: "headless", overseer: { sessionId: "ov" } }))).toBe(true);
+		expect(isOverseenThread(summary("a", { overseer: { sessionId: "a" } }))).toBe(false);
+		expect(isOverseenThread(summary("a~sa~1", { kind: "subagent", overseer: { sessionId: "ov" } }))).toBe(false);
 	});
 });
 

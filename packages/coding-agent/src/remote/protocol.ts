@@ -1043,6 +1043,18 @@ export type CtlSessionOp =
 	/** Turn fast mode on (`fast`) or off (`default`) for a live session -> ServiceTierData. */
 	| { op: "session.setServiceTier"; sessionId: string; tier: RemoteServiceTier }
 	/**
+	 * Answer (or `cancel`) one of the session's pending questions (`SessionSummary.questions`), as the
+	 * phone's `session.answer`: the first answer wins, the session checks it against the question.
+	 * -> {} once the session took it; `not_found` when the question is no longer waiting.
+	 */
+	| {
+			op: "session.answer";
+			sessionId: string;
+			questionId: string;
+			answers?: Array<QuestionAnswer | null>;
+			cancel?: boolean;
+	  }
+	/**
 	 * End a session. Headless: as from the phone. Interactive: allowed only when the session's
 	 * `summary.overseer.sessionId === overseer` (the session shuts itself down; its terminal stays).
 	 */

@@ -6,6 +6,7 @@ import { HubConnection } from "../src/extensions/overseer/ctl.ts";
 import { COALESCE_MS, POLL_MS, ThreadMonitor } from "../src/extensions/overseer/monitor.ts";
 import { registryPath, ThreadRegistry } from "../src/extensions/overseer/registry.ts";
 import { DEFAULT_WATCH, type OverseerEvent, type ThreadRecord } from "../src/extensions/overseer/types.ts";
+import type { PendingQuestion } from "../src/remote/protocol.ts";
 import { FakeHub, summary } from "./overseer-helpers.ts";
 
 const OVERSEER = "0190aaaa-0000-7000-8000-00000000beef";
@@ -357,6 +358,115 @@ describe("overseer monitor transitions", () => {
 		expect(h.registry.threads[2].registered).toBe(true);
 	});
 
+	it("reports each new question of a thread once, whatever watch says, and remembers it across restarts", async () => {
+		const quiet = { onIdle: false, stallMinutes: 0, heartbeatMinutes: 0 };
+		const h = harness([thread("api", "s-1", { lastStatus: "working", watch: quiet })]);
+		const ask = (id: string, askedAt = 1000): PendingQuestion => ({
+			id,
+			kind: "select",
+			askedAt,
+			questions: [
+				{
+					question: "Which branch?",
+					header: "Choose",
+					options: [{ label: "main" }, { label: "dev" }],
+					multiSelect: false,
+					allowOther: false,
+				},
+			],
+		});
+		const live = (...questions: PendingQuestion[]) => [
+			summary({
+				sessionId: "s-1",
+				status: "working",
+				lastActivityAt: h.clock.now,
+				overseer: { sessionId: OVERSEER, thread: "api" },
+				questions,
+			}),
+		];
+		h.hub.sessions = live(ask("k1"));
+		const first = await h.observe();
+		expect(first).toHaveLength(1);
+		expect(first[0]).toMatchObject({ kind: "question", thread: "api", sessionId: "s-1", summary: "k1 · select" });
+		expect(first[0].question?.id).toBe("k1");
+		expect(first[0].text).toContain("[Choose] Which branch?");
+		expect(first[0].text).toContain(
+			'overseer {action:"answer", target:"api", questionId:"k1", answers:[{selected:["main"]}]}',
+		);
+		expect(await h.observe()).toEqual([]);
+
+		// A second question while the first still waits: only the new one.
+		h.hub.sessions = live(ask("k1"), ask("k2"));
+		expect((await h.observe()).map((e) => e.question?.id)).toEqual(["k2"]);
+		h.registry.save();
+		// A restarted overseer (registry reloaded, fresh monitor) does not repeat them.
+		const restarted = harness([]);
+		restarted.registry.load();
+		expect(restarted.registry.threads[0].notifiedQuestions).toEqual(["k1@1000", "k2@1000"]);
+		restarted.hub.sessions = h.hub.sessions;
+		expect(await restarted.observe()).toEqual([]);
+
+		// Answered: forgotten. The same id asked again later (a restarted thread) is new.
+		h.hub.sessions = live();
+		expect(await h.observe()).toEqual([]);
+		expect(h.registry.threads[0].notifiedQuestions).toBeUndefined();
+		h.hub.sessions = live(ask("k1", 5000));
+		expect((await h.observe()).map((e) => [e.kind, e.question?.id])).toEqual([["question", "k1"]]);
+	});
+
+	it("leaves the questions of a session that is not its thread to that session's user", async () => {
+		const h = harness([thread("phone", "s-1", { adopted: true }), thread("other", "s-2", { adopted: true })]);
+		const questions: PendingQuestion[] = [
+			{
+				id: "k1",
+				kind: "confirm",
+				askedAt: 1,
+				questions: [
+					{
+						question: "Go?",
+						header: "Confirm",
+						options: [{ label: "Yes" }, { label: "No" }],
+						multiSelect: false,
+						allowOther: false,
+					},
+				],
+			},
+		];
+		h.hub.sessions = [
+			summary({ sessionId: "s-1", status: "working", lastActivityAt: h.clock.now, questions }),
+			summary({
+				sessionId: "s-2",
+				status: "working",
+				lastActivityAt: h.clock.now,
+				overseer: { sessionId: "another-overseer" },
+				questions,
+			}),
+		];
+		expect(await h.observe()).toEqual([]);
+	});
+
+	it("does not report a thread that waits on a question as stalled", async () => {
+		const h = harness([thread("api", "s-1", { lastStatus: "working" })]);
+		const question: PendingQuestion = {
+			id: "k1",
+			kind: "input",
+			askedAt: 1,
+			questions: [{ question: "Name?", header: "Answer", options: [], multiSelect: false, allowOther: true }],
+		};
+		h.hub.sessions = [
+			summary({
+				sessionId: "s-1",
+				status: "working",
+				lastActivityAt: h.clock.now - 40 * MIN,
+				overseer: { sessionId: OVERSEER },
+				questions: [question],
+			}),
+		];
+		expect((await h.observe()).map((e) => e.kind)).toEqual(["question"]);
+		h.clock.now += 20 * MIN;
+		expect(await h.observe()).toEqual([]);
+	});
+
 	it("sends a heartbeat digest every heartbeatMinutes while a thread works", async () => {
 		const h = harness([
 			thread("api", "s-1", { watch: { ...DEFAULT_WATCH, heartbeatMinutes: 5, stallMinutes: 0 } }),
@@ -417,6 +527,21 @@ describe("overseer monitor scheduling", () => {
 		h.monitor.sync();
 		expect(h.monitor.running).toBe(false);
 		expect(h.statuses.at(-1)).toBeUndefined();
+		h.monitor.dispose();
+	});
+
+	it("keeps every question of a window, one event per question", () => {
+		const h = harness([thread("api", "s-1")]);
+		const ask = (id: string): OverseerEvent => ({
+			kind: "question",
+			thread: "api",
+			at: 1,
+			question: { id, kind: "input", askedAt: 1, questions: [] },
+		});
+		h.monitor.queue([ask("k1"), { kind: "idle", thread: "api", at: 1 }]);
+		h.monitor.queue([ask("k2"), ask("k1")]);
+		h.monitor.flush();
+		expect(h.woken.map((batch) => batch.map((e) => e.question?.id ?? e.kind))).toEqual([["k1", "idle", "k2"]]);
 		h.monitor.dispose();
 	});
 

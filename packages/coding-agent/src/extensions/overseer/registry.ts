@@ -41,7 +41,7 @@ function normalizeWatch(value: unknown): WatchConfig {
 
 function validRecord(value: unknown): ThreadRecord | undefined {
 	if (!value || typeof value !== "object") return undefined;
-	const { terminal: _legacyTab, fast, ...stored } = value as ThreadRecord & { terminal?: unknown };
+	const { terminal: _legacyTab, fast, notifiedQuestions, ...stored } = value as ThreadRecord & { terminal?: unknown };
 	const legacy = LEGACY_BACKENDS.get(stored.backend);
 	const record: ThreadRecord = legacy ? { ...stored, backend: legacy } : stored;
 	if (
@@ -59,6 +59,9 @@ function validRecord(value: unknown): ThreadRecord | undefined {
 		registered: record.registered === true,
 		watch: normalizeWatch(record.watch),
 		...(fast === true ? { fast: true } : {}),
+		...(Array.isArray(notifiedQuestions) && notifiedQuestions.every((key) => typeof key === "string")
+			? { notifiedQuestions: notifiedQuestions.slice(0, 100) }
+			: {}),
 	};
 }
 
