@@ -28,7 +28,15 @@ const NO_FEADS_PATTERNS: readonly RegExp[] = [
 	// Slash forms anywhere as a token: /no-feads, /feads:no-feads, /skill:no-feads.
 	/(?<![\w/:-])\/(?:(?:feads|skill):)?no-feads(?![\w-])/i,
 	/\bno[\s_-]*feads\b/i,
-	/\b(?:don['’]?t|do\s+not|never|stop)\s+(?:use|using|touch|touching|call|calling|log|logging|post|posting|write|writing|send|sending|put|putting|track|tracking)\s+(?:(?:this(?:\s+work)?|it|anything(?:\s+(?:about|on|from)\s+(?:this|it)(?:\s+work)?)?|any\s+of\s+(?:this(?:\s+work)?|it))\s+)?(?:(?:to|in|into|on|with)\s+)?(?:the\s+feads\s+board|feads)\b/i,
+	// Whole-work object only, and within one paragraph: every separator (`_`) is whitespace
+	// holding at most one line break, so ordinary wrapping counts but a blank line does not.
+	new RegExp(
+		String.raw`\b(?:don['’]?t|do_not|never|stop)_(?:use|using|touch|touching|call|calling|log|logging|post|posting|write|writing|send|sending|put|putting|track|tracking)_(?:(?:this(?:_work)?|it|anything(?:_(?:about|on|from)_(?:this|it)(?:_work)?)?|any_of_(?:this(?:_work)?|it))_)?(?:(?:to|in|into|on|with)_)?(?:the_feads_board|feads)\b`.replaceAll(
+			"_",
+			String.raw`(?:[^\S\n]+\n?|\n)[^\S\n]*`,
+		),
+		"i",
+	),
 	/\bwithout\s+feads\b/i,
 	/\bfeads[\s-]*(?:off|free|disabled)\b/i,
 	/\b(?:disable|turn\s+off|switch\s+off|pause|skip|stay\s+off)\s+feads\b/i,
@@ -41,10 +49,12 @@ const LEADING_SLASH = /^\s*\/(?:(?:feads|skill):)?no-feads(?![\w-])/i;
 /**
  * The provenance note stock T3 Code puts at the start of a message an agent or a scheduled
  * task sent (it sets no RPC `author`). Only these exact openings count, so a person typing
- * "[T3 Code: …" mid-message is unaffected.
+ * "[T3 Code: …" mid-message is unaffected. The note runs to its fixed suffix ("…not the
+ * user.]", "…not the user typing in this chat.]"), so a `]` inside a task or thread name
+ * does not end it early.
  */
 const T3_AGENT_NOTE =
-	/^\s*(?:\[T3 Code: (?:the agent in T3 thread |scheduled task |this message came through T3 Code's tools)[^\n]*?\]|Delegated task node:delegated-task:[^\n]*?\[[a-z_]+\]:)/;
+	/^\s*(?:\[T3 Code: (?:the agent in T3 thread |scheduled task |this message came through T3 Code's tools)[^\n]*not (?:from )?the user(?: typing in this chat)?\.\]|Delegated task node:delegated-task:[^\n]*\[[a-z_]+\]:)/;
 
 /** Strip a leading T3 provenance note or delegated-task result header, and say whether there was one. */
 export function stripT3AgentNote(text: string): { text: string; agent: boolean } {

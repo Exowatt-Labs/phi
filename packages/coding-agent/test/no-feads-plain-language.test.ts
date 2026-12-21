@@ -35,6 +35,7 @@ const POSITIVE: Array<[string, string]> = [
 	["don't track this work in Feads", "don't track this work in Feads"],
 	["Don't use the Feads board for this session", "Don't use the Feads board"],
 	["Don't put any of this work in Feads", "Don't put any of this work in Feads"],
+	["please don't post this\nto feads", "don't post this to feads"],
 	["fix it without feads", "without feads"],
 	["feads off", "feads off"],
 	["keep this feads-free", "feads-free"],
@@ -67,6 +68,8 @@ const NEGATIVE = [
 	"never write secrets to feads",
 	"don't post the customer's name on feads, just the ticket id",
 	"do not send tokens to feads",
+	// A verb phrase never spans a paragraph break.
+	"If validation fails, don't post\n\nThis work in Feads is already tracked.",
 	"",
 ];
 
@@ -173,6 +176,13 @@ describe("matchNoFeads with T3 Code provenance notes", () => {
 	it("ignores the note in interactive input (a pasted T3 message)", () => {
 		expect(matchNoFeads(`${agentNote}no feads for this session`, { source: "interactive" })).toBe("no feads");
 		expect(matchNoFeads(`${agentNote}no feads for this session`, { source: "rpc" })).toBeUndefined();
+	});
+
+	it("reads the whole note even when a name inside it has brackets", () => {
+		const bracketed =
+			'[T3 Code: scheduled task "[CI] Nightly check" sent this prompt, not the user typing in this chat.]\n\n';
+		expect(matchNoFeads(`${bracketed}/no-feads then run it`)).toBe("/no-feads");
+		expect(matchNoFeads(`${bracketed}no feads for this one`)).toBeUndefined();
 	});
 
 	it("only counts the note at the start of the message", () => {
