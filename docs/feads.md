@@ -92,7 +92,8 @@ of the message still does):
   scheduled-task prompts (a client that sends no `author` is treated as the human);
 - a message that opens with a stock T3 Code provenance note — `[T3 Code: the agent in T3
   thread …]`, `[T3 Code: scheduled task …]` or `[T3 Code: this message came through T3
-  Code's tools…]` — since stock T3 sends no `author`; a slash command right after the note
+  Code's tools…]` — or with the header T3 puts on a delegated task's result
+  (`Delegated task node:delegated-task:… [completed]:`), since stock T3 sends no `author`; a slash command right after the note
   still counts, and an explicit `author: "human"` wins over the note;
 - a subagent's task text (`PI_SUBAGENT_ID` set) — a subagent inherits its parent's state
   through `PI_NO_FEADS` instead.

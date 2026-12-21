@@ -15,7 +15,9 @@
  *   Stock T3 Code sends no `author`, so a message that opens with one of T3's
  *   provenance notes (`[T3 Code: the agent in T3 thread …]`, `[T3 Code: scheduled
  *   task …]`, `[T3 Code: this message came through T3 Code's tools…]`) is treated
- *   as agent-written too; the slash command may follow the note.
+ *   as agent-written too, and so is a delegated task's result that T3 hands back to
+ *   the parent (`Delegated task node:delegated-task:… [completed]:` + the child's
+ *   report, e.g. "no Feads calls were made"); the slash command may follow the note.
  * - "Don't put/post/write <a detail> in feads" keeps that detail off the board; it
  *   is not a request to turn Feads off. The verb form only counts with no object or
  *   with the whole work as its object (this, it, this work, anything, any of this).
@@ -42,9 +44,9 @@ const LEADING_SLASH = /^\s*\/(?:(?:feads|skill):)?no-feads(?![\w-])/i;
  * "[T3 Code: …" mid-message is unaffected.
  */
 const T3_AGENT_NOTE =
-	/^\s*\[T3 Code: (?:the agent in T3 thread |scheduled task |this message came through T3 Code's tools)[^\n]*?\]/;
+	/^\s*(?:\[T3 Code: (?:the agent in T3 thread |scheduled task |this message came through T3 Code's tools)[^\n]*?\]|Delegated task node:delegated-task:[^\n]*?\[[a-z_]+\]:)/;
 
-/** Strip a leading T3 provenance note, and say whether there was one. */
+/** Strip a leading T3 provenance note or delegated-task result header, and say whether there was one. */
 export function stripT3AgentNote(text: string): { text: string; agent: boolean } {
 	const note = T3_AGENT_NOTE.exec(text);
 	return note ? { text: text.slice(note[0].length), agent: true } : { text, agent: false };

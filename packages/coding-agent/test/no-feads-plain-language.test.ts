@@ -145,11 +145,15 @@ describe("matchNoFeads with T3 Code provenance notes", () => {
 		'[T3 Code: scheduled task "scheduled-task:32f9c4dc" sent this prompt, not the user typing in this chat.]\n\n';
 	const toolsNote = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
 
-	it.each([agentNote, scheduledNote, toolsNote])("exempts plain language after %j", (note) => {
+	const delegatedResult =
+		"Delegated task node:delegated-task:command%3Amcp%3Aac0c%3Adelegate-task%3A7dd7 (Watch bench CI #599) in child thread thread:delegated-task:command%3Amcp%3Aac0c [completed]:\n";
+
+	it.each([agentNote, scheduledNote, toolsNote, delegatedResult])("exempts plain language after %j", (note) => {
 		for (const body of [
 			"no feads for this session",
 			"Fix the guard: it turns feads off for the session, and don't use feads for scratch.",
 			"Steward pulse. Stop posting to feads until the epic exists.",
+			"Nothing is committed, and no Feads calls were made.",
 		]) {
 			expect(matchNoFeads(note + body)).toBeUndefined();
 		}
