@@ -174,8 +174,11 @@ describe("brew runner", () => {
 			{},
 			system({ PATH: process.env.PATH, FAKE_BREW_EXIT: "1", FAKE_BREW_NOISE: "1" }),
 		);
+		// The stderr line may be read before, between or after the stdout noise chunks, so the
+		// tail need not end with "x"; it is bounded and (apart from that one line) all noise.
 		await expect(noisy).rejects.toSatisfy(
-			(error: CommandFailedError) => error.output.length <= 16_384 && error.output.endsWith("x"),
+			(error: CommandFailedError) =>
+				error.output.length <= 16_384 && (error.output.match(/x/g) ?? []).length >= 16_000,
 		);
 	});
 
