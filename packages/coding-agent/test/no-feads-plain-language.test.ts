@@ -60,6 +60,11 @@ const NEGATIVE = [
 	"is the feads offsite next week?",
 	"we need feeds off the CDN",
 	"don't break the build; then file it in feads",
+	// 2026-12-21: keeping one detail off the board is not turning Feads off.
+	"Don't put the AWS account number in feads",
+	"never write secrets to feads",
+	"don't post the customer's name on feads, just the ticket id",
+	"do not send tokens to feads",
 	"",
 ];
 
@@ -130,6 +135,44 @@ describe("matchNoFeads by author", () => {
 			expect(matchNoFeads(text, { author: "agent" })).toBe(text.trim().split(/\s/)[0]);
 		},
 	);
+});
+
+// Stock T3 Code (since 2026-12-18) sets no RPC `author`; it opens agent and scheduled-task
+// messages with a provenance note instead.
+describe("matchNoFeads with T3 Code provenance notes", () => {
+	const agentNote = '[T3 Code: the agent in T3 thread "mcp:launch:69ff7388" sent this message, not the user.]\n\n';
+	const scheduledNote =
+		'[T3 Code: scheduled task "scheduled-task:32f9c4dc" sent this prompt, not the user typing in this chat.]\n\n';
+	const toolsNote = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
+
+	it.each([agentNote, scheduledNote, toolsNote])("exempts plain language after %j", (note) => {
+		for (const body of [
+			"no feads for this session",
+			"Fix the guard: it turns feads off for the session, and don't use feads for scratch.",
+			"Steward pulse. Stop posting to feads until the epic exists.",
+		]) {
+			expect(matchNoFeads(note + body)).toBeUndefined();
+		}
+	});
+
+	it("still honours a slash command right after the note", () => {
+		expect(matchNoFeads(`${agentNote}/no-feads fix the build`)).toBe("/no-feads");
+		expect(matchNoFeads(`${scheduledNote}/skill:no-feads`)).toBe("/skill:no-feads");
+	});
+
+	it("honours an explicit author over the note", () => {
+		expect(matchNoFeads(`${agentNote}no feads for this session`, { author: "human" })).toBe("no feads");
+	});
+
+	it("only counts the note at the start of the message", () => {
+		expect(matchNoFeads(`no feads for this session. ${agentNote}`)).toBe("no feads");
+		expect(matchNoFeads("[T3 Code: something else] no feads for this session")).toBe("no feads");
+	});
+
+	it("a leading /no-feads works with no note", () => {
+		expect(matchNoFeads("/no-feads")).toBe("/no-feads");
+		expect(matchNoFeads("/no-feads", { author: "agent" })).toBe("/no-feads");
+	});
 });
 
 describe("isFeadsTool", () => {
@@ -290,6 +333,17 @@ describe("feads-agent plain-language guard", () => {
 		} finally {
 			delete process.env.PI_SUBAGENT_ID;
 		}
+		expect(feadsSessionState.current.disabled).toBe(false);
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("leaves Feads on for a T3 agent message with no author (the 2026-12-21 false positive)", async () => {
+		const { notify, invoke } = await loadGuard();
+		await invoke("input", {
+			type: "input",
+			text: '[T3 Code: the agent in T3 thread "mcp:launch:69ff" sent this message, not the user.]\n\nDon\'t put the AWS account number in feads.',
+			source: "rpc",
+		});
 		expect(feadsSessionState.current.disabled).toBe(false);
 		expect(notify).not.toHaveBeenCalled();
 	});

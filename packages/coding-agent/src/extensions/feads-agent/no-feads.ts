@@ -12,6 +12,13 @@
  *   Markdown blockquote is a mention, not a request, and never counts.
  * - Input another agent wrote (`author: "agent"`: a forwarded brief, a check-in,
  *   a scheduled-task prompt) only counts through the leading slash command.
+ *   Stock T3 Code sends no `author`, so a message that opens with one of T3's
+ *   provenance notes (`[T3 Code: the agent in T3 thread …]`, `[T3 Code: scheduled
+ *   task …]`, `[T3 Code: this message came through T3 Code's tools…]`) is treated
+ *   as agent-written too; the slash command may follow the note.
+ * - "Don't put/post/write <a detail> in feads" keeps that detail off the board; it
+ *   is not a request to turn Feads off. The verb form only counts with no object or
+ *   with the whole work as its object (this, it, this work, anything, any of this).
  */
 
 // Apostrophes: ASCII and the typographic one phones and macOS smart quotes insert.
@@ -19,7 +26,7 @@ const NO_FEADS_PATTERNS: readonly RegExp[] = [
 	// Slash forms anywhere as a token: /no-feads, /feads:no-feads, /skill:no-feads.
 	/(?<![\w/:-])\/(?:(?:feads|skill):)?no-feads(?![\w-])/i,
 	/\bno[\s_-]*feads\b/i,
-	/\b(?:don['’]?t|do\s+not|never|stop)\s+(?:use|using|touch|touching|call|calling|log|logging|post|posting|write|writing|send|sending|put|putting|track|tracking)\b[^.\n]{0,40}?\b(?:to|in|into|on|with)?\s*feads\b/i,
+	/\b(?:don['’]?t|do\s+not|never|stop)\s+(?:use|using|touch|touching|call|calling|log|logging|post|posting|write|writing|send|sending|put|putting|track|tracking)\s+(?:(?:this(?:\s+work)?|it|anything(?:\s+(?:about|on|from)\s+(?:this|it)(?:\s+work)?)?|any\s+of\s+(?:this|it))\s+)?(?:(?:to|in|into|on|with)\s+)?feads\b/i,
 	/\bwithout\s+feads\b/i,
 	/\bfeads[\s-]*(?:off|free|disabled)\b/i,
 	/\b(?:disable|turn\s+off|switch\s+off|pause|skip|stay\s+off)\s+feads\b/i,
@@ -28,6 +35,20 @@ const NO_FEADS_PATTERNS: readonly RegExp[] = [
 
 /** The slash command at the very start of a message: always a request, whoever sent it. */
 const LEADING_SLASH = /^\s*\/(?:(?:feads|skill):)?no-feads(?![\w-])/i;
+
+/**
+ * The provenance note stock T3 Code puts at the start of a message an agent or a scheduled
+ * task sent (it sets no RPC `author`). Only these exact openings count, so a person typing
+ * "[T3 Code: …" mid-message is unaffected.
+ */
+const T3_AGENT_NOTE =
+	/^\s*\[T3 Code: (?:the agent in T3 thread |scheduled task |this message came through T3 Code's tools)[^\n]*?\]/;
+
+/** Strip a leading T3 provenance note, and say whether there was one. */
+export function stripT3AgentNote(text: string): { text: string; agent: boolean } {
+	const note = T3_AGENT_NOTE.exec(text);
+	return note ? { text: text.slice(note[0].length), agent: true } : { text, agent: false };
+}
 
 /** Who wrote a user-role input: a person, or another agent relaying text through the harness. */
 export type InputAuthor = "human" | "agent";
@@ -110,10 +131,11 @@ export function unquotedSegments(text: string): string[] {
 
 /** The phrase in `text` that asks for no Feads this session, or undefined. */
 export function matchNoFeads(text: string, options: MatchNoFeadsOptions = {}): string | undefined {
-	const leading = LEADING_SLASH.exec(text);
+	const note = stripT3AgentNote(text);
+	const leading = LEADING_SLASH.exec(note.text);
 	if (leading) return leading[0].trim();
-	if (options.author === "agent") return undefined;
-	const segments = unquotedSegments(text);
+	if (options.author === "agent" || (note.agent && options.author !== "human")) return undefined;
+	const segments = unquotedSegments(note.text);
 	for (const pattern of NO_FEADS_PATTERNS) {
 		for (const segment of segments) {
 			const match = pattern.exec(segment);
