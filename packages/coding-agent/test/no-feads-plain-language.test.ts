@@ -33,6 +33,8 @@ const POSITIVE: Array<[string, string]> = [
 	["never touch feads here", "never touch feads"],
 	["stop posting to feads", "stop posting to feads"],
 	["don't track this work in Feads", "don't track this work in Feads"],
+	["Don't use the Feads board for this session", "Don't use the Feads board"],
+	["Don't put any of this work in Feads", "Don't put any of this work in Feads"],
 	["fix it without feads", "without feads"],
 	["feads off", "feads off"],
 	["keep this feads-free", "feads-free"],
@@ -166,6 +168,11 @@ describe("matchNoFeads with T3 Code provenance notes", () => {
 
 	it("honours an explicit author over the note", () => {
 		expect(matchNoFeads(`${agentNote}no feads for this session`, { author: "human" })).toBe("no feads");
+	});
+
+	it("ignores the note in interactive input (a pasted T3 message)", () => {
+		expect(matchNoFeads(`${agentNote}no feads for this session`, { source: "interactive" })).toBe("no feads");
+		expect(matchNoFeads(`${agentNote}no feads for this session`, { source: "rpc" })).toBeUndefined();
 	});
 
 	it("only counts the note at the start of the message", () => {
@@ -345,11 +352,21 @@ describe("feads-agent plain-language guard", () => {
 		const { notify, invoke } = await loadGuard();
 		await invoke("input", {
 			type: "input",
-			text: '[T3 Code: the agent in T3 thread "mcp:launch:69ff" sent this message, not the user.]\n\nDon\'t put the AWS account number in feads.',
+			text: '[T3 Code: the agent in T3 thread "mcp:launch:69ff" sent this message, not the user.]\n\nReview the guard: it turns Feads off for the whole session.',
 			source: "rpc",
 		});
 		expect(feadsSessionState.current.disabled).toBe(false);
 		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("still turns Feads off when a person pastes a T3 message into the TUI and asks", async () => {
+		const { invoke } = await loadGuard();
+		await invoke("input", {
+			type: "input",
+			text: '[T3 Code: the agent in T3 thread "mcp:x" sent this message, not the user.]\n\nno Feads for this session',
+			source: "interactive",
+		});
+		expect(feadsSessionState.current).toMatchObject({ disabled: true, disabledReason: "command" });
 	});
 
 	it("still turns Feads off for an RPC prompt a human wrote", async () => {

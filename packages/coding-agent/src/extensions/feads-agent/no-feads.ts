@@ -28,7 +28,7 @@ const NO_FEADS_PATTERNS: readonly RegExp[] = [
 	// Slash forms anywhere as a token: /no-feads, /feads:no-feads, /skill:no-feads.
 	/(?<![\w/:-])\/(?:(?:feads|skill):)?no-feads(?![\w-])/i,
 	/\bno[\s_-]*feads\b/i,
-	/\b(?:don['’]?t|do\s+not|never|stop)\s+(?:use|using|touch|touching|call|calling|log|logging|post|posting|write|writing|send|sending|put|putting|track|tracking)\s+(?:(?:this(?:\s+work)?|it|anything(?:\s+(?:about|on|from)\s+(?:this|it)(?:\s+work)?)?|any\s+of\s+(?:this|it))\s+)?(?:(?:to|in|into|on|with)\s+)?feads\b/i,
+	/\b(?:don['’]?t|do\s+not|never|stop)\s+(?:use|using|touch|touching|call|calling|log|logging|post|posting|write|writing|send|sending|put|putting|track|tracking)\s+(?:(?:this(?:\s+work)?|it|anything(?:\s+(?:about|on|from)\s+(?:this|it)(?:\s+work)?)?|any\s+of\s+(?:this(?:\s+work)?|it))\s+)?(?:(?:to|in|into|on|with)\s+)?(?:the\s+feads\s+board|feads)\b/i,
 	/\bwithout\s+feads\b/i,
 	/\bfeads[\s-]*(?:off|free|disabled)\b/i,
 	/\b(?:disable|turn\s+off|switch\s+off|pause|skip|stay\s+off)\s+feads\b/i,
@@ -58,6 +58,9 @@ export type InputAuthor = "human" | "agent";
 export interface MatchNoFeadsOptions {
 	/** Who wrote the input. Undefined (older clients) is treated as human. */
 	author?: InputAuthor;
+	/** Where the input came from. A T3 provenance note only counts outside the interactive TUI
+	 * (a person who pastes a T3 message into the terminal is still the author). */
+	source?: "interactive" | "rpc" | "extension";
 }
 
 // A quoted span may wrap lines but never crosses a blank line (a paragraph break), so one
@@ -136,7 +139,8 @@ export function matchNoFeads(text: string, options: MatchNoFeadsOptions = {}): s
 	const note = stripT3AgentNote(text);
 	const leading = LEADING_SLASH.exec(note.text);
 	if (leading) return leading[0].trim();
-	if (options.author === "agent" || (note.agent && options.author !== "human")) return undefined;
+	if (options.author === "agent" || (note.agent && options.author === undefined && options.source !== "interactive"))
+		return undefined;
 	const segments = unquotedSegments(note.text);
 	for (const pattern of NO_FEADS_PATTERNS) {
 		for (const segment of segments) {
