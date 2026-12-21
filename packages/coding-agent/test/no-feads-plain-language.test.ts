@@ -33,6 +33,9 @@ const POSITIVE: Array<[string, string]> = [
 	["never touch feads here", "never touch feads"],
 	["stop posting to feads", "stop posting to feads"],
 	["don't track this work in Feads", "don't track this work in Feads"],
+	["Don't use the Feads board for this session", "Don't use the Feads board"],
+	["Don't put any of this work in Feads", "Don't put any of this work in Feads"],
+	["please don't post this\nto feads", "don't post this to feads"],
 	["fix it without feads", "without feads"],
 	["feads off", "feads off"],
 	["keep this feads-free", "feads-free"],
@@ -60,6 +63,13 @@ const NEGATIVE = [
 	"is the feads offsite next week?",
 	"we need feeds off the CDN",
 	"don't break the build; then file it in feads",
+	// 2026-12-21: keeping one detail off the board is not turning Feads off.
+	"Don't put the AWS account number in feads",
+	"never write secrets to feads",
+	"don't post the customer's name on feads, just the ticket id",
+	"do not send tokens to feads",
+	// A verb phrase never spans a paragraph break.
+	"If validation fails, don't post\n\nThis work in Feads is already tracked.",
 	"",
 ];
 
@@ -130,6 +140,60 @@ describe("matchNoFeads by author", () => {
 			expect(matchNoFeads(text, { author: "agent" })).toBe(text.trim().split(/\s/)[0]);
 		},
 	);
+});
+
+// Stock T3 Code (since 2026-12-18) sets no RPC `author`; it opens agent and scheduled-task
+// messages with a provenance note instead.
+describe("matchNoFeads with T3 Code provenance notes", () => {
+	const agentNote = '[T3 Code: the agent in T3 thread "mcp:launch:69ff7388" sent this message, not the user.]\n\n';
+	const scheduledNote =
+		'[T3 Code: scheduled task "scheduled-task:32f9c4dc" sent this prompt, not the user typing in this chat.]\n\n';
+	const toolsNote = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n";
+
+	const delegatedResult =
+		"Delegated task node:delegated-task:command%3Amcp%3Aac0c%3Adelegate-task%3A7dd7 (Watch bench CI #599) in child thread thread:delegated-task:command%3Amcp%3Aac0c [completed]:\n";
+
+	it.each([agentNote, scheduledNote, toolsNote, delegatedResult])("exempts plain language after %j", (note) => {
+		for (const body of [
+			"no feads for this session",
+			"Fix the guard: it turns feads off for the session, and don't use feads for scratch.",
+			"Steward pulse. Stop posting to feads until the epic exists.",
+			"Nothing is committed, and no Feads calls were made.",
+		]) {
+			expect(matchNoFeads(note + body)).toBeUndefined();
+		}
+	});
+
+	it("still honours a slash command right after the note", () => {
+		expect(matchNoFeads(`${agentNote}/no-feads fix the build`)).toBe("/no-feads");
+		expect(matchNoFeads(`${scheduledNote}/skill:no-feads`)).toBe("/skill:no-feads");
+	});
+
+	it("honours an explicit author over the note", () => {
+		expect(matchNoFeads(`${agentNote}no feads for this session`, { author: "human" })).toBe("no feads");
+	});
+
+	it("ignores the note in interactive input (a pasted T3 message)", () => {
+		expect(matchNoFeads(`${agentNote}no feads for this session`, { source: "interactive" })).toBe("no feads");
+		expect(matchNoFeads(`${agentNote}no feads for this session`, { source: "rpc" })).toBeUndefined();
+	});
+
+	it("reads the whole note even when a name inside it has brackets", () => {
+		const bracketed =
+			'[T3 Code: scheduled task "[CI] Nightly check" sent this prompt, not the user typing in this chat.]\n\n';
+		expect(matchNoFeads(`${bracketed}/no-feads then run it`)).toBe("/no-feads");
+		expect(matchNoFeads(`${bracketed}no feads for this one`)).toBeUndefined();
+	});
+
+	it("only counts the note at the start of the message", () => {
+		expect(matchNoFeads(`no feads for this session. ${agentNote}`)).toBe("no feads");
+		expect(matchNoFeads("[T3 Code: something else] no feads for this session")).toBe("no feads");
+	});
+
+	it("a leading /no-feads works with no note", () => {
+		expect(matchNoFeads("/no-feads")).toBe("/no-feads");
+		expect(matchNoFeads("/no-feads", { author: "agent" })).toBe("/no-feads");
+	});
 });
 
 describe("isFeadsTool", () => {
@@ -292,6 +356,27 @@ describe("feads-agent plain-language guard", () => {
 		}
 		expect(feadsSessionState.current.disabled).toBe(false);
 		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("leaves Feads on for a T3 agent message with no author (the 2026-12-21 false positive)", async () => {
+		const { notify, invoke } = await loadGuard();
+		await invoke("input", {
+			type: "input",
+			text: '[T3 Code: the agent in T3 thread "mcp:launch:69ff" sent this message, not the user.]\n\nReview the guard: it turns Feads off for the whole session.',
+			source: "rpc",
+		});
+		expect(feadsSessionState.current.disabled).toBe(false);
+		expect(notify).not.toHaveBeenCalled();
+	});
+
+	it("still turns Feads off when a person pastes a T3 message into the TUI and asks", async () => {
+		const { invoke } = await loadGuard();
+		await invoke("input", {
+			type: "input",
+			text: '[T3 Code: the agent in T3 thread "mcp:x" sent this message, not the user.]\n\nno Feads for this session',
+			source: "interactive",
+		});
+		expect(feadsSessionState.current).toMatchObject({ disabled: true, disabledReason: "command" });
 	});
 
 	it("still turns Feads off for an RPC prompt a human wrote", async () => {

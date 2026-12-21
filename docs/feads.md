@@ -65,9 +65,14 @@ that trigger:
 - `/no-feads`, `/feads:no-feads`, `/skill:no-feads` anywhere in the message;
 - `no feads` / `no-feads` / `no_feads` ("no feads for this session", "no-feads please");
 - `don't` / `do not` / `never` / `stop` + use, touch, call, log, post, write, send, put or
-  track (or their -ing form) + up to 40 characters + optional to/in/into/on/with +
-  `feads` ("don't post this to feads", "stop using feads", "never log anything in Feads");
-  the typographic apostrophe (`don’t`) counts too;
+  track (or their -ing form) + an optional object that is the whole work (`this`, `it`,
+  `this work`, `anything`, `anything about this`, `any of this (work)`) + optional
+  to/in/into/on/with + `feads` or `the Feads board` ("don't post this to feads", "stop using
+  feads", "never log anything in Feads", "don't use the Feads board"); the typographic
+  apostrophe (`don’t`) counts too. With any other object the phrase does not trigger the
+  session guard ("don't put the AWS account number in feads", "never write secrets to
+  feads"), and the guard does not filter individual details out of Feads calls: that is an
+  instruction to the agent, not something phi enforces;
 - `without feads`; `feads off`, `feads-free`, `feads disabled`;
 - `disable`, `turn off`, `switch off`, `pause`, `skip` or `stay off` + `feads`;
 - `keep`/`leave` + this/it/everything/that + `out of`/`off` + `feads` ("keep this out of
@@ -87,6 +92,12 @@ of the message still does):
 - a message another agent wrote: an RPC `prompt`/`steer`/`follow_up` with
   `author: "agent"`, which P3 Code sends for forwarded briefs, steward check-ins and
   scheduled-task prompts (a client that sends no `author` is treated as the human);
+- a message that opens with a stock T3 Code provenance note — `[T3 Code: the agent in T3
+  thread …]`, `[T3 Code: scheduled task …]` or `[T3 Code: this message came through T3
+  Code's tools…]` — or with the header T3 puts on a delegated task's result
+  (`Delegated task node:delegated-task:… [completed]:`), since stock T3 sends no `author`. This applies only to RPC/extension input: a person who pastes
+  a T3 message into the terminal is still the author. A slash command right after the note
+  still counts, and an explicit `author: "human"` wins over the note;
 - a subagent's task text (`PI_SUBAGENT_ID` set) — a subagent inherits its parent's state
   through `PI_NO_FEADS` instead.
 

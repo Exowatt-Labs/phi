@@ -176,12 +176,13 @@ export default function feadsAgentExtension(pi: ExtensionAPI): void {
 	// reaches the model unchanged; this hook only owns deterministic runtime state.
 	// The built-in /no-feads command is handled before input handlers run.
 	// Not every user-role input is the human: P3 Code delivers forwarded briefs, steward
-	// check-ins and scheduled-task prompts as RPC prompts marked `author: "agent"`, and a
+	// check-ins and scheduled-task prompts as RPC prompts marked `author: "agent"` (stock T3
+	// Code marks them with a leading provenance note instead), and a
 	// subagent's only input is the task its parent wrote. Neither may switch Feads off
 	// (a subagent inherits the parent's state through PI_NO_FEADS instead); see matchNoFeads.
 	pi.on("input", (event, ctx) => {
 		if (process.env.PI_SUBAGENT_ID) return { action: "continue" };
-		const phrase = matchNoFeads(event.text, { author: event.author });
+		const phrase = matchNoFeads(event.text, { author: event.author, source: event.source });
 		if (!phrase) return { action: "continue" };
 		const wasDisabled = feadsSessionState.current.disabled;
 		disable();
