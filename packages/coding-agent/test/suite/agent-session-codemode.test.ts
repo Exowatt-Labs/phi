@@ -705,7 +705,8 @@ describe("codemode models", () => {
 		input: ImagesContext["input"];
 	}
 
-	async function setup() {
+	/** `holdUntilActive`: every classification waits until this many have been in flight at once. */
+	async function setup({ holdUntilActive = 1 }: { holdUntilActive?: number } = {}) {
 		const harness = await createHarness({
 			initialActiveToolNames: ["codemode"],
 			extensionFactories: [createCodemodeExtension()],
@@ -715,6 +716,10 @@ describe("codemode models", () => {
 		const imageRequests: ImagesObservation[] = [];
 		let active = 0;
 		let maxActive = 0;
+		let release = () => {};
+		const reached = new Promise<void>((resolve) => {
+			release = resolve;
+		});
 		harness.session.modelRuntime.registerProvider("scorer", {
 			apiKey: "secret-key",
 			models: [scorerModel, painterModel],
@@ -744,6 +749,8 @@ describe("codemode models", () => {
 					classify: async (model, context, options): Promise<ClassifierResult> => {
 						active++;
 						maxActive = Math.max(maxActive, active);
+						if (active >= holdUntilActive) release();
+						await reached;
 						await new Promise((resolve) => setTimeout(resolve, 10));
 						active--;
 						const text = context.state.text;
@@ -801,7 +808,7 @@ describe("codemode models", () => {
 	});
 
 	it("lists models and classifies with catalog auth, ignoring script-supplied fields", async () => {
-		const { harness, observed, maxActive } = await setup();
+		const { harness, observed, maxActive } = await setup({ holdUntilActive: 4 });
 		const result = await run(
 			harness,
 			`

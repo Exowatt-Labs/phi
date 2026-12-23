@@ -7,6 +7,7 @@
  */
 
 import type { WriteStream } from "node:fs";
+import { finished } from "node:stream/promises";
 import { splitIncompleteAnsiSuffix, stripAnsi } from "../utils/ansi.ts";
 import { createOutputFileStream } from "../utils/output-files.ts";
 import { sanitizeBinaryOutput } from "../utils/shell.ts";
@@ -133,8 +134,12 @@ export async function executeBashWithOperations(
 	if (truncationResult.truncated) {
 		ensureTempFile();
 	}
-	tempFileStream?.end();
 	const cancelled = options?.signal?.aborted ?? false;
+	if (tempFileStream) {
+		// The caller reads `fullOutputPath` as soon as this returns, so the file must be complete by then.
+		tempFileStream.end();
+		await finished(tempFileStream);
+	}
 
 	return {
 		output: truncationResult.truncated ? truncationResult.content : fullOutput,

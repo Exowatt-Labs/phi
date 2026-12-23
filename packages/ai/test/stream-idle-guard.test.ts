@@ -159,6 +159,7 @@ describe("guardStreamIdle", () => {
 	});
 
 	it("passes a stream that completes before the raw-activity deadline through untouched", async () => {
+		vi.useFakeTimers();
 		const source = new AssistantMessageEventStream();
 		let aborted = false;
 		const guarded = guardStreamIdle(source, {
@@ -178,7 +179,9 @@ describe("guardStreamIdle", () => {
 		};
 		void pushSlowly();
 
-		const events = await drain(guarded);
+		const drained = drain(guarded);
+		await vi.advanceTimersByTimeAsync(50);
+		const events = await drained;
 		const result = await guarded.result();
 		expect(aborted).toBe(false);
 		expect(events.filter((e) => e.type === "text_delta")).toHaveLength(5);

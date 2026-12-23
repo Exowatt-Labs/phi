@@ -533,7 +533,9 @@ describe("createNodePhotonImages", () => {
 		const inline = await prepareOn(await createNodePhotonImages({ worker: false }));
 		const threaded = await prepareOn(processor);
 		expect(inline).toBeGreaterThan(200);
-		expect(threaded).toBeLessThan(100);
+		// Relative to the inline run on the same machine: on a loaded CI engine the scheduler alone can hold a
+		// free event loop back for more than any small fixed limit, and it slows the inline run just as much.
+		expect(threaded).toBeLessThan(inline / 2);
 	}, 60_000);
 
 	it("gives the same result as the calling thread, and keeps the caller's bytes", async () => {
