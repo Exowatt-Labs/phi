@@ -238,52 +238,69 @@ describe("phi remote session extension cost", () => {
 		harness = await session(false);
 		await streamLongReply(harness);
 		harness.cleanup();
-
-		harness = await session(false);
-		const bare = await streamLongReply(harness);
-		harness.cleanup();
 		harness = undefined;
 
-		harness = await session(true);
-		const noHub = await streamLongReply(harness);
-		await harness.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-		harness.cleanup();
-		harness = undefined;
-		resetRemoteState();
+		// A single run also times whatever else the host was doing. The fastest of a few interleaved runs is the cost
+		// of the code itself; a real regression slows every run.
+		const best = { bare: Infinity, noHub: Infinity, connected: Infinity };
+		for (let round = 0; round < 3; round++) {
+			harness = await session(false);
+			const bare = await streamLongReply(harness);
+			harness.cleanup();
+			harness = undefined;
 
-		hub = new FakeHub(join(dir, "hub.sock"));
-		await hub.listen();
-		harness = await session(true);
-		const register = await waitFor(() => hub!.frames.find((frame) => frame.t === "register"));
-		const sessionId = register.session.sessionId;
-		const before = hub.frames.length;
-		const bytesBefore = hub.bytes;
-		const connected = await streamLongReply(harness);
-		await waitFor(() =>
-			hub!.frames.find(
-				(frame) => frame.t === "event" && frame.event.type === "state" && frame.event.state.status === "idle",
-			),
-		);
-		const frames = hub.frames.slice(before);
-		const upserts = frames.filter((frame) => frame.t === "event" && frame.event.type === "item.upsert");
-		const assistantUpserts = upserts.filter((frame) => frame.event.item.kind === "assistant");
-		const final = assistantUpserts.at(-1)!.event.item;
-		const kib = (hub.bytes - bytesBefore) / 1024;
-		note(
-			`50 KB reply (${connected.deltas} deltas): bare ${bare.ms.toFixed(0)} ms, ext no hub ${noHub.ms.toFixed(0)} ms, ` +
-				`ext + hub ${connected.ms.toFixed(0)} ms; ` +
-				`hub got ${frames.length} frames (${assistantUpserts.length} assistant upserts, ${kib.toFixed(0)} KiB)`,
-		);
-		expect(final.text).toBe(LONG_REPLY);
-		expect(final.streaming).toBeFalsy();
-		expect(sessionId).toBeTruthy();
-		expect(connected.deltas).toBeGreaterThan(5000);
-		// Coalesced: a handful of upserts per second, never one per delta.
-		expect(assistantUpserts.length).toBeLessThan(Math.max(10, (connected.ms / 1000) * 8 + 4));
+			harness = await session(true);
+			const noHub = await streamLongReply(harness);
+			await harness.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			harness.cleanup();
+			harness = undefined;
+			resetRemoteState();
+
+			hub = new FakeHub(join(dir, "hub.sock"));
+			await hub.listen();
+			harness = await session(true);
+			const register = await waitFor(() => hub!.frames.find((frame) => frame.t === "register"));
+			const sessionId = register.session.sessionId;
+			const before = hub.frames.length;
+			const bytesBefore = hub.bytes;
+			const connected = await streamLongReply(harness);
+			await waitFor(() =>
+				hub!.frames.find(
+					(frame) => frame.t === "event" && frame.event.type === "state" && frame.event.state.status === "idle",
+				),
+			);
+			const frames = hub.frames.slice(before);
+			const upserts = frames.filter((frame) => frame.t === "event" && frame.event.type === "item.upsert");
+			const assistantUpserts = upserts.filter((frame) => frame.event.item.kind === "assistant");
+			const final = assistantUpserts.at(-1)!.event.item;
+			const kib = (hub.bytes - bytesBefore) / 1024;
+			note(
+				`50 KB reply (${connected.deltas} deltas): bare ${bare.ms.toFixed(0)} ms, ext no hub ${noHub.ms.toFixed(0)} ms, ` +
+					`ext + hub ${connected.ms.toFixed(0)} ms; ` +
+					`hub got ${frames.length} frames (${assistantUpserts.length} assistant upserts, ${kib.toFixed(0)} KiB)`,
+			);
+			expect(final.text).toBe(LONG_REPLY);
+			expect(final.streaming).toBeFalsy();
+			expect(sessionId).toBeTruthy();
+			expect(connected.deltas).toBeGreaterThan(5000);
+			// Coalesced: a handful of upserts per second, never one per delta.
+			expect(assistantUpserts.length).toBeLessThan(Math.max(10, (connected.ms / 1000) * 8 + 4));
+
+			await harness.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			harness.cleanup();
+			harness = undefined;
+			resetRemoteState();
+			await hub.close();
+			hub = undefined;
+
+			best.bare = Math.min(best.bare, bare.ms);
+			best.noHub = Math.min(best.noHub, noHub.ms);
+			best.connected = Math.min(best.connected, connected.ms);
+		}
 		// Overhead ceilings are generous (CI noise); per-delta serialization of the growing text
 		// alone would take seconds here (12k x 25 KB average).
-		expect(noHub.ms).toBeLessThan(bare.ms * 1.5 + 200);
-		expect(connected.ms).toBeLessThan(bare.ms * 2 + 400);
+		expect(best.noHub).toBeLessThan(best.bare * 1.5 + 200);
+		expect(best.connected).toBeLessThan(best.bare * 2 + 400);
 	});
 
 	it("bounds the outbound queue even when only undroppable replies pile up", async () => {

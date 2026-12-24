@@ -87,8 +87,11 @@ const mutate = (document: MutableDocument, choice: number, value: number): void 
 	}
 };
 
-it("converges across randomized prepared revisions", () => {
-	for (let seed = 1; seed <= 100; seed++) {
+// 100 seeds of 100 steps are seconds of synchronous work: one test per 10 seeds, so each has its own time budget.
+const firstSeeds = Array.from({ length: 10 }, (_, block) => block * 10 + 1);
+
+it.each(firstSeeds)("converges across randomized prepared revisions (10 seeds from %i)", (firstSeed) => {
+	for (let seed = firstSeed; seed < firstSeed + 10; seed++) {
 		const rng = random(seed);
 		const initial: Document = {
 			items: Array.from({ length: 4 }, (_, id) => ({ id, text: `item-${id}`, score: 0 })),
