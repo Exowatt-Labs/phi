@@ -17,6 +17,7 @@ async function setup(
 	nodes: string[],
 	timing: Partial<RelayLinkTiming> = {},
 	events: RelayLinkEvents = {},
+	now: () => number = Date.now,
 ): Promise<{ relay: FakeRelay; manager: RelayLinkManager; log: string[] }> {
 	relay = new FakeRelay(nodes);
 	await relay.start();
@@ -35,6 +36,7 @@ async function setup(
 		events,
 		log: (line) => log.push(line),
 		random: () => 0.5, // no jitter
+		now,
 		timing: {
 			backoffMinMs: 40,
 			backoffMaxMs: 160,
@@ -131,17 +133,29 @@ describe("relay links", () => {
 	});
 
 	it("sends hb and drops a link that goes silent, then relinks", async () => {
-		const { relay, manager, log } = await setup(["n1"], { hbMs: 30, idleMs: 120 });
+		// The manager's clock only moves while the test polls below: on the wall clock, a stalled event loop looks
+		// like a silent relay and the first link is dropped before the relay goes silent.
+		let clock = 1_000_000;
+		const advance = () => {
+			clock += 10;
+		};
+		const { relay, manager, log } = await setup(["n1"], { hbMs: 30, idleMs: 120 }, {}, () => clock);
 		manager.start();
 		await waitUntil(() => relay.liveLinks().length === 1);
 		await waitUntil(() => relay.links[0].frames.filter((f) => f.t === "hb").length >= 2);
 		const first = relay.links[0];
-		expect(manager.status().links[0].lastHbAt).toBeTypeOf("number");
+		await waitUntil(() => manager.status().links[0].lastHbAt !== undefined);
 		relay.silent = true;
-		await waitUntil(() => first.closed !== undefined, 10000);
+		await waitUntil(() => {
+			advance();
+			return first.closed !== undefined;
+		});
 		expect(log.some((line) => /silent/.test(line))).toBe(true);
 		relay.silent = false;
-		await waitUntil(() => relay.liveLinks().length === 1 && relay.liveLinks()[0] !== first, 10000);
+		await waitUntil(() => {
+			advance();
+			return relay.liveLinks().length === 1 && relay.liveLinks()[0] !== first;
+		});
 	});
 
 	it("routes open / data / close events per stream and never throws on handler errors", async () => {

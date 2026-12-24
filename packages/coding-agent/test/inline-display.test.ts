@@ -803,8 +803,12 @@ describe("phi remote", () => {
 				expect(details.ansi).toBe("tick 0\nsecond");
 				expect(details.frames?.length).toBeGreaterThan(5);
 				expect(details.frames?.length).toBeLessThanOrEqual(MAX_ANIMATION_FRAMES);
-				expect(details.frames?.[0].split("\n").slice(0, 2)).toEqual(["tick 0", "second"]);
-				expect(details.frames?.[1].split("\n")[0]).toBe("tick 1");
+				// The capture samples the screen, so a busy host may miss any tick, the first included: every frame is a
+				// whole screen and they are in order, without repeats.
+				const screens = (details.frames ?? []).map((frame) => frame.split("\n").slice(0, 2));
+				for (const screen of screens) expect(screen).toEqual([expect.stringMatching(/^tick \d+$/), "second"]);
+				const ticks = screens.map(([tick]) => Number(tick.slice("tick ".length)));
+				expect(ticks).toEqual([...new Set(ticks)].sort((a, b) => a - b));
 				expect(details.frameMs).toBeGreaterThanOrEqual(50);
 				expect(details.frameMs).toBeLessThan(400);
 				// The model's text does not carry the animation.
