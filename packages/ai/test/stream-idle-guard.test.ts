@@ -285,8 +285,10 @@ describe("guardStreamIdle", () => {
 	});
 
 	it("resets on raw SSE ping bytes even when no parsed event is emitted", async () => {
+		// Fake time: on the wall clock, a stall of 15 ms between two pings trips the 35 ms watchdog early.
+		vi.useFakeTimers();
 		const source = new AssistantMessageEventStream();
-		const startedAt = Date.now();
+		let aborted = false;
 		const fakeFetch: typeof fetch = async (_input, init) => {
 			let interval: ReturnType<typeof setInterval> | undefined;
 			const body = new ReadableStream<Uint8Array>({
@@ -300,7 +302,15 @@ describe("guardStreamIdle", () => {
 							interval = undefined;
 						}
 					}, 20);
-					init?.signal?.addEventListener("abort", () => controller.close(), { once: true });
+					init?.signal?.addEventListener(
+						"abort",
+						() => {
+							aborted = true;
+							if (interval) clearInterval(interval);
+							controller.close();
+						},
+						{ once: true },
+					);
 				},
 				cancel(): void {
 					if (interval) clearInterval(interval);
@@ -326,8 +336,14 @@ describe("guardStreamIdle", () => {
 			},
 		);
 
+		// Pings at 20, 40 and 60 ms each restart the watchdog, so it fires 35 ms after the last one.
+		await vi.advanceTimersByTimeAsync(94);
+		expect(aborted).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(aborted).toBe(true);
+		// The source ignores the abort: the guard ends the stream after its settle grace of 1 s.
+		await vi.advanceTimersByTimeAsync(1000);
 		const result = await guarded.result();
-		expect(Date.now() - startedAt).toBeGreaterThanOrEqual(85);
 		expect(result.errorMessage).toBe("StreamIdleTimeoutError: no data from openai/gpt-test for 0.035s");
 		expect(isRetryableAssistantError(result)).toBe(true);
 	});
