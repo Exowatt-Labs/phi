@@ -182,6 +182,15 @@ import {
 	normalizeBuildSystemPromptOptions,
 	type SystemPromptRuntime,
 } from "./system-prompt.ts";
+import {
+	DispatchedCallStream,
+	dispatchesLoadedTools,
+	getUndeclaredTools,
+	projectDispatchedTools,
+	TOOL_DISPATCH_NAME,
+	toolDispatchTool,
+	unwrapDispatchedCalls,
+} from "./tool-dispatch.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
@@ -765,6 +774,8 @@ export class AgentSession {
 		this._installAgentRequestPreflight();
 		this._installAgentDispatchPersistence();
 		this._installHiddenDeclarationsProjection();
+		// Before the forced prompt, which folds every remaining tool change into the head.
+		this._installToolDispatchProjection();
 		this._installAgentForcedPromptProjection();
 
 		this._buildRuntime({
@@ -1748,8 +1759,30 @@ export class AgentSession {
 		this._resolveIdleWaitIfIdle();
 	}
 
+	private _dispatchedCallStream = new DispatchedCallStream();
+	/** Whether the last request declared the dispatcher. Otherwise a call to its name is an unknown tool. */
+	private _requestDeclaresDispatch = false;
+
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
+		const dispatches = this._requestDeclaresDispatch;
+		if (event.type === "message_start" && event.message.role === "assistant") {
+			this._dispatchedCallStream = new DispatchedCallStream();
+		} else if (dispatches && event.type === "message_update" && event.message.role === "assistant") {
+			const original = event.assistantMessageEvent;
+			for (const update of this._dispatchedCallStream.project(original)) {
+				const message = update !== original && "partial" in update ? update.partial : event.message;
+				await this._processAgentEvent({ ...event, message, assistantMessageEvent: update });
+			}
+			return;
+		} else if (dispatches && event.type === "message_end" && event.message.role === "assistant") {
+			// In place: the agent loop executes the calls of this same message object next.
+			this._replaceMessageInPlace(event.message, unwrapDispatchedCalls(event.message));
+		}
+		await this._processAgentEvent(event);
+	};
+
+	private async _processAgentEvent(event: AgentEvent): Promise<void> {
 		const requestEnded = event.type === "message_end" && event.message.role === "assistant";
 		const requestPrefix = requestEnded ? this._providerRequestPrefix : undefined;
 		if (requestEnded) {
@@ -1874,7 +1907,7 @@ export class AgentSession {
 		if (event.type === "turn_end") {
 			this._flushPendingCustomMessages();
 		}
-	};
+	}
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		if (this._agentRunAbortRequested) return false;
@@ -2277,6 +2310,7 @@ export class AgentSession {
 			const tool = this._toolRegistry.get(name);
 			return tool && this._getToolExposure(name) !== "hidden" && this._isActivatable(name) ? [tool] : [];
 		});
+		if (this._needsToolDispatch(tools)) tools.push(toolDispatchTool);
 		const hooks = tools.flatMap((tool) => {
 			const entry = this._toolDefinitions.get(tool.name);
 			return entry?.definition.prepareLoadout ? [entry] : [];
@@ -2310,13 +2344,31 @@ export class AgentSession {
 				}
 			}
 			declared = tools.map((tool) => {
-				const description = descriptions.get(tool.name);
+				// The dispatcher is recognized in the transcript by its own description.
+				const description = tool === toolDispatchTool ? undefined : descriptions.get(tool.name);
 				return description === undefined ? tool : { ...tool, description };
 			});
 		}
 		this._hiddenDeclarations = hidden;
 		this.agent.state.tools = declared;
 		return declared;
+	}
+
+	/** Whether an active tool can load more tools, and the model needs the dispatcher to call those. */
+	private _needsToolDispatch(tools: readonly AgentTool[]): boolean {
+		return (
+			dispatchesLoadedTools(this.agent.state.model) &&
+			!this._toolRegistry.has(TOOL_DISPATCH_NAME) &&
+			!this._excludedTools?.(TOOL_DISPATCH_NAME) &&
+			tools.some((tool) => this._toolDefinitions.get(tool.name)?.definition.loadsTools)
+		);
+	}
+
+	/** Active tools the system prompt leaves out because the request does not declare them. */
+	private _getHiddenToolNames(messages: readonly AgentMessage[]): string[] {
+		const hidden = this._hiddenDeclarations;
+		const declared = this.agent.state.tools.filter((tool) => !hidden.has(tool.name));
+		return [...hidden, ...getUndeclaredTools(this._withoutHiddenDeclarations(messages), declared)];
 	}
 
 	/** Whether compaction or branch summarization is currently running */
@@ -2419,7 +2471,7 @@ export class AgentSession {
 			customPrompt: loaderSystemPrompt,
 			appendSystemPrompt,
 			selectedTools: validToolNames,
-			hiddenTools: [...this._hiddenDeclarations],
+			hiddenTools: this._getHiddenToolNames(this.agent.state.messages),
 			toolSnippets,
 			toolGuidelines: Object.fromEntries(this._toolPromptGuidelines),
 			runtime: this._systemPromptRuntime(),
@@ -2442,7 +2494,7 @@ export class AgentSession {
 	): SystemMessage | undefined {
 		options.selectedTools = this._applyToolLoadout(options.selectedTools).map((tool) => tool.name);
 		// The tool list and rules must match the declarations the request carries.
-		options.hiddenTools = [...this._hiddenDeclarations];
+		options.hiddenTools = this._getHiddenToolNames(messages);
 		const sections = diffSystemPromptSections(
 			getCurrentSystemMessage(messages)?.sections ?? {},
 			buildSystemPromptSections(options),
@@ -2469,19 +2521,34 @@ export class AgentSession {
 		const previousTransformContext = this.agent.transformContext;
 		this.agent.transformContext = async (messages, signal) => {
 			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
-			const hidden = this._hiddenDeclarations;
-			if (hidden.size === 0) return transformed;
-			return transformed.map((message) => {
-				if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
-				const { toolsAdded, toolsRemoved, ...rest } = message;
-				const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
-				const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
-				return {
-					...rest,
-					...(added.length > 0 ? { toolsAdded: added } : {}),
-					...(removed.length > 0 ? { toolsRemoved: removed } : {}),
-				};
-			});
+			return this._withoutHiddenDeclarations(transformed);
+		};
+	}
+
+	private _withoutHiddenDeclarations(messages: readonly AgentMessage[]): AgentMessage[] {
+		const hidden = this._hiddenDeclarations;
+		if (hidden.size === 0) return messages as AgentMessage[];
+		return messages.map((message) => {
+			if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
+			const { toolsAdded, toolsRemoved, ...rest } = message;
+			const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
+			const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
+			return {
+				...rest,
+				...(added.length > 0 ? { toolsAdded: added } : {}),
+				...(removed.length > 0 ? { toolsRemoved: removed } : {}),
+			};
+		});
+	}
+
+	/** Describe tools loaded mid-session as text when the transcript declares the dispatcher (see tool-dispatch.ts). */
+	private _installToolDispatchProjection(): void {
+		const previousTransformContext = this.agent.transformContext;
+		this.agent.transformContext = async (messages, signal) => {
+			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
+			const projected = projectDispatchedTools(transformed);
+			this._requestDeclaresDispatch = projected !== transformed;
+			return projected;
 		};
 	}
 

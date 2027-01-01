@@ -132,6 +132,7 @@ import {
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import type { SourceInfo } from "../../core/source-info.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
+import { TOOL_DISPATCH_NAME } from "../../core/tool-dispatch.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -3761,7 +3762,12 @@ export class InteractiveMode {
 					this.streamingComponent.updateContent(this.streamingMessage, true);
 
 					for (const content of this.streamingMessage.content) {
-						if (content.type === "toolCall") {
+						// A dispatcher call gets its row once the name of the tool it calls has streamed. A
+						// registered tool of that name is an extension's own.
+						if (
+							content.type === "toolCall" &&
+							(content.name !== TOOL_DISPATCH_NAME || this.session.getToolDefinition(content.name))
+						) {
 							this.streamedToolCallIds.add(content.id);
 							if (!this.pendingTools.has(content.id)) {
 								const component = new ToolExecutionComponent(
