@@ -478,6 +478,8 @@ export interface ToolCall {
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 	/** OpenAI Responses namespace for calls to dynamically loaded or namespaced tools. */
 	namespace?: string;
+	/** The model made this call through the host's tool dispatcher, which the host restores on replay. */
+	dispatched?: boolean;
 	/**
 	 * Set when the model's complete arguments text was not a valid JSON object. `arguments` is then `{}`.
 	 * Describes the problem and includes the text the model sent; tool argument validation fails with it.

@@ -501,6 +501,42 @@ describe("native MCP extension", () => {
 		expect((nextTurn[0] as { systemPrompt: string }).systemPrompt).toContain("Read the lazy MCP contract.");
 	});
 
+	it("keeps lazy instructions out of the prompt until a compaction when a prompt change rewrites the cache", async () => {
+		writeConfig();
+		installFakeServer({ instructions: "Read the lazy MCP contract." });
+		const gateway = { model: { id: "opus", name: "Opus", api: "anthropic-messages" } };
+		Object.assign(context, gateway);
+		try {
+			const extension = await load();
+			await invoke(extension, "session_start", { type: "session_start" });
+			await vi.waitFor(() => expect(extension.tools.has("mcp__demo__ping")).toBe(true));
+			const finder = definition(extension, FINDER_TOOL_NAME);
+			const found = await finder.execute(
+				"find",
+				{ query: "ping" } as never,
+				undefined,
+				undefined,
+				toolContext(context),
+			);
+			expect(found.content[0]).toMatchObject({ text: expect.stringContaining("Read the lazy MCP contract.") });
+			const turn = { type: "before_agent_start", prompt: "next", systemPrompt: "BASE", systemPromptOptions: {} };
+			expect(await invoke(extension, "before_agent_start", turn)).toEqual([undefined]);
+
+			const loadedEntry = {
+				type: "custom",
+				customType: "mcp_tool_loaded",
+				data: { serverName: "demo", toolName: "ping" },
+			};
+			branchEntries = [{ type: "compaction" }, loadedEntry] as never;
+			expect(await invoke(extension, "before_agent_start", turn)).toEqual([undefined]);
+			branchEntries = [loadedEntry, { type: "compaction" }] as never;
+			const compacted = await invoke(extension, "before_agent_start", turn);
+			expect((compacted[0] as { systemPrompt: string }).systemPrompt).toContain("Read the lazy MCP contract.");
+		} finally {
+			delete (context as { model?: unknown }).model;
+		}
+	});
+
 	it("skips the instruction wait entirely when configured to zero", async () => {
 		writeConfig({ type: "http", url: "http://mcp.test/mcp", toolMode: "eager" });
 		installFakeServer({ gate: new Promise<void>(() => undefined), instructions: "Pending MCP instructions." });

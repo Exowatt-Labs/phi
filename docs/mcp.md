@@ -560,6 +560,28 @@ pending/failed. It never makes whole-session startup wait. An MCP tool call
 also waits for its server connection when startup is still in progress. This
 keeps startup nonblocking without making a first use race the connection.
 
+### Loading tools and the prompt cache
+
+Tool declarations sit ahead of the conversation in the cached prompt, so declaring
+one more tool mid-session rewrites the whole cache. Where the model supports
+mid-conversation tool changes natively, phi uses them. Claude models without that
+support (for example `exowatt/opus`, which reaches Bedrock through the gateway)
+get a fixed tool list instead:
+
+- A `call_loaded_tool` dispatcher is declared from the first request whenever a
+  tool that loads other tools is active.
+- A loaded tool's name, description and input schema are added as text after the
+  result that loaded it, and the model calls it through the dispatcher. Calling it
+  by its own name also works.
+- phi renames the call before anything else sees it. Hooks, the UI, RPC clients and
+  the session file show `mcp__<server>__<tool>` with its own arguments.
+- A lazy server's instructions stay in the finder result and join the system prompt
+  after the next compaction, prune or new context window.
+- After a compaction or new context window, loaded tools are declared normally.
+
+Removing or redefining a tool that is in the tool list still rewrites the cache.
+Extensions whose tools load other tools opt in with `loadsTools: true` on the tool.
+
 ## `/mcp` management
 
 In the interactive TUI, run `/mcp` to open the native MCP manager. It is an

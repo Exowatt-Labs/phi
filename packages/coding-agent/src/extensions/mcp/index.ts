@@ -1,5 +1,7 @@
 import { getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../../core/extensions/types.ts";
+import type { SessionEntry } from "../../core/session-manager.ts";
+import { dispatchesLoadedTools } from "../../core/tool-dispatch.ts";
 import { isFeadsServerConfig } from "../feads-agent/no-feads.ts";
 import { feadsSessionState } from "../feads-agent/session-state.ts";
 import { type CachedCatalog, CatalogCache } from "./cache.ts";
@@ -490,8 +492,22 @@ export class McpManager implements McpFinderRuntime {
 		}
 	}
 
+	/**
+	 * Loaded tools whose server instructions belong in the system prompt. Where a prompt change
+	 * rewrites the cache, that is only the tools loaded before the last compaction, prune or new
+	 * context window: until then the finder result still carries the instructions.
+	 */
+	private toolsWithPromptInstructions(): ReadonlySet<string> {
+		const ctx = this.reportContext;
+		if (!ctx || !dispatchesLoadedTools(ctx.model)) return this.loadedTools;
+		const branch = ctx.sessionManager.getBranch?.() ?? [];
+		const boundary = branch.findLastIndex((entry) => entry.type === "compaction" || entry.type === "context_window");
+		return loadedToolKeys(branch.slice(0, boundary + 1));
+	}
+
 	buildInstructionsBlock(): string | undefined {
 		const sections: string[] = [];
+		const inPrompt = this.toolsWithPromptInstructions();
 		for (const state of this.states.values()) {
 			// A lazy server's instructions first arrive with the finder result that
 			// loads one of its tools, then join the system prompt from the next turn
@@ -506,7 +522,7 @@ export class McpManager implements McpFinderRuntime {
 			if (
 				state.entry.toolMode === "lazy" &&
 				preloaded.length === 0 &&
-				!state.catalog.some((tool) => this.isToolLoaded(state.serverName, tool.name))
+				!state.catalog.some((tool) => inPrompt.has(this.toolKey(state.serverName, tool.name)))
 			)
 				continue;
 			const instructions = state.identity?.instructions?.trim();
@@ -761,15 +777,7 @@ export class McpManager implements McpFinderRuntime {
 
 	private restoreLoadedTools(ctx: ExtensionContext): void {
 		this.loadedTools.clear();
-		const branch = ctx.sessionManager.getBranch?.() ?? [];
-		for (const entry of branch) {
-			if (entry.type !== "custom" || entry.customType !== MCP_LOADED_TOOL_ENTRY) continue;
-			const data = entry.data;
-			if (!data || typeof data !== "object") continue;
-			const persisted = data as Partial<PersistedLoadedTool>;
-			if (typeof persisted.serverName !== "string" || typeof persisted.toolName !== "string") continue;
-			this.loadedTools.add(this.toolKey(persisted.serverName, persisted.toolName));
-		}
+		for (const key of loadedToolKeys(ctx.sessionManager.getBranch?.() ?? [])) this.loadedTools.add(key);
 	}
 
 	markToolLoaded(entryOrServerName: FinderCatalogEntry | string, toolName?: string, toolMode = "lazy"): void {
@@ -809,7 +817,7 @@ export class McpManager implements McpFinderRuntime {
 	}
 
 	private toolKey(serverName: string, toolName: string): string {
-		return `${serverName}\u0000${toolName}`;
+		return loadedToolKey(serverName, toolName);
 	}
 
 	private applyToolModes(): void {
@@ -844,6 +852,24 @@ export class McpManager implements McpFinderRuntime {
 	private isCurrent(state: ServerState, epoch: number, operation: number): boolean {
 		return this.isLive(epoch) && this.states.get(state.serverName) === state && state.operation === operation;
 	}
+}
+
+function loadedToolKey(serverName: string, toolName: string): string {
+	return `${serverName}\u0000${toolName}`;
+}
+
+/** Keys of the tools whose load `entries` record. */
+function loadedToolKeys(entries: readonly SessionEntry[]): Set<string> {
+	const keys = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type !== "custom" || entry.customType !== MCP_LOADED_TOOL_ENTRY) continue;
+		const data = entry.data;
+		if (!data || typeof data !== "object") continue;
+		const persisted = data as Partial<PersistedLoadedTool>;
+		if (typeof persisted.serverName !== "string" || typeof persisted.toolName !== "string") continue;
+		keys.add(loadedToolKey(persisted.serverName, persisted.toolName));
+	}
+	return keys;
 }
 
 export default function mcpExtension(pi: ExtensionAPI): void {

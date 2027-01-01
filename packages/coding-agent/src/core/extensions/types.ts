@@ -770,6 +770,12 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	 */
 	reachesTools?: (input: Record<string, unknown>) => "all" | readonly string[];
 
+	/**
+	 * Set when a call can activate more tools. Claude models whose transport cannot change tools
+	 * mid-conversation then get a dispatcher tool, so loading a tool keeps the prompt cache.
+	 */
+	loadsTools?: boolean;
+
 	/** Hints about what the tool does, for example from an MCP server. */
 	annotations?: ToolAnnotations;
 

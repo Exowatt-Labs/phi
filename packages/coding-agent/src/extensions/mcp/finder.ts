@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { defineTool, type ExtensionAPI, type ToolDefinition } from "../../core/extensions/types.ts";
+import { TOOL_DISPATCH_NAME } from "../../core/tool-dispatch.ts";
 import { effectiveToolMode } from "./config.ts";
 import type { FinderCatalogEntry, McpFinderRuntime } from "./runtime.ts";
 
@@ -25,6 +26,7 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 	return defineTool({
 		name: FINDER_TOOL_NAME,
 		label: "Find MCP Tools",
+		loadsTools: true,
 		description: [
 			"Search the catalogue of MCP server tools that are connected but not yet loaded, and load the matches so you can call them.",
 			`Not loaded yet: ${runtime.describeInventory()}.`,
@@ -107,7 +109,7 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 			const withheld = ranked.length - chosen.length;
 			if (withheld > 0)
 				lines.push(`(${withheld} weaker match(es) not loaded — refine the query or raise "limit" to see them.)`);
-			lines.push("Call one of these directly now.");
+			if (!activeAfter.includes(TOOL_DISPATCH_NAME)) lines.push("Call one of these directly now.");
 			for (const { serverName, text: body } of instructions)
 				lines.push("", `Instructions from ${serverName}:`, "", body);
 			return {
