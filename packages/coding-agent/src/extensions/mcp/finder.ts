@@ -111,13 +111,18 @@ export function finderToolDefinition(pi: ExtensionAPI, runtime: McpFinderRuntime
 				lines.push(`(${withheld} weaker match(es) not loaded — refine the query or raise "limit" to see them.)`);
 			if (!activeAfter.includes(TOOL_DISPATCH_NAME)) lines.push("Call one of these directly now.");
 			for (const { serverName, text: body } of instructions)
-				lines.push("", `Instructions from ${serverName}:`, "", body);
+				lines.push("", formatFinderInstructions(serverName, body));
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
 				details: { query: params.query, matches: chosen.map((entry) => entry.name), added },
 			};
 		},
 	});
+}
+
+/** How a finder result carries a server's instructions; also how a retained result is recognized. */
+export function formatFinderInstructions(serverName: string, instructions: string): string {
+	return `Instructions from ${serverName}:\n\n${instructions}`;
 }
 
 /**

@@ -2344,7 +2344,8 @@ export class AgentSession {
 				}
 			}
 			declared = tools.map((tool) => {
-				const description = descriptions.get(tool.name);
+				// The dispatcher is recognized in the transcript by its own description.
+				const description = tool === toolDispatchTool ? undefined : descriptions.get(tool.name);
 				return description === undefined ? tool : { ...tool, description };
 			});
 		}

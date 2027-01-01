@@ -184,8 +184,9 @@ function wrapDispatchedCalls(message: AssistantMessage): AssistantMessage {
 		...message,
 		content: message.content.map((part) => {
 			if (part.type !== "toolCall" || !part.dispatched) return part;
-			const { dispatched: _dispatched, ...call } = part;
-			return { ...call, name: TOOL_DISPATCH_NAME, arguments: { name: part.name, arguments: part.arguments } };
+			const { dispatched, ...call } = part;
+			const input = dispatched === true ? { name: part.name, arguments: part.arguments } : dispatched;
+			return { ...call, name: TOOL_DISPATCH_NAME, arguments: input };
 		}),
 	};
 }
@@ -211,7 +212,10 @@ function unwrapCall(call: ToolCall, streaming = false): ToolCall {
 	}
 	if (typeof name !== "string" || !name || name === TOOL_DISPATCH_NAME) return call;
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return call;
-	return { ...call, name, arguments: args as ToolCall["arguments"], dispatched: true };
+	const input = { name, arguments: args as ToolCall["arguments"] };
+	// Replay must repeat the model's own bytes, also for JSON text, omitted arguments and key order.
+	const reproducible = JSON.stringify(input) === JSON.stringify(call.arguments);
+	return { ...call, ...input, dispatched: reproducible ? true : call.arguments };
 }
 
 function unwrapMessage(message: AssistantMessage, streaming: boolean): AssistantMessage {

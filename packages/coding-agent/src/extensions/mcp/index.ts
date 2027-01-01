@@ -15,7 +15,7 @@ import {
 } from "./config.ts";
 import { elicitForm } from "./elicitation.ts";
 import { writeEnablement } from "./enablement.ts";
-import { FINDER_TOOL_NAME, finderToolDefinition, registerToolFinder } from "./finder.ts";
+import { FINDER_TOOL_NAME, finderToolDefinition, formatFinderInstructions, registerToolFinder } from "./finder.ts";
 import { errorMessage } from "./json.ts";
 import { createMcpOAuthHostIntegration } from "./oauth/command-host.ts";
 import type { McpOAuthHostIntegration } from "./oauth/host.ts";
@@ -532,7 +532,7 @@ export class McpManager implements McpFinderRuntime {
 			if (
 				state.entry.toolMode === "lazy" &&
 				preloaded.length === 0 &&
-				retained.some((text) => text.includes(instructions))
+				retained.some((text) => text.includes(formatFinderInstructions(state.serverName, instructions)))
 			)
 				continue;
 			// Worded to stay true as more tools load, so the prompt prefix stays stable.

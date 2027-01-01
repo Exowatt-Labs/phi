@@ -527,7 +527,8 @@ describe("native MCP extension", () => {
 			contextMessages = [{ role: "toolResult", content: found.content }];
 			expect(await inPrompt()).toBe(false);
 			// The result was pruned, or a tool that called the finder returned something else.
-			contextMessages = [{ role: "toolResult", content: [{ type: "text", text: "Loaded." }] }];
+			const unrelated = "Loaded. Some other text says: Read the lazy MCP contract.";
+			contextMessages = [{ role: "toolResult", content: [{ type: "text", text: unrelated }] }];
 			expect(await inPrompt()).toBe(true);
 		} finally {
 			contextMessages = [];

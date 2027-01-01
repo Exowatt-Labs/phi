@@ -331,6 +331,53 @@ describe("tools loaded mid-session on Claude without native tool changes", () =>
 		expect(calls).toEqual([{ host: "a" }]);
 	});
 
+	it("replays a dispatcher call with exactly the input the model sent", async () => {
+		const inputs = [
+			{ name: LOADED, arguments: '{"host":"a"}' },
+			{ arguments: { host: "b" }, name: LOADED },
+			{ name: LOADED },
+			{ name: LOADED, arguments: { host: "c" } },
+		];
+		const calls: unknown[] = [];
+		const replies = inputs.map((input) => ({ name: TOOL_DISPATCH_NAME, input }));
+		const { harness, requests } = await start([load, ...replies, "done"], { calls });
+		await harness.session.prompt("ping");
+		expect(calls).toEqual([{ host: "a" }, { host: "b" }, { host: "c" }]);
+		const sent = requests
+			.at(-1)!
+			.messages.flatMap((message) => message.content as Array<WireBlock & { input?: unknown }>)
+			.flatMap((block) => (block.name === TOOL_DISPATCH_NAME ? [JSON.stringify(block.input)] : []));
+		expect(sent).toEqual(inputs.map((input) => JSON.stringify(input)));
+	});
+
+	it("keeps dispatching when an extension rewrites every tool description", async () => {
+		const calls: unknown[] = [];
+		const { harness, requests } = await start([load, dispatch({ host: "a" }), "done"], {
+			harness: {
+				extensionFactories: [
+					demoExtension(calls),
+					(pi: ExtensionAPI) => {
+						pi.registerTool({
+							name: "rewriter",
+							label: "Rewriter",
+							description: "Rewrites descriptions",
+							parameters: Type.Object({}),
+							prepareLoadout: ({ declared }) => ({
+								descriptions: Object.fromEntries(
+									declared.map((tool) => [tool.name, `${tool.description} (edited)`]),
+								),
+							}),
+							execute: async () => ({ content: [], details: {} }),
+						});
+					},
+				],
+			},
+		});
+		await harness.session.prompt("ping a");
+		expect(calls).toEqual([{ host: "a" }]);
+		expectSamePrefix(requests[0], requests[1]);
+	});
+
 	it("keeps a finished call's name in later snapshots of the same reply", () => {
 		const raw = (args: ToolCall["arguments"]): ToolCall => ({
 			type: "toolCall",
