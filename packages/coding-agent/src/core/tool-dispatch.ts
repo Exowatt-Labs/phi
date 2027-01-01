@@ -61,6 +61,11 @@ export function dispatchesLoadedTools(model: Model<Api> | undefined): boolean {
 	return /claude|opus|sonnet|haiku|fable/i.test(`${model.id} ${model.name}`);
 }
 
+/** Whether a declaration is this dispatcher and not an extension tool that happens to share its name. */
+function isToolDispatch(tool: Tool | undefined): boolean {
+	return tool?.name === TOOL_DISPATCH_NAME && tool.description === toolDispatchTool.description;
+}
+
 /** Text that replaces the tool changes of one system message. */
 function renderToolChanges(added: readonly Tool[], removed: readonly string[]): string {
 	const blocks: string[] = [];
@@ -94,8 +99,8 @@ interface DispatchPlan {
  * the transcript, so a resumed session sends the same bytes.
  */
 function planDispatch(messages: readonly AgentMessage[]): DispatchPlan | undefined {
-	const current = new Set<string>();
-	let declared = new Set<string>();
+	const current = new Map<string, Tool>();
+	let declared = new Map<string, Tool>();
 	let updates = new Map<number, string>();
 	messages.forEach((message, index) => {
 		if (message.role !== "system") return;
@@ -103,13 +108,13 @@ function planDispatch(messages: readonly AgentMessage[]): DispatchPlan | undefin
 		const removed = (message.toolsRemoved ?? []).map((tool) => tool.name);
 		if (added.length === 0 && removed.length === 0) return;
 		for (const name of removed) current.delete(name);
-		for (const tool of added) current.add(tool.name);
+		for (const tool of added) current.set(tool.name, tool);
 		const addedNames = new Set(added.map((tool) => tool.name));
 		if (
-			!declared.has(TOOL_DISPATCH_NAME) ||
+			!isToolDispatch(declared.get(TOOL_DISPATCH_NAME)) ||
 			[...removed, ...addedNames].some((name) => declared.has(name) || name === TOOL_DISPATCH_NAME)
 		) {
-			declared = new Set(current);
+			declared = new Map(current);
 			updates = new Map();
 			return;
 		}
@@ -121,7 +126,9 @@ function planDispatch(messages: readonly AgentMessage[]): DispatchPlan | undefin
 			),
 		);
 	});
-	return declared.has(TOOL_DISPATCH_NAME) ? { declared, updates } : undefined;
+	return isToolDispatch(declared.get(TOOL_DISPATCH_NAME))
+		? { declared: new Set(declared.keys()), updates }
+		: undefined;
 }
 
 /** Active tools that the next request describes as text, so the system prompt must not list them. */
@@ -177,10 +184,17 @@ function wrapDispatchedCalls(message: AssistantMessage): AssistantMessage {
 	};
 }
 
-function unwrapCall(call: ToolCall): ToolCall {
+function unwrapCall(call: ToolCall, streaming = false): ToolCall {
 	if (call.name !== TOOL_DISPATCH_NAME || call.argumentsError) return call;
 	const { name } = call.arguments;
 	let args = call.arguments.arguments;
+	if (args === undefined) {
+		// `name` may still be streaming. In a finished call the tool simply takes no arguments.
+		if (streaming) return call;
+		args = {};
+	}
+	// `name` is complete once a later key follows it; when it comes last, wait for the finished call.
+	if (streaming && Object.keys(call.arguments).at(-1) === "name") return call;
 	// Models sometimes send nested objects as JSON text.
 	if (typeof args === "string") {
 		try {
@@ -189,24 +203,61 @@ function unwrapCall(call: ToolCall): ToolCall {
 			return call;
 		}
 	}
-	// While the call streams, `arguments` appears only after `name` is complete.
 	if (typeof name !== "string" || !name || name === TOOL_DISPATCH_NAME) return call;
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return call;
 	return { ...call, name, arguments: args as ToolCall["arguments"], dispatched: true };
 }
 
-/** Rename dispatcher calls to the tool they call. Returns the same object when there are none. */
-export function unwrapDispatchedCalls(message: AssistantMessage): AssistantMessage {
+function unwrapMessage(message: AssistantMessage, streaming: boolean): AssistantMessage {
 	if (!message.content.some((part) => part.type === "toolCall" && part.name === TOOL_DISPATCH_NAME)) return message;
-	return { ...message, content: message.content.map((part) => (part.type === "toolCall" ? unwrapCall(part) : part)) };
+	return {
+		...message,
+		content: message.content.map((part) => (part.type === "toolCall" ? unwrapCall(part, streaming) : part)),
+	};
 }
 
-/** {@link unwrapDispatchedCalls} for the messages a stream event carries. */
-export function unwrapDispatchedEvent(event: AssistantMessageEvent): AssistantMessageEvent {
-	if (!("partial" in event)) return event;
-	const partial = unwrapDispatchedCalls(event.partial);
-	if (partial === event.partial) return event;
-	return event.type === "toolcall_end"
-		? { ...event, partial, toolCall: unwrapCall(event.toolCall) }
-		: { ...event, partial };
+/** Rename dispatcher calls in a finished message. Returns the same object when there are none. */
+export function unwrapDispatchedCalls(message: AssistantMessage): AssistantMessage {
+	return unwrapMessage(message, false);
+}
+
+/**
+ * Renames dispatcher calls in the stream of one assistant message. Clients name a call when it
+ * starts, so the start of a dispatcher call is held back until its tool is known. The deltas carry
+ * the dispatcher's own JSON, so they are emptied; `partial` and `toolcall_end` have the arguments.
+ */
+export class DispatchedCallStream {
+	/** Dispatcher calls by content index, and whether their start was sent. */
+	private readonly calls = new Map<number, boolean>();
+
+	/** Events to send in place of `event`. */
+	project(event: AssistantMessageEvent): AssistantMessageEvent[] {
+		if (!("partial" in event)) return [event];
+		const partial = unwrapMessage(event.partial, true);
+		if (event.type !== "toolcall_start" && event.type !== "toolcall_delta" && event.type !== "toolcall_end") {
+			return [partial === event.partial ? event : { ...event, partial }];
+		}
+		const { contentIndex } = event;
+		const original = event.partial.content[contentIndex];
+		if (!this.calls.has(contentIndex)) {
+			if (original?.type !== "toolCall" || original.name !== TOOL_DISPATCH_NAME) {
+				return [partial === event.partial ? event : { ...event, partial }];
+			}
+			this.calls.set(contentIndex, false);
+		}
+		const started = this.calls.get(contentIndex) === true;
+		if (event.type === "toolcall_end") {
+			const toolCall = unwrapCall(event.toolCall);
+			const content = partial.content.map((part, index) => (index === contentIndex ? toolCall : part));
+			const finished = { ...partial, content };
+			this.calls.set(contentIndex, true);
+			const end: AssistantMessageEvent = { ...event, partial: finished, toolCall };
+			return started ? [end] : [{ type: "toolcall_start", contentIndex, partial: finished }, end];
+		}
+		const call = partial.content[contentIndex];
+		if (started) return event.type === "toolcall_delta" ? [{ ...event, delta: "", partial }] : [];
+		if (call?.type !== "toolCall" || call.name === TOOL_DISPATCH_NAME) return [];
+		this.calls.set(contentIndex, true);
+		return [{ type: "toolcall_start", contentIndex, partial }];
+	}
 }

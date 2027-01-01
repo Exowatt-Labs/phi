@@ -1,11 +1,16 @@
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Message, Model, ToolCall } from "@earendil-works/pi-ai/compat";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Model, ToolCall } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAgentSessionFromServices, createAgentSessionServices } from "../../src/core/agent-session-runtime.ts";
 import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { dispatchesLoadedTools, TOOL_DISPATCH_NAME, unwrapDispatchedCalls } from "../../src/core/tool-dispatch.ts";
+import { toJsonEvent } from "../../src/modes/json-event.ts";
 import { createHarness, getMessageText, getToolResult, type Harness, type HarnessOptions } from "./harness.ts";
 
 interface WireBlock {
@@ -106,6 +111,21 @@ function demoExtension(calls: unknown[], options: { block?: boolean } = {}) {
 	};
 }
 
+function gatewayModel(baseUrl: string) {
+	return {
+		id: "opus",
+		name: "Opus",
+		api: "anthropic-messages" as const,
+		provider: "gateway",
+		baseUrl,
+		reasoning: false,
+		input: ["text" as const],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 1000,
+	};
+}
+
 async function start(
 	replies: Reply[],
 	options: {
@@ -123,13 +143,7 @@ async function start(
 	cleanups.push(() => harness.cleanup());
 	const model: Model<"anthropic-messages"> = {
 		...harness.getModel(),
-		id: "opus",
-		name: "Opus",
-		api: "anthropic-messages",
-		provider: "gateway",
-		baseUrl: url,
-		contextWindow: 200_000,
-		maxTokens: 1000,
+		...gatewayModel(url),
 		...options.model,
 		compat: options.model?.compat,
 	};
@@ -247,25 +261,100 @@ describe("tools loaded mid-session on Claude without native tool changes", () =>
 		expectSamePrefix(requests[1], requests[2]);
 	});
 
-	it("sends the same bytes after a resume", async () => {
-		const first = await start([load, dispatch({ host: "a" }), "done"]);
-		await first.harness.session.prompt("ping a");
-		const sessionManager = SessionManager.inMemory();
-		for (const entry of first.harness.sessionManager.getBranch()) {
-			if (entry.type === "message") sessionManager.appendMessage(structuredClone(entry.message) as Message);
-		}
+	it("sends the same bytes after reopening a saved session", async () => {
+		// The system prompt carries the time to the minute.
+		vi.useFakeTimers({ toFake: ["Date"] });
+		cleanups.push(() => vi.useRealTimers());
+		const dir = mkdtempSync(join(tmpdir(), "pi-dispatch-resume-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		const open = async (replies: Reply[], sessionManager: SessionManager, calls: unknown[]) => {
+			const { url, requests } = await startApi(replies);
+			const model = gatewayModel(url);
+			const services = await createAgentSessionServices({
+				cwd: dir,
+				agentDir: dir,
+				resourceLoaderOptions: {
+					extensionFactories: [
+						(pi: ExtensionAPI) => {
+							pi.registerProvider("gateway", { baseUrl: url, apiKey: "key", api: model.api, models: [model] });
+							demoExtension(calls)(pi);
+						},
+					],
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+				},
+			});
+			const { session } = await createAgentSessionFromServices({ services, sessionManager, model });
+			cleanups.push(() => session.dispose());
+			await session.bindExtensions({});
+			return { session, requests };
+		};
+
+		const first = await open([load, dispatch({ host: "a" }), "done"], SessionManager.create(dir), []);
+		await first.session.prompt("ping a");
+		const file = first.session.sessionFile!;
+		first.session.dispose();
+
 		const calls: unknown[] = [];
-		const second = await start([dispatch({ host: "c" }), "done"], {
-			calls,
-			harness: { sessionManager, extensionFactories: [demoExtension(calls)] },
-		});
-		second.harness.session.agent.state.messages = sessionManager.buildSessionContext().messages;
-		await second.harness.session.prompt("ping c");
-		expect(JSON.stringify(second.requests[0].tools)).toBe(JSON.stringify(first.requests[2].tools));
-		expect(history(second.requests[0]).slice(0, first.requests[2].messages.length)).toEqual(
-			history(first.requests[2]),
-		);
+		const second = await open([dispatch({ host: "c" }), "done"], SessionManager.open(file), calls);
+		await second.session.prompt("ping c");
+		expectSamePrefix(first.requests[2], second.requests[0]);
 		expect(calls).toEqual([{ host: "c" }]);
+	});
+
+	it("names a streamed call only once its tool is known", async () => {
+		const { harness } = await start([load, dispatch({ host: "a" }), "done"]);
+		await harness.session.prompt("ping a");
+		const updates = harness.eventsOfType("message_update").map((event) => toJsonEvent(event).assistantMessageEvent);
+		const starts = updates.flatMap((event) => (event.type === "toolcall_start" ? [event.toolName] : []));
+		expect(starts).toEqual(["find_tools", LOADED]);
+		expect(JSON.stringify(updates)).not.toContain(TOOL_DISPATCH_NAME);
+		expect(updates.filter((event) => event.type === "toolcall_end")).toHaveLength(2);
+	});
+
+	it("never shows a partial tool name when the arguments come first", async () => {
+		const calls: unknown[] = [];
+		const reply = { name: TOOL_DISPATCH_NAME, input: { arguments: { host: "a" }, name: LOADED } };
+		const { harness } = await start([load, reply, "done"], { calls });
+		await harness.session.prompt("ping a");
+		const names = harness
+			.eventsOfType("message_update")
+			.flatMap((event) => (event.message.role === "assistant" ? event.message.content : []))
+			.flatMap((part) => (part.type === "toolCall" ? [part.name] : []));
+		expect(new Set(names)).toEqual(new Set(["find_tools", LOADED]));
+		expect(calls).toEqual([{ host: "a" }]);
+	});
+
+	it("leaves an extension's own tool of the same name alone", async () => {
+		const own: unknown[] = [];
+		const calls: unknown[] = [];
+		const input = { name: LOADED, arguments: { host: "a" } };
+		const { harness, requests } = await start([load, { name: TOOL_DISPATCH_NAME, input }, "done"], {
+			harness: {
+				extensionFactories: [
+					demoExtension(calls),
+					(pi: ExtensionAPI) => {
+						pi.registerTool({
+							name: TOOL_DISPATCH_NAME,
+							label: "Own",
+							description: "An unrelated tool",
+							parameters: Type.Object({ name: Type.String(), arguments: Type.Object({ host: Type.String() }) }),
+							async execute(_id, params) {
+								own.push(params);
+								return { content: [{ type: "text", text: "own" }], details: {} };
+							},
+						});
+					},
+				],
+			},
+		});
+		await harness.session.prompt("go");
+		expect(own).toEqual([input]);
+		expect(calls).toEqual([]);
+		// Without the dispatcher, loaded tools are declared.
+		expect(toolNames(requests[1])).toContain(LOADED);
+		expect(JSON.stringify(requests[1].messages)).not.toContain("<loaded_tools>");
 	});
 
 	it("declares loaded tools after a new context window", async () => {
@@ -340,7 +429,7 @@ describe("unwrapDispatchedCalls", () => {
 		expect(unwrap({ name: "x", arguments: '{"a":1}' })).toMatchObject({ name: "x", arguments: { a: 1 } });
 	});
 
-	it("leaves a call alone until its arguments start", () => {
-		expect(unwrap({ name: "mcp__de" }).name).toBe(TOOL_DISPATCH_NAME);
+	it("treats missing arguments as none", () => {
+		expect(unwrap({ name: "x" })).toMatchObject({ name: "x", arguments: {} });
 	});
 });

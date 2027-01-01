@@ -183,13 +183,13 @@ import {
 	type SystemPromptRuntime,
 } from "./system-prompt.ts";
 import {
+	DispatchedCallStream,
 	dispatchesLoadedTools,
 	getUndeclaredTools,
 	projectDispatchedTools,
 	TOOL_DISPATCH_NAME,
 	toolDispatchTool,
 	unwrapDispatchedCalls,
-	unwrapDispatchedEvent,
 } from "./tool-dispatch.ts";
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
@@ -1759,18 +1759,29 @@ export class AgentSession {
 		this._resolveIdleWaitIfIdle();
 	}
 
+	private _dispatchedCallStream = new DispatchedCallStream();
+
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
-		if (event.type === "message_update" && event.message.role === "assistant") {
-			event = {
-				...event,
-				message: unwrapDispatchedCalls(event.message),
-				assistantMessageEvent: unwrapDispatchedEvent(event.assistantMessageEvent),
-			};
-		} else if (event.type === "message_end" && event.message.role === "assistant") {
+		// An extension tool of the same name replaces the dispatcher, and its calls are its own.
+		const dispatches = !this._toolRegistry.has(TOOL_DISPATCH_NAME);
+		if (event.type === "message_start" && event.message.role === "assistant") {
+			this._dispatchedCallStream = new DispatchedCallStream();
+		} else if (dispatches && event.type === "message_update" && event.message.role === "assistant") {
+			const original = event.assistantMessageEvent;
+			for (const update of this._dispatchedCallStream.project(original)) {
+				const message = update !== original && "partial" in update ? update.partial : event.message;
+				await this._processAgentEvent({ ...event, message, assistantMessageEvent: update });
+			}
+			return;
+		} else if (dispatches && event.type === "message_end" && event.message.role === "assistant") {
 			// In place: the agent loop executes the calls of this same message object next.
 			this._replaceMessageInPlace(event.message, unwrapDispatchedCalls(event.message));
 		}
+		await this._processAgentEvent(event);
+	};
+
+	private async _processAgentEvent(event: AgentEvent): Promise<void> {
 		const requestEnded = event.type === "message_end" && event.message.role === "assistant";
 		const requestPrefix = requestEnded ? this._providerRequestPrefix : undefined;
 		if (requestEnded) {
@@ -1895,7 +1906,7 @@ export class AgentSession {
 		if (event.type === "turn_end") {
 			this._flushPendingCustomMessages();
 		}
-	};
+	}
 
 	private _willRetryAfterAgentEnd(event: Extract<AgentEvent, { type: "agent_end" }>): boolean {
 		if (this._agentRunAbortRequested) return false;

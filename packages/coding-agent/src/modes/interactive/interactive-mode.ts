@@ -3762,8 +3762,12 @@ export class InteractiveMode {
 					this.streamingComponent.updateContent(this.streamingMessage, true);
 
 					for (const content of this.streamingMessage.content) {
-						// A dispatcher call gets its row once the name of the tool it calls has streamed.
-						if (content.type === "toolCall" && content.name !== TOOL_DISPATCH_NAME) {
+						// A dispatcher call gets its row once the name of the tool it calls has streamed. A
+						// registered tool of that name is an extension's own.
+						if (
+							content.type === "toolCall" &&
+							(content.name !== TOOL_DISPATCH_NAME || this.session.getToolDefinition(content.name))
+						) {
 							this.streamedToolCallIds.add(content.id);
 							if (!this.pendingTools.has(content.id)) {
 								const component = new ToolExecutionComponent(
