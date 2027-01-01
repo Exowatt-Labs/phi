@@ -1760,11 +1760,12 @@ export class AgentSession {
 	}
 
 	private _dispatchedCallStream = new DispatchedCallStream();
+	/** Whether the last request declared the dispatcher. Otherwise a call to its name is an unknown tool. */
+	private _requestDeclaresDispatch = false;
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
 	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
-		// An extension tool of the same name replaces the dispatcher, and its calls are its own.
-		const dispatches = !this._toolRegistry.has(TOOL_DISPATCH_NAME);
+		const dispatches = this._requestDeclaresDispatch;
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this._dispatchedCallStream = new DispatchedCallStream();
 		} else if (dispatches && event.type === "message_update" && event.message.role === "assistant") {
@@ -2363,8 +2364,10 @@ export class AgentSession {
 	}
 
 	/** Active tools the system prompt leaves out because the request does not declare them. */
-	private _getHiddenToolNames(active: readonly string[], messages: readonly AgentMessage[]): string[] {
-		return [...new Set([...this._hiddenDeclarations, ...getUndeclaredTools(messages, active)])];
+	private _getHiddenToolNames(messages: readonly AgentMessage[]): string[] {
+		const hidden = this._hiddenDeclarations;
+		const declared = this.agent.state.tools.filter((tool) => !hidden.has(tool.name));
+		return [...hidden, ...getUndeclaredTools(this._withoutHiddenDeclarations(messages), declared)];
 	}
 
 	/** Whether compaction or branch summarization is currently running */
@@ -2467,7 +2470,7 @@ export class AgentSession {
 			customPrompt: loaderSystemPrompt,
 			appendSystemPrompt,
 			selectedTools: validToolNames,
-			hiddenTools: this._getHiddenToolNames(this.getActiveToolNames(), this.agent.state.messages),
+			hiddenTools: this._getHiddenToolNames(this.agent.state.messages),
 			toolSnippets,
 			toolGuidelines: Object.fromEntries(this._toolPromptGuidelines),
 			runtime: this._systemPromptRuntime(),
@@ -2490,7 +2493,7 @@ export class AgentSession {
 	): SystemMessage | undefined {
 		options.selectedTools = this._applyToolLoadout(options.selectedTools).map((tool) => tool.name);
 		// The tool list and rules must match the declarations the request carries.
-		options.hiddenTools = this._getHiddenToolNames(options.selectedTools, messages);
+		options.hiddenTools = this._getHiddenToolNames(messages);
 		const sections = diffSystemPromptSections(
 			getCurrentSystemMessage(messages)?.sections ?? {},
 			buildSystemPromptSections(options),
@@ -2517,27 +2520,35 @@ export class AgentSession {
 		const previousTransformContext = this.agent.transformContext;
 		this.agent.transformContext = async (messages, signal) => {
 			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
-			const hidden = this._hiddenDeclarations;
-			if (hidden.size === 0) return transformed;
-			return transformed.map((message) => {
-				if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
-				const { toolsAdded, toolsRemoved, ...rest } = message;
-				const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
-				const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
-				return {
-					...rest,
-					...(added.length > 0 ? { toolsAdded: added } : {}),
-					...(removed.length > 0 ? { toolsRemoved: removed } : {}),
-				};
-			});
+			return this._withoutHiddenDeclarations(transformed);
 		};
+	}
+
+	private _withoutHiddenDeclarations(messages: readonly AgentMessage[]): AgentMessage[] {
+		const hidden = this._hiddenDeclarations;
+		if (hidden.size === 0) return messages as AgentMessage[];
+		return messages.map((message) => {
+			if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
+			const { toolsAdded, toolsRemoved, ...rest } = message;
+			const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
+			const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
+			return {
+				...rest,
+				...(added.length > 0 ? { toolsAdded: added } : {}),
+				...(removed.length > 0 ? { toolsRemoved: removed } : {}),
+			};
+		});
 	}
 
 	/** Describe tools loaded mid-session as text when the transcript declares the dispatcher (see tool-dispatch.ts). */
 	private _installToolDispatchProjection(): void {
 		const previousTransformContext = this.agent.transformContext;
-		this.agent.transformContext = async (messages, signal) =>
-			projectDispatchedTools(previousTransformContext ? await previousTransformContext(messages, signal) : messages);
+		this.agent.transformContext = async (messages, signal) => {
+			const transformed = previousTransformContext ? await previousTransformContext(messages, signal) : messages;
+			const projected = projectDispatchedTools(transformed);
+			this._requestDeclaresDispatch = projected !== transformed;
+			return projected;
+		};
 	}
 
 	private _installAgentForcedPromptProjection(): void {

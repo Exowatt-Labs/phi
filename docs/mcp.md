@@ -576,7 +576,7 @@ get a fixed tool list instead:
 - phi renames the call before anything else sees it. Hooks, the UI, RPC clients and
   the session file show `mcp__<server>__<tool>` with its own arguments.
 - A lazy server's instructions stay in the finder result and join the system prompt
-  after the next compaction, prune or new context window.
+  once that result is no longer in context, for example after a prune or compaction.
 - After a compaction or new context window, loaded tools are declared normally.
 
 Removing or redefining a tool that is in the tool list still rewrites the cache.

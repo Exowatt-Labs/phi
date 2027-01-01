@@ -3,13 +3,18 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Model, ToolCall } from "@earendil-works/pi-ai/compat";
+import type { AssistantMessage, Model, ToolCall } from "@earendil-works/pi-ai/compat";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../../src/core/agent-session-runtime.ts";
 import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import { dispatchesLoadedTools, TOOL_DISPATCH_NAME, unwrapDispatchedCalls } from "../../src/core/tool-dispatch.ts";
+import {
+	DispatchedCallStream,
+	dispatchesLoadedTools,
+	TOOL_DISPATCH_NAME,
+	unwrapDispatchedCalls,
+} from "../../src/core/tool-dispatch.ts";
 import { toJsonEvent } from "../../src/modes/json-event.ts";
 import { createHarness, getMessageText, getToolResult, type Harness, type HarnessOptions } from "./harness.ts";
 
@@ -324,6 +329,67 @@ describe("tools loaded mid-session on Claude without native tool changes", () =>
 			.flatMap((part) => (part.type === "toolCall" ? [part.name] : []));
 		expect(new Set(names)).toEqual(new Set(["find_tools", LOADED]));
 		expect(calls).toEqual([{ host: "a" }]);
+	});
+
+	it("keeps a finished call's name in later snapshots of the same reply", () => {
+		const raw = (args: ToolCall["arguments"]): ToolCall => ({
+			type: "toolCall",
+			id: "1",
+			name: TOOL_DISPATCH_NAME,
+			arguments: args,
+		});
+		const toolCall = raw({ arguments: { host: "a" }, name: LOADED });
+		const partial = {
+			role: "assistant",
+			content: [toolCall, { type: "text", text: "x" }],
+		} as never as AssistantMessage;
+		const stream = new DispatchedCallStream();
+		stream.project({ type: "toolcall_start", contentIndex: 0, partial });
+		stream.project({ type: "toolcall_end", contentIndex: 0, toolCall, partial });
+		const [later] = stream.project({ type: "text_delta", contentIndex: 1, delta: "x", partial });
+		expect("partial" in later && later.partial.content[0]).toMatchObject({ name: LOADED, arguments: { host: "a" } });
+	});
+
+	it("treats a dispatcher call as unknown when the request did not declare it", async () => {
+		const calls: unknown[] = [];
+		const { harness, requests } = await start([dispatch({ host: "a" }), "done"], {
+			calls,
+			harness: { extensionFactories: [demoExtension(calls)], excludedToolNames: [TOOL_DISPATCH_NAME] },
+		});
+		harness.session.setActiveToolsByName(["find_tools", LOADED]);
+		await harness.session.prompt("ping a");
+		expect(toolNames(requests[0])).not.toContain(TOOL_DISPATCH_NAME);
+		expect(calls).toEqual([]);
+		expect(getMessageText(getToolResult(harness, TOOL_DISPATCH_NAME))).toContain("not found");
+	});
+
+	it("lists loaded tools in the prompt on the request that declares them after a redefinition", async () => {
+		let api: ExtensionAPI | undefined;
+		const register = (description: string) =>
+			api?.registerTool({
+				name: "changing",
+				label: "Changing",
+				description,
+				parameters: Type.Object({}),
+				execute: async () => ({ content: [], details: {} }),
+			});
+		const { harness, requests } = await start([load, "one", "two"], {
+			harness: {
+				extensionFactories: [
+					demoExtension([]),
+					(pi: ExtensionAPI) => {
+						api = pi;
+						register("before");
+					},
+				],
+			},
+		});
+		await harness.session.prompt("load");
+		expect(JSON.stringify(requests[1].system)).not.toContain("Ping politely.");
+		register("after");
+		await harness.session.prompt("go");
+		expect(toolNames(requests[2])).toContain(LOADED);
+		expect(JSON.stringify(requests[2].system)).toContain("Ping politely.");
 	});
 
 	it("leaves an extension's own tool of the same name alone", async () => {

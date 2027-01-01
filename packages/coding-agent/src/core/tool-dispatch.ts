@@ -14,15 +14,18 @@
  */
 
 import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
-import type {
-	Api,
-	AssistantMessage,
-	AssistantMessageEvent,
-	Model,
-	SystemMessage,
-	TextContent,
-	Tool,
-	ToolCall,
+import {
+	type Api,
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	getCurrentTools,
+	getToolStateChanges,
+	type Model,
+	type SystemMessage,
+	type TextContent,
+	type Tool,
+	type ToolCall,
+	toToolDeclaration,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 
@@ -131,17 +134,20 @@ function planDispatch(messages: readonly AgentMessage[]): DispatchPlan | undefin
 		: undefined;
 }
 
-/** Active tools that the next request describes as text, so the system prompt must not list them. */
-export function getUndeclaredTools(messages: readonly AgentMessage[], active: readonly string[]): string[] {
-	const plan = planDispatch(messages);
-	if (!plan) return [];
-	const names = new Set(active);
-	// Dropping a declared tool changes the tool list, which then declares everything.
-	if ([...plan.declared].some((name) => !names.has(name))) return [];
-	return active.filter((name) => !plan.declared.has(name));
+/**
+ * Active tools that the next request describes as text, so the system prompt must not list them.
+ * The agent loop adds the changes from the transcript's tools to `active` before that request.
+ */
+export function getUndeclaredTools(messages: readonly AgentMessage[], active: readonly Tool[]): string[] {
+	const changes = getToolStateChanges(getCurrentTools([...messages]), active.map(toToolDeclaration));
+	const plan = planDispatch([...messages, { role: "system", content: "", ...changes, timestamp: 0 }]);
+	return plan ? active.flatMap((tool) => (plan.declared.has(tool.name) ? [] : [tool.name])) : [];
 }
 
-/** Write undeclared tool changes as text and send dispatched calls the way the model made them. */
+/**
+ * Write undeclared tool changes as text and send dispatched calls the way the model made them.
+ * Returns the same array when the request does not declare the dispatcher.
+ */
 export function projectDispatchedTools(messages: AgentMessage[]): AgentMessage[] {
 	const plan = planDispatch(messages);
 	if (!plan) return messages;
@@ -229,11 +235,19 @@ export function unwrapDispatchedCalls(message: AssistantMessage): AssistantMessa
 export class DispatchedCallStream {
 	/** Dispatcher calls by content index, and whether their start was sent. */
 	private readonly calls = new Map<number, boolean>();
+	/** Finished dispatcher calls by content index; later snapshots of the message still carry the raw call. */
+	private readonly finished = new Map<number, ToolCall>();
+
+	private projectPartial(message: AssistantMessage): AssistantMessage {
+		const partial = unwrapMessage(message, true);
+		if (this.finished.size === 0) return partial;
+		return { ...partial, content: partial.content.map((part, index) => this.finished.get(index) ?? part) };
+	}
 
 	/** Events to send in place of `event`. */
 	project(event: AssistantMessageEvent): AssistantMessageEvent[] {
 		if (!("partial" in event)) return [event];
-		const partial = unwrapMessage(event.partial, true);
+		const partial = this.projectPartial(event.partial);
 		if (event.type !== "toolcall_start" && event.type !== "toolcall_delta" && event.type !== "toolcall_end") {
 			return [partial === event.partial ? event : { ...event, partial }];
 		}
@@ -248,8 +262,8 @@ export class DispatchedCallStream {
 		const started = this.calls.get(contentIndex) === true;
 		if (event.type === "toolcall_end") {
 			const toolCall = unwrapCall(event.toolCall);
-			const content = partial.content.map((part, index) => (index === contentIndex ? toolCall : part));
-			const finished = { ...partial, content };
+			this.finished.set(contentIndex, toolCall);
+			const finished = this.projectPartial(event.partial);
 			this.calls.set(contentIndex, true);
 			const end: AssistantMessageEvent = { ...event, partial: finished, toolCall };
 			return started ? [end] : [{ type: "toolcall_start", contentIndex, partial: finished }, end];
